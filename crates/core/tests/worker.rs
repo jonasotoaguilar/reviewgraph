@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 
 use reviewgraph_core::Error;
 use reviewgraph_core::worker::{
-    JOB_ROLES, Prohibition, WORKER_PROHIBITIONS, WORKER_ROLES, authorize_job_tool, authorize_tool,
-    job_role, role,
+    JOB_ROLES, Prohibition, SUBMISSION_TOOLS, WORKER_PROHIBITIONS, WORKER_ROLES, WORKER_TOOLS,
+    authorize_job_tool, authorize_tool, job_role, role, validate_role_tools,
 };
 
 /// The tools the developer/orchestrator owns, from the developer tool contracts.
@@ -186,6 +186,60 @@ fn a_job_refuses_another_roles_tool() {
     for tool in DEVELOPER_TOOLS {
         assert!(authorize_job_tool("review", tool).is_err(), "tool {tool}");
     }
+}
+
+#[test]
+fn every_registered_role_names_only_known_tools() {
+    for role in WORKER_ROLES {
+        role.validate_inventory()
+            .unwrap_or_else(|error| panic!("role {}: {error}", role.name()));
+        for tool in role.tools() {
+            assert!(
+                WORKER_TOOLS.contains(tool),
+                "role {} tool {tool}",
+                role.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_role_with_an_unknown_tool_is_refused_before_it_can_launch() {
+    let error = validate_role_tools("lens-reviewer", &["rg_submit", "rg_shell"])
+        .expect_err("an unknown tool is refused");
+    let Error::UnknownWorkerRoleTool { role, tool, known } = &error else {
+        panic!("unexpected refusal: {error:?}");
+    };
+    assert_eq!(role, "lens-reviewer");
+    assert_eq!(tool, "rg_shell");
+    assert!(!known.contains(&"rg_shell"));
+    let message = error.to_string();
+    assert!(message.contains("lens-reviewer"), "{message}");
+    assert!(message.contains("rg_shell"), "{message}");
+}
+
+#[test]
+fn only_a_submission_tool_can_complete_a_role() {
+    // Analysis, related and evidence are acknowledgements or reads; none of
+    // them may stand in for the job's result.
+    assert_eq!(
+        SUBMISSION_TOOLS,
+        ["rg_start", "rg_submit", "rg_map_submit", "rg_verify_submit"]
+    );
+    assert_eq!(
+        role("lens-reviewer")
+            .expect("the role is defined")
+            .submission_tools()
+            .collect::<Vec<_>>(),
+        ["rg_submit"]
+    );
+    assert_eq!(
+        role("rg-verify")
+            .expect("the role is defined")
+            .submission_tools()
+            .collect::<Vec<_>>(),
+        ["rg_verify_submit"]
+    );
 }
 
 #[test]

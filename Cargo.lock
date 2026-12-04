@@ -349,6 +349,7 @@ name = "reviewgraph"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "reviewgraph-core",
  "reviewgraph-storage",
  "rusqlite",

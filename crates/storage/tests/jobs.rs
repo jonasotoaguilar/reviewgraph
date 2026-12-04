@@ -175,6 +175,38 @@ fn duplicate_submission_stores_one_job_and_reports_the_existing_one() {
 }
 
 #[test]
+fn a_durable_result_is_readable_without_claiming_or_changing_the_job() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let job = database
+        .submit_job(&fixture.candidate.id, &fixture.commit, "verify")
+        .expect("submit a job")
+        .job;
+
+    assert_eq!(
+        database.job_result(&job.id).expect("read the result"),
+        None,
+        "a queued job has no durable result yet"
+    );
+    let token = claim_token(&mut database);
+    let finished = database
+        .finish_job(&job.id, &token)
+        .expect("accept the result");
+    assert_eq!(finished.outcome, ResultOutcome::Accepted);
+
+    let before = database.jobs().expect("list jobs");
+    let result = database
+        .job_result(&job.id)
+        .expect("read the result")
+        .expect("the accepted result is stored");
+    assert!(result.accepted);
+    assert_eq!(result.generation, 1);
+    assert!(!result.recorded_at.is_empty());
+    assert_eq!(database.jobs().expect("list jobs again"), before);
+}
+
+#[test]
 fn an_expired_lease_is_reclaimed_and_grows_the_attempt_count() {
     let fixture = fixture();
     let repo = fixture.dir.path();
