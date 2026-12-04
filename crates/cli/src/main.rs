@@ -79,6 +79,8 @@ enum CandidateAction {
     Open(CandidateOpenArgs),
     /// Report the candidates this repository stores.
     Status(CandidateStatusArgs),
+    /// Close a candidate, keeping its record and binding as history.
+    Close(CandidateCloseArgs),
 }
 
 #[derive(Debug, Args)]
@@ -98,6 +100,29 @@ struct CandidateOpenArgs {
     /// Statement of intent recorded with the candidate.
     #[arg(long, value_name = "TEXT")]
     intent: Option<String>,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CandidateCloseArgs {
+    /// Git repository holding the candidate; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Candidate identifier to close; mutually exclusive with --branch.
+    #[arg(long, value_name = "ID", conflicts_with = "branch")]
+    candidate: Option<String>,
+
+    /// Branch whose active candidate to close; defaults to the current branch.
+    #[arg(long, value_name = "NAME")]
+    branch: Option<String>,
+
+    /// Why the candidate is closed; preserved with the record.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
 
     /// Emit one stable JSON envelope on stdout instead of the human report.
     #[arg(long)]
@@ -183,23 +208,51 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 }
                 Ok(())
             }
+            CandidateAction::Close(args) => {
+                let closed = close_candidate(args)?;
+                if args.json {
+                    print_json(&closed, &[]);
+                } else {
+                    print_close_human(&closed);
+                }
+                Ok(())
+            }
         },
     }
 }
 
 /// Open a candidate for a branch, or return the active one it already has.
 fn open_candidate(args: &CandidateOpenArgs) -> Result<OpenReport, Failure> {
+    let request = OpenCandidate {
+        base: &args.base,
+        branch: args.branch.as_deref(),
+        intent: args.intent.as_deref(),
+    };
+    // A rejected request must leave no store behind, so the revisions are
+    // resolved before the database is created.
+    Database::validate_open_request(&args.repo, &request).map_err(candidate_failure)?;
     let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
     let candidate = database
-        .open_candidate(
-            &args.repo,
-            &OpenCandidate {
-                base: &args.base,
-                branch: args.branch.as_deref(),
-                intent: args.intent.as_deref(),
-            },
-        )
+        .open_candidate(&args.repo, &request)
         .map_err(candidate_failure)?;
+
+    Ok(OpenReport {
+        repository: path_text(database.repository().common_dir()),
+        candidate: CandidateReport::from(candidate),
+    })
+}
+
+/// Close a candidate by identifier, or the active one of a branch.
+fn close_candidate(args: &CandidateCloseArgs) -> Result<OpenReport, Failure> {
+    let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
+    let candidate = match &args.candidate {
+        Some(id) => database
+            .close_candidate(id, args.reason.as_deref())
+            .map_err(candidate_failure)?,
+        None => database
+            .close_active_candidate(&args.repo, args.branch.as_deref(), args.reason.as_deref())
+            .map_err(candidate_failure)?,
+    };
 
     Ok(OpenReport {
         repository: path_text(database.repository().common_dir()),
@@ -232,6 +285,13 @@ fn candidate_failure(error: StorageError) -> Failure {
     match error {
         StorageError::DetachedHead => Failure::invalid_usage(error.to_string()),
         other => Failure::runtime(other),
+    }
+}
+
+fn print_close_human(report: &OpenReport) {
+    print_open_human(report);
+    if let Some(reason) = &report.candidate.closed_reason {
+        println!("reason {reason}");
     }
 }
 
@@ -581,6 +641,7 @@ struct CandidateReport {
     generation: i64,
     state: String,
     intent: Option<String>,
+    closed_reason: Option<String>,
 }
 
 impl From<Candidate> for CandidateReport {
@@ -594,6 +655,7 @@ impl From<Candidate> for CandidateReport {
             generation: candidate.generation,
             state: candidate.state,
             intent: candidate.intent,
+            closed_reason: candidate.closed_reason,
         }
     }
 }

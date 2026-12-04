@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -34,6 +34,12 @@ const DATABASE_FILE: &str = "reviewgraph.sqlite3";
 
 /// How long a writer waits for the one coordinated writer before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many times a busy database is retried before the failure surfaces.
+const BUSY_RETRIES: u32 = 40;
+
+/// How long to wait between those retries.
+const BUSY_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// Schema version one: repositories, refs, graph revisions and candidates.
 const MIGRATION_1: &str = "
@@ -75,6 +81,15 @@ CREATE UNIQUE INDEX candidates_active_branch
     WHERE state <> 'closed';
 ";
 
+/// Schema version two: closing a candidate records why and when.
+const MIGRATION_2: &str = "
+ALTER TABLE candidates ADD COLUMN closed_reason TEXT;
+ALTER TABLE candidates ADD COLUMN closed_at TEXT;
+";
+
+/// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [MIGRATION_1, MIGRATION_2];
+
 /// A repository as keyed by its canonical common Git directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repository {
@@ -108,6 +123,8 @@ pub struct Candidate {
     pub state: String,
     /// Optional statement of intent supplied when the candidate was opened.
     pub intent: Option<String>,
+    /// Why the candidate was closed, when it was closed with a reason.
+    pub closed_reason: Option<String>,
 }
 
 /// What to bind when opening a candidate.
@@ -137,7 +154,7 @@ impl Database {
         create_owner_only(&directory)?;
         let path = directory.join(DATABASE_FILE);
 
-        let mut connection = connect(&path)?;
+        let mut connection = retrying(|| connect(&path))?;
         migrate(&mut connection)?;
         let repository = upsert_repository(&mut connection, &common_dir)?;
         Ok(Self {
@@ -155,6 +172,36 @@ impl Database {
     /// The repository this store belongs to.
     pub fn repository(&self) -> &Repository {
         &self.repository
+    }
+
+    /// Check that `request` names a branch and a base that resolve to commits,
+    /// without creating or writing the store.
+    ///
+    /// Callers run this before opening the database so a rejected request leaves
+    /// no durable state behind.
+    pub fn validate_open_request(
+        worktree: &Path,
+        request: &OpenCandidate<'_>,
+    ) -> Result<(), Error> {
+        let branch_ref = match request.branch {
+            Some(name) => full_branch_ref(name),
+            None => git::current_branch(worktree)?.ok_or(Error::DetachedHead)?,
+        };
+        git::rev_parse(worktree, &format!("{branch_ref}^{{commit}}"))?.ok_or_else(|| {
+            Error::BranchNotCommit {
+                branch: branch_ref.clone(),
+            }
+        })?;
+        let base_commit = git::rev_parse(worktree, &format!("{}^{{commit}}", request.base))?
+            .ok_or_else(|| Error::RevisionNotCommit {
+                rev: request.base.to_owned(),
+            })?;
+        git::rev_parse(worktree, &format!("{base_commit}^{{tree}}"))?.ok_or_else(|| {
+            Error::RevisionNotCommit {
+                rev: request.base.to_owned(),
+            }
+        })?;
+        Ok(())
     }
 
     /// Open a candidate for a branch, or return the active candidate already
@@ -245,6 +292,7 @@ impl Database {
             head_commit,
             generation,
             state: state.to_owned(),
+            closed_reason: None,
             intent: request.intent.map(str::to_owned),
         })
     }
@@ -258,6 +306,100 @@ impl Database {
     pub fn candidate(&self, id: &str) -> Result<Option<Candidate>, Error> {
         select_candidate(&self.connection, self.repository.id, id)
     }
+
+    /// The active, not yet closed candidate bound to `branch`, if any.
+    pub fn active_candidate(&self, branch: &str) -> Result<Option<Candidate>, Error> {
+        active_candidate(
+            &self.connection,
+            self.repository.id,
+            &full_branch_ref(branch),
+        )
+    }
+
+    /// Close the active candidate of `branch`, or of the current branch in
+    /// `worktree` when no branch is named.
+    pub fn close_active_candidate(
+        &mut self,
+        worktree: &Path,
+        branch: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Candidate, Error> {
+        let branch_ref = match branch {
+            Some(branch) => full_branch_ref(branch),
+            None => git::current_branch(worktree)?.ok_or(Error::DetachedHead)?,
+        };
+        let id = active_candidate(&self.connection, self.repository.id, &branch_ref)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: branch_ref.clone(),
+            })?
+            .id;
+        self.close_candidate(&id, reason)
+    }
+
+    /// Close the candidate with `id`, recording why.
+    ///
+    /// Closing preserves the row and its binding: history stays queryable and a
+    /// later open on the same branch mints a new candidate instead of reviving
+    /// this one. Closing an already closed candidate is an error, so a repeated
+    /// call never silently rewrites the recorded reason.
+    pub fn close_candidate(&mut self, id: &str, reason: Option<&str>) -> Result<Candidate, Error> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<String> = transaction
+            .query_row(
+                "SELECT state FROM candidates WHERE repository_id = ?1 AND id = ?2",
+                params![self.repository.id, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match state.as_deref() {
+            None => return Err(Error::CandidateNotFound { id: id.to_owned() }),
+            Some("closed") => {
+                return Err(Error::CandidateAlreadyClosed { id: id.to_owned() });
+            }
+            Some(_) => {}
+        }
+        transaction.execute(
+            "UPDATE candidates
+                SET state = 'closed', closed_reason = ?1, closed_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![reason, self.repository.id, id],
+        )?;
+        transaction.commit()?;
+        select_candidate(&self.connection, self.repository.id, id)?
+            .ok_or_else(|| Error::CandidateNotFound { id: id.to_owned() })
+    }
+}
+
+/// Run `operation` again while the database reports itself busy.
+///
+/// Several processes may open the same store at the same moment. SQLite makes
+/// the winner wait on its peers rather than fail outright, but the journal-mode
+/// switch and the first migration are not covered by that wait, so a bounded
+/// retry turns a transient lock into a wait instead of a failure.
+fn retrying<T>(mut operation: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    let mut attempt = 0;
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_busy(&error) && attempt < BUSY_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(BUSY_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn is_busy(error: &Error) -> bool {
+    match error {
+        Error::Sqlite(error) => matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ),
+        _ => false,
+    }
 }
 
 /// Connect with secure permissions, write-ahead journaling and foreign keys.
@@ -265,8 +407,11 @@ fn connect(path: &Path) -> Result<Connection, Error> {
     let connection = Connection::open(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
-    let journal_mode: String =
-        connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    let journal_mode: String = retrying(|| {
+        connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .map_err(Error::from)
+    })?;
     if !journal_mode.eq_ignore_ascii_case("wal") {
         return Err(Error::JournalMode { mode: journal_mode });
     }
@@ -277,7 +422,13 @@ fn connect(path: &Path) -> Result<Connection, Error> {
 /// Apply every forward migration this build knows, recording the version so a
 /// second open of the same database is a no-op.
 fn migrate(connection: &mut Connection) -> Result<(), Error> {
-    let found: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // Take the writer lock first: reading the version outside a write
+    // transaction lets concurrent first opens both see zero and both apply the
+    // same migration, which is exactly how `table repositories already exists`
+    // was observed. Inside an immediate transaction the version is read under
+    // the lock that the migration will keep until commit.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > i64::from(SCHEMA_VERSION) {
         return Err(Error::UnsupportedSchema {
             found,
@@ -285,13 +436,17 @@ fn migrate(connection: &mut Connection) -> Result<(), Error> {
         });
     }
     if found == i64::from(SCHEMA_VERSION) {
+        transaction.commit()?;
         return Ok(());
     }
-
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(MIGRATION_1)?;
-    transaction.pragma_update(None, "user_version", i64::from(SCHEMA_VERSION))?;
     transaction.commit()?;
+
+    for (index, migration) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(migration)?;
+        transaction.pragma_update(None, "user_version", index as i64 + 1)?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -323,7 +478,7 @@ fn upsert_repository(connection: &mut Connection, common_dir: &Path) -> Result<R
 /// The candidate rows, joined to the pinned base commit they reference.
 const CANDIDATE_SELECT: &str = "
 SELECT c.id, c.branch_ref, c.base_revision, r.commit_sha, c.head_commit,
-       c.generation, c.state, c.intent
+       c.generation, c.state, c.intent, c.closed_reason
 FROM candidates c
 JOIN graph_revisions r ON r.id = c.base_commit_id";
 
@@ -374,6 +529,7 @@ fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
         generation: row.get(5)?,
         state: row.get(6)?,
         intent: row.get(7)?,
+        closed_reason: row.get(8)?,
     })
 }
 
@@ -410,6 +566,9 @@ fn create_owner_only(directory: &Path) -> Result<(), Error> {
         .recursive(true)
         .mode(0o700)
         .create(directory)?;
+    // A directory that already existed keeps whatever mode it had, so the
+    // owner-only guarantee is enforced on every open, not only on creation.
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 

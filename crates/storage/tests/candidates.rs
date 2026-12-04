@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use reviewgraph_storage::{Database, OpenCandidate, SCHEMA_VERSION};
+use reviewgraph_storage::{Database, Error, OpenCandidate, SCHEMA_VERSION};
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -308,7 +308,7 @@ fn the_migration_runs_twice_and_records_schema_version_one() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
 }
 
 #[test]
@@ -370,4 +370,83 @@ fn refs_record_the_full_symbolic_name_and_last_seen_commit() {
         database.repository().common_dir().to_str().unwrap()
     );
     assert_eq!(repositories, 1);
+}
+
+#[test]
+fn closing_a_candidate_keeps_history_and_forces_a_new_one() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).unwrap();
+    let opened = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: "main",
+                branch: None,
+                intent: Some("audit the read path"),
+            },
+        )
+        .unwrap();
+
+    let closed = database
+        .close_candidate(&opened.id, Some("shipped"))
+        .unwrap();
+    assert_eq!(closed.state, "closed");
+    assert_eq!(closed.closed_reason.as_deref(), Some("shipped"));
+    assert_eq!(closed.base_commit, opened.base_commit);
+
+    match database.close_candidate(&opened.id, Some("again")) {
+        Err(Error::CandidateAlreadyClosed { id }) => assert_eq!(id, opened.id),
+        other => panic!("expected an already-closed rejection, got {other:?}"),
+    }
+    assert_eq!(
+        database
+            .candidate(&opened.id)
+            .unwrap()
+            .unwrap()
+            .closed_reason,
+        Some("shipped".to_owned())
+    );
+
+    let reopened = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: "main",
+                branch: None,
+                intent: None,
+            },
+        )
+        .unwrap();
+    assert_ne!(reopened.id, opened.id);
+    assert_eq!(reopened.state, "open");
+    assert_eq!(database.candidates().unwrap().len(), 2);
+}
+
+#[test]
+fn schema_reaches_version_two_and_reapplies_nothing() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let first = Database::open(repo).unwrap();
+    let path = first.path().to_path_buf();
+    drop(first);
+
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, i64::from(SCHEMA_VERSION));
+    assert_eq!(version, 2);
+    let columns: Vec<String> = connection
+        .prepare("SELECT name FROM pragma_table_info('candidates')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(columns.contains(&"closed_reason".to_owned()));
+    assert!(columns.contains(&"closed_at".to_owned()));
+
+    drop(connection);
+    Database::open(repo).unwrap();
 }

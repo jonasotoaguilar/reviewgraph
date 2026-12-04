@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -196,6 +197,7 @@ fn prints_the_opened_candidate_as_a_versioned_json_envelope() {
     assert_eq!(
         keys(candidate),
         BTreeSet::from([
+            "closed_reason",
             "id",
             "branch_ref",
             "base_revision",
@@ -446,4 +448,77 @@ fn a_detached_head_requires_an_explicit_branch() {
         envelope(&bound)["data"]["candidate"]["branch_ref"],
         "refs/heads/feature"
     );
+}
+
+#[test]
+fn concurrent_first_opens_of_one_repository_all_succeed() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let _ = commit(repo, "base");
+
+    for round in 0..8 {
+        let children: Vec<_> = (0..4)
+            .map(|_| {
+                Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
+                    .current_dir(repo)
+                    .args(["candidate", "status", "--json"])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn reviewgraph")
+            })
+            .collect();
+        for child in children {
+            let output = child.wait_with_output().expect("wait for reviewgraph");
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "round {round} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let envelope: Value =
+                serde_json::from_slice(&output.stdout).expect("one JSON envelope");
+            assert_eq!(envelope["ok"], true);
+        }
+    }
+}
+
+#[test]
+fn an_existing_store_directory_becomes_owner_only() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let _ = commit(repo, "base");
+
+    let directory = common_dir(repo).join("reviewgraph");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(
+        &directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    let output = run(repo, &["candidate", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let mode = std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[test]
+fn a_rejected_first_open_creates_no_store() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let store = common_dir(repo).join("reviewgraph");
+    assert!(!store.exists());
+
+    let output = run(repo, &["candidate", "open", "--base", "missing", "--json"]);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(
+        stderr(&output),
+        "revision `missing` does not resolve to a commit\n"
+    );
+    assert!(!store.exists());
 }

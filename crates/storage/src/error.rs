@@ -53,6 +53,11 @@ pub enum Error {
         /// The identifier exactly as supplied by the caller.
         id: String,
     },
+    /// The candidate is already closed and cannot be closed again.
+    CandidateAlreadyClosed {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -86,6 +91,9 @@ impl fmt::Display for Error {
             }
             Self::CandidateNotFound { id } => {
                 write!(formatter, "no candidate `{id}` in this repository")
+            }
+            Self::CandidateAlreadyClosed { id } => {
+                write!(formatter, "candidate `{id}` is already closed")
             }
         }
     }
