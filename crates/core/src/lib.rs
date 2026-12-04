@@ -5,6 +5,12 @@
 //! Extraction and resolution stay delegated to the pinned `code2graph`
 //! adapter; this crate owns the Git-object boundary, the query semantics, and
 //! the confidence gate applied to resolved call edges.
+//!
+//! Known limitation of the pinned extractor: a call whose callee name is one or
+//! two characters produces no call reference at all, so it appears in neither
+//! [`StructuralGraph::direct_callers`] nor [`StructuralGraph::unresolved_calls`].
+//! Observed on 2026-12-04 with `code2graph` 0.1.1 and TypeScript sources: `a()`
+//! and `ab()` were invisible while `abc()` resolved normally.
 
 mod error;
 mod git;
@@ -14,5 +20,7 @@ mod impact;
 pub use code2graph::SymbolKind;
 pub use error::Error;
 pub use git::{CommittedSources, read_committed_sources};
-pub use graph::{Caller, StructuralGraph, UnresolvedCall};
+pub use graph::{
+    Caller, Reach, ReachGap, ReachGapReason, ReachableCaller, StructuralGraph, UnresolvedCall,
+};
 pub use impact::{ChangeImpact, ChangedSymbol, SymbolChange};

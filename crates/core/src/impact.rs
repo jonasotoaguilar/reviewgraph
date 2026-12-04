@@ -2,14 +2,21 @@
 //!
 //! The report reuses one [`StructuralGraph`] per commit: changed definitions are
 //! found by matching file, name and kind, a definition is `Modified` only when
-//! its committed definition text changed, and callers come from the existing
-//! resolved-call query. Nothing is read from the worktree.
+//! its committed definition text changed, and the impact surface is a bounded
+//! [`StructuralGraph::reach`] over the existing resolved-call query. Nothing is
+//! read from the worktree.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use code2graph::{Symbol, SymbolKind};
 
-use crate::{Caller, CommittedSources, Error, StructuralGraph, UnresolvedCall};
+use crate::{Caller, CommittedSources, Error, Reach, StructuralGraph, UnresolvedCall};
+
+/// How many resolved call edges the report follows from each changed symbol.
+///
+/// The report is a fixed artifact, so its reach is bounded here. A caller that
+/// needs another bound asks [`StructuralGraph::reach`] directly.
+const REPORT_DEPTH: u32 = 3;
 
 /// How one symbol definition differs between the base and the candidate head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +40,14 @@ pub struct ChangedSymbol {
     pub kind: SymbolKind,
     /// Whether the definition was added, removed or modified.
     pub change: SymbolChange,
-    /// Resolved direct callers at the candidate head, sorted by file, symbol, line.
+    /// Bounded transitive reach from the changed symbol at the candidate head.
     ///
-    /// This is the impact surface. It is empty for a removed symbol.
-    pub callers: Vec<Caller>,
+    /// Distances count resolved call edges, so the direct callers are the rows at
+    /// distance 1. The traversal is bounded at the report's fixed depth and its
+    /// unresolved expansions stay visible as [`Reach::gaps`], so an incomplete
+    /// reach is never read as the whole impact surface. Empty for a removed
+    /// symbol, whose impact is reported as [`Self::lost_callers`].
+    pub reach: Reach,
     /// Resolved direct callers at the base that are no longer callers at the head.
     ///
     /// Caller identity is file and symbol, so a definition that only moved lines
@@ -203,13 +214,22 @@ fn changed_symbol(
         .into_iter()
         .filter(|caller| !present.contains(&(caller.file.as_str(), caller.symbol.as_str())))
         .collect();
+    let reach = match change {
+        SymbolChange::Removed => Reach {
+            callers: Vec::new(),
+            gaps: Vec::new(),
+        },
+        SymbolChange::Added | SymbolChange::Modified => {
+            head_graph.reach(&symbol.file, &symbol.name, REPORT_DEPTH)?
+        }
+    };
 
     Ok(ChangedSymbol {
         file: symbol.file.clone(),
         name: symbol.name.clone(),
         kind: symbol.kind,
         change,
-        callers: head_callers,
+        reach,
         lost_callers,
     })
 }

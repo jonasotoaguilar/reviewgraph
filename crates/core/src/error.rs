@@ -56,6 +56,11 @@ pub enum Error {
         /// Name of the offending symbol.
         name: String,
     },
+    /// A reach query asked for less than one call edge of distance.
+    InvalidDepth {
+        /// The depth exactly as supplied by the caller.
+        depth: u32,
+    },
 }
 
 impl fmt::Display for Error {
@@ -88,6 +93,9 @@ impl fmt::Display for Error {
                     formatter,
                     "symbol `{name}` in `{file}` has a span outside its committed source"
                 )
+            }
+            Self::InvalidDepth { depth } => {
+                write!(formatter, "reach depth must be at least 1, got {depth}")
             }
         }
     }

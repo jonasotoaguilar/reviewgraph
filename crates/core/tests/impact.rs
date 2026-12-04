@@ -1,8 +1,9 @@
 //! Behaviour of the committed-tree reader and the structural impact queries.
 
 use reviewgraph_core::{
-    Caller, ChangeImpact, ChangedSymbol, CommittedSources, Error, StructuralGraph, SymbolChange,
-    SymbolKind, UnresolvedCall, read_committed_sources,
+    Caller, ChangeImpact, ChangedSymbol, CommittedSources, Error, Reach, ReachGap, ReachGapReason,
+    ReachableCaller, StructuralGraph, SymbolChange, SymbolKind, UnresolvedCall,
+    read_committed_sources,
 };
 use std::fs;
 use std::path::Path;
@@ -52,6 +53,61 @@ fn sources(repo: &Path, rev: &str) -> CommittedSources {
 
 fn graph(repo: &Path, rev: &str) -> StructuralGraph {
     StructuralGraph::from_sources(&sources(repo, rev)).expect("index committed sources")
+}
+
+/// Commit a caller chain `leaf <- alpha <- bravo <- carlo <- delta`.
+fn caller_chain(repo: &Path) -> String {
+    write(repo, "src/api.ts", "export function leaf() {}\n");
+    write(
+        repo,
+        "src/first.ts",
+        "import { leaf } from './api';\nexport function alpha() { leaf(); }\n",
+    );
+    write(
+        repo,
+        "src/second.ts",
+        "import { alpha } from './first';\nexport function bravo() { alpha(); }\n",
+    );
+    write(
+        repo,
+        "src/third.ts",
+        "import { bravo } from './second';\nexport function carlo() { bravo(); }\n",
+    );
+    write(
+        repo,
+        "src/fourth.ts",
+        "import { carlo } from './third';\nexport function delta() { carlo(); }\n",
+    );
+    commit(repo, "caller chain")
+}
+
+fn reachable(distance: u32, file: &str, symbol: &str, line: u32) -> ReachableCaller {
+    ReachableCaller {
+        distance,
+        caller: Caller {
+            file: file.into(),
+            symbol: symbol.into(),
+            line,
+        },
+    }
+}
+
+fn reach_gap(
+    distance: u32,
+    file: &str,
+    symbol: &str,
+    line: u32,
+    reason: ReachGapReason,
+) -> ReachGap {
+    ReachGap {
+        distance,
+        caller: Caller {
+            file: file.into(),
+            symbol: symbol.into(),
+            line,
+        },
+        reason,
+    }
 }
 
 #[test]
@@ -475,7 +531,10 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                     name: "newCaller".into(),
                     kind: SymbolKind::Function,
                     change: SymbolChange::Added,
-                    callers: vec![],
+                    reach: Reach {
+                        callers: vec![],
+                        gaps: vec![],
+                    },
                     lost_callers: vec![],
                 },
                 ChangedSymbol {
@@ -483,11 +542,10 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                     name: "added".into(),
                     kind: SymbolKind::Function,
                     change: SymbolChange::Added,
-                    callers: vec![Caller {
-                        file: "src/added-caller.ts".into(),
-                        symbol: "newCaller".into(),
-                        line: 2,
-                    }],
+                    reach: Reach {
+                        callers: vec![reachable(1, "src/added-caller.ts", "newCaller", 2)],
+                        gaps: vec![],
+                    },
                     lost_callers: vec![],
                 },
                 ChangedSymbol {
@@ -495,11 +553,10 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                     name: "kept".into(),
                     kind: SymbolKind::Function,
                     change: SymbolChange::Modified,
-                    callers: vec![Caller {
-                        file: "src/kept-caller.ts".into(),
-                        symbol: "keptCaller".into(),
-                        line: 2,
-                    }],
+                    reach: Reach {
+                        callers: vec![reachable(1, "src/kept-caller.ts", "keptCaller", 2)],
+                        gaps: vec![],
+                    },
                     lost_callers: vec![],
                 },
                 ChangedSymbol {
@@ -507,7 +564,10 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                     name: "removed".into(),
                     kind: SymbolKind::Function,
                     change: SymbolChange::Removed,
-                    callers: vec![],
+                    reach: Reach {
+                        callers: vec![],
+                        gaps: vec![],
+                    },
                     lost_callers: vec![Caller {
                         file: "src/removed-caller.ts".into(),
                         symbol: "oldCaller".into(),
@@ -519,18 +579,13 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                     name: "target".into(),
                     kind: SymbolKind::Function,
                     change: SymbolChange::Modified,
-                    callers: vec![
-                        Caller {
-                            file: "src/added-caller.ts".into(),
-                            symbol: "newCaller".into(),
-                            line: 2,
-                        },
-                        Caller {
-                            file: "src/target-caller.ts".into(),
-                            symbol: "targetCaller".into(),
-                            line: 2,
-                        },
-                    ],
+                    reach: Reach {
+                        callers: vec![
+                            reachable(1, "src/added-caller.ts", "newCaller", 2),
+                            reachable(1, "src/target-caller.ts", "targetCaller", 2),
+                        ],
+                        gaps: vec![],
+                    },
                     lost_callers: vec![],
                 },
                 ChangedSymbol {
@@ -538,7 +593,10 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                     name: "oldCaller".into(),
                     kind: SymbolKind::Function,
                     change: SymbolChange::Removed,
-                    callers: vec![],
+                    reach: Reach {
+                        callers: vec![],
+                        gaps: vec![],
+                    },
                     lost_callers: vec![],
                 },
             ],
@@ -547,6 +605,256 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                 name: "kept".into(),
                 line: 2,
             }],
+        }
+    );
+}
+
+#[test]
+fn reports_reach_at_each_distance_within_the_bound() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    let base = caller_chain(repo);
+
+    let graph = graph(repo, &base);
+    assert_eq!(
+        graph.reach("src/api.ts", "leaf", 1).unwrap(),
+        Reach {
+            callers: vec![reachable(1, "src/first.ts", "alpha", 2)],
+            gaps: vec![],
+        }
+    );
+    assert_eq!(
+        graph.reach("src/api.ts", "leaf", 3).unwrap(),
+        Reach {
+            callers: vec![
+                reachable(1, "src/first.ts", "alpha", 2),
+                reachable(2, "src/second.ts", "bravo", 2),
+                reachable(3, "src/third.ts", "carlo", 2),
+            ],
+            gaps: vec![],
+        }
+    );
+}
+
+#[test]
+fn stops_reach_at_the_depth_bound() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    let base = caller_chain(repo);
+
+    let graph = graph(repo, &base);
+    assert_eq!(
+        graph.reach("src/api.ts", "leaf", 2).unwrap(),
+        Reach {
+            callers: vec![
+                reachable(1, "src/first.ts", "alpha", 2),
+                reachable(2, "src/second.ts", "bravo", 2),
+            ],
+            gaps: vec![],
+        }
+    );
+    assert_eq!(
+        graph.reach("src/api.ts", "leaf", 5).unwrap(),
+        Reach {
+            callers: vec![
+                reachable(1, "src/first.ts", "alpha", 2),
+                reachable(2, "src/second.ts", "bravo", 2),
+                reachable(3, "src/third.ts", "carlo", 2),
+                reachable(4, "src/fourth.ts", "delta", 2),
+            ],
+            gaps: vec![],
+        }
+    );
+}
+
+#[test]
+fn terminates_a_cycle_without_duplicating_a_caller() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(
+        repo,
+        "src/mutual.ts",
+        "export function alpha() { alpha(); }\nexport function bravo() { alpha(); carlo(); }\nexport function carlo() { bravo(); }\n",
+    );
+    let base = commit(repo, "caller cycle");
+
+    let graph = graph(repo, &base);
+    assert_eq!(
+        graph.reach("src/mutual.ts", "alpha", 10).unwrap(),
+        Reach {
+            callers: vec![
+                reachable(1, "src/mutual.ts", "bravo", 2),
+                reachable(2, "src/mutual.ts", "carlo", 3),
+            ],
+            gaps: vec![],
+        }
+    );
+}
+
+#[test]
+fn reports_a_gap_when_an_intermediate_symbol_is_ambiguous() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(repo, "src/api.ts", "export function target() {}\n");
+    write(
+        repo,
+        "src/dup.ts",
+        "import { target } from './api';\nexport function wrapper() { target(); }\nexport class Holder { wrapper() {} }\n",
+    );
+    let base = commit(repo, "ambiguous intermediate");
+
+    let graph = graph(repo, &base);
+    assert_eq!(
+        graph.reach("src/api.ts", "target", 2).unwrap(),
+        Reach {
+            callers: vec![reachable(1, "src/dup.ts", "wrapper", 2)],
+            gaps: vec![reach_gap(
+                1,
+                "src/dup.ts",
+                "wrapper",
+                2,
+                ReachGapReason::Ambiguous { matches: 2 },
+            )],
+        }
+    );
+}
+
+#[test]
+fn reports_a_gap_when_an_intermediate_symbol_is_missing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(repo, "src/api.ts", "export function target() {}\n");
+    write(
+        repo,
+        "src/top.ts",
+        "import { target } from './api';\ntarget();\n",
+    );
+    let base = commit(repo, "module-level call");
+
+    let graph = graph(repo, &base);
+    assert_eq!(
+        graph.reach("src/api.ts", "target", 2).unwrap(),
+        Reach {
+            callers: vec![reachable(1, "src/top.ts", "top", 1)],
+            gaps: vec![reach_gap(
+                1,
+                "src/top.ts",
+                "top",
+                1,
+                ReachGapReason::Missing,
+            )],
+        }
+    );
+}
+
+#[test]
+fn rejects_a_reach_depth_below_one() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(repo, "src/api.ts", "export function target() {}\n");
+    let base = commit(repo, "one symbol");
+
+    let graph = graph(repo, &base);
+    match graph.reach("src/api.ts", "target", 0) {
+        Err(Error::InvalidDepth { depth }) => assert_eq!(depth, 0),
+        other => panic!("expected an invalid depth error, got {other:?}"),
+    }
+    assert_eq!(
+        graph
+            .reach("src/api.ts", "target", 0)
+            .unwrap_err()
+            .to_string(),
+        "reach depth must be at least 1, got 0"
+    );
+    assert_eq!(
+        graph.reach("src/api.ts", "target", 1).unwrap(),
+        Reach {
+            callers: vec![],
+            gaps: vec![],
+        }
+    );
+    match graph.reach("src/api.ts", "absent", 3) {
+        Err(Error::TargetNotFound { file, name }) => {
+            assert_eq!(file, "src/api.ts");
+            assert_eq!(name, "absent");
+        }
+        other => panic!("expected a missing target error, got {other:?}"),
+    }
+}
+
+#[test]
+fn reports_bounded_reach_and_gaps_for_each_changed_symbol() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    caller_chain(repo);
+    write(
+        repo,
+        "src/target-api.ts",
+        "export function target() { return 0; }\n",
+    );
+    write(
+        repo,
+        "src/dup.ts",
+        "import { target } from './target-api';\nexport function wrapper() { target(); }\nexport class Holder { wrapper() {} }\n",
+    );
+    let base = commit(repo, "base");
+
+    git(repo, &["switch", "-qc", "candidate"]);
+    write(repo, "src/api.ts", "export function leaf() { return 1; }\n");
+    write(
+        repo,
+        "src/target-api.ts",
+        "export function target() { return 2; }\n",
+    );
+    let head = commit(repo, "candidate");
+
+    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head))
+        .expect("compare committed candidates");
+    assert_eq!(
+        impact,
+        ChangeImpact {
+            changed: vec![
+                ChangedSymbol {
+                    file: "src/api.ts".into(),
+                    name: "leaf".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Modified,
+                    reach: Reach {
+                        callers: vec![
+                            reachable(1, "src/first.ts", "alpha", 2),
+                            reachable(2, "src/second.ts", "bravo", 2),
+                            reachable(3, "src/third.ts", "carlo", 2),
+                        ],
+                        gaps: vec![],
+                    },
+                    lost_callers: vec![],
+                },
+                ChangedSymbol {
+                    file: "src/target-api.ts".into(),
+                    name: "target".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Modified,
+                    reach: Reach {
+                        callers: vec![reachable(1, "src/dup.ts", "wrapper", 2)],
+                        gaps: vec![reach_gap(
+                            1,
+                            "src/dup.ts",
+                            "wrapper",
+                            2,
+                            ReachGapReason::Ambiguous { matches: 2 },
+                        )],
+                    },
+                    lost_callers: vec![],
+                },
+            ],
+            unresolved: vec![],
         }
     );
 }
