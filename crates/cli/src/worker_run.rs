@@ -493,7 +493,10 @@ fn report(
     // Only the store decides that a submission happened. A tool result saying
     // `accepted` is the transport answering, not the engine recording, and
     // treating it as success would approve work that was never submitted.
-    let submitted = durable_accepted;
+    // A row this run did not reach is not this run's result: a cancelled or
+    // timed out launch reports what happened to it, not what the store holds.
+    let interrupted = observed.timed_out || observed.cancelled_request || observed.aborted;
+    let submitted = durable_accepted && !interrupted;
     let failed = observed.spawn_error.is_some()
         || observed.malformed > 0
         || exit_code != Some(0)
@@ -511,11 +514,7 @@ fn report(
     } else {
         "completed_without_submission"
     };
-    let submission_source = if durable_accepted {
-        Some("job_result")
-    } else {
-        None
-    };
+    let submission_source = if submitted { Some("job_result") } else { None };
     let job_result = durable.as_ref().map(|result| {
         if result.accepted {
             "accepted"

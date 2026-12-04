@@ -791,3 +791,62 @@ fn a_run_without_a_held_lease_is_refused_before_the_process_starts() {
         "the stub ran without a held lease"
     );
 }
+
+#[test]
+fn a_finished_job_with_a_wrong_token_never_starts() {
+    let fixture = fixture();
+    let (_, job, token) = fixture
+        .jobs
+        .iter()
+        .find(|(name, _, _)| *name == "rg-verify")
+        .expect("the fixture leases a verifier job")
+        .clone();
+    run_cli(
+        fixture.dir.path(),
+        &["job", "finish", "--job", &job, "--lease-token", &token],
+    );
+    fs::write(&fixture.cancel_file, "cancel\n").expect("write the cancel file");
+
+    let mut arguments = base_args(&fixture, "rg-verify");
+    let index = arguments
+        .iter()
+        .position(|argument| argument == "--lease-token")
+        .expect("the base arguments carry a lease token");
+    arguments[index + 1] = "wrong-token".to_owned();
+    let output = command(&fixture, "no-submission")
+        .args(&arguments)
+        .arg("--cancel-file")
+        .arg(&fixture.cancel_file)
+        .output()
+        .expect("reviewgraph binary runs");
+
+    // The finished job's own row must not be read as this run's work.
+    assert_eq!(output.status.code(), Some(5), "{}", stdout(&output));
+    assert!(
+        envelope(&output)["error"]["message"]
+            .as_str()
+            .expect("an error message")
+            .contains("is not held by an active lease"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        !fixture.args_file.exists(),
+        "the stub ran for a finished job"
+    );
+}
+
+#[test]
+fn a_queued_tool_result_does_not_mask_a_nonzero_exit() {
+    let fixture = fixture();
+    fs::write(&fixture.stub, STUB.replace("\nexit 0\n", "\nexit 3\n"))
+        .expect("write the failing stub");
+
+    let output = run(&fixture, "submitted", "rg-verify");
+    assert_eq!(output.status.code(), Some(5), "{}", stdout(&output));
+    let report = envelope(&output);
+    assert_eq!(report["data"]["outcome"], "failed");
+    assert_eq!(report["data"]["exit_code"], 3);
+    assert_eq!(report["data"]["submitted"], false);
+    assert_eq!(report["data"]["submission_source"], Value::Null);
+}
