@@ -1,0 +1,373 @@
+//! Candidate identity and store location against real Git repositories.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+use reviewgraph_storage::{Database, OpenCandidate, SCHEMA_VERSION};
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git is available");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+}
+
+fn commit(repo: &Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn write(repo: &Path, path: &str, contents: &str) {
+    fs::write(repo.join(path), contents).expect("write fixture file");
+}
+
+fn init(repo: &Path) {
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+}
+
+/// A repository on `main` with a `feature` branch one commit ahead of the base.
+struct Fixture {
+    dir: tempfile::TempDir,
+    base: String,
+    head: String,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    init(repo);
+    let base = commit(repo, "base");
+    git(repo, &["branch", "feature"]);
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    let head = commit(repo, "base advances");
+    Fixture { dir, base, head }
+}
+
+#[test]
+fn two_branches_open_distinct_candidates_with_their_own_base() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    git(repo, &["branch", "side"]);
+    let mut database = Database::open(repo).expect("open store");
+
+    let pinned = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &fixture.base,
+                branch: Some("feature"),
+                intent: None,
+            },
+        )
+        .expect("open candidate on feature");
+    let current = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: "refs/heads/main",
+                branch: Some("side"),
+                intent: Some("check the side branch"),
+            },
+        )
+        .expect("open candidate on side");
+
+    assert_ne!(pinned.id, current.id);
+    assert_eq!(pinned.branch_ref, "refs/heads/feature");
+    assert_eq!(current.branch_ref, "refs/heads/side");
+    assert_eq!(pinned.base_revision, fixture.base);
+    assert_eq!(pinned.base_commit, fixture.base);
+    assert_eq!(current.base_revision, "refs/heads/main");
+    assert_eq!(current.base_commit, fixture.head);
+    assert_ne!(pinned.base_commit, current.base_commit);
+    assert_eq!(pinned.head_commit, fixture.base);
+    assert_eq!(current.head_commit, fixture.head);
+    assert_eq!(pinned.state, "open");
+    assert_eq!(pinned.generation, 1);
+    assert_eq!(pinned.intent, None);
+    assert_eq!(current.intent.as_deref(), Some("check the side branch"));
+    assert_eq!(database.candidates().expect("list candidates").len(), 2);
+}
+
+#[test]
+fn reopening_a_branch_returns_the_stored_candidate() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+
+    let opened = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &fixture.base,
+                branch: Some("feature"),
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    let reopened = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: "refs/heads/main",
+                branch: Some("refs/heads/feature"),
+                intent: Some("a later statement of intent"),
+            },
+        )
+        .expect("reopen candidate");
+
+    assert_eq!(opened, reopened);
+    assert_eq!(opened.base_commit, fixture.base);
+    assert_eq!(reopened.intent, None);
+    assert_eq!(database.candidates().expect("list candidates").len(), 1);
+}
+
+#[test]
+fn advancing_the_base_ref_leaves_a_stored_candidate_pinned() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    init(repo);
+    let base = commit(repo, "base");
+    git(repo, &["branch", "feature"]);
+
+    let mut database = Database::open(repo).expect("open store");
+    let opened = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: "refs/heads/main",
+                branch: Some("feature"),
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    assert_eq!(opened.base_commit, base);
+
+    write(repo, "lib.ts", "export function value() { return 3; }\n");
+    let advanced = commit(repo, "base advances");
+    assert_ne!(advanced, base);
+
+    drop(database);
+    let mut database = Database::open(repo).expect("reopen store");
+    let stored = database.candidates().expect("list candidates");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].base_commit, base);
+    assert_eq!(stored[0].head_commit, base);
+
+    let reopened = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: "refs/heads/main",
+                branch: Some("feature"),
+                intent: None,
+            },
+        )
+        .expect("reopen candidate");
+    assert_eq!(reopened, opened);
+    assert_eq!(
+        reopened.base_commit, base,
+        "the advanced base ref does not repin the candidate"
+    );
+}
+
+#[test]
+fn stored_candidates_survive_a_reopened_database() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+
+    let opened = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &fixture.base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate on the checked-out branch")
+    };
+    assert_eq!(opened.branch_ref, "refs/heads/main");
+
+    let database = Database::open(repo).expect("reopen store");
+    assert_eq!(
+        database.candidates().expect("list candidates"),
+        vec![opened.clone()]
+    );
+    assert_eq!(
+        database.candidate(&opened.id).expect("read one candidate"),
+        Some(opened)
+    );
+    assert_eq!(database.candidate("missing").expect("read unknown"), None);
+}
+
+#[test]
+fn linked_worktrees_share_the_store_and_a_separate_clone_does_not() {
+    let dir = tempfile::tempdir().expect("create scratch directory");
+    let origin = dir.path().join("origin");
+    fs::create_dir(&origin).expect("create origin directory");
+    init(&origin);
+    commit(&origin, "base");
+    git(
+        &origin,
+        &["worktree", "add", "-q", "../linked", "-b", "linked"],
+    );
+    let linked = dir.path().join("linked");
+
+    let origin_store = Database::open(&origin).expect("open origin store");
+    let linked_store = Database::open(&linked).expect("open linked store");
+    assert_eq!(origin_store.path(), linked_store.path());
+    assert_eq!(
+        origin_store.repository().common_dir(),
+        linked_store.repository().common_dir()
+    );
+
+    let mut linked_store = linked_store;
+    let candidate = linked_store
+        .open_candidate(
+            &linked,
+            &OpenCandidate {
+                base: "refs/heads/main",
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate from the linked worktree");
+    assert_eq!(candidate.branch_ref, "refs/heads/linked");
+    assert_eq!(
+        origin_store.candidates().expect("list candidates"),
+        vec![candidate]
+    );
+
+    let clone = dir.path().join("clone");
+    git(
+        dir.path(),
+        &["clone", "-q", "origin", clone.to_str().expect("utf-8 path")],
+    );
+    let clone_store = Database::open(&clone).expect("open cloned store");
+    assert_ne!(clone_store.path(), origin_store.path());
+    assert!(
+        clone_store
+            .candidates()
+            .expect("list candidates")
+            .is_empty(),
+        "a separate clone keeps its own store"
+    );
+}
+
+#[test]
+fn the_migration_runs_twice_and_records_schema_version_one() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+
+    let path = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &fixture.base,
+                    branch: Some("feature"),
+                    intent: None,
+                },
+            )
+            .expect("open candidate");
+        database.path().to_path_buf()
+    };
+
+    let database = Database::open(repo).expect("second open applies no migration");
+    assert_eq!(database.path(), path);
+    assert_eq!(database.candidates().expect("list candidates").len(), 1);
+
+    let connection = rusqlite::Connection::open(&path).expect("open the database directly");
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("read the schema version");
+    assert_eq!(version, i64::from(SCHEMA_VERSION));
+    assert_eq!(SCHEMA_VERSION, 1);
+}
+
+#[test]
+fn the_store_directory_and_database_are_owner_only() {
+    let fixture = fixture();
+    let database = Database::open(fixture.dir.path()).expect("open store");
+
+    let directory = database.path().parent().expect("the database has a parent");
+    assert_eq!(directory.file_name().unwrap(), "reviewgraph");
+    let directory_mode = fs::metadata(directory)
+        .expect("read the store directory")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(directory_mode, 0o700);
+    let file_mode = fs::metadata(database.path())
+        .expect("read the database file")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600);
+}
+
+#[test]
+fn refs_record_the_full_symbolic_name_and_last_seen_commit() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &fixture.base,
+                branch: Some("feature"),
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+
+    let connection =
+        rusqlite::Connection::open(database.path()).expect("open the database directly");
+    let (name, last_seen): (String, String) = connection
+        .query_row("SELECT name, last_seen_commit FROM refs", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("read the recorded ref");
+    assert_eq!(name, "refs/heads/feature");
+    assert_eq!(last_seen, candidate.head_commit);
+
+    let (common_dir, repositories): (String, i64) = connection
+        .query_row(
+            "SELECT common_dir, (SELECT count(*) FROM repositories) FROM repositories",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read the repository row");
+    assert_eq!(
+        common_dir,
+        database.repository().common_dir().to_str().unwrap()
+    );
+    assert_eq!(repositories, 1);
+}

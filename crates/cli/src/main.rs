@@ -1,16 +1,18 @@
-//! `reviewgraph` command line: committed-tree impact reports for one candidate.
+//! `reviewgraph` command line: committed-tree impact reports and review
+//! candidates for one repository.
 //!
 //! Human-readable output is the default. `--json` emits one stable envelope on
 //! stdout; every failure message also goes to stderr. Request ids are generated
 //! from the invocation clock and process id, so no UUID dependency is needed.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::{ChangeImpact, ReachGapReason, SymbolChange, read_committed_sources};
+use reviewgraph_storage::{Candidate, Database, Error as StorageError, OpenCandidate};
 use serde::Serialize;
 
 /// The envelope schema version emitted by `--json`.
@@ -38,6 +40,8 @@ struct Cli {
 enum Command {
     /// Report the symbols a candidate changes and the callers those symbols reach.
     Impact(ImpactArgs),
+    /// Open and inspect review candidates bound to this repository.
+    Candidate(CandidateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -57,6 +61,58 @@ struct ImpactArgs {
     /// Maximum resolved call-edge distance to follow from each changed symbol.
     #[arg(long, value_name = "N", default_value_t = 3)]
     depth: u32,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CandidateArgs {
+    #[command(subcommand)]
+    action: CandidateAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum CandidateAction {
+    /// Bind a candidate to a branch with a pinned base, or return the active one.
+    Open(CandidateOpenArgs),
+    /// Report the candidates this repository stores.
+    Status(CandidateStatusArgs),
+}
+
+#[derive(Debug, Args)]
+struct CandidateOpenArgs {
+    /// Git repository to bind; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Base revision to pin to the commit it resolves to now.
+    #[arg(long, value_name = "REV")]
+    base: String,
+
+    /// Branch to bind; defaults to the branch checked out in the repository.
+    #[arg(long, value_name = "BRANCH")]
+    branch: Option<String>,
+
+    /// Statement of intent recorded with the candidate.
+    #[arg(long, value_name = "TEXT")]
+    intent: Option<String>,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CandidateStatusArgs {
+    /// Git repository to read; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Candidate identifier; defaults to every candidate of the repository.
+    #[arg(long, value_name = "ID")]
+    candidate: Option<String>,
 
     /// Emit one stable JSON envelope on stdout instead of the human report.
     #[arg(long)]
@@ -84,24 +140,128 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
-    let Command::Impact(args) = cli.command;
-    match report(&args) {
-        Ok(report) => {
-            if args.json {
-                print_json(&report);
-            } else {
-                print_human(&report.data);
-            }
-            ExitCode::SUCCESS
-        }
+    match dispatch(&cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            if args.json {
+            if wants_json {
                 print_json_failure(failure.kind, &failure.message);
             }
             eprintln!("{}", failure.message);
             ExitCode::from(failure.code)
         }
     }
+}
+
+/// Run one command, printing its human report or its JSON envelope.
+fn dispatch(command: &Command) -> Result<(), Failure> {
+    match command {
+        Command::Impact(args) => {
+            let report = report(args)?;
+            if args.json {
+                print_json(&report.data, &report.warnings);
+            } else {
+                print_human(&report.data);
+            }
+            Ok(())
+        }
+        Command::Candidate(args) => match &args.action {
+            CandidateAction::Open(args) => {
+                let opened = open_candidate(args)?;
+                if args.json {
+                    print_json(&opened, &[]);
+                } else {
+                    print_open_human(&opened);
+                }
+                Ok(())
+            }
+            CandidateAction::Status(args) => {
+                let status = candidate_status(args)?;
+                if args.json {
+                    print_json(&status, &[]);
+                } else {
+                    print_status_human(&status);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Open a candidate for a branch, or return the active one it already has.
+fn open_candidate(args: &CandidateOpenArgs) -> Result<OpenReport, Failure> {
+    let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
+    let candidate = database
+        .open_candidate(
+            &args.repo,
+            &OpenCandidate {
+                base: &args.base,
+                branch: args.branch.as_deref(),
+                intent: args.intent.as_deref(),
+            },
+        )
+        .map_err(candidate_failure)?;
+
+    Ok(OpenReport {
+        repository: path_text(database.repository().common_dir()),
+        candidate: CandidateReport::from(candidate),
+    })
+}
+
+/// Report every stored candidate, or exactly the one asked for.
+fn candidate_status(args: &CandidateStatusArgs) -> Result<StatusReport, Failure> {
+    let database = Database::open(&args.repo).map_err(candidate_failure)?;
+    let candidates = match &args.candidate {
+        Some(id) => {
+            let candidate = database.candidate(id).map_err(candidate_failure)?;
+            vec![candidate.ok_or_else(|| {
+                candidate_failure(StorageError::CandidateNotFound { id: id.clone() })
+            })?]
+        }
+        None => database.candidates().map_err(candidate_failure)?,
+    };
+
+    Ok(StatusReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        candidates: candidates.into_iter().map(CandidateReport::from).collect(),
+    })
+}
+
+/// Classify a store failure: a detached HEAD is usage, everything else runtime.
+fn candidate_failure(error: StorageError) -> Failure {
+    match error {
+        StorageError::DetachedHead => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
+    }
+}
+
+fn print_open_human(report: &OpenReport) {
+    let candidate = &report.candidate;
+    println!("candidate {}", candidate.id);
+    println!("branch {}", candidate.branch_ref);
+    println!("base {}", candidate.base_commit);
+    println!("head {}", candidate.head_commit);
+    println!("generation {}", candidate.generation);
+    println!("state {}", candidate.state);
+}
+
+fn print_status_human(report: &StatusReport) {
+    println!("repository {}", report.repository);
+    for candidate in &report.candidates {
+        println!(
+            "{} {} base {} head {} generation {} state {}",
+            candidate.id,
+            candidate.branch_ref,
+            candidate.base_commit,
+            candidate.head_commit,
+            candidate.generation,
+            candidate.state
+        );
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.display().to_string()
 }
 
 /// Build the impact report for one candidate, or return a classified failure.
@@ -256,23 +416,23 @@ fn print_human(data: &ImpactData) {
     }
 }
 
-fn print_json(report: &Report) {
+fn print_json<T: Serialize>(data: &T, warnings: &[Warning]) {
     let envelope = Envelope {
         schema_version: SCHEMA_VERSION,
         ok: true,
-        data: Some(&report.data),
-        warnings: &report.warnings,
+        data: Some(data),
+        warnings,
         error: None,
         request_id: request_id(),
     };
     println!(
         "{}",
-        serde_json::to_string(&envelope).expect("the impact envelope is serializable")
+        serde_json::to_string(&envelope).expect("the envelope is serializable")
     );
 }
 
 fn print_json_failure(kind: &'static str, message: &str) {
-    let envelope = Envelope::<&ImpactData> {
+    let envelope = Envelope::<()> {
         schema_version: SCHEMA_VERSION,
         ok: false,
         data: None,
@@ -320,7 +480,7 @@ impl Failure {
         }
     }
 
-    fn runtime(error: reviewgraph_core::Error) -> Self {
+    fn runtime(error: impl std::fmt::Display) -> Self {
         Self {
             kind: "runtime_failure",
             message: error.to_string(),
@@ -333,7 +493,7 @@ impl Failure {
 struct Envelope<'a, T> {
     schema_version: u32,
     ok: bool,
-    data: Option<T>,
+    data: Option<&'a T>,
     warnings: &'a [Warning],
     error: Option<ErrorPayload>,
     request_id: String,
@@ -395,6 +555,47 @@ struct GapRow {
     reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     matches: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct OpenReport {
+    repository: String,
+    candidate: CandidateReport,
+}
+
+#[derive(Serialize)]
+struct StatusReport {
+    repository: String,
+    database: String,
+    candidates: Vec<CandidateReport>,
+}
+
+/// One candidate as the CLI reports it: identity, binding and lifecycle.
+#[derive(Serialize)]
+struct CandidateReport {
+    id: String,
+    branch_ref: String,
+    base_revision: String,
+    base_commit: String,
+    head_commit: String,
+    generation: i64,
+    state: String,
+    intent: Option<String>,
+}
+
+impl From<Candidate> for CandidateReport {
+    fn from(candidate: Candidate) -> Self {
+        Self {
+            id: candidate.id,
+            branch_ref: candidate.branch_ref,
+            base_revision: candidate.base_revision,
+            base_commit: candidate.base_commit,
+            head_commit: candidate.head_commit,
+            generation: candidate.generation,
+            state: candidate.state,
+            intent: candidate.intent,
+        }
+    }
 }
 
 #[derive(Serialize)]
