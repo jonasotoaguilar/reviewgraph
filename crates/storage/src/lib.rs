@@ -217,6 +217,20 @@ pub struct Retention {
     pub unresolved_call_sites: u64,
 }
 
+/// What a dry run can tell about collection without touching the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetentionPreview {
+    /// No store exists yet, so nothing can be collected.
+    NoStore,
+    /// The store predates the retention column and cannot answer until upgraded.
+    Outdated {
+        /// The schema version found on disk.
+        version: i64,
+    },
+    /// The store answered the same rule collection would apply.
+    Store(Retention),
+}
+
 /// The number of rows persisted for one graph revision.
 ///
 /// A caller compares these counts across two stores of the same revision to see
@@ -694,6 +708,45 @@ impl Database {
         Ok(retention(&cutoff, &selected))
     }
 
+    /// What collection would remove, without opening the store for writing.
+    ///
+    /// A dry run may not create a store or upgrade its schema, so this reads an
+    /// existing database read-only and reports why nothing can be computed when
+    /// there is none or when it predates the retention column.
+    pub fn preview_retention(repo: &Path, cutoff: SystemTime) -> Result<RetentionPreview, Error> {
+        let path = git::common_dir(repo)?
+            .join(STORE_DIRECTORY)
+            .join(DATABASE_FILE);
+        if !path.exists() {
+            return Ok(RetentionPreview::NoStore);
+        }
+        let connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(RetentionPreview::Outdated { version });
+        }
+        let common_dir = git::common_dir(repo)?;
+        let key = common_dir.to_str().ok_or_else(|| Error::NonUtf8Path {
+            path: common_dir.clone(),
+        })?;
+        let repository_id: Option<i64> = connection
+            .query_row(
+                "SELECT id FROM repositories WHERE common_dir = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repository_id) = repository_id else {
+            return Ok(RetentionPreview::NoStore);
+        };
+        let cutoff = cutoff_text(&connection, cutoff)?;
+        let selected = collectable(&connection, repository_id, &cutoff)?;
+        Ok(RetentionPreview::Store(retention(&cutoff, &selected)))
+    }
+
     /// The stored graph revision id of `commit` for this repository.
     fn stored_graph_revision(&self, commit: &str) -> Result<i64, Error> {
         self.connection
@@ -735,7 +788,10 @@ SELECT r.id,
  WHERE r.repository_id = ?1
    AND r.created_at < ?2
    AND NOT EXISTS (
-       SELECT 1 FROM candidates candidate WHERE candidate.base_commit_id = r.id
+       SELECT 1 FROM candidates candidate
+        WHERE candidate.base_commit_id = r.id
+           OR (candidate.repository_id = r.repository_id
+               AND candidate.head_commit = r.commit_sha)
    )
  ORDER BY r.id";
 
@@ -960,6 +1016,55 @@ fn mint_uuid(connection: &Connection) -> Result<String, Error> {
 }
 
 /// Create the store directory readable and writable by its owner only.
+/// Common Git directory of the repository containing `repo`.
+pub fn common_directory(repo: &Path) -> Result<PathBuf, Error> {
+    git::common_dir(repo)
+}
+
+/// Absolute path of the store this crate would use for `repo`, existing or not.
+pub fn database_path(repo: &Path) -> Result<PathBuf, Error> {
+    Ok(git::common_dir(repo)?
+        .join(STORE_DIRECTORY)
+        .join(DATABASE_FILE))
+}
+
+/// A cutoff rendered the way the store records timestamps.
+pub fn cutoff_text_for(cutoff: SystemTime) -> String {
+    let seconds: i64 = match cutoff.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+    };
+    // Matches `datetime(?1, 'unixepoch')` without needing a connection.
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        remainder / 3600,
+        (remainder % 3600) / 60,
+        remainder % 60
+    )
+}
+
+/// Days since the Unix epoch to a civil date, without a date library.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_position = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_position + 2) / 5 + 1) as u32;
+    let month = if month_position < 10 {
+        month_position + 3
+    } else {
+        month_position - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 fn create_owner_only(directory: &Path) -> Result<(), Error> {
     fs::DirBuilder::new()
         .recursive(true)

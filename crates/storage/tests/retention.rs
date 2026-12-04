@@ -319,6 +319,7 @@ fn the_dry_run_reports_the_same_counts_and_deletes_nothing() {
     let fixture = fixture();
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
+    git(repo, &["branch", "-f", "feature", &fixture.base]);
     let open = database
         .open_candidate(
             repo,

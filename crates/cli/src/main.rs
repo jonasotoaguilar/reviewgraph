@@ -12,7 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::{ChangeImpact, ReachGapReason, SymbolChange, read_committed_sources};
-use reviewgraph_storage::{Candidate, Database, Error as StorageError, OpenCandidate};
+use reviewgraph_storage::{
+    Candidate, Database, Error as StorageError, OpenCandidate, RetentionPreview,
+};
 use serde::Serialize;
 
 /// The envelope schema version emitted by `--json`.
@@ -248,11 +250,14 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
             }
         },
         Command::Gc(args) => {
-            let retention = collect(args)?;
+            let (retention, warnings) = collect(args)?;
             if args.json {
-                print_json(&retention, &[]);
+                print_json(&retention, &warnings);
             } else {
                 print_retention_human(&retention);
+                for warning in &warnings {
+                    eprintln!("note: {}", warning.reason);
+                }
             }
             Ok(())
         }
@@ -327,7 +332,7 @@ fn candidate_failure(error: StorageError) -> Failure {
 }
 
 /// Apply the retention rule, or report what it would remove on a dry run.
-fn collect(args: &GcArgs) -> Result<RetentionReport, Failure> {
+fn collect(args: &GcArgs) -> Result<(RetentionReport, Vec<Warning>), Failure> {
     if args.older_than_days < 0 {
         return Err(Failure::invalid_usage(format!(
             "retention must not be negative, got {} days",
@@ -335,28 +340,61 @@ fn collect(args: &GcArgs) -> Result<RetentionReport, Failure> {
         )));
     }
     let cutoff = retention_cutoff(args.older_than_days);
-    // The store is opened only after the request is accepted, and collection
-    // happens here and nowhere else: nothing collects on its own.
-    let mut database = Database::open(&args.repo).map_err(Failure::runtime)?;
-    let retention = if args.dry_run {
-        database.collectable_graph_revisions(cutoff)
-    } else {
-        database.collect_graph_revisions(cutoff)
+    // A dry run must not create a store or upgrade its schema, so it reads an
+    // existing database read-only. Only a real run opens the store for writing.
+    if args.dry_run {
+        let (retention, warnings) =
+            match Database::preview_retention(&args.repo, cutoff).map_err(Failure::runtime)? {
+                RetentionPreview::Store(retention) => (retention, Vec::new()),
+                RetentionPreview::NoStore => (
+                    empty_retention(cutoff),
+                    vec![Warning {
+                        kind: "no_store",
+                        reason: "nothing_to_collect",
+                        count: 1,
+                    }],
+                ),
+                RetentionPreview::Outdated { version } => (
+                    empty_retention(cutoff),
+                    vec![Warning {
+                        kind: "outdated_store",
+                        reason: "upgrade_required",
+                        count: version as usize,
+                    }],
+                ),
+            };
+        return Ok((
+            RetentionReport {
+                repository: path_text(
+                    &reviewgraph_storage::common_directory(&args.repo).map_err(Failure::runtime)?,
+                ),
+                database: path_text(
+                    &reviewgraph_storage::database_path(&args.repo).map_err(Failure::runtime)?,
+                ),
+                older_than_days: args.older_than_days,
+                dry_run: true,
+                cutoff: retention.cutoff.clone(),
+                removed: removed_rows(&retention),
+            },
+            warnings,
+        ));
     }
-    .map_err(Failure::runtime)?;
-    Ok(RetentionReport {
-        repository: path_text(database.repository().common_dir()),
-        database: path_text(database.path()),
-        older_than_days: args.older_than_days,
-        dry_run: args.dry_run,
-        cutoff: retention.cutoff,
-        removed: RemovedRows {
-            graph_revisions: retention.graph_revisions,
-            definitions: retention.definitions,
-            resolved_calls: retention.resolved_calls,
-            unresolved_call_sites: retention.unresolved_call_sites,
+
+    let mut database = Database::open(&args.repo).map_err(Failure::runtime)?;
+    let retention = database
+        .collect_graph_revisions(cutoff)
+        .map_err(Failure::runtime)?;
+    Ok((
+        RetentionReport {
+            repository: path_text(database.repository().common_dir()),
+            database: path_text(database.path()),
+            older_than_days: args.older_than_days,
+            dry_run: false,
+            cutoff: retention.cutoff.clone(),
+            removed: removed_rows(&retention),
         },
-    })
+        Vec::new(),
+    ))
 }
 
 /// The instant a retention of `days` whole days reaches back to.
@@ -765,6 +803,25 @@ struct RetentionReport {
     dry_run: bool,
     cutoff: String,
     removed: RemovedRows,
+}
+
+fn removed_rows(retention: &reviewgraph_storage::Retention) -> RemovedRows {
+    RemovedRows {
+        graph_revisions: retention.graph_revisions,
+        definitions: retention.definitions,
+        resolved_calls: retention.resolved_calls,
+        unresolved_call_sites: retention.unresolved_call_sites,
+    }
+}
+
+fn empty_retention(cutoff: SystemTime) -> reviewgraph_storage::Retention {
+    reviewgraph_storage::Retention {
+        cutoff: reviewgraph_storage::cutoff_text_for(cutoff),
+        graph_revisions: 0,
+        definitions: 0,
+        resolved_calls: 0,
+        unresolved_call_sites: 0,
+    }
 }
 
 #[derive(Serialize)]

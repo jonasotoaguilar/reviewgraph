@@ -351,6 +351,7 @@ dependencies = [
  "clap",
  "reviewgraph-core",
  "reviewgraph-storage",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

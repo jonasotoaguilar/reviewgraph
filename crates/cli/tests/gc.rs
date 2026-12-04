@@ -279,6 +279,7 @@ fn collects_old_unreferenced_revisions_and_reports_them_as_a_versioned_envelope(
 fn reports_the_removal_in_human_output_and_names_the_cutoff() {
     let fixture = fixture();
     let repo = fixture.dir.path();
+    git(repo, &["branch", "-f", "feature", &fixture.base]);
     let opened = run(
         repo,
         &[
@@ -450,5 +451,73 @@ fn a_repository_that_cannot_be_read_is_a_runtime_failure() {
     assert_eq!(
         stderr(&output),
         format!("{}\n", failure["error"]["message"].as_str().unwrap())
+    );
+}
+
+#[test]
+fn gc_preserves_stored_candidate_heads_in_both_states() {
+    for closed in [false, true] {
+        let f = fixture();
+        let repo = f.dir.path();
+        let opened = run(
+            repo,
+            &[
+                "candidate",
+                "open",
+                "--branch",
+                "feature",
+                "--base",
+                &f.base,
+            ],
+        );
+        assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+        store_unreferenced(repo, &f.head);
+        if closed {
+            let close = run(repo, &["candidate", "close", "--branch", "feature"]);
+            assert_eq!(close.status.code(), Some(0), "{}", stderr(&close));
+        }
+
+        wait_out_the_written_second(SystemTime::now());
+        let gc = run(repo, &["gc", "--older-than-days", "0", "--json"]);
+        assert_eq!(gc.status.code(), Some(0), "{}", stderr(&gc));
+        assert_eq!(envelope(&gc)["data"]["removed"]["graph_revisions"], 0);
+        assert!(
+            Database::open(repo)
+                .unwrap()
+                .graph_counts(&f.head)
+                .unwrap()
+                .is_some(),
+            "a candidate head graph was collected (closed: {closed})"
+        );
+    }
+}
+
+#[test]
+fn gc_dry_run_neither_creates_nor_upgrades_a_store() {
+    let f = fixture();
+    let repo = f.dir.path();
+    let path = common_dir(repo).join("reviewgraph/reviewgraph.sqlite3");
+    let args = ["gc", "--older-than-days", "30", "--dry-run", "--json"];
+
+    let fresh = run(repo, &args);
+    assert_eq!(fresh.status.code(), Some(0), "{}", stderr(&fresh));
+    assert!(!path.exists(), "dry-run created a store");
+
+    store_unreferenced(repo, &f.head);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE graph_revisions DROP COLUMN created_at; PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let before = fs::read(&path).unwrap();
+    let preview = run(repo, &args);
+    assert_eq!(preview.status.code(), Some(0), "{}", stderr(&preview));
+    assert_eq!(envelope(&preview)["data"]["removed"]["graph_revisions"], 0);
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "dry-run rewrote an old store"
     );
 }
