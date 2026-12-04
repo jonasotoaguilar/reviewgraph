@@ -422,11 +422,10 @@ fn connect(path: &Path) -> Result<Connection, Error> {
 /// Apply every forward migration this build knows, recording the version so a
 /// second open of the same database is a no-op.
 fn migrate(connection: &mut Connection) -> Result<(), Error> {
-    // Take the writer lock first: reading the version outside a write
-    // transaction lets concurrent first opens both see zero and both apply the
-    // same migration, which is exactly how `table repositories already exists`
-    // was observed. Inside an immediate transaction the version is read under
-    // the lock that the migration will keep until commit.
+    // The version read, every pending migration and the version bump happen in
+    // one immediate transaction. Splitting the read from the apply lets a
+    // concurrent opener read the same version and apply the same step twice,
+    // which is exactly how `table repositories already exists` was observed.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > i64::from(SCHEMA_VERSION) {
@@ -435,18 +434,11 @@ fn migrate(connection: &mut Connection) -> Result<(), Error> {
             supported: SCHEMA_VERSION,
         });
     }
-    if found == i64::from(SCHEMA_VERSION) {
-        transaction.commit()?;
-        return Ok(());
-    }
-    transaction.commit()?;
-
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(migration)?;
         transaction.pragma_update(None, "user_version", index as i64 + 1)?;
-        transaction.commit()?;
     }
+    transaction.commit()?;
     Ok(())
 }
 

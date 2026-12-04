@@ -451,15 +451,18 @@ fn a_detached_head_requires_an_explicit_branch() {
 }
 
 #[test]
-fn concurrent_first_opens_of_one_repository_all_succeed() {
-    let fixture = tempfile::tempdir().unwrap();
-    let repo = fixture.path();
-    git(repo, &["init", "-q", "-b", "main"]);
-    write(repo, "lib.ts", "export function value() { return 1; }\n");
-    let _ = commit(repo, "base");
+fn concurrent_first_opens_of_a_fresh_repository_all_succeed() {
+    // The race only exists while a repository has no store yet, so every round
+    // starts from a fresh clone and races four first opens against each other.
+    for round in 0..12 {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "lib.ts", "export function value() { return 1; }\n");
+        let _ = commit(repo, "base");
+        assert!(!common_dir(repo).join("reviewgraph").exists());
 
-    for round in 0..8 {
-        let children: Vec<_> = (0..4)
+        let children: Vec<_> = (0..5)
             .map(|_| {
                 Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
                     .current_dir(repo)
@@ -478,9 +481,7 @@ fn concurrent_first_opens_of_one_repository_all_succeed() {
                 "round {round} failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let envelope: Value =
-                serde_json::from_slice(&output.stdout).expect("one JSON envelope");
-            assert_eq!(envelope["ok"], true);
+            assert_eq!(envelope(&output)["ok"], true);
         }
     }
 }
