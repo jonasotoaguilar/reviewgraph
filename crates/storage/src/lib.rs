@@ -1478,8 +1478,11 @@ impl Database {
     ///
     /// The job is keyed by its repository, candidate, commit, generation and kind,
     /// so submitting the same work twice returns the stored row and reports it as
-    /// a duplicate instead of writing a second one. The candidate's generation at
-    /// submission time is the generation the job is created for.
+    /// a duplicate instead of writing a second one. The commit is stored exactly
+    /// as supplied: `job submit` resolves a revision to its full commit id before
+    /// calling this, so the identity is an immutable commit and `HEAD` and its
+    /// full id are one job. The candidate's generation at submission time is the
+    /// generation the job is created for.
     pub fn submit_job(
         &mut self,
         candidate_id: &str,
@@ -1605,6 +1608,7 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job = reviewer_job(&transaction, repository_id, id, token)?;
+        pinned_commit(&job)?;
         let attempt = job.attempts;
         let stored = stored_analysis_payload(&transaction, id, attempt)?;
         match stored {
@@ -1670,6 +1674,9 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job = reviewer_job(&transaction, repository_id, id, token)?;
+        // A job the store cannot judge at one commit is not a reviewer breach, so
+        // this is checked before the unlock: it writes no violation.
+        pinned_commit(&job)?;
         if stored_analysis_payload(&transaction, id, job.attempts)?.is_none() {
             transaction.execute(
                 "INSERT INTO protocol_violations
@@ -2314,6 +2321,26 @@ fn reviewer_job(
         });
     }
     Ok(job)
+}
+
+/// Refuse a job whose stored commit is not a full commit id.
+///
+/// A job is judged at the commit it was submitted for. A symbolic ref stored by
+/// an older build would be resolved against whatever it points at now, so the
+/// answer would drift between two queries; the tools refuse it instead of
+/// resolving it. A SHA-1 repository writes 40 hex digits and a SHA-256 repository
+/// 64, so both lengths are pinned ids and anything else is not.
+fn pinned_commit(job: &Job) -> Result<(), Error> {
+    let commit = job.commit.as_str();
+    let pinned =
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if pinned {
+        return Ok(());
+    }
+    Err(Error::JobCommitNotPinned {
+        id: job.id.clone(),
+        commit: job.commit.clone(),
+    })
 }
 
 /// The canonical payload stored for one claim attempt, when it recorded one.

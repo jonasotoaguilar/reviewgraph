@@ -179,6 +179,17 @@ pub enum Error {
         /// The kind the stored job actually has.
         kind: String,
     },
+    /// A stored job names a commit that is not a full object id.
+    ///
+    /// The job is judged at the commit it was submitted for, so a symbolic ref
+    /// that would resolve to whatever it points at now is refused instead of
+    /// being resolved: the answer would silently drift between two queries.
+    JobCommitNotPinned {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+        /// The commit exactly as the stored job carries it.
+        commit: String,
+    },
     /// A finding state is not one of the reconciliation lifecycle states.
     InvalidFindingState {
         /// The state exactly as supplied by the caller.
@@ -311,6 +322,10 @@ impl fmt::Display for Error {
             Self::JobNotReviewer { id, kind } => write!(
                 formatter,
                 "job `{id}` is a `{kind}` job, whose role is not reviewer-class"
+            ),
+            Self::JobCommitNotPinned { id, commit } => write!(
+                formatter,
+                "job `{id}` stores commit `{commit}`, which is not a pinned commit id; a job is judged at the immutable commit it was submitted for"
             ),
             Self::InvalidFindingState { state } => write!(
                 formatter,

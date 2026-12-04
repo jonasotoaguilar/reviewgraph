@@ -37,6 +37,9 @@ const SCHEMA_VERSION: u32 = 1;
 const EXIT_INVALID_USAGE: u8 = 2;
 const EXIT_RUNTIME_FAILURE: u8 = 5;
 
+/// The stable failure kind of a stored job whose commit is not a pinned id.
+const COMMIT_NOT_PINNED_KIND: &str = "job_commit_not_pinned";
+
 /// Whole seconds in one day, the unit retention is supplied in.
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -1185,12 +1188,15 @@ fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
             "the job kind must be a non-empty name without surrounding space".to_owned(),
         ));
     }
-    if let Err(error) = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit) {
-        return Err(Failure::invalid_usage(error.to_string()));
-    }
+    // The job is judged at one immutable commit, so a revision is resolved to the
+    // commit it names now, before the store is opened and before the job identity
+    // is computed: `HEAD` and its full id are then the same job, and a query days
+    // later cannot drift to whatever the ref points at then.
+    let commit = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let submitted = database
-        .submit_job(&args.candidate, &args.commit, kind)
+        .submit_job(&args.candidate, &commit, kind)
         .map_err(Failure::runtime)?;
     Ok(JobSubmitReport {
         repository: path_text(database.repository().common_dir()),
@@ -1350,6 +1356,9 @@ fn analysis_failure(error: StorageError) -> Failure {
     ) {
         return Failure::invalid_usage(error.to_string());
     }
+    if matches!(&error, StorageError::JobCommitNotPinned { .. }) {
+        return Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string());
+    }
     Failure::runtime(error)
 }
 
@@ -1361,6 +1370,9 @@ fn related_failure(error: StorageError) -> Failure {
             Failure::runtime_kind(reconcile::ANALYSIS_MISSING_REASON, error.to_string())
         }
         StorageError::JobNotReviewer { .. } => Failure::invalid_usage(error.to_string()),
+        StorageError::JobCommitNotPinned { .. } => {
+            Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string())
+        }
         _ => Failure::runtime(error),
     }
 }

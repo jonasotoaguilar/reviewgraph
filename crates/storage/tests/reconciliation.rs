@@ -871,3 +871,116 @@ fn a_commit_git_cannot_read_is_an_error_and_not_a_skip() {
         Ok(related) => panic!("expected an error, got {related:?}"),
     }
 }
+
+/// Store one analysis row directly, as a build that allowed a symbolic commit did.
+fn record_analysis_directly(path: &Path, job: &Job, commit: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    let repository_id: i64 = connection
+        .query_row("SELECT id FROM repositories", [], |row| row.get(0))
+        .expect("read the repository row");
+    connection
+        .execute(
+            "INSERT INTO analyses
+                (job_id, attempt, repository_id, candidate_id, commit_sha, generation,
+                 payload, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
+            rusqlite::params![
+                job.id,
+                job.attempts,
+                repository_id,
+                job.candidate_id,
+                commit,
+                job.generation,
+                "{}"
+            ],
+        )
+        .expect("store the analysis an older build recorded");
+}
+
+/// Submit and claim one job whose stored commit is exactly `commit`.
+fn claimed_job_with_commit(
+    database: &mut Database,
+    fixture: &Fixture,
+    commit: &str,
+) -> (Job, String) {
+    database
+        .submit_job(&fixture.candidate.id, commit, "review.security")
+        .expect("store the job an older build stored");
+    match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the stored job")
+    {
+        Claim::Claimed { job, token } => (job, token),
+        other => panic!("expected a claimed job, got {other:?}"),
+    }
+}
+
+#[test]
+fn analysis_of_a_symbolic_commit_is_refused_and_writes_nothing() {
+    let fixture = reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let (job, token) = claimed_job_with_commit(&mut database, &fixture, "HEAD");
+    assert_eq!(job.commit, "HEAD");
+
+    match database.record_analysis(&job.id, &token, &payload("passed")) {
+        Err(error) => assert!(
+            error.to_string().contains("pinned"),
+            "a symbolic stored commit is a pinned-id refusal, got: {error}"
+        ),
+        Ok(analysis) => panic!("recorded an analysis for a symbolic commit: {analysis:?}"),
+    }
+    assert_eq!(count(database.path(), "analyses"), 0);
+}
+
+#[test]
+fn related_of_a_symbolic_commit_is_refused_before_the_unlock_is_checked() {
+    let fixture = reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let (job, token) = claimed_job_with_commit(&mut database, &fixture, "HEAD");
+
+    // Without an analysis this is still the pinned-id refusal, not a protocol
+    // violation: the job cannot be judged at all, so no reviewer breached order.
+    match database.related_findings(fixture.dir.path(), &job.id, &token) {
+        Err(error) => assert!(
+            error.to_string().contains("pinned"),
+            "a symbolic stored commit is a pinned-id refusal, got: {error}"
+        ),
+        Ok(related) => panic!("related a symbolic commit: {related:?}"),
+    }
+    assert_eq!(count(database.path(), "protocol_violations"), 0);
+
+    // A row an older build recorded does not unlock it either, and the stored
+    // rows are not rewritten.
+    record_analysis_directly(database.path(), &job, "HEAD");
+    let jobs_before = dump(database.path());
+    match database.related_findings(fixture.dir.path(), &job.id, &token) {
+        Err(error) => assert!(
+            error.to_string().contains("pinned"),
+            "the recorded analysis does not make a symbolic commit queryable, got: {error}"
+        ),
+        Ok(related) => panic!("related a symbolic commit: {related:?}"),
+    }
+    assert_eq!(dump(database.path()), jobs_before);
+}
+
+#[test]
+fn a_sixty_four_hex_commit_passes_the_pinned_id_gate() {
+    let fixture = reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let future = "a".repeat(64);
+    let (job, token) = claimed_job_with_commit(&mut database, &fixture, &future);
+
+    // A pinned id is accepted as an analysis; reading it is the related query's
+    // problem, and its failure is a committed read, not a pinned-id refusal.
+    let analysis = database
+        .record_analysis(&job.id, &token, &payload("passed"))
+        .expect("a 64-hex commit id is pinned");
+    assert_eq!(analysis.commit, future);
+    match database.related_findings(fixture.dir.path(), &job.id, &token) {
+        Err(error) => assert!(
+            !error.to_string().contains("pinned"),
+            "a 64-hex commit id passes the format gate, got: {error}"
+        ),
+        Ok(related) => panic!("expected the commit read to fail, got {related:?}"),
+    }
+}

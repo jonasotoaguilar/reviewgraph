@@ -11,10 +11,20 @@
 //! selection below is computed from the committed sources of the two pinned
 //! commits, never from the worktree or from whatever the caller supplies.
 //!
-//! The lease token a worker holds is stored in plain text in `jobs.lease_token`
-//! (schema 9). That is a known limit of this slice, recorded rather than changed
-//! here: no worker tool can read the store, so the token cannot be read back
-//! through a tool, and closing the limit belongs to the store's own slice.
+//! Named limits of this slice, recorded rather than changed here:
+//!
+//! - The lease token a worker holds is stored in plain text in `jobs.lease_token`
+//!   (schema 9). No worker tool can read the store, so the token cannot be read
+//!   back through a tool, and closing the limit belongs to the store's own slice.
+//! - Indirect dependency traversal stops at [`RELATED_DEPENDENCY_DEPTH`] = 2, so
+//!   a relevant flow longer than that is not selected: a symbol three edges past
+//!   the change is outside the related scope even when it is part of the same
+//!   data flow. The bound is deliberate — it keeps the selection bounded and
+//!   predictable — and is not widened by this slice.
+//! - A refusal on a schema-10 store opens that store and upgrades it to schema 11
+//!   before refusing, because knowing whether the job exists at all requires the
+//!   store. The upgrade is maintenance of the store, not reconciliation state,
+//!   and every refusal after it still writes no reconciliation row.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;

@@ -112,7 +112,56 @@ fn unclaimed_fixture(kind: &str) -> Fixture {
     build_fixture(kind, false)
 }
 
-fn build_fixture(kind: &str, claimed: bool) -> Fixture {
+/// The same repository with its queued job submitted for the symbolic ref `HEAD`.
+fn unclaimed_symbolic_fixture(kind: &str) -> Fixture {
+    build_fixture_submitted_as(kind, false, Some("HEAD"))
+}
+
+/// A repository with a candidate and its two committed revisions, without a job.
+struct Repo {
+    dir: tempfile::TempDir,
+    candidate: String,
+    base: String,
+    head: String,
+}
+
+impl Repo {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn submit(&self, kind: &str, commit: &str) -> Output {
+        run(
+            self.path(),
+            &[
+                "job",
+                "submit",
+                "--candidate",
+                &self.candidate,
+                "--commit",
+                commit,
+                "--kind",
+                kind,
+                "--json",
+            ],
+        )
+    }
+
+    fn claim(&self, lease_seconds: u64) -> Output {
+        run(
+            self.path(),
+            &[
+                "job",
+                "claim",
+                "--lease-seconds",
+                &lease_seconds.to_string(),
+                "--json",
+            ],
+        )
+    }
+}
+
+fn repository() -> Repo {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -123,36 +172,37 @@ fn build_fixture(kind: &str, claimed: bool) -> Fixture {
 
     let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
     assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
-    let opened = envelope(&opened);
-    let candidate = opened["data"]["candidate"]["id"]
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
         .as_str()
         .expect("candidate id")
         .to_owned();
 
     write(repo, "src/api.ts", API_HEAD);
     let head = commit(repo, "head");
+    Repo {
+        dir,
+        candidate,
+        base,
+        head,
+    }
+}
 
-    let submitted = run(
-        repo,
-        &[
-            "job",
-            "submit",
-            "--candidate",
-            &candidate,
-            "--commit",
-            &head,
-            "--kind",
-            kind,
-            "--json",
-        ],
-    );
+fn build_fixture(kind: &str, claimed: bool) -> Fixture {
+    build_fixture_submitted_as(kind, claimed, None)
+}
+
+/// Build the fixture, submitting the job for `commit_ref` when one is named.
+fn build_fixture_submitted_as(kind: &str, claimed: bool, commit_ref: Option<&str>) -> Fixture {
+    let repo = repository();
+    let commit = commit_ref.unwrap_or(&repo.head);
+    let submitted = repo.submit(kind, commit);
     assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
     let job = envelope(&submitted)["data"]["job"]["id"]
         .as_str()
         .expect("job id")
         .to_owned();
     let token = if claimed {
-        let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+        let claimed = repo.claim(300);
         assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
         let body = envelope(&claimed);
         assert_eq!(body["data"]["job"]["id"].as_str(), Some(job.as_str()));
@@ -165,10 +215,10 @@ fn build_fixture(kind: &str, claimed: bool) -> Fixture {
     };
 
     Fixture {
-        dir,
-        candidate,
-        base,
-        commit: head,
+        dir: repo.dir,
+        candidate: repo.candidate,
+        base: repo.base,
+        commit: repo.head,
         job,
         token,
     }
@@ -293,6 +343,34 @@ fn database_path(fixture: &Fixture) -> PathBuf {
             .as_str()
             .expect("database path"),
     )
+}
+
+/// The commit string one stored job holds.
+fn stored_commit(database: &Path, job: &str) -> String {
+    let connection = rusqlite::Connection::open(database).expect("open the store directly");
+    connection
+        .query_row("SELECT commit_sha FROM jobs WHERE id = ?1", [job], |row| {
+            row.get(0)
+        })
+        .expect("read the stored job commit")
+}
+
+/// The deduplication keys of one related report, sorted.
+fn related_keys(output: &Output) -> Vec<String> {
+    let body = envelope(output);
+    let mut keys: Vec<String> = body["data"]["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|finding| {
+            finding["deduplication_key"]
+                .as_str()
+                .expect("finding key")
+                .to_owned()
+        })
+        .collect();
+    keys.sort();
+    keys
 }
 
 fn count(database: &Path, table: &str) -> i64 {
@@ -696,4 +774,145 @@ fn a_commit_git_cannot_read_is_a_runtime_failure_not_a_skip() {
     let body = envelope(&output);
     assert_eq!(body["ok"], false);
     assert_eq!(body["error"]["kind"], "runtime_failure");
+}
+
+#[test]
+fn a_symbolic_commit_is_pinned_when_the_job_is_submitted() {
+    let fixture = unclaimed_symbolic_fixture("review.security");
+    let repo = fixture.dir.path();
+    let database = database_path(&fixture);
+
+    let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
+    let token = envelope(&claimed)["data"]["lease_token"]
+        .as_str()
+        .expect("lease token")
+        .to_owned();
+    let analysis = analysis_with(&fixture, &token, &payload_file(&fixture, "passed"));
+    assert_eq!(analysis.status.code(), Some(0), "{}", stderr(&analysis));
+
+    findings(
+        &fixture,
+        &[
+            ("changed-target", "src/api.ts", "target"),
+            ("unrelated-loose", "src/loose.ts", "loose"),
+        ],
+    );
+    let first = related_with(&fixture, &token);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    assert_eq!(related_keys(&first), ["changed-target"]);
+
+    // Another commit moves HEAD and changes a symbol this job never reviewed.
+    write(
+        repo,
+        "src/loose.ts",
+        "export function loose() { return 4; }\n",
+    );
+    let moved = commit(repo, "unrelated change");
+    assert_ne!(moved, fixture.commit);
+    assert_eq!(
+        git(repo, &["rev-parse", "HEAD"]).trim(),
+        moved,
+        "HEAD now names the newer commit"
+    );
+
+    let second = related_with(&fixture, &token);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert_eq!(
+        related_keys(&second),
+        related_keys(&first),
+        "the same job, commit and analysis answer the same after HEAD moves"
+    );
+    assert_eq!(
+        stored_commit(&database, &fixture.job),
+        fixture.commit,
+        "the job stores the full commit id, not the ref it was submitted as, and a query never rewrites it"
+    );
+}
+
+#[test]
+fn a_symbolic_ref_and_its_commit_id_are_one_job() {
+    let repo = repository();
+    let symbolic = repo.submit("review.security", "HEAD");
+    assert_eq!(symbolic.status.code(), Some(0), "{}", stderr(&symbolic));
+    let symbolic = envelope(&symbolic);
+    let id = symbolic["data"]["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .to_owned();
+    assert_eq!(symbolic["data"]["duplicate"], false);
+    assert_eq!(symbolic["data"]["job"]["commit"], repo.head);
+
+    let explicit = repo.submit("review.security", &repo.head);
+    assert_eq!(explicit.status.code(), Some(0), "{}", stderr(&explicit));
+    let explicit = envelope(&explicit);
+    assert_eq!(
+        explicit["data"]["job"]["id"].as_str(),
+        Some(id.as_str()),
+        "the full id names the job `HEAD` already submitted"
+    );
+    assert_eq!(explicit["data"]["duplicate"], true);
+    assert_eq!(count(&database_path_of(&repo), "jobs"), 1);
+}
+
+#[test]
+fn an_unresolvable_revision_is_refused_without_writing() {
+    let repo = repository();
+    let database = database_path_of(&repo);
+    let before = store_files(&database);
+
+    let output = repo.submit("review.security", "does-not-exist");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(envelope(&output)["error"]["kind"], "invalid_usage");
+    assert_eq!(
+        store_files(&database),
+        before,
+        "a refused submission writes nothing"
+    );
+    assert_eq!(count(&database, "jobs"), 0);
+}
+
+#[test]
+fn a_stored_symbolic_commit_is_refused_with_a_stable_kind() {
+    let fixture = fixture("review.security");
+    let database = database_path(&fixture);
+    let connection = rusqlite::Connection::open(&database).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE jobs SET commit_sha = 'HEAD' WHERE id = ?1",
+            [&fixture.job],
+        )
+        .expect("store a symbolic commit as an older build did");
+    drop(connection);
+    let before = store_files(&database);
+
+    let analysis = analysis(&fixture, &payload_file(&fixture, "passed"));
+    assert_eq!(analysis.status.code(), Some(5), "{}", stderr(&analysis));
+    let body = envelope(&analysis);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["kind"], "job_commit_not_pinned");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("pinned"), "{message}");
+    assert_eq!(count(&database, "analyses"), 0);
+
+    let related = related(&fixture);
+    assert_eq!(related.status.code(), Some(5), "{}", stderr(&related));
+    let body = envelope(&related);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["kind"], "job_commit_not_pinned");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("pinned"), "{message}");
+    assert_eq!(count(&database, "protocol_violations"), 0);
+
+    assert_eq!(stored_commit(&database, &fixture.job), "HEAD");
+    assert_eq!(
+        store_files(&database),
+        before,
+        "neither refusal rewrites the rows it refused to use"
+    );
+}
+
+/// The database path of a repository built without a job.
+fn database_path_of(repo: &Repo) -> PathBuf {
+    reviewgraph_storage::database_path(repo.path()).expect("resolve the database path")
 }
