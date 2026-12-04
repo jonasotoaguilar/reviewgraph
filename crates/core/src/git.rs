@@ -247,7 +247,8 @@ pub fn read_commit_delta(repo: &Path, base: &str, head: &str) -> Result<CommitDe
     })
 }
 
-fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
+/// The commit `rev` names, or the reason it names no commit.
+pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
     let commit = git_text(
         repo,
         &[

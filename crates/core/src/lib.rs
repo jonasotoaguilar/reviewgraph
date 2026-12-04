@@ -22,7 +22,7 @@ pub use code2graph::SymbolKind;
 pub use error::Error;
 pub use git::{
     CommitDelta, CommittedSources, DeltaChange, FileDelta, read_commit_delta,
-    read_committed_sources,
+    read_committed_sources, resolve_commit,
 };
 pub use graph::{
     Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,

@@ -335,6 +335,9 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
             )
             .expect("supersede the candidate generation");
     }
+    // A result may only be reported by a claimant holding the lease.
+    let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    assert_eq!(claimed.status.code(), Some(0));
 
     let stale = run(repo, &["job", "finish", "--job", &old_id, "--json"]);
     assert_eq!(stale.status.code(), Some(0));
@@ -362,6 +365,8 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
         .as_str()
         .expect("current job id")
         .to_owned();
+    let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    assert_eq!(claimed.status.code(), Some(0));
     let accepted = run(repo, &["job", "finish", "--job", &current_id, "--json"]);
     assert_eq!(accepted.status.code(), Some(0));
     assert_eq!(envelope(&accepted)["data"]["outcome"], "accepted");
@@ -513,4 +518,63 @@ fn prints_human_reports_and_repeats_are_reportable() {
     let list = stdout(&list);
     assert!(list.contains("repository "), "{list}");
     assert!(list.contains("job "), "{list}");
+}
+
+#[test]
+fn a_malformed_submission_is_refused_without_writing() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let listed = run(repo, &["job", "list", "--json"]);
+    assert_eq!(listed.status.code(), Some(0));
+    let body = envelope(&listed);
+    let database = PathBuf::from(body["data"]["database"].as_str().expect("database path"));
+    let before = fs::read(&database).expect("read the store");
+
+    for (commit, kind) in [
+        ("not-a-sha", "review"),
+        (fixture.commit.as_str(), ""),
+        (fixture.commit.as_str(), " review"),
+    ] {
+        let output = run(
+            repo,
+            &[
+                "job",
+                "submit",
+                "--candidate",
+                &fixture.candidate,
+                "--commit",
+                commit,
+                "--kind",
+                kind,
+            ],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        assert!(!stderr(&output).is_empty());
+        assert_eq!(fs::read(&database).expect("read the store"), before);
+    }
+    let listed = run(repo, &["job", "list", "--json"]);
+    assert_eq!(listed.status.code(), Some(0));
+    assert_eq!(envelope(&listed)["data"]["jobs"], serde_json::json!([]));
+}
+
+#[test]
+fn a_result_needs_a_live_lease() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let submitted = submit(repo, &fixture.candidate, &fixture.commit, "review");
+    let id = submitted["data"]["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .to_owned();
+
+    let unclaimed = run(repo, &["job", "finish", "--job", &id, "--json"]);
+    assert_eq!(unclaimed.status.code(), Some(5), "{}", stdout(&unclaimed));
+    assert!(stderr(&unclaimed).contains("active lease"));
+
+    let claimed = run(repo, &["job", "claim", "--lease-seconds", "1", "--json"]);
+    assert_eq!(claimed.status.code(), Some(0));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let expired = run(repo, &["job", "finish", "--job", &id, "--json"]);
+    assert_eq!(expired.status.code(), Some(5), "{}", stdout(&expired));
+    assert!(stderr(&expired).contains("active lease"));
 }

@@ -362,6 +362,9 @@ fn a_result_for_a_superseded_generation_is_rejected_and_kept_as_history() {
             .expect("supersede the candidate generation");
     }
 
+    database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the queued job");
     let stale = database
         .finish_job(&old.job.id)
         .expect("finish the old job");
@@ -411,6 +414,9 @@ fn a_result_for_a_superseded_generation_is_rejected_and_kept_as_history() {
     assert!(!current.duplicate);
     assert_ne!(current.job.id, old.job.id);
     assert_eq!(current.job.generation, 2);
+    database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the current job");
     let accepted = database
         .finish_job(&current.job.id)
         .expect("finish the current job");
@@ -448,6 +454,9 @@ fn a_repeated_accepted_result_is_reported_not_applied_twice() {
         .submit_job(&fixture.candidate.id, &fixture.commit, "review")
         .expect("submit a job");
 
+    database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the queued job");
     let first = database
         .finish_job(&submitted.job.id)
         .expect("accept the result");

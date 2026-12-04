@@ -60,6 +60,11 @@ pub enum Error {
         id: String,
     },
     /// No job with that identifier is stored for this repository.
+    /// The caller no longer holds an active lease on the job.
+    JobLeaseExpired {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
     JobNotFound {
         /// The identifier exactly as supplied by the caller.
         id: String,
@@ -140,6 +145,12 @@ impl fmt::Display for Error {
             }
             Self::CandidateAlreadyClosed { id } => {
                 write!(formatter, "candidate `{id}` is already closed")
+            }
+            Self::JobLeaseExpired { id } => {
+                write!(
+                    formatter,
+                    "job `{id}` is not held by an active lease; claim it again before reporting a result"
+                )
             }
             Self::JobNotFound { id } => {
                 write!(formatter, "no job `{id}` in this repository")

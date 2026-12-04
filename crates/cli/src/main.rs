@@ -910,9 +910,21 @@ fn candidate_failure(error: StorageError) -> Failure {
 
 /// Submit one job for the candidate's current generation.
 fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
+    // A job is a promise that this commit will be reviewed. Accepting a commit
+    // that does not exist, or an empty kind, would store that promise with
+    // nothing behind it, so both are refused before the store is opened.
+    let kind = args.kind.trim();
+    if kind.is_empty() || kind.len() != args.kind.len() {
+        return Err(Failure::invalid_usage(
+            "the job kind must be a non-empty name without surrounding space".to_owned(),
+        ));
+    }
+    if let Err(error) = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit) {
+        return Err(Failure::invalid_usage(error.to_string()));
+    }
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let submitted = database
-        .submit_job(&args.candidate, &args.commit, &args.kind)
+        .submit_job(&args.candidate, &args.commit, kind)
         .map_err(Failure::runtime)?;
     Ok(JobSubmitReport {
         repository: path_text(database.repository().common_dir()),

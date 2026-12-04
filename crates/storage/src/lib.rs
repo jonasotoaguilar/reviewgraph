@@ -1264,6 +1264,19 @@ impl Database {
                 candidate_generation,
             });
         }
+        // A claimant that lost its lease may not speak for the job any more,
+        // even when nobody has reclaimed it yet.
+        let held: Option<bool> = transaction
+            .query_row(
+                "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
+                   FROM jobs WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if held != Some(true) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
         if job.generation != candidate_generation {
             transaction.execute(
                 "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
