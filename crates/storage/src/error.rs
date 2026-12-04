@@ -1,5 +1,5 @@
-//! Failures of repository discovery, schema migration, candidate state and the
-//! stored structural graph.
+//! Failures of repository discovery, schema migration, candidate state, the
+//! stored structural graph and hook installation.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -64,6 +64,25 @@ pub enum Error {
         /// The commit exactly as supplied by the caller.
         commit: String,
     },
+    /// The repository's hook layout cannot be managed reversibly.
+    HooksUnsupported {
+        /// Why this build refuses to touch the layout.
+        reason: String,
+    },
+    /// A hook path this build must own holds something it did not install.
+    HooksConflict {
+        /// The hook name whose path is in the way.
+        hook: String,
+        /// What was found and why it cannot be managed.
+        reason: String,
+    },
+    /// The hook install record could not be read or understood.
+    HooksRecord {
+        /// The record file as displayed, lossily decoded.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// A query over a stored graph failed.
     ///
     /// The cause is the same [`reviewgraph_core::Error`] the in-memory query
@@ -110,6 +129,17 @@ impl fmt::Display for Error {
             Self::GraphRevisionNotFound { commit } => {
                 write!(formatter, "no stored graph revision for commit `{commit}`")
             }
+            Self::HooksUnsupported { reason } => {
+                write!(formatter, "unsupported hook layout: {reason}")
+            }
+            Self::HooksConflict { hook, reason } => {
+                write!(formatter, "hook `{hook}` conflict: {reason}")
+            }
+            Self::HooksRecord { path, reason } => write!(
+                formatter,
+                "hook install record `{}` is unusable: {reason}",
+                path.display()
+            ),
             Self::Graph(error) => write!(formatter, "{error}"),
         }
     }

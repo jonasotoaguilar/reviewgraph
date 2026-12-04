@@ -55,6 +55,40 @@ pub(crate) fn rev_parse(repo: &Path, spec: &str) -> Result<Option<String>, Error
     Ok(Some(text.trim_end_matches(['\n', '\r']).to_owned()))
 }
 
+/// Value of one Git configuration key, or `None` when the key is unset.
+pub(crate) fn config_value(repo: &Path, key: &str) -> Result<Option<String>, Error> {
+    let output = run(repo, &["config", "--get", key])?;
+    if !output.status.success() {
+        // `git config --get` exits 1 for an unset key; anything else is a failure.
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        return Err(git_failure(&format!("git config --get {key}"), &output));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| Error::Git {
+        command: format!("git config --get {key}"),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })?;
+    Ok(Some(text.trim_end_matches(['\n', '\r']).to_owned()))
+}
+
+/// Absolute directory Git runs hooks from, honouring `core.hooksPath`.
+pub(crate) fn hooks_path(repo: &Path) -> Result<PathBuf, Error> {
+    let command = "git rev-parse --path-format=absolute --git-path hooks";
+    let output = run(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+    )?;
+    if !output.status.success() {
+        return Err(git_failure(command, &output));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| Error::Git {
+        command: command.to_owned(),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })?;
+    Ok(PathBuf::from(text.trim_end_matches(['\n', '\r'])))
+}
+
 fn run(repo: &Path, args: &[&str]) -> Result<Output, Error> {
     Command::new("git")
         .arg("--no-replace-objects")

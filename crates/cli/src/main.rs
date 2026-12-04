@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::{ChangeImpact, ReachGapReason, SymbolChange, read_committed_sources};
+use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
-    Candidate, Database, Error as StorageError, OpenCandidate, RetentionPreview,
+    Candidate, Database, Error as StorageError, OpenCandidate, RecordedEvent, RetentionPreview,
 };
 use serde::Serialize;
 
@@ -49,6 +50,8 @@ enum Command {
     Candidate(CandidateArgs),
     /// Remove stored revision graphs no candidate references once they age out.
     Gc(GcArgs),
+    /// Install, inspect and remove the hooks that capture repository events.
+    Hooks(HooksArgs),
 }
 
 #[derive(Debug, Args)]
@@ -175,6 +178,46 @@ struct GcArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct HooksArgs {
+    #[command(subcommand)]
+    action: HooksAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum HooksAction {
+    /// Install the dispatcher, chaining a hook that already exists.
+    Install(HookTargetArgs),
+    /// Report what is installed, what is chained and what conflicts.
+    Status(HookTargetArgs),
+    /// Remove the dispatcher and restore every hook it replaced.
+    Uninstall(HookTargetArgs),
+    /// Record one hook event; called by the installed hooks themselves.
+    Record(HookRecordArgs),
+}
+
+/// The repository one hook command works on.
+#[derive(Debug, Args)]
+struct HookTargetArgs {
+    /// Git repository to manage hooks in; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HookRecordArgs {
+    #[command(flatten)]
+    target: HookTargetArgs,
+
+    /// Hook kind that observed the event; this build records `post-commit`.
+    #[arg(long, value_name = "KIND")]
+    kind: String,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -260,6 +303,64 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 }
             }
             Ok(())
+        }
+        Command::Hooks(args) => match &args.action {
+            HooksAction::Install(target) => {
+                let report = hooks_report(hooks::install(&target.repo))?;
+                print_hook_report(&report, target.json);
+                Ok(())
+            }
+            HooksAction::Status(target) => {
+                let report = hooks_report(hooks::status(&target.repo))?;
+                print_hook_report(&report, target.json);
+                Ok(())
+            }
+            HooksAction::Uninstall(target) => {
+                let report = hooks_report(hooks::uninstall(&target.repo))?;
+                print_hook_report(&report, target.json);
+                Ok(())
+            }
+            HooksAction::Record(args) => {
+                let recorded = record_event(args)?;
+                if args.target.json {
+                    print_json(&recorded, &[]);
+                } else {
+                    print_event_human(&recorded);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Install, inspect or remove hooks, reporting the store failure it hit.
+fn hooks_report(outcome: Result<hooks::HookStatus, StorageError>) -> Result<HooksReport, Failure> {
+    Ok(HooksReport::from(outcome.map_err(Failure::runtime)?))
+}
+
+fn print_hook_report(report: &HooksReport, json: bool) {
+    if json {
+        print_json(report, &[]);
+    } else {
+        print_hooks_human(report);
+    }
+}
+
+/// Record one observed hook event, logging instead of failing the Git command.
+fn record_event(args: &HookRecordArgs) -> Result<EventData, Failure> {
+    if args.kind != POST_COMMIT {
+        return Err(Failure::invalid_usage(format!(
+            "this build records the `{POST_COMMIT}` hook, not `{}`",
+            args.kind
+        )));
+    }
+    match hooks::record_post_commit(&args.target.repo) {
+        Ok(recorded) => Ok(EventData::from(recorded)),
+        Err(error) => {
+            // A hook must never fail the Git command that ran it, so the failure
+            // is appended beside the store and reconciliation can recover it.
+            let _ = hooks::log_failure(&args.target.repo, &format!("{}: {error}", args.kind));
+            Err(Failure::runtime(error))
         }
     }
 }
@@ -440,6 +541,38 @@ fn print_status_human(report: &StatusReport) {
             candidate.state
         );
     }
+}
+
+fn print_hooks_human(report: &HooksReport) {
+    println!("repository {}", report.repository);
+    println!("hooks dir {}", report.hooks_dir);
+    match &report.layout_detail {
+        Some(reason) => println!("layout {}: {reason}", report.layout),
+        None => println!("layout {}", report.layout),
+    }
+    for hook in &report.hooks {
+        match (&hook.chained, &hook.detail) {
+            (Some(chained), _) => {
+                println!("{} {} {} -> {chained}", hook.hook, hook.state, hook.path)
+            }
+            (None, Some(detail)) => {
+                println!("{} {} {} ({detail})", hook.hook, hook.state, hook.path)
+            }
+            (None, None) => println!("{} {} {}", hook.hook, hook.state, hook.path),
+        }
+    }
+}
+
+fn print_event_human(event: &EventData) {
+    let outcome = if event.event.duplicate {
+        "already recorded"
+    } else {
+        "recorded"
+    };
+    println!(
+        "event {} {} {outcome} at {}",
+        event.event.kind, event.event.reference, event.event.recorded_at
+    );
 }
 
 fn print_retention_human(report: &RetentionReport) {
@@ -830,6 +963,97 @@ struct RemovedRows {
     definitions: u64,
     resolved_calls: u64,
     unresolved_call_sites: u64,
+}
+
+/// The hooks of one repository: the layout, the record and every managed name.
+#[derive(Serialize)]
+struct HooksReport {
+    repository: String,
+    hooks_dir: String,
+    record: String,
+    layout: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout_detail: Option<String>,
+    hooks: Vec<HookEntryReport>,
+}
+
+/// One managed hook name and what its path holds.
+#[derive(Serialize)]
+struct HookEntryReport {
+    hook: String,
+    state: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chained: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+impl From<hooks::HookStatus> for HooksReport {
+    fn from(status: hooks::HookStatus) -> Self {
+        let (layout, layout_detail) = match status.layout {
+            HookLayout::Managed => ("managed", None),
+            HookLayout::Unsupported { reason } => ("unsupported", Some(reason)),
+        };
+        Self {
+            repository: path_text(&status.repository),
+            hooks_dir: path_text(&status.hooks_dir),
+            record: path_text(&status.record),
+            layout,
+            layout_detail,
+            hooks: status
+                .hooks
+                .into_iter()
+                .map(HookEntryReport::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<hooks::ManagedHook> for HookEntryReport {
+    fn from(hook: hooks::ManagedHook) -> Self {
+        let (state, detail) = match hook.state {
+            HookState::Absent => ("absent", None),
+            HookState::Foreign => ("foreign", None),
+            HookState::Installed => ("installed", None),
+            HookState::Chained => ("chained", None),
+            HookState::Conflict { reason } => ("conflict", Some(reason)),
+        };
+        Self {
+            hook: hook.name.to_owned(),
+            state,
+            path: path_text(&hook.path),
+            chained: hook.chained.as_deref().map(path_text),
+            detail,
+        }
+    }
+}
+
+/// One recorded hook event, and whether the store already had it.
+#[derive(Serialize)]
+struct EventData {
+    event: EventRow,
+}
+
+#[derive(Serialize)]
+struct EventRow {
+    kind: String,
+    reference: String,
+    recorded_at: String,
+    duplicate: bool,
+}
+
+impl From<RecordedEvent> for EventData {
+    fn from(recorded: RecordedEvent) -> Self {
+        Self {
+            event: EventRow {
+                kind: recorded.event.kind,
+                reference: recorded.event.reference,
+                recorded_at: recorded.event.recorded_at,
+                duplicate: recorded.duplicate,
+            },
+        }
+    }
 }
 
 /// One candidate as the CLI reports it: identity, binding and lifecycle.

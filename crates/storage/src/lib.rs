@@ -12,10 +12,13 @@
 //! in candidate identity. A commit's structural graph is persisted per revision
 //! and answered from the store with the same rules the in-memory graph applies.
 //! A stored revision no candidate references is removed only when retention is
-//! asked for and measures it as old; opening the store never collects.
+//! asked for and measures it as old; opening the store never collects. A hook
+//! event is stored once per repository, kind and ref or commit it concerns, so a
+//! repeated observation is recognized instead of recorded twice.
 
 mod error;
 mod git;
+pub mod hooks;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -29,7 +32,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -146,9 +149,31 @@ ALTER TABLE graph_revisions ADD COLUMN created_at TEXT;
 UPDATE graph_revisions SET created_at = datetime('now') WHERE created_at IS NULL;
 ";
 
+/// Schema version five: the durable hook events.
+///
+/// One row is one observation: the repository, the kind of hook that saw it, the
+/// ref or commit it concerns and when it was recorded. The unique key is the
+/// deduplication rule: recording an identical event again matches the row that
+/// is already stored instead of adding a second one.
+const MIGRATION_5: &str = "
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    kind TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (repository_id, kind, reference)
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] =
-    [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+];
 
 /// A repository as keyed by its canonical common Git directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +268,28 @@ pub struct GraphCounts {
     pub resolved_calls: u64,
     /// Call sites that produced no resolved call edge.
     pub unresolved_call_sites: u64,
+}
+
+/// One durable hook event as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    /// Row identifier inside this store.
+    pub id: i64,
+    /// Hook that observed it, e.g. `post-commit`.
+    pub kind: String,
+    /// The ref or commit the event concerns.
+    pub reference: String,
+    /// When the store recorded it, in the form the store dates rows.
+    pub recorded_at: String,
+}
+
+/// The event a recording stored, and whether it had already been recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedEvent {
+    /// The stored row, whether this recording wrote it or found it.
+    pub event: Event,
+    /// True when an identical event was already stored, so nothing was written.
+    pub duplicate: bool,
 }
 
 /// The store of one repository.
@@ -669,6 +716,44 @@ impl Database {
         }))
     }
 
+    /// Record one hook event, or report the identical event already stored.
+    ///
+    /// The insert and the read of the stored row are one immediate transaction,
+    /// so two hooks observing the same event at the same moment leave exactly one
+    /// row. Recording the same kind and reference again writes nothing and
+    /// reports it as a duplicate instead of failing, which is how a caller tells
+    /// an already-recorded event from a new one.
+    pub fn record_event(&mut self, kind: &str, reference: &str) -> Result<RecordedEvent, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = transaction.execute(
+            "INSERT INTO events (repository_id, kind, reference, recorded_at)
+             VALUES (?1, ?2, ?3, datetime('now'))
+             ON CONFLICT (repository_id, kind, reference) DO NOTHING",
+            params![repository_id, kind, reference],
+        )?;
+        let event = transaction.query_row(
+            "SELECT id, kind, reference, recorded_at FROM events
+              WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3",
+            params![repository_id, kind, reference],
+            |row| {
+                Ok(Event {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    reference: row.get(2)?,
+                    recorded_at: row.get(3)?,
+                })
+            },
+        )?;
+        transaction.commit()?;
+        Ok(RecordedEvent {
+            event,
+            duplicate: inserted == 0,
+        })
+    }
+
     /// Delete stored graph revisions written before `cutoff` that no candidate
     /// references, with the definitions, resolved calls and unresolved call sites
     /// they own, and report what was removed.
@@ -1039,10 +1124,14 @@ fn mint_uuid(connection: &Connection) -> Result<String, Error> {
     Ok(id)
 }
 
-/// Create the store directory readable and writable by its owner only.
 /// Common Git directory of the repository containing `repo`.
 pub fn common_directory(repo: &Path) -> Result<PathBuf, Error> {
     git::common_dir(repo)
+}
+
+/// Absolute path of the store directory this crate uses for `repo`, existing or not.
+pub(crate) fn store_directory(repo: &Path) -> Result<PathBuf, Error> {
+    Ok(git::common_dir(repo)?.join(STORE_DIRECTORY))
 }
 
 /// Absolute path of the store this crate would use for `repo`, existing or not.
@@ -1089,7 +1178,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-fn create_owner_only(directory: &Path) -> Result<(), Error> {
+/// Create the store directory readable and writable by its owner only.
+pub(crate) fn create_owner_only(directory: &Path) -> Result<(), Error> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
