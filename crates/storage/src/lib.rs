@@ -21,9 +21,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reviewgraph_core::{
-    Caller, CommittedSources, StructuralGraph, is_query_target_kind, is_resolved_tier,
-};
+use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -440,13 +438,8 @@ impl Database {
     /// transaction: a failure leaves the previously stored graph untouched, and
     /// storing the same revision twice leaves the same rows. No query rule is
     /// applied here — the rows are the graph's own views.
-    pub fn store_graph(
-        &mut self,
-        worktree: &Path,
-        sources: &CommittedSources,
-        graph: &StructuralGraph,
-    ) -> Result<(), Error> {
-        let commit = sources.commit();
+    pub fn store_graph(&mut self, worktree: &Path, graph: &StructuralGraph) -> Result<(), Error> {
+        let commit = graph.source_commit();
         let tree_sha =
             git::rev_parse(worktree, &format!("{commit}^{{tree}}"))?.ok_or_else(|| {
                 Error::RevisionNotCommit {

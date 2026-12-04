@@ -140,11 +140,21 @@ pub struct UnresolvedCall {
 
 /// Structural index of one commit's committed sources.
 pub struct StructuralGraph {
+    commit: String,
     graph: CodeGraph,
     call_sites: Vec<Reference>,
 }
 
 impl StructuralGraph {
+    /// The commit this graph was built from.
+    ///
+    /// The graph and its sources cannot drift apart: the commit is recorded when
+    /// the graph is built, so a consumer persisting the graph binds the rows to
+    /// exactly that commit instead of trusting a second argument.
+    pub fn source_commit(&self) -> &str {
+        &self.commit
+    }
+
     /// Extract and resolve the graph of `sources`.
     ///
     /// The graph owns everything it reports, so indexing further commits cannot
@@ -161,7 +171,11 @@ impl StructuralGraph {
             .filter(|reference| reference.role == RefRole::Call)
             .cloned()
             .collect();
-        Ok(Self { graph, call_sites })
+        Ok(Self {
+            commit: sources.commit().to_owned(),
+            graph,
+            call_sites,
+        })
     }
 
     /// Every extracted definition, including module namespace symbols.
