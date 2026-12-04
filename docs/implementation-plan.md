@@ -21,7 +21,8 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Repository database, migration, candidate identity and close | Implemented and verified | `crates/storage`, `candidate open`/`status`/`close` |
 | Structural graph persisted per revision | Implemented and verified | `store_graph`, `direct_callers`, `graph_counts` |
 | Evidence retention and collection | Implemented and verified | `reviewgraph gc`, schema version four |
-| Daemon, hooks, jobs, findings, coverage | Not started | — |
+| Reversible Git hooks and durable event capture | Implemented and verified | `hooks install/status/uninstall`, schema version five |
+| Event reconciliation and daemon | Not started | — |
 
 ## Workstreams and dependencies
 
