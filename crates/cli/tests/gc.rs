@@ -512,6 +512,15 @@ fn gc_dry_run_neither_creates_nor_upgrades_a_store() {
         .unwrap();
     drop(connection);
 
+    let store_files = || {
+        let mut entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let files_before = store_files();
     let before = fs::read(&path).unwrap();
     let preview = run(repo, &args);
     assert_eq!(preview.status.code(), Some(0), "{}", stderr(&preview));
@@ -520,4 +529,5 @@ fn gc_dry_run_neither_creates_nor_upgrades_a_store() {
         fs::read(&path).unwrap() == before,
         "dry-run rewrote an old store"
     );
+    assert_eq!(store_files(), files_before, "dry-run created store files");
 }

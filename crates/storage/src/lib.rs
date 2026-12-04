@@ -708,11 +708,13 @@ impl Database {
         Ok(retention(&cutoff, &selected))
     }
 
-    /// What collection would remove, without opening the store for writing.
+    /// What collection would remove, without writing anything to the store.
     ///
-    /// A dry run may not create a store or upgrade its schema, so this reads an
-    /// existing database read-only and reports why nothing can be computed when
-    /// there is none or when it predates the retention column.
+    /// Reading a WAL database creates `-wal` and `-shm` sidecars next to it, so
+    /// even a read-only handle makes a dry run change the store directory. The
+    /// preview therefore reads a private copy: the store keeps its bytes and its
+    /// files. A copy can miss frames still in a WAL, so a preview may report
+    /// less than a real run would remove, never more.
     pub fn preview_retention(repo: &Path, cutoff: SystemTime) -> Result<RetentionPreview, Error> {
         let path = git::common_dir(repo)?
             .join(STORE_DIRECTORY)
@@ -720,31 +722,53 @@ impl Database {
         if !path.exists() {
             return Ok(RetentionPreview::NoStore);
         }
-        let connection =
-            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version != i64::from(SCHEMA_VERSION) {
-            return Ok(RetentionPreview::Outdated { version });
-        }
         let common_dir = git::common_dir(repo)?;
         let key = common_dir.to_str().ok_or_else(|| Error::NonUtf8Path {
             path: common_dir.clone(),
         })?;
-        let repository_id: Option<i64> = connection
-            .query_row(
-                "SELECT id FROM repositories WHERE common_dir = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(repository_id) = repository_id else {
-            return Ok(RetentionPreview::NoStore);
-        };
-        let cutoff = cutoff_text(&connection, cutoff)?;
-        let selected = collectable(&connection, repository_id, &cutoff)?;
-        Ok(RetentionPreview::Store(retention(&cutoff, &selected)))
+
+        let scratch = std::env::temp_dir().join(format!(
+            "reviewgraph-preview-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        fs::create_dir_all(&scratch)?;
+        let copy = scratch.join(DATABASE_FILE);
+        fs::copy(&path, &copy)?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+            if sidecar.exists() {
+                let _ = fs::copy(&sidecar, format!("{}{suffix}", copy.display()));
+            }
+        }
+
+        let preview = (|| -> Result<RetentionPreview, Error> {
+            let connection =
+                Connection::open_with_flags(&copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let version: i64 =
+                connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version != i64::from(SCHEMA_VERSION) {
+                return Ok(RetentionPreview::Outdated { version });
+            }
+            let repository_id: Option<i64> = connection
+                .query_row(
+                    "SELECT id FROM repositories WHERE common_dir = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(repository_id) = repository_id else {
+                return Ok(RetentionPreview::NoStore);
+            };
+            let cutoff = cutoff_text(&connection, cutoff)?;
+            let selected = collectable(&connection, repository_id, &cutoff)?;
+            Ok(RetentionPreview::Store(retention(&cutoff, &selected)))
+        })();
+        let _ = fs::remove_dir_all(&scratch);
+        preview
     }
 
     /// The stored graph revision id of `commit` for this repository.
