@@ -1,5 +1,5 @@
-//! `reviewgraph` command line: committed-tree impact reports and review
-//! candidates for one repository.
+//! `reviewgraph` command line: committed-tree impact reports, review candidates
+//! and evidence retention for one repository.
 //!
 //! Human-readable output is the default. `--json` emits one stable envelope on
 //! stdout; every failure message also goes to stderr. Request ids are generated
@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::{ChangeImpact, ReachGapReason, SymbolChange, read_committed_sources};
@@ -23,6 +23,9 @@ const EXTENSIONS: &[&str] = &["ts", "tsx"];
 
 const EXIT_INVALID_USAGE: u8 = 2;
 const EXIT_RUNTIME_FAILURE: u8 = 5;
+
+/// Whole seconds in one day, the unit retention is supplied in.
+const SECONDS_PER_DAY: u64 = 86_400;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,6 +45,8 @@ enum Command {
     Impact(ImpactArgs),
     /// Open and inspect review candidates bound to this repository.
     Candidate(CandidateArgs),
+    /// Remove stored revision graphs no candidate references once they age out.
+    Gc(GcArgs),
 }
 
 #[derive(Debug, Args)]
@@ -144,6 +149,30 @@ struct CandidateStatusArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct GcArgs {
+    /// Git repository to collect from; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Retention in whole days; only revisions older than this are collectable.
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 14,
+        allow_negative_numbers = true
+    )]
+    older_than_days: i64,
+
+    /// Report what would be removed without deleting anything.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -218,6 +247,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 Ok(())
             }
         },
+        Command::Gc(args) => {
+            let retention = collect(args)?;
+            if args.json {
+                print_json(&retention, &[]);
+            } else {
+                print_retention_human(&retention);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -288,6 +326,52 @@ fn candidate_failure(error: StorageError) -> Failure {
     }
 }
 
+/// Apply the retention rule, or report what it would remove on a dry run.
+fn collect(args: &GcArgs) -> Result<RetentionReport, Failure> {
+    if args.older_than_days < 0 {
+        return Err(Failure::invalid_usage(format!(
+            "retention must not be negative, got {} days",
+            args.older_than_days
+        )));
+    }
+    let cutoff = retention_cutoff(args.older_than_days);
+    // The store is opened only after the request is accepted, and collection
+    // happens here and nowhere else: nothing collects on its own.
+    let mut database = Database::open(&args.repo).map_err(Failure::runtime)?;
+    let retention = if args.dry_run {
+        database.collectable_graph_revisions(cutoff)
+    } else {
+        database.collect_graph_revisions(cutoff)
+    }
+    .map_err(Failure::runtime)?;
+    Ok(RetentionReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        older_than_days: args.older_than_days,
+        dry_run: args.dry_run,
+        cutoff: retention.cutoff,
+        removed: RemovedRows {
+            graph_revisions: retention.graph_revisions,
+            definitions: retention.definitions,
+            resolved_calls: retention.resolved_calls,
+            unresolved_call_sites: retention.unresolved_call_sites,
+        },
+    })
+}
+
+/// The instant a retention of `days` whole days reaches back to.
+///
+/// A retention longer than the age of the clock clamps at the Unix epoch: no
+/// stored revision can be older than that, so nothing is collectable.
+fn retention_cutoff(days: i64) -> SystemTime {
+    let seconds = u64::try_from(days)
+        .unwrap_or_default()
+        .saturating_mul(SECONDS_PER_DAY);
+    SystemTime::now()
+        .checked_sub(Duration::from_secs(seconds))
+        .unwrap_or(UNIX_EPOCH)
+}
+
 fn print_close_human(report: &OpenReport) {
     print_open_human(report);
     if let Some(reason) = &report.candidate.closed_reason {
@@ -317,6 +401,47 @@ fn print_status_human(report: &StatusReport) {
             candidate.generation,
             candidate.state
         );
+    }
+}
+
+fn print_retention_human(report: &RetentionReport) {
+    println!("repository {}", report.repository);
+    println!(
+        "cutoff {} (older than {} days)",
+        report.cutoff, report.older_than_days
+    );
+    let outcome = if report.dry_run {
+        "would remove"
+    } else {
+        "removed"
+    };
+    println!(
+        "{outcome} {}, {}, {}, {}",
+        count(
+            report.removed.graph_revisions,
+            "graph revision",
+            "graph revisions"
+        ),
+        count(report.removed.definitions, "definition", "definitions"),
+        count(
+            report.removed.resolved_calls,
+            "resolved call",
+            "resolved calls"
+        ),
+        count(
+            report.removed.unresolved_call_sites,
+            "unresolved call site",
+            "unresolved call sites"
+        )
+    );
+}
+
+/// One count of the human report, named in the number it reports.
+fn count(value: u64, singular: &str, plural: &str) -> String {
+    if value == 1 {
+        format!("{value} {singular}")
+    } else {
+        format!("{value} {plural}")
     }
 }
 
@@ -628,6 +753,26 @@ struct StatusReport {
     repository: String,
     database: String,
     candidates: Vec<CandidateReport>,
+}
+
+/// One application of the retention rule: the cutoff it applied and the rows it
+/// removed, or would remove on a dry run.
+#[derive(Serialize)]
+struct RetentionReport {
+    repository: String,
+    database: String,
+    older_than_days: i64,
+    dry_run: bool,
+    cutoff: String,
+    removed: RemovedRows,
+}
+
+#[derive(Serialize)]
+struct RemovedRows {
+    graph_revisions: u64,
+    definitions: u64,
+    resolved_calls: u64,
+    unresolved_call_sites: u64,
 }
 
 /// One candidate as the CLI reports it: identity, binding and lifecycle.

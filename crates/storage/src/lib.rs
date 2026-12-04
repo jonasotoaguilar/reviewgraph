@@ -11,6 +11,8 @@
 //! is one bounded immediate transaction, and no Pi session identifier takes part
 //! in candidate identity. A commit's structural graph is persisted per revision
 //! and answered from the store with the same rules the in-memory graph applies.
+//! A stored revision no candidate references is removed only when retention is
+//! asked for and measures it as old; opening the store never collects.
 
 mod error;
 mod git;
@@ -19,7 +21,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -27,7 +29,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -131,8 +133,22 @@ CREATE TABLE unresolved_call_sites (
 );
 ";
 
+/// Schema version four: the moment each stored revision was written.
+///
+/// Retention measures the age of a revision from this timestamp, so every row
+/// that stores a revision records it. SQLite refuses a non-constant default on
+/// `ADD COLUMN`, so the column has no declared default; both insert paths set
+/// the timestamp explicitly and the rows written before this version are dated
+/// at the moment of the upgrade. A row with no timestamp has no measurable age
+/// and is never collected.
+const MIGRATION_4: &str = "
+ALTER TABLE graph_revisions ADD COLUMN created_at TEXT;
+UPDATE graph_revisions SET created_at = datetime('now') WHERE created_at IS NULL;
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [MIGRATION_1, MIGRATION_2, MIGRATION_3];
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] =
+    [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
 
 /// A repository as keyed by its canonical common Git directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +197,24 @@ pub struct OpenCandidate<'a> {
     pub branch: Option<&'a str>,
     /// Optional statement of intent recorded with the candidate.
     pub intent: Option<&'a str>,
+}
+
+/// Rows of stored graph revisions selected by the retention rule.
+///
+/// A collection reports the same shape as a dry run of the same rule at the
+/// same cutoff, so the counts are comparable across the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retention {
+    /// The cutoff the rule applied, in the form the store records timestamps.
+    pub cutoff: String,
+    /// Stored revisions older than the cutoff that no candidate references.
+    pub graph_revisions: u64,
+    /// Definitions that belong to those revisions.
+    pub definitions: u64,
+    /// Resolved call edges that belong to those revisions.
+    pub resolved_calls: u64,
+    /// Unresolved call sites that belong to those revisions.
+    pub unresolved_call_sites: u64,
 }
 
 /// The number of rows persisted for one graph revision.
@@ -310,8 +344,8 @@ impl Database {
         }
 
         transaction.execute(
-            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha, created_at)
+             VALUES (?1, ?2, ?3, datetime('now'))
              ON CONFLICT (repository_id, commit_sha) DO NOTHING",
             params![repository_id, base_commit, tree_sha],
         )?;
@@ -451,8 +485,8 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
-            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha, created_at)
+             VALUES (?1, ?2, ?3, datetime('now'))
              ON CONFLICT (repository_id, commit_sha) DO NOTHING",
             params![repository_id, commit, tree_sha],
         )?;
@@ -621,6 +655,45 @@ impl Database {
         }))
     }
 
+    /// Delete stored graph revisions written before `cutoff` that no candidate
+    /// references, with the definitions, resolved calls and unresolved call sites
+    /// they own, and report what was removed.
+    ///
+    /// A revision referenced by any candidate row, open or closed, is never
+    /// removed: candidate history stays queryable. Selection and deletion are one
+    /// immediate transaction, so a failure removes nothing and a second collection
+    /// at the same cutoff removes nothing more.
+    pub fn collect_graph_revisions(&mut self, cutoff: SystemTime) -> Result<Retention, Error> {
+        let cutoff = cutoff_text(&self.connection, cutoff)?;
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let selected = collectable(&transaction, repository_id, &cutoff)?;
+        for &(graph_revision_id, _, _, _) in &selected {
+            for table in ["definitions", "resolved_calls", "unresolved_call_sites"] {
+                transaction.execute(
+                    &format!("DELETE FROM {table} WHERE graph_revision_id = ?1"),
+                    [graph_revision_id],
+                )?;
+            }
+            transaction.execute(
+                "DELETE FROM graph_revisions WHERE id = ?1",
+                [graph_revision_id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(retention(&cutoff, &selected))
+    }
+
+    /// What [`Database::collect_graph_revisions`] would remove at `cutoff`,
+    /// without removing anything.
+    pub fn collectable_graph_revisions(&self, cutoff: SystemTime) -> Result<Retention, Error> {
+        let cutoff = cutoff_text(&self.connection, cutoff)?;
+        let selected = collectable(&self.connection, self.repository.id, &cutoff)?;
+        Ok(retention(&cutoff, &selected))
+    }
+
     /// The stored graph revision id of `commit` for this repository.
     fn stored_graph_revision(&self, commit: &str) -> Result<i64, Error> {
         self.connection
@@ -646,6 +719,64 @@ fn row_count(connection: &Connection, table: &str, graph_revision_id: i64) -> Re
         |row| row.get(0),
     )?;
     Ok(count as u64)
+}
+
+/// A revision the retention rule selects, with the rows it owns.
+type CollectableRevision = (i64, u64, u64, u64);
+
+/// The retention rule: a revision of this repository written before the cutoff
+/// that no candidate row references, open or closed.
+const COLLECTABLE_SELECT: &str = "
+SELECT r.id,
+       (SELECT count(*) FROM definitions d WHERE d.graph_revision_id = r.id),
+       (SELECT count(*) FROM resolved_calls c WHERE c.graph_revision_id = r.id),
+       (SELECT count(*) FROM unresolved_call_sites u WHERE u.graph_revision_id = r.id)
+  FROM graph_revisions r
+ WHERE r.repository_id = ?1
+   AND r.created_at < ?2
+   AND NOT EXISTS (
+       SELECT 1 FROM candidates candidate WHERE candidate.base_commit_id = r.id
+   )
+ ORDER BY r.id";
+
+fn collectable(
+    connection: &Connection,
+    repository_id: i64,
+    cutoff: &str,
+) -> Result<Vec<CollectableRevision>, Error> {
+    let mut statement = connection.prepare(COLLECTABLE_SELECT)?;
+    let rows = statement.query_map(params![repository_id, cutoff], |row| {
+        Ok((
+            row.get(0)?,
+            row.get::<_, i64>(1)? as u64,
+            row.get::<_, i64>(2)? as u64,
+            row.get::<_, i64>(3)? as u64,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// A cutoff instant in the form the store records timestamps.
+fn cutoff_text(connection: &Connection, cutoff: SystemTime) -> Result<String, Error> {
+    let seconds: i64 = match cutoff.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+    };
+    Ok(
+        connection.query_row("SELECT datetime(?1, 'unixepoch')", [seconds], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+fn retention(cutoff: &str, selected: &[CollectableRevision]) -> Retention {
+    Retention {
+        cutoff: cutoff.to_owned(),
+        graph_revisions: selected.len() as u64,
+        definitions: selected.iter().map(|row| row.1).sum(),
+        resolved_calls: selected.iter().map(|row| row.2).sum(),
+        unresolved_call_sites: selected.iter().map(|row| row.3).sum(),
+    }
 }
 
 /// Run `operation` again while the database reports itself busy.

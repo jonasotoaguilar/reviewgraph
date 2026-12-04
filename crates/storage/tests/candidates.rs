@@ -280,7 +280,7 @@ fn linked_worktrees_share_the_store_and_a_separate_clone_does_not() {
 }
 
 #[test]
-fn the_migration_runs_twice_and_records_schema_version_one() {
+fn the_migration_runs_twice_and_records_the_schema_version() {
     let fixture = fixture();
     let repo = fixture.dir.path();
 
@@ -308,7 +308,7 @@ fn the_migration_runs_twice_and_records_schema_version_one() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn closing_a_candidate_keeps_history_and_forces_a_new_one() {
 }
 
 #[test]
-fn schema_reaches_version_three_and_reapplies_nothing() {
+fn schema_reaches_the_current_version_and_reapplies_nothing() {
     let fixture = fixture();
     let repo = fixture.dir.path();
     let first = Database::open(repo).unwrap();
@@ -436,7 +436,7 @@ fn schema_reaches_version_three_and_reapplies_nothing() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('candidates')")
         .unwrap()
@@ -446,6 +446,18 @@ fn schema_reaches_version_three_and_reapplies_nothing() {
         .unwrap();
     assert!(columns.contains(&"closed_reason".to_owned()));
     assert!(columns.contains(&"closed_at".to_owned()));
+
+    let revision_columns: Vec<String> = connection
+        .prepare("SELECT name FROM pragma_table_info('graph_revisions')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        revision_columns.contains(&"created_at".to_owned()),
+        "a stored revision records when it was written: {revision_columns:?}"
+    );
 
     drop(connection);
     Database::open(repo).unwrap();
