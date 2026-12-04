@@ -1,0 +1,2297 @@
+//! `reviewgraph` command line: committed-tree impact and size reports, review
+//! candidates, evidence retention, hooks and the daemon that reconciles recorded
+//! events for one repository.
+//!
+//! Human-readable output is the default. `--json` emits one stable envelope on
+//! stdout; every failure message also goes to stderr. Request ids are generated
+//! from the invocation clock and process id, so no UUID dependency is needed.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::{Args, Parser, Subcommand};
+use reviewgraph_core::contract;
+use reviewgraph_core::worker;
+use reviewgraph_core::{
+    ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
+    read_committed_sources, validate_max_changed_lines,
+};
+use reviewgraph_storage::daemon;
+use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
+use reviewgraph_storage::{
+    Candidate, Claim, Database, Error as StorageError, Job, OpenCandidate, RecordedEvent,
+    ResultOutcome, RetentionPreview,
+};
+use serde::Serialize;
+
+/// The envelope schema version emitted by `--json`.
+const SCHEMA_VERSION: u32 = 1;
+
+/// Committed file extensions the structural index reads.
+const EXTENSIONS: &[&str] = &["ts", "tsx"];
+
+const EXIT_INVALID_USAGE: u8 = 2;
+const EXIT_RUNTIME_FAILURE: u8 = 5;
+
+/// Whole seconds in one day, the unit retention is supplied in.
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Default seconds between two reconciliations of the daemon.
+const DEFAULT_DAEMON_INTERVAL: u64 = 60;
+
+/// Default lease granted to one claimed review job.
+const DEFAULT_JOB_LEASE_SECONDS: u64 = 60;
+
+/// How often the daemon looks for a stop request while it waits for its interval.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// How long `daemon stop` waits for the daemon to finish its pass and exit.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "reviewgraph",
+    version,
+    about = "Structural review intelligence for committed Git changes.",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Report the symbols a candidate changes and the callers those symbols reach.
+    Impact(ImpactArgs),
+    /// Classify the committed change of a base..head delta by review size.
+    Size(SizeArgs),
+    /// Open and inspect review candidates bound to this repository.
+    Candidate(CandidateArgs),
+    /// Remove stored revision graphs no candidate references once they age out.
+    Gc(GcArgs),
+    /// Install, inspect and remove the hooks that capture repository events.
+    Hooks(HooksArgs),
+    /// Reconcile recorded events with the commits this repository's refs reach.
+    Sync(SyncArgs),
+    /// Start, stop and inspect the daemon that reconciles this repository.
+    Daemon(DaemonArgs),
+    /// Submit, list, claim, finish and fail durable review jobs.
+    Job(JobArgs),
+    /// Report the private worker roles, their tools and their prohibitions.
+    Worker(WorkerArgs),
+}
+
+#[derive(Debug, Args)]
+struct ImpactArgs {
+    /// Git repository to read; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Base revision to compare against.
+    #[arg(long, value_name = "REV")]
+    base: String,
+
+    /// Candidate head revision.
+    #[arg(long, value_name = "REV", default_value = "HEAD")]
+    head: String,
+
+    /// Maximum resolved call-edge distance to follow from each changed symbol.
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    depth: u32,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SizeArgs {
+    /// Git repository to read; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Base revision to compare against.
+    #[arg(long, value_name = "REV")]
+    base: String,
+
+    /// Candidate head revision.
+    #[arg(long, value_name = "REV", default_value = "HEAD")]
+    head: String,
+
+    /// Largest changed-line count still reviewed automatically.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = reviewgraph_core::DEFAULT_MAX_CHANGED_LINES
+    )]
+    auto_max: u64,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CandidateArgs {
+    #[command(subcommand)]
+    action: CandidateAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum CandidateAction {
+    /// Bind a candidate to a branch with a pinned base, or return the active one.
+    Open(CandidateOpenArgs),
+    /// Report the candidates this repository stores.
+    Status(CandidateStatusArgs),
+    /// Close a candidate, keeping its record and binding as history.
+    Close(CandidateCloseArgs),
+}
+
+#[derive(Debug, Args)]
+struct CandidateOpenArgs {
+    /// Git repository to bind; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Base revision to pin to the commit it resolves to now.
+    #[arg(long, value_name = "REV")]
+    base: String,
+
+    /// Branch to bind; defaults to the branch checked out in the repository.
+    #[arg(long, value_name = "BRANCH")]
+    branch: Option<String>,
+
+    /// Statement of intent recorded with the candidate.
+    #[arg(long, value_name = "TEXT")]
+    intent: Option<String>,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CandidateCloseArgs {
+    /// Git repository holding the candidate; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Candidate identifier to close; mutually exclusive with --branch.
+    #[arg(long, value_name = "ID", conflicts_with = "branch")]
+    candidate: Option<String>,
+
+    /// Branch whose active candidate to close; defaults to the current branch.
+    #[arg(long, value_name = "NAME")]
+    branch: Option<String>,
+
+    /// Why the candidate is closed; preserved with the record.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CandidateStatusArgs {
+    /// Git repository to read; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Candidate identifier; defaults to every candidate of the repository.
+    #[arg(long, value_name = "ID")]
+    candidate: Option<String>,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct GcArgs {
+    /// Git repository to collect from; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Retention in whole days; only revisions older than this are collectable.
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 14,
+        allow_negative_numbers = true
+    )]
+    older_than_days: i64,
+
+    /// Report what would be removed without deleting anything.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HooksArgs {
+    #[command(subcommand)]
+    action: HooksAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum HooksAction {
+    /// Install the dispatcher, chaining a hook that already exists.
+    Install(HookTargetArgs),
+    /// Report what is installed, what is chained and what conflicts.
+    Status(HookTargetArgs),
+    /// Remove the dispatcher and restore every hook it replaced.
+    Uninstall(HookTargetArgs),
+    /// Record one hook event; called by the installed hooks themselves.
+    Record(HookRecordArgs),
+}
+
+/// The repository one hook command works on.
+#[derive(Debug, Args)]
+struct HookTargetArgs {
+    /// Git repository to manage hooks in; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HookRecordArgs {
+    #[command(flatten)]
+    target: HookTargetArgs,
+
+    /// Hook kind that observed the event; this build records `post-commit`.
+    #[arg(long, value_name = "KIND")]
+    kind: String,
+}
+
+#[derive(Debug, Args)]
+struct SyncArgs {
+    /// Git repository to reconcile; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DaemonArgs {
+    #[command(subcommand)]
+    action: DaemonAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAction {
+    /// Reconcile at startup, then on the interval, until asked to stop.
+    Start(DaemonStartArgs),
+    /// Ask the running daemon to finish its pass and exit.
+    Stop(DaemonTargetArgs),
+    /// Report whether a daemon runs here and when it last reconciled.
+    Status(DaemonTargetArgs),
+}
+
+#[derive(Debug, Args)]
+struct DaemonStartArgs {
+    #[command(flatten)]
+    target: DaemonTargetArgs,
+
+    /// Seconds between reconciliations, after the one at startup.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_DAEMON_INTERVAL)]
+    interval: u64,
+}
+
+#[derive(Debug, Args)]
+struct DaemonTargetArgs {
+    /// Git repository to serve; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct JobArgs {
+    #[command(subcommand)]
+    action: JobAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum JobAction {
+    /// Store a job for a candidate's current generation, or return the stored one.
+    Submit(JobSubmitArgs),
+    /// Report the jobs this repository stores, oldest first.
+    List(JobListArgs),
+    /// Claim one due job under a lease, growing its attempt count.
+    Claim(JobClaimArgs),
+    /// Accept the result of a job whose generation is still current.
+    Finish(JobFinishArgs),
+    /// Mark a job failed, releasing its lease.
+    Fail(JobFailArgs),
+}
+
+#[derive(Debug, Args)]
+struct JobTargetArgs {
+    /// Git repository holding the queue; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct JobSubmitArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Candidate the job is created for.
+    #[arg(long, value_name = "ID")]
+    candidate: String,
+
+    /// Commit the job reviews.
+    #[arg(long, value_name = "SHA")]
+    commit: String,
+
+    /// Kind of work, e.g. `review` or `native`.
+    #[arg(long, value_name = "KIND")]
+    kind: String,
+}
+
+#[derive(Debug, Args)]
+struct JobListArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+}
+
+#[derive(Debug, Args)]
+struct JobClaimArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// How long the claim holds the job, in whole seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_JOB_LEASE_SECONDS)]
+    lease_seconds: u64,
+}
+
+#[derive(Debug, Args)]
+struct JobFinishArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Job whose result is being submitted.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+}
+
+#[derive(Debug, Args)]
+struct JobFailArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Job to mark failed.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+
+    /// Why the job failed; preserved with the record.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct WorkerArgs {
+    #[command(subcommand)]
+    action: WorkerAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerAction {
+    /// Report every worker role with the tools it may call and what it may never do.
+    Roles(WorkerRolesArgs),
+    /// Accept or refuse a worker tool document for the role that must hold it.
+    Check(WorkerCheckArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkerCheckArgs {
+    /// Worker tool whose contract checks the document.
+    #[arg(long, value_name = "NAME")]
+    tool: String,
+
+    /// Worker role that must hold the tool.
+    #[arg(long, value_name = "ROLE", required_unless_present = "job")]
+    role: Option<String>,
+
+    /// Job kind whose role must hold the tool.
+    #[arg(long, value_name = "KIND", conflicts_with = "role")]
+    job: Option<String>,
+
+    /// JSON document to check, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    document: String,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct WorkerRolesArgs {
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+fn main() -> ExitCode {
+    let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() => {
+            let message = error.to_string();
+            let message = message.trim_end();
+            if wants_json {
+                print_json_failure("invalid_usage", message);
+            }
+            eprintln!("{message}");
+            return ExitCode::from(EXIT_INVALID_USAGE);
+        }
+        Err(error) => {
+            // Help and version are not failures: clap prints them to stdout.
+            if error.print().is_err() {
+                return ExitCode::from(EXIT_RUNTIME_FAILURE);
+            }
+            return ExitCode::SUCCESS;
+        }
+    };
+    match dispatch(&cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            if wants_json {
+                print_json_failure(failure.kind, &failure.message);
+            }
+            eprintln!("{}", failure.message);
+            ExitCode::from(failure.code)
+        }
+    }
+}
+
+/// Run one command, printing its human report or its JSON envelope.
+fn dispatch(command: &Command) -> Result<(), Failure> {
+    match command {
+        Command::Impact(args) => {
+            let report = report(args)?;
+            if args.json {
+                print_json(&report.data, &report.warnings);
+            } else {
+                print_human(&report.data);
+            }
+            Ok(())
+        }
+        Command::Size(args) => {
+            let size = size_report(args)?;
+            if args.json {
+                print_json(&size, &[]);
+            } else {
+                print_size_human(&size);
+            }
+            Ok(())
+        }
+        Command::Candidate(args) => match &args.action {
+            CandidateAction::Open(args) => {
+                let opened = open_candidate(args)?;
+                if args.json {
+                    print_json(&opened, &[]);
+                } else {
+                    print_open_human(&opened);
+                }
+                Ok(())
+            }
+            CandidateAction::Status(args) => {
+                let status = candidate_status(args)?;
+                if args.json {
+                    print_json(&status, &[]);
+                } else {
+                    print_status_human(&status);
+                }
+                Ok(())
+            }
+            CandidateAction::Close(args) => {
+                let closed = close_candidate(args)?;
+                if args.json {
+                    print_json(&closed, &[]);
+                } else {
+                    print_close_human(&closed);
+                }
+                Ok(())
+            }
+        },
+        Command::Gc(args) => {
+            let (retention, warnings) = collect(args)?;
+            if args.json {
+                print_json(&retention, &warnings);
+            } else {
+                print_retention_human(&retention);
+                for warning in &warnings {
+                    eprintln!("note: {}", warning.reason);
+                }
+            }
+            Ok(())
+        }
+        Command::Hooks(args) => match &args.action {
+            HooksAction::Install(target) => {
+                let report = hooks_report(hooks::install(&target.repo))?;
+                print_hook_report(&report, target.json);
+                Ok(())
+            }
+            HooksAction::Status(target) => {
+                let report = hooks_report(hooks::status(&target.repo))?;
+                print_hook_report(&report, target.json);
+                Ok(())
+            }
+            HooksAction::Uninstall(target) => {
+                let report = hooks_report(hooks::uninstall(&target.repo))?;
+                print_hook_report(&report, target.json);
+                Ok(())
+            }
+            HooksAction::Record(args) => {
+                let recorded = record_event(args)?;
+                if args.target.json {
+                    print_json(&recorded, &[]);
+                } else {
+                    print_event_human(&recorded);
+                }
+                Ok(())
+            }
+        },
+        Command::Sync(args) => {
+            let report = synchronize(args)?;
+            let warnings = if report.detached_head {
+                vec![Warning {
+                    kind: "detached_head",
+                    reason: "commits on HEAD are not on a branch and are not recorded",
+                    count: 1,
+                }]
+            } else {
+                Vec::new()
+            };
+            if args.json {
+                print_json(&report, &warnings);
+            } else {
+                print_sync_human(&report);
+            }
+            Ok(())
+        }
+        Command::Daemon(args) => match &args.action {
+            DaemonAction::Start(args) => {
+                let report = start_daemon(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_daemon_human(&report);
+                }
+                Ok(())
+            }
+            DaemonAction::Stop(target) => {
+                let report = stop_daemon(target)?;
+                if target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_daemon_stop_human(&report);
+                }
+                Ok(())
+            }
+            DaemonAction::Status(target) => {
+                let report = daemon_status(target)?;
+                if target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_daemon_status_human(&report);
+                }
+                Ok(())
+            }
+        },
+        Command::Job(args) => match &args.action {
+            JobAction::Submit(args) => {
+                let report = submit_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_submit_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::List(args) => {
+                let report = list_jobs(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_list_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Claim(args) => {
+                let report = claim_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_claim_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Finish(args) => {
+                let report = finish_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_result_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Fail(args) => {
+                let report = fail_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_fail_human(&report);
+                }
+                Ok(())
+            }
+        },
+        Command::Worker(args) => match &args.action {
+            WorkerAction::Roles(args) => {
+                let report = worker_roles();
+                if args.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_worker_roles_human(&report);
+                }
+                Ok(())
+            }
+            WorkerAction::Check(args) => {
+                let report = check_worker_document(args)?;
+                if args.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_worker_check_human(&report);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Install, inspect or remove hooks, reporting the store failure it hit.
+fn hooks_report(outcome: Result<hooks::HookStatus, StorageError>) -> Result<HooksReport, Failure> {
+    Ok(HooksReport::from(outcome.map_err(Failure::runtime)?))
+}
+
+fn print_hook_report(report: &HooksReport, json: bool) {
+    if json {
+        print_json(report, &[]);
+    } else {
+        print_hooks_human(report);
+    }
+}
+
+/// Record one observed hook event, logging instead of failing the Git command.
+fn record_event(args: &HookRecordArgs) -> Result<EventData, Failure> {
+    if args.kind != POST_COMMIT {
+        return Err(Failure::invalid_usage(format!(
+            "this build records the `{POST_COMMIT}` hook, not `{}`",
+            args.kind
+        )));
+    }
+    match hooks::record_post_commit(&args.target.repo) {
+        Ok(recorded) => {
+            // A pass reconciles more than this one commit, which is how a commit
+            // made while the hooks were bypassed is noticed right away rather
+            // than at the next interval. The daemon may not be running; the mark
+            // costs a file write and is read by whoever is listening.
+            daemon::DaemonPaths::request_pass(&args.target.repo);
+            Ok(EventData::from(recorded))
+        }
+        Err(error) => {
+            // A hook must never fail the Git command that ran it, so the failure
+            // is appended beside the store and reconciliation can recover it.
+            let _ = hooks::log_failure(&args.target.repo, &format!("{}: {error}", args.kind));
+            Err(Failure::runtime(error))
+        }
+    }
+}
+
+/// Reconcile recorded events with the commits the repository's refs reach.
+fn synchronize(args: &SyncArgs) -> Result<SyncReport, Failure> {
+    let mut database = Database::open(&args.repo).map_err(Failure::runtime)?;
+    let sync = database.sync_events(&args.repo).map_err(Failure::runtime)?;
+    Ok(SyncReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        detached_head: sync.detached_head,
+        recorded: sync.recorded,
+        already_recorded: sync.already_recorded,
+        marked_missing: sync.marked_missing,
+    })
+}
+
+/// Reconcile at startup, then on the interval, until asked to stop.
+///
+/// The daemon is the repository's only reconciliation writer, so it takes the
+/// store directory's lease before it touches anything and keeps it until it has
+/// recorded its stop. A pass that fails is recorded with its reason and retried
+/// on the next interval: it never ends the daemon.
+fn start_daemon(args: &DaemonStartArgs) -> Result<DaemonRunReport, Failure> {
+    if args.interval == 0 {
+        return Err(Failure::invalid_usage(
+            "the daemon interval must be at least 1 second, got 0".to_owned(),
+        ));
+    }
+    let interval = Duration::from_secs(args.interval);
+    let paths = daemon::DaemonPaths::resolve(&args.target.repo).map_err(Failure::runtime)?;
+    let lease = paths.acquire().map_err(|error| match error {
+        StorageError::DaemonRunning { .. } => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
+    })?;
+    // The wake mark is read before anything that can take time, so a wake that
+    // arrives while a pass is running is still newer than what this loop has
+    // seen and earns its own pass instead of being swallowed.
+    let mut seen = paths.wake_stamp();
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    database.record_daemon_start().map_err(Failure::runtime)?;
+    eprintln!(
+        "daemon pid {} reconciling `{}` every {}s",
+        lease.pid(),
+        path_text(database.repository().common_dir()),
+        args.interval
+    );
+
+    let mut passes = 0u64;
+    let mut failures = 0u64;
+    loop {
+        passes += 1;
+        match database.sync_events(&args.target.repo) {
+            Ok(_) => database
+                .record_daemon_reconciled()
+                .map_err(Failure::runtime)?,
+            Err(error) => {
+                let reason = error.to_string();
+                eprintln!("reconciliation failed: {reason}");
+                database
+                    .record_daemon_failure(&reason)
+                    .map_err(Failure::runtime)?;
+                failures += 1;
+            }
+        }
+        if wait_for_wake_or_stop(&paths, lease.pid(), interval, &mut seen) {
+            break;
+        }
+    }
+    paths.clear_stop().map_err(Failure::runtime)?;
+    database.record_daemon_stop().map_err(Failure::runtime)?;
+    drop(lease);
+
+    Ok(DaemonRunReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        pid: std::process::id(),
+        interval: args.interval,
+        passes,
+        failures,
+    })
+}
+
+/// Wait out one interval, returning early when asked to stop or woken by a hook.
+///
+/// A hook cannot know whether a daemon is listening and must not wait to find
+/// out, so it leaves a mark and this loop turns the mark into a pass. Returning
+/// `true` means stop; a wake returns `false` early so the next pass runs now.
+fn wait_for_wake_or_stop(
+    paths: &daemon::DaemonPaths,
+    pid: u32,
+    interval: Duration,
+    seen: &mut Option<std::time::SystemTime>,
+) -> bool {
+    let deadline = Instant::now() + interval;
+    loop {
+        if paths.stop_requested(pid) {
+            return true;
+        }
+        let stamp = paths.wake_stamp();
+        if stamp != *seen {
+            *seen = stamp;
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(STOP_POLL.min(remaining));
+    }
+}
+
+/// Ask the running daemon to finish its pass and exit, and report what happened.
+fn stop_daemon(target: &DaemonTargetArgs) -> Result<DaemonStopReport, Failure> {
+    let paths = daemon::DaemonPaths::resolve(&target.repo).map_err(Failure::runtime)?;
+    let state = paths.state().map_err(Failure::runtime)?;
+    let report = |stopped: bool, pid: Option<u32>| DaemonStopReport {
+        repository: path_text(paths.common_dir()),
+        stopped,
+        pid,
+    };
+    if !state.running {
+        return Ok(report(false, None));
+    }
+    // A stop is addressed to one process, so a request an earlier daemon left
+    // behind can never end this one.
+    let Some(pid) = state.pid else {
+        return Err(Failure::runtime(
+            "the running daemon has not recorded its process id yet; retry the stop",
+        ));
+    };
+    paths.request_stop(pid).map_err(Failure::runtime)?;
+
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        if !paths.state().map_err(Failure::runtime)?.running {
+            return Ok(report(true, Some(pid)));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::runtime(format!(
+                "daemon pid {pid} did not stop within {}s",
+                STOP_TIMEOUT.as_secs()
+            )));
+        }
+        std::thread::sleep(STOP_POLL);
+    }
+}
+
+/// Report whether a daemon runs here, and what the store remembers of it.
+fn daemon_status(target: &DaemonTargetArgs) -> Result<DaemonStatusReport, Failure> {
+    // Which daemon is running is the lease; when it started, last reconciled and
+    // last failed is the store, so both answers survive a restart of the machine.
+    let paths = daemon::DaemonPaths::resolve(&target.repo).map_err(Failure::runtime)?;
+    let lease = paths.state().map_err(Failure::runtime)?;
+    let database = Database::open(&target.repo).map_err(Failure::runtime)?;
+    let record = database.daemon_record().map_err(Failure::runtime)?;
+
+    Ok(DaemonStatusReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        running: lease.running,
+        pid: lease.running.then_some(lease.pid).flatten(),
+        started_at: if lease.running {
+            record.as_ref().and_then(|record| record.started_at.clone())
+        } else {
+            None
+        },
+        last_reconciled_at: record
+            .as_ref()
+            .and_then(|record| record.last_reconciled_at.clone()),
+        last_failure_at: record
+            .as_ref()
+            .and_then(|record| record.last_failure_at.clone()),
+        last_failure_reason: record
+            .as_ref()
+            .and_then(|record| record.last_failure_reason.clone()),
+    })
+}
+
+/// Open a candidate for a branch, or return the active one it already has.
+fn open_candidate(args: &CandidateOpenArgs) -> Result<OpenReport, Failure> {
+    let request = OpenCandidate {
+        base: &args.base,
+        branch: args.branch.as_deref(),
+        intent: args.intent.as_deref(),
+    };
+    // A rejected request must leave no store behind, so the revisions are
+    // resolved before the database is created.
+    Database::validate_open_request(&args.repo, &request).map_err(candidate_failure)?;
+    let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
+    let candidate = database
+        .open_candidate(&args.repo, &request)
+        .map_err(candidate_failure)?;
+
+    Ok(OpenReport {
+        repository: path_text(database.repository().common_dir()),
+        candidate: CandidateReport::from(candidate),
+    })
+}
+
+/// Close a candidate by identifier, or the active one of a branch.
+fn close_candidate(args: &CandidateCloseArgs) -> Result<OpenReport, Failure> {
+    let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
+    let candidate = match &args.candidate {
+        Some(id) => database
+            .close_candidate(id, args.reason.as_deref())
+            .map_err(candidate_failure)?,
+        None => database
+            .close_active_candidate(&args.repo, args.branch.as_deref(), args.reason.as_deref())
+            .map_err(candidate_failure)?,
+    };
+
+    Ok(OpenReport {
+        repository: path_text(database.repository().common_dir()),
+        candidate: CandidateReport::from(candidate),
+    })
+}
+
+/// Report every stored candidate, or exactly the one asked for.
+fn candidate_status(args: &CandidateStatusArgs) -> Result<StatusReport, Failure> {
+    let database = Database::open(&args.repo).map_err(candidate_failure)?;
+    let candidates = match &args.candidate {
+        Some(id) => {
+            let candidate = database.candidate(id).map_err(candidate_failure)?;
+            vec![candidate.ok_or_else(|| {
+                candidate_failure(StorageError::CandidateNotFound { id: id.clone() })
+            })?]
+        }
+        None => database.candidates().map_err(candidate_failure)?,
+    };
+
+    Ok(StatusReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        candidates: candidates.into_iter().map(CandidateReport::from).collect(),
+    })
+}
+
+/// Classify a store failure: a detached HEAD is usage, everything else runtime.
+fn candidate_failure(error: StorageError) -> Failure {
+    match error {
+        StorageError::DetachedHead => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
+    }
+}
+
+/// Submit one job for the candidate's current generation.
+fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
+    // A job is a promise that this commit will be reviewed. Accepting a commit
+    // that does not exist, or an empty kind, would store that promise with
+    // nothing behind it, so both are refused before the store is opened.
+    let kind = args.kind.trim();
+    if kind.is_empty() || kind.len() != args.kind.len() {
+        return Err(Failure::invalid_usage(
+            "the job kind must be a non-empty name without surrounding space".to_owned(),
+        ));
+    }
+    if let Err(error) = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit) {
+        return Err(Failure::invalid_usage(error.to_string()));
+    }
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let submitted = database
+        .submit_job(&args.candidate, &args.commit, kind)
+        .map_err(Failure::runtime)?;
+    Ok(JobSubmitReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: JobReport::from(submitted.job),
+        duplicate: submitted.duplicate,
+    })
+}
+
+/// Report the stored queue, oldest first.
+fn list_jobs(args: &JobListArgs) -> Result<JobListReport, Failure> {
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let jobs = database.jobs().map_err(Failure::runtime)?;
+    Ok(JobListReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        jobs: jobs.into_iter().map(JobReport::from).collect(),
+    })
+}
+
+/// Claim one due job, or report clearly that none is available.
+fn claim_job(args: &JobClaimArgs) -> Result<JobClaimReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let claim = database
+        .claim_job(Duration::from_secs(args.lease_seconds))
+        .map_err(Failure::runtime)?;
+    let (outcome, job, token) = match claim {
+        Claim::Claimed { job, token } => ("claimed", Some(job), Some(token)),
+        Claim::Empty => ("empty", None, None),
+        Claim::Exhausted(job) => ("exhausted", Some(job), None),
+    };
+    Ok(JobClaimReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        outcome,
+        lease_token: token,
+        job: job.map(JobReport::from),
+    })
+}
+
+/// Accept a job's result, or report why it was rejected or already applied.
+fn finish_job(args: &JobFinishArgs) -> Result<JobResultReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let finished = database
+        .finish_job(&args.job, &args.lease_token)
+        .map_err(Failure::runtime)?;
+    let outcome = match finished.outcome {
+        ResultOutcome::Accepted => "accepted",
+        ResultOutcome::Duplicate => "duplicate",
+        ResultOutcome::Rejected { .. } => "rejected",
+    };
+    Ok(JobResultReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: JobReport::from(finished.job),
+        outcome,
+        current_generation: finished.candidate_generation,
+    })
+}
+
+/// Mark a job failed, keeping a recorded failure on a repeat.
+fn fail_job(args: &JobFailArgs) -> Result<JobFailReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let failed = database
+        .fail_job(&args.job, &args.lease_token, args.reason.as_deref())
+        .map_err(Failure::runtime)?;
+    Ok(JobFailReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: JobReport::from(failed.job),
+        duplicate: failed.duplicate,
+    })
+}
+
+/// Report the private worker roles, their tools and their prohibitions.
+///
+/// The roles are the same in every repository, so this answers from the model
+/// alone: it resolves nothing, reads no store and runs no process.
+fn worker_roles() -> WorkerRolesReport {
+    WorkerRolesReport {
+        roles: worker::WORKER_ROLES.iter().map(RoleReport::from).collect(),
+    }
+}
+
+/// Accept or refuse one worker tool document for the role that holds it.
+///
+/// The role is checked before the document is read, so a caller without the
+/// tool learns nothing about a document. A refused document is invalid usage,
+/// never a runtime failure: nothing here opens a store or runs a process.
+fn check_worker_document(args: &WorkerCheckArgs) -> Result<WorkerCheckReport, Failure> {
+    let role = match (&args.role, &args.job) {
+        (Some(name), _) => worker::role(name),
+        (None, Some(kind)) => worker::job_role(kind),
+        (None, None) => unreachable!("clap requires a role or a job kind"),
+    }
+    .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // The role and the tool are settled before the document is read: a caller
+    // without the tool is refused without its document being looked at.
+    let contract = contract::authorized_contract(role.name(), &args.tool)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+
+    let text = read_document(args).map_err(|error| {
+        Failure::invalid_usage(format!(
+            "cannot read the `{}` document from `{}`: {error}",
+            args.tool, args.document
+        ))
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str::<StrictJson>(&text)
+        .map(|strict| strict.0)
+        .map_err(|error| {
+            Failure::invalid_usage(format!(
+                "{}: the document is not valid JSON: {error}",
+                args.tool
+            ))
+        })?;
+    contract
+        .validate(&document_of(&parsed))
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+
+    Ok(WorkerCheckReport {
+        tool: contract.tool(),
+        role: role.name(),
+        result: contract.result(),
+    })
+}
+
+/// The document text, from the named file or from standard input for `-`.
+/// A JSON value that refuses a repeated key in one object.
+///
+/// `serde_json` keeps the last value of a repeated key, so two readers of the
+/// same document can disagree about what a worker sent. A document that says
+/// `"risk": "invalid", "risk": "low"` is ambiguous rather than lenient.
+struct StrictJson(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+    type Value = StrictJson;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value without repeated keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::from(value)))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::from(value)))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::from(value)))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::String(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::String(value)))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Null))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(StrictJson(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(StrictJson(serde_json::Value::Array(items)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error as _;
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(A::Error::custom(format!(
+                    "the document repeats the key `{key}`"
+                )));
+            }
+            let StrictJson(value) = map.next_value()?;
+            object.insert(key, value);
+        }
+        Ok(StrictJson(serde_json::Value::Object(object)))
+    }
+}
+
+fn read_document(args: &WorkerCheckArgs) -> std::io::Result<String> {
+    if args.document == "-" {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        return Ok(text);
+    }
+    std::fs::read_to_string(&args.document)
+}
+
+/// The parsed JSON as the contract checks it.
+fn document_of(value: &serde_json::Value) -> contract::Document<'_> {
+    match value {
+        serde_json::Value::Null => contract::Document::Null,
+        serde_json::Value::Bool(flag) => contract::Document::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            contract::Document::Number(number.as_f64().unwrap_or(f64::NAN))
+        }
+        serde_json::Value::String(text) => contract::Document::Text(text),
+        serde_json::Value::Array(items) => {
+            contract::Document::Array(items.iter().map(document_of).collect())
+        }
+        serde_json::Value::Object(fields) => contract::Document::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), document_of(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// Apply the retention rule, or report what it would remove on a dry run.
+fn collect(args: &GcArgs) -> Result<(RetentionReport, Vec<Warning>), Failure> {
+    if args.older_than_days < 0 {
+        return Err(Failure::invalid_usage(format!(
+            "retention must not be negative, got {} days",
+            args.older_than_days
+        )));
+    }
+    let cutoff = retention_cutoff(args.older_than_days);
+    // A dry run must not create a store or upgrade its schema, so it reads an
+    // existing database read-only. Only a real run opens the store for writing.
+    if args.dry_run {
+        let (retention, warnings) =
+            match Database::preview_retention(&args.repo, cutoff).map_err(Failure::runtime)? {
+                RetentionPreview::Store(retention) => (retention, Vec::new()),
+                RetentionPreview::NoStore => (
+                    empty_retention(cutoff),
+                    vec![Warning {
+                        kind: "no_store",
+                        reason: "nothing_to_collect",
+                        count: 1,
+                    }],
+                ),
+                RetentionPreview::Outdated { version } => (
+                    empty_retention(cutoff),
+                    vec![Warning {
+                        kind: "outdated_store",
+                        reason: "upgrade_required",
+                        count: version as usize,
+                    }],
+                ),
+            };
+        return Ok((
+            RetentionReport {
+                repository: path_text(
+                    &reviewgraph_storage::common_directory(&args.repo).map_err(Failure::runtime)?,
+                ),
+                database: path_text(
+                    &reviewgraph_storage::database_path(&args.repo).map_err(Failure::runtime)?,
+                ),
+                older_than_days: args.older_than_days,
+                dry_run: true,
+                cutoff: retention.cutoff.clone(),
+                removed: removed_rows(&retention),
+            },
+            warnings,
+        ));
+    }
+
+    let mut database = Database::open(&args.repo).map_err(Failure::runtime)?;
+    let retention = database
+        .collect_graph_revisions(cutoff)
+        .map_err(Failure::runtime)?;
+    Ok((
+        RetentionReport {
+            repository: path_text(database.repository().common_dir()),
+            database: path_text(database.path()),
+            older_than_days: args.older_than_days,
+            dry_run: false,
+            cutoff: retention.cutoff.clone(),
+            removed: removed_rows(&retention),
+        },
+        Vec::new(),
+    ))
+}
+
+/// The instant a retention of `days` whole days reaches back to.
+///
+/// A retention longer than the age of the clock clamps at the Unix epoch: no
+/// stored revision can be older than that, so nothing is collectable.
+fn retention_cutoff(days: i64) -> SystemTime {
+    let seconds = u64::try_from(days)
+        .unwrap_or_default()
+        .saturating_mul(SECONDS_PER_DAY);
+    SystemTime::now()
+        .checked_sub(Duration::from_secs(seconds))
+        .unwrap_or(UNIX_EPOCH)
+}
+
+fn print_close_human(report: &OpenReport) {
+    print_open_human(report);
+    if let Some(reason) = &report.candidate.closed_reason {
+        println!("reason {reason}");
+    }
+}
+
+fn print_open_human(report: &OpenReport) {
+    let candidate = &report.candidate;
+    println!("candidate {}", candidate.id);
+    println!("branch {}", candidate.branch_ref);
+    println!("base {}", candidate.base_commit);
+    println!("head {}", candidate.head_commit);
+    println!("generation {}", candidate.generation);
+    println!("state {}", candidate.state);
+}
+
+fn print_status_human(report: &StatusReport) {
+    println!("repository {}", report.repository);
+    for candidate in &report.candidates {
+        println!(
+            "{} {} base {} head {} generation {} state {}",
+            candidate.id,
+            candidate.branch_ref,
+            candidate.base_commit,
+            candidate.head_commit,
+            candidate.generation,
+            candidate.state
+        );
+    }
+}
+
+fn print_job_submit_human(report: &JobSubmitReport) {
+    let outcome = if report.duplicate {
+        "already submitted"
+    } else {
+        "submitted"
+    };
+    println!(
+        "job {} {outcome} candidate {} commit {} generation {} kind {}",
+        report.job.id,
+        report.job.candidate_id,
+        report.job.commit,
+        report.job.generation,
+        report.job.kind
+    );
+}
+
+fn print_job_list_human(report: &JobListReport) {
+    println!("repository {}", report.repository);
+    for job in &report.jobs {
+        print_job_line(job);
+    }
+}
+
+fn print_job_line(job: &JobReport) {
+    let mut line = format!(
+        "job {} {} {} candidate {} commit {} generation {} attempts {}/{}",
+        job.id,
+        job.state,
+        job.kind,
+        job.candidate_id,
+        job.commit,
+        job.generation,
+        job.attempts,
+        job.max_attempts
+    );
+    if let Some(lease) = &job.lease_expires_at {
+        line.push_str(&format!(" lease {lease}"));
+    }
+    if let Some(reason) = &job.failure_reason {
+        line.push_str(&format!(" failure {reason}"));
+    }
+    println!("{line}");
+}
+
+fn print_job_claim_human(report: &JobClaimReport) {
+    match (report.outcome, &report.job) {
+        ("claimed", Some(job)) => {
+            print_job_line(job);
+            // The token is the only proof this claimant holds the job; without
+            // printing it, a human could not report the result at all.
+            if let Some(token) = &report.lease_token {
+                println!("lease token {token}");
+            }
+        }
+        ("exhausted", Some(job)) => println!(
+            "job {} exhausted after {} of {} attempts",
+            job.id, job.attempts, job.max_attempts
+        ),
+        _ => println!("no claimable job"),
+    }
+}
+
+fn print_job_result_human(report: &JobResultReport) {
+    match report.outcome {
+        "accepted" => println!("job {} result accepted", report.job.id),
+        "duplicate" => println!("job {} result already accepted", report.job.id),
+        _ => println!(
+            "job {} result rejected: generation {} superseded by {}",
+            report.job.id, report.job.generation, report.current_generation
+        ),
+    }
+}
+
+fn print_job_fail_human(report: &JobFailReport) {
+    if report.duplicate {
+        println!("job {} already failed", report.job.id);
+        return;
+    }
+    match &report.job.failure_reason {
+        Some(reason) => println!("job {} failed: {reason}", report.job.id),
+        None => println!("job {} failed", report.job.id),
+    }
+}
+
+fn print_worker_roles_human(report: &WorkerRolesReport) {
+    for role in &report.roles {
+        println!(
+            "role {} tools {} prohibits {}",
+            role.role,
+            role.tools.join(" "),
+            role.prohibitions.join(" ")
+        );
+    }
+}
+
+fn print_worker_check_human(report: &WorkerCheckReport) {
+    println!("worker {} valid for role {}", report.tool, report.role);
+    println!("result {}", report.result);
+}
+
+fn print_hooks_human(report: &HooksReport) {
+    println!("repository {}", report.repository);
+    println!("hooks dir {}", report.hooks_dir);
+    match &report.layout_detail {
+        Some(reason) => println!("layout {}: {reason}", report.layout),
+        None => println!("layout {}", report.layout),
+    }
+    for hook in &report.hooks {
+        match (&hook.chained, &hook.detail) {
+            (Some(chained), _) => {
+                println!("{} {} {} -> {chained}", hook.hook, hook.state, hook.path)
+            }
+            (None, Some(detail)) => {
+                println!("{} {} {} ({detail})", hook.hook, hook.state, hook.path)
+            }
+            (None, None) => println!("{} {} {}", hook.hook, hook.state, hook.path),
+        }
+    }
+}
+
+fn print_event_human(event: &EventData) {
+    let outcome = if event.event.duplicate {
+        "already recorded"
+    } else {
+        "recorded"
+    };
+    println!(
+        "event {} {} {outcome} at {}",
+        event.event.kind, event.event.reference, event.event.recorded_at
+    );
+}
+
+fn print_sync_human(report: &SyncReport) {
+    println!("repository {}", report.repository);
+    if report.detached_head {
+        println!("head detached: commits on it are not on a branch and are not recorded");
+    }
+    println!("recorded {}", count(report.recorded, "event", "events"));
+    println!(
+        "already recorded {}",
+        count(report.already_recorded, "event", "events")
+    );
+    println!(
+        "marked {} as no longer present",
+        count(report.marked_missing, "event", "events")
+    );
+}
+
+fn print_daemon_human(report: &DaemonRunReport) {
+    println!("repository {}", report.repository);
+    println!("daemon pid {}", report.pid);
+    println!(
+        "ran {} every {}s, {}",
+        count(report.passes, "pass", "passes"),
+        report.interval,
+        count(report.failures, "failure", "failures")
+    );
+}
+
+fn print_daemon_stop_human(report: &DaemonStopReport) {
+    match (report.stopped, report.pid) {
+        (true, Some(pid)) => println!("stopped pid {pid}"),
+        (true, None) => println!("stopped"),
+        (false, _) => println!("no daemon running"),
+    }
+}
+
+fn print_daemon_status_human(report: &DaemonStatusReport) {
+    println!("repository {}", report.repository);
+    match (report.running, report.pid, &report.started_at) {
+        (true, Some(pid), Some(started_at)) => println!("running pid {pid} started {started_at}"),
+        (true, Some(pid), None) => println!("running pid {pid}"),
+        (true, None, _) => println!("running"),
+        (false, _, _) => println!("stopped"),
+    }
+    if let Some(reconciled_at) = &report.last_reconciled_at {
+        println!("last reconciled {reconciled_at}");
+    }
+    if let Some(failed_at) = &report.last_failure_at {
+        match &report.last_failure_reason {
+            Some(reason) => println!("last failed {failed_at}: {reason}"),
+            None => println!("last failed {failed_at}"),
+        }
+    }
+}
+
+fn print_retention_human(report: &RetentionReport) {
+    println!("repository {}", report.repository);
+    println!(
+        "cutoff {} (older than {} days)",
+        report.cutoff, report.older_than_days
+    );
+    let outcome = if report.dry_run {
+        "would remove"
+    } else {
+        "removed"
+    };
+    println!(
+        "{outcome} {}, {}, {}, {}",
+        count(
+            report.removed.graph_revisions,
+            "graph revision",
+            "graph revisions"
+        ),
+        count(report.removed.definitions, "definition", "definitions"),
+        count(
+            report.removed.resolved_calls,
+            "resolved call",
+            "resolved calls"
+        ),
+        count(
+            report.removed.unresolved_call_sites,
+            "unresolved call site",
+            "unresolved call sites"
+        )
+    );
+}
+
+/// One count of the human report, named in the number it reports.
+fn count(value: u64, singular: &str, plural: &str) -> String {
+    if value == 1 {
+        format!("{value} {singular}")
+    } else {
+        format!("{value} {plural}")
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// Build the impact report for one candidate, or return a classified failure.
+fn report(args: &ImpactArgs) -> Result<Report, Failure> {
+    if args.depth < 1 {
+        return Err(Failure::invalid_usage(format!(
+            "reach depth must be at least 1, got {}",
+            args.depth
+        )));
+    }
+
+    let base_sources =
+        read_committed_sources(&args.repo, &args.base, EXTENSIONS).map_err(Failure::runtime)?;
+    let head_sources =
+        read_committed_sources(&args.repo, &args.head, EXTENSIONS).map_err(Failure::runtime)?;
+    let impact = ChangeImpact::between(&base_sources, &head_sources, args.depth)
+        .map_err(Failure::runtime)?;
+
+    let mut changed_symbols = Vec::with_capacity(impact.changed.len());
+    let mut gap_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for changed in impact.changed {
+        let reach = changed.reach;
+
+        let reach_rows = reach
+            .callers
+            .into_iter()
+            .map(|reachable| ReachRow {
+                distance: reachable.distance,
+                file: reachable.caller.file,
+                symbol: reachable.caller.symbol,
+                line: reachable.caller.line,
+            })
+            .collect();
+        let gap_rows = reach
+            .gaps
+            .into_iter()
+            .map(|gap| {
+                let (reason, matches) = gap_reason(gap.reason);
+                *gap_counts.entry(reason).or_default() += 1;
+                GapRow {
+                    distance: gap.distance,
+                    file: gap.caller.file,
+                    symbol: gap.caller.symbol,
+                    line: gap.caller.line,
+                    reason,
+                    matches,
+                }
+            })
+            .collect();
+
+        let lost_callers = changed
+            .lost_callers
+            .into_iter()
+            .map(|caller| LostRow {
+                file: caller.file,
+                symbol: caller.symbol,
+                line: caller.line,
+            })
+            .collect();
+
+        changed_symbols.push(ChangedSymbolReport {
+            change: change_name(changed.change),
+            file: changed.file,
+            name: changed.name,
+            reach: reach_rows,
+            gaps: gap_rows,
+            lost_callers,
+        });
+    }
+
+    let unresolved = impact
+        .unresolved
+        .into_iter()
+        .map(|call| UnresolvedRow {
+            file: call.file,
+            name: call.name,
+            line: call.line,
+        })
+        .collect::<Vec<_>>();
+
+    let mut warnings = gap_counts
+        .into_iter()
+        .map(|(reason, count)| Warning {
+            kind: "reach_gap",
+            reason,
+            count,
+        })
+        .collect::<Vec<_>>();
+    if !unresolved.is_empty() {
+        warnings.push(Warning {
+            kind: "unresolved_call",
+            reason: "unattributed",
+            count: unresolved.len(),
+        });
+    }
+
+    Ok(Report {
+        data: ImpactData {
+            base: base_sources.commit().to_owned(),
+            head: head_sources.commit().to_owned(),
+            depth: args.depth,
+            changed_symbols,
+            unresolved,
+        },
+        warnings,
+    })
+}
+
+/// Apply the size policy to the committed delta, never to worktree files.
+fn size_report(args: &SizeArgs) -> Result<SizeData, Failure> {
+    validate_max_changed_lines(args.auto_max)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    let delta = read_commit_delta(&args.repo, &args.base, &args.head).map_err(Failure::runtime)?;
+    let size = CommitSize::classify(&delta, args.auto_max).map_err(Failure::runtime)?;
+    Ok(SizeData::from(size))
+}
+
+fn change_name(change: SymbolChange) -> &'static str {
+    match change {
+        SymbolChange::Added => "added",
+        SymbolChange::Removed => "removed",
+        SymbolChange::Modified => "modified",
+    }
+}
+
+fn gap_reason(reason: ReachGapReason) -> (&'static str, Option<usize>) {
+    match reason {
+        ReachGapReason::Missing => ("missing", None),
+        ReachGapReason::Ambiguous { matches } => ("ambiguous", Some(matches)),
+    }
+}
+
+fn print_human(data: &ImpactData) {
+    println!("base {} head {}", data.base, data.head);
+    for symbol in &data.changed_symbols {
+        println!("{} {} {}", symbol.change, symbol.file, symbol.name);
+        for row in &symbol.reach {
+            println!(
+                "  reach {} {} {}:{}",
+                row.distance, row.file, row.symbol, row.line
+            );
+        }
+        for lost in &symbol.lost_callers {
+            println!("  lost {} {}:{}", lost.file, lost.symbol, lost.line);
+        }
+        for gap in &symbol.gaps {
+            match gap.matches {
+                Some(matches) => println!(
+                    "  gap {} {} {}:{} {} ({matches})",
+                    gap.distance, gap.file, gap.symbol, gap.line, gap.reason
+                ),
+                None => println!(
+                    "  gap {} {} {}:{} {}",
+                    gap.distance, gap.file, gap.symbol, gap.line, gap.reason
+                ),
+            }
+        }
+    }
+    for call in &data.unresolved {
+        println!("unresolved {} {}:{}", call.file, call.name, call.line);
+    }
+}
+
+fn print_size_human(data: &SizeData) {
+    println!("base {} head {}", data.base, data.head);
+    println!(
+        "max {} changed {} class {} automatically reviewable {}",
+        data.max_changed_lines, data.changed_lines, data.class, data.automatically_reviewable
+    );
+    for file in &data.files {
+        let path = match &file.previous_path {
+            Some(previous) => format!("{previous} -> {}", file.path),
+            None => file.path.clone(),
+        };
+        match (file.added, file.deleted) {
+            (Some(added), Some(deleted)) => {
+                println!("{} {path} +{added} -{deleted}", file.change)
+            }
+            _ => println!("{} {path} binary", file.change),
+        }
+    }
+}
+
+fn print_json<T: Serialize>(data: &T, warnings: &[Warning]) {
+    let envelope = Envelope {
+        schema_version: SCHEMA_VERSION,
+        ok: true,
+        data: Some(data),
+        warnings,
+        error: None,
+        request_id: request_id(),
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&envelope).expect("the envelope is serializable")
+    );
+}
+
+fn print_json_failure(kind: &'static str, message: &str) {
+    let envelope = Envelope::<()> {
+        schema_version: SCHEMA_VERSION,
+        ok: false,
+        data: None,
+        warnings: &[],
+        error: Some(ErrorPayload {
+            kind,
+            message: message.to_owned(),
+        }),
+        request_id: request_id(),
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&envelope).expect("the failure envelope is serializable")
+    );
+}
+
+/// A unique id for this invocation, without a UUID dependency.
+fn request_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos:x}-{:x}", std::process::id())
+}
+
+/// One complete impact report plus its counted reach gaps.
+struct Report {
+    data: ImpactData,
+    warnings: Vec<Warning>,
+}
+
+/// A classified failure and the process exit code it maps to.
+struct Failure {
+    kind: &'static str,
+    message: String,
+    code: u8,
+}
+
+impl Failure {
+    fn invalid_usage(message: String) -> Self {
+        Self {
+            kind: "invalid_usage",
+            message,
+            code: EXIT_INVALID_USAGE,
+        }
+    }
+
+    fn runtime(error: impl std::fmt::Display) -> Self {
+        Self {
+            kind: "runtime_failure",
+            message: error.to_string(),
+            code: EXIT_RUNTIME_FAILURE,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Envelope<'a, T> {
+    schema_version: u32,
+    ok: bool,
+    data: Option<&'a T>,
+    warnings: &'a [Warning],
+    error: Option<ErrorPayload>,
+    request_id: String,
+}
+
+#[derive(Serialize)]
+struct ErrorPayload {
+    kind: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct SizeData {
+    base: String,
+    head: String,
+    max_changed_lines: u64,
+    changed_lines: u64,
+    class: &'static str,
+    automatically_reviewable: bool,
+    files: Vec<FileSizeReport>,
+}
+
+#[derive(Serialize)]
+struct FileSizeReport {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_path: Option<String>,
+    change: &'static str,
+    added: Option<u64>,
+    deleted: Option<u64>,
+    binary: bool,
+}
+
+impl From<CommitSize> for SizeData {
+    fn from(size: CommitSize) -> Self {
+        Self {
+            base: size.base().to_owned(),
+            head: size.head().to_owned(),
+            max_changed_lines: size.max_changed_lines(),
+            changed_lines: size.changed_lines(),
+            class: size.class().name(),
+            automatically_reviewable: size.class().automatically_reviewable(),
+            files: size.files().iter().map(FileSizeReport::from).collect(),
+        }
+    }
+}
+
+impl From<&FileSize> for FileSizeReport {
+    fn from(file: &FileSize) -> Self {
+        Self {
+            path: file.path().to_owned(),
+            previous_path: file.previous_path().map(str::to_owned),
+            change: file.change().name(),
+            added: file.added(),
+            deleted: file.deleted(),
+            binary: file.is_binary(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ImpactData {
+    base: String,
+    head: String,
+    depth: u32,
+    changed_symbols: Vec<ChangedSymbolReport>,
+    unresolved: Vec<UnresolvedRow>,
+}
+
+#[derive(Serialize)]
+struct ChangedSymbolReport {
+    change: &'static str,
+    file: String,
+    name: String,
+    reach: Vec<ReachRow>,
+    gaps: Vec<GapRow>,
+    lost_callers: Vec<LostRow>,
+}
+
+#[derive(Serialize)]
+struct LostRow {
+    file: String,
+    symbol: String,
+    line: u32,
+}
+
+#[derive(Serialize)]
+struct UnresolvedRow {
+    file: String,
+    name: String,
+    line: u32,
+}
+
+#[derive(Serialize)]
+struct ReachRow {
+    distance: u32,
+    file: String,
+    symbol: String,
+    line: u32,
+}
+
+#[derive(Serialize)]
+struct GapRow {
+    distance: u32,
+    file: String,
+    symbol: String,
+    line: u32,
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matches: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct OpenReport {
+    repository: String,
+    candidate: CandidateReport,
+}
+
+#[derive(Serialize)]
+struct StatusReport {
+    repository: String,
+    database: String,
+    candidates: Vec<CandidateReport>,
+}
+
+/// One application of the retention rule: the cutoff it applied and the rows it
+/// removed, or would remove on a dry run.
+#[derive(Serialize)]
+struct RetentionReport {
+    repository: String,
+    database: String,
+    older_than_days: i64,
+    dry_run: bool,
+    cutoff: String,
+    removed: RemovedRows,
+}
+
+fn removed_rows(retention: &reviewgraph_storage::Retention) -> RemovedRows {
+    RemovedRows {
+        graph_revisions: retention.graph_revisions,
+        definitions: retention.definitions,
+        resolved_calls: retention.resolved_calls,
+        unresolved_call_sites: retention.unresolved_call_sites,
+    }
+}
+
+fn empty_retention(cutoff: SystemTime) -> reviewgraph_storage::Retention {
+    reviewgraph_storage::Retention {
+        cutoff: reviewgraph_storage::cutoff_text_for(cutoff),
+        graph_revisions: 0,
+        definitions: 0,
+        resolved_calls: 0,
+        unresolved_call_sites: 0,
+    }
+}
+
+#[derive(Serialize)]
+struct RemovedRows {
+    graph_revisions: u64,
+    definitions: u64,
+    resolved_calls: u64,
+    unresolved_call_sites: u64,
+}
+
+/// The hooks of one repository: the layout, the record and every managed name.
+#[derive(Serialize)]
+struct HooksReport {
+    repository: String,
+    hooks_dir: String,
+    record: String,
+    layout: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout_detail: Option<String>,
+    hooks: Vec<HookEntryReport>,
+}
+
+/// One reconciliation of stored events with the commits refs actually reach.
+#[derive(Serialize)]
+struct SyncReport {
+    repository: String,
+    database: String,
+    detached_head: bool,
+    recorded: u64,
+    already_recorded: u64,
+    marked_missing: u64,
+}
+
+/// One foreground run of the daemon, reported as it ends.
+#[derive(Serialize)]
+struct DaemonRunReport {
+    repository: String,
+    database: String,
+    pid: u32,
+    interval: u64,
+    passes: u64,
+    failures: u64,
+}
+
+/// What a stop request found and did.
+#[derive(Serialize)]
+struct DaemonStopReport {
+    repository: String,
+    stopped: bool,
+    pid: Option<u32>,
+}
+
+/// Whether a daemon runs here now, and what the store remembers of it.
+#[derive(Serialize)]
+struct DaemonStatusReport {
+    repository: String,
+    database: String,
+    running: bool,
+    pid: Option<u32>,
+    started_at: Option<String>,
+    last_reconciled_at: Option<String>,
+    last_failure_at: Option<String>,
+    last_failure_reason: Option<String>,
+}
+
+/// One managed hook name and what its path holds.
+#[derive(Serialize)]
+struct HookEntryReport {
+    hook: String,
+    state: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chained: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+impl From<hooks::HookStatus> for HooksReport {
+    fn from(status: hooks::HookStatus) -> Self {
+        let (layout, layout_detail) = match status.layout {
+            HookLayout::Managed => ("managed", None),
+            HookLayout::Unsupported { reason } => ("unsupported", Some(reason)),
+        };
+        Self {
+            repository: path_text(&status.repository),
+            hooks_dir: path_text(&status.hooks_dir),
+            record: path_text(&status.record),
+            layout,
+            layout_detail,
+            hooks: status
+                .hooks
+                .into_iter()
+                .map(HookEntryReport::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<hooks::ManagedHook> for HookEntryReport {
+    fn from(hook: hooks::ManagedHook) -> Self {
+        let (state, detail) = match hook.state {
+            HookState::Absent => ("absent", None),
+            HookState::Foreign => ("foreign", None),
+            HookState::Installed => ("installed", None),
+            HookState::Chained => ("chained", None),
+            HookState::Conflict { reason } => ("conflict", Some(reason)),
+        };
+        Self {
+            hook: hook.name.to_owned(),
+            state,
+            path: path_text(&hook.path),
+            chained: hook.chained.as_deref().map(path_text),
+            detail,
+        }
+    }
+}
+
+/// One recorded hook event, and whether the store already had it.
+#[derive(Serialize)]
+struct EventData {
+    event: EventRow,
+}
+
+#[derive(Serialize)]
+struct EventRow {
+    kind: String,
+    reference: String,
+    recorded_at: String,
+    duplicate: bool,
+}
+
+impl From<RecordedEvent> for EventData {
+    fn from(recorded: RecordedEvent) -> Self {
+        Self {
+            event: EventRow {
+                kind: recorded.event.kind,
+                reference: recorded.event.reference,
+                recorded_at: recorded.event.recorded_at,
+                duplicate: recorded.duplicate,
+            },
+        }
+    }
+}
+
+/// One candidate as the CLI reports it: identity, binding and lifecycle.
+#[derive(Serialize)]
+struct CandidateReport {
+    id: String,
+    branch_ref: String,
+    base_revision: String,
+    base_commit: String,
+    head_commit: String,
+    generation: i64,
+    state: String,
+    intent: Option<String>,
+    closed_reason: Option<String>,
+}
+
+impl From<Candidate> for CandidateReport {
+    fn from(candidate: Candidate) -> Self {
+        Self {
+            id: candidate.id,
+            branch_ref: candidate.branch_ref,
+            base_revision: candidate.base_revision,
+            base_commit: candidate.base_commit,
+            head_commit: candidate.head_commit,
+            generation: candidate.generation,
+            state: candidate.state,
+            intent: candidate.intent,
+            closed_reason: candidate.closed_reason,
+        }
+    }
+}
+
+/// One submission: the stored job, and whether it already existed.
+#[derive(Serialize)]
+struct JobSubmitReport {
+    repository: String,
+    database: String,
+    job: JobReport,
+    duplicate: bool,
+}
+
+/// Every job stored for one repository.
+#[derive(Serialize)]
+struct JobListReport {
+    repository: String,
+    database: String,
+    jobs: Vec<JobReport>,
+}
+
+/// What one claim produced: a job, exhaustion or nothing.
+#[derive(Serialize)]
+struct JobClaimReport {
+    repository: String,
+    database: String,
+    outcome: &'static str,
+    lease_token: Option<String>,
+    job: Option<JobReport>,
+}
+
+/// What became of one submitted result.
+#[derive(Serialize)]
+struct JobResultReport {
+    repository: String,
+    database: String,
+    job: JobReport,
+    outcome: &'static str,
+    current_generation: i64,
+}
+
+/// One recorded job failure, and whether it was already recorded.
+#[derive(Serialize)]
+struct JobFailReport {
+    repository: String,
+    database: String,
+    job: JobReport,
+    duplicate: bool,
+}
+
+/// One job as the CLI reports it: identity, binding, lease and attempts.
+#[derive(Serialize)]
+struct JobReport {
+    id: String,
+    candidate_id: String,
+    commit: String,
+    generation: i64,
+    kind: String,
+    state: String,
+    attempts: i64,
+    max_attempts: i64,
+    lease_expires_at: Option<String>,
+    failure_reason: Option<String>,
+    created_at: String,
+}
+
+impl From<Job> for JobReport {
+    fn from(job: Job) -> Self {
+        Self {
+            id: job.id,
+            candidate_id: job.candidate_id,
+            commit: job.commit,
+            generation: job.generation,
+            kind: job.kind,
+            state: job.state,
+            attempts: job.attempts,
+            max_attempts: job.max_attempts,
+            lease_expires_at: job.lease_expires_at,
+            failure_reason: job.failure_reason,
+            created_at: job.created_at,
+        }
+    }
+}
+
+/// Every private worker role, in the order the PRD's role table lists them.
+#[derive(Serialize)]
+struct WorkerRolesReport {
+    roles: Vec<RoleReport>,
+}
+
+/// One accepted worker document: the contract it matched and what it returns.
+#[derive(Serialize)]
+struct WorkerCheckReport {
+    tool: &'static str,
+    role: &'static str,
+    result: &'static str,
+}
+
+/// One worker role: its allowlist and what it may never be given.
+#[derive(Serialize)]
+struct RoleReport {
+    role: &'static str,
+    tools: Vec<&'static str>,
+    prohibitions: Vec<&'static str>,
+}
+
+impl From<&worker::Role> for RoleReport {
+    fn from(role: &worker::Role) -> Self {
+        Self {
+            role: role.name(),
+            tools: role.tools().to_vec(),
+            prohibitions: role
+                .prohibitions()
+                .iter()
+                .map(|prohibition| prohibition.name())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Warning {
+    kind: &'static str,
+    reason: &'static str,
+    count: usize,
+}

@@ -1,0 +1,424 @@
+//! Committed-tree access: read exact blobs of one commit, never the worktree.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use crate::Error;
+
+/// The exact committed text of every selected file in one commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedSources {
+    commit: String,
+    files: BTreeMap<String, String>,
+}
+
+impl CommittedSources {
+    /// The full object id of the commit these sources were read from.
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    /// Repository-relative path to exact blob text, as committed.
+    pub fn files(&self) -> &BTreeMap<String, String> {
+        &self.files
+    }
+}
+
+/// Read the exact blobs of `rev` for every file whose extension is listed.
+///
+/// The sources come from `git ls-tree` plus `git cat-file blob`, so staged,
+/// unstaged, and untracked worktree state never participates. A revision that
+/// does not resolve to a commit is an error rather than a fallback to the
+/// worktree.
+pub fn read_committed_sources(
+    repo: &Path,
+    rev: &str,
+    extensions: &[&str],
+) -> Result<CommittedSources, Error> {
+    let commit = resolve_commit(repo, rev)?;
+    let listing = git_output(repo, &["ls-tree", "--full-tree", "-r", "-z", &commit])?;
+
+    let mut files = BTreeMap::new();
+    for entry in listing.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let (metadata, path) = parse_entry(entry)?;
+        let mut fields = metadata.split(' ');
+        let (mode, kind, oid) = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(mode), Some(kind), Some(oid), None) => (mode, kind, oid),
+            _ => return Err(invalid_entry(entry)),
+        };
+        match (mode, kind) {
+            ("100644" | "100755", "blob") => {
+                if !is_selected(path, extensions) {
+                    continue;
+                }
+                let blob = git_output(repo, &["cat-file", "blob", oid])?;
+                let text = String::from_utf8(blob).map_err(|_| Error::NonUtf8Source {
+                    path: path.to_owned(),
+                })?;
+                files.insert(path.to_owned(), text);
+            }
+            // A symlink's blob is a link target and a submodule entry is a
+            // foreign commit: neither carries source text to read.
+            ("120000", "blob") | ("160000", "commit") => {}
+            _ => return Err(invalid_entry(entry)),
+        }
+    }
+
+    Ok(CommittedSources { commit, files })
+}
+
+/// How one path changed between two commits, as Git reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaChange {
+    /// The path does not exist in the base and does in the head.
+    Added,
+    /// The path exists in the base and not in the head.
+    Deleted,
+    /// The path exists in both commits with different content or mode.
+    Modified,
+    /// Git matched the path to a differently named base path.
+    Renamed,
+}
+
+impl DeltaChange {
+    /// The stable name reports use for this change.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Deleted => "deleted",
+            Self::Modified => "modified",
+            Self::Renamed => "renamed",
+        }
+    }
+}
+
+/// One changed file of a committed diff, with Git's line counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDelta {
+    change: DeltaChange,
+    path: String,
+    previous_path: Option<String>,
+    added: Option<u64>,
+    deleted: Option<u64>,
+}
+
+impl FileDelta {
+    /// How the path changed.
+    pub fn change(&self) -> DeltaChange {
+        self.change
+    }
+
+    /// Repository-relative path in the head commit.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Repository-relative path in the base commit, for a rename.
+    pub fn previous_path(&self) -> Option<&str> {
+        self.previous_path.as_deref()
+    }
+
+    /// Lines added, or `None` for a binary file with no line count.
+    pub fn added(&self) -> Option<u64> {
+        self.added
+    }
+
+    /// Lines deleted, or `None` for a binary file with no line count.
+    pub fn deleted(&self) -> Option<u64> {
+        self.deleted
+    }
+
+    /// Whether Git reports this file as binary.
+    pub fn is_binary(&self) -> bool {
+        self.added.is_none()
+    }
+}
+
+/// The exact committed diff of two revisions, never worktree state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDelta {
+    base: String,
+    head: String,
+    files: Vec<FileDelta>,
+}
+
+impl CommitDelta {
+    /// The full object id the base revision resolved to.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The full object id the head revision resolved to.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
+    /// Every changed file, ordered by its head path.
+    pub fn files(&self) -> &[FileDelta] {
+        &self.files
+    }
+}
+
+/// Read the committed diff of `base..head` with explicit file classification.
+///
+/// Line counts come from `git diff --numstat` over the two committed trees, so
+/// staged, unstaged, and untracked worktree state never participates. Rename
+/// detection is explicit (`-M`) and external diff drivers and text conversion
+/// are disabled, so nothing reads the worktree. A binary file has no line
+/// count: its counts stay absent instead of becoming zero.
+pub fn read_commit_delta(repo: &Path, base: &str, head: &str) -> Result<CommitDelta, Error> {
+    let base_commit = resolve_commit(repo, base)?;
+    let head_commit = resolve_commit(repo, head)?;
+    // Attributes normally come from the worktree, so an untracked
+    // `.gitattributes` could reclassify a committed delta and even report a text
+    // file as binary. Pinning them to the head tree keeps the answer a function
+    // of the commits alone. Git older than 2.40 has no such option; there the
+    // system attributes file is still suppressed and the worktree file is the
+    // only remaining influence.
+    let mut common = vec![
+        format!("--attr-source={head_commit}"),
+        "diff".to_owned(),
+        "-z".to_owned(),
+        "--find-renames".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
+        base_commit.clone(),
+        head_commit.clone(),
+        "--".to_owned(),
+    ];
+    let supports_attr_source = git_output_owned(
+        repo,
+        &["--attr-source=HEAD".to_owned(), "version".to_owned()],
+    )
+    .is_ok();
+    if !supports_attr_source {
+        common.remove(0);
+    }
+
+    let name_status = {
+        let mut args = common.to_vec();
+        args.insert(common.len() - 6, "--name-status".to_owned());
+        git_output_owned(repo, &args)?
+    };
+    let numstat = {
+        let mut args = common.to_vec();
+        args.insert(common.len() - 6, "--numstat".to_owned());
+        git_output_owned(repo, &args)?
+    };
+
+    let changes = parse_name_status(&name_status)?;
+    let mut counts = parse_numstat(&numstat)?;
+    let mut files = Vec::with_capacity(changes.len());
+    for (change, path, previous_path) in changes {
+        let (added, deleted, counted_previous) =
+            counts
+                .remove(&path)
+                .ok_or_else(|| Error::InvalidDiffOutput {
+                    detail: format!("no line count for `{path}`"),
+                })?;
+        if counted_previous.as_deref() != previous_path.as_deref() {
+            return Err(Error::InvalidDiffOutput {
+                detail: format!("rename paths for `{path}` disagree"),
+            });
+        }
+        files.push(FileDelta {
+            change,
+            path,
+            previous_path,
+            added,
+            deleted,
+        });
+    }
+    if let Some(path) = counts.keys().next() {
+        return Err(Error::InvalidDiffOutput {
+            detail: format!("line count for unclassified path `{path}`"),
+        });
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+
+    Ok(CommitDelta {
+        base: base_commit,
+        head: head_commit,
+        files,
+    })
+}
+
+/// The commit `rev` names, or the reason it names no commit.
+pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
+    let commit = git_text(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| Error::RevisionNotCommit {
+        rev: rev.to_owned(),
+    })?;
+    Ok(commit.trim().to_owned())
+}
+
+/// One `--name-status` record: how a path changed and the rename it came from.
+type ChangeRecord = (DeltaChange, String, Option<String>);
+
+fn parse_name_status(output: &[u8]) -> Result<Vec<ChangeRecord>, Error> {
+    let tokens = split_tokens(output);
+    let mut changes = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let status = tokens[index];
+        index += 1;
+        if status.is_empty() {
+            continue;
+        }
+        let status = std::str::from_utf8(status)
+            .map_err(|_| invalid_diff("file status is not valid UTF-8"))?;
+        let first = next_token(&tokens, &mut index)?;
+        match status.as_bytes().first().copied() {
+            Some(b'A') => changes.push((DeltaChange::Added, first, None)),
+            Some(b'D') => changes.push((DeltaChange::Deleted, first, None)),
+            Some(b'M') | Some(b'T') => changes.push((DeltaChange::Modified, first, None)),
+            Some(b'R') => {
+                let path = next_token(&tokens, &mut index)?;
+                changes.push((DeltaChange::Renamed, path, Some(first)));
+            }
+            _ => {
+                return Err(invalid_diff(format!("unexpected file status `{status}`")));
+            }
+        }
+    }
+    Ok(changes)
+}
+
+/// One `--numstat` record; a binary file carries no counts.
+type CountRecord = (Option<u64>, Option<u64>, Option<String>);
+
+fn parse_numstat(output: &[u8]) -> Result<BTreeMap<String, CountRecord>, Error> {
+    let tokens = split_tokens(output);
+    let mut counts = BTreeMap::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let record = tokens[index];
+        index += 1;
+        if record.is_empty() {
+            continue;
+        }
+        let record = std::str::from_utf8(record)
+            .map_err(|_| invalid_diff("line count record is not valid UTF-8"))?;
+        let mut fields = record.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(invalid_diff(format!(
+                "malformed line count record `{record}`"
+            )));
+        };
+        let counts_pair = parse_counts(added, deleted)?;
+        let (path, previous_path) = if path.is_empty() {
+            let previous = next_token(&tokens, &mut index)?;
+            let path = next_token(&tokens, &mut index)?;
+            (path, Some(previous))
+        } else {
+            (path.to_owned(), None)
+        };
+        let record = (counts_pair.0, counts_pair.1, previous_path);
+        if counts.insert(path, record).is_some() {
+            return Err(invalid_diff("duplicate line count path"));
+        }
+    }
+    Ok(counts)
+}
+
+fn parse_counts(added: &str, deleted: &str) -> Result<(Option<u64>, Option<u64>), Error> {
+    match (added, deleted) {
+        ("-", "-") => Ok((None, None)),
+        ("-", _) | (_, "-") => Err(invalid_diff("only one side of a binary count is absent")),
+        _ => {
+            let added = added
+                .parse()
+                .map_err(|_| invalid_diff(format!("added line count `{added}` is not a number")))?;
+            let deleted = deleted.parse().map_err(|_| {
+                invalid_diff(format!("deleted line count `{deleted}` is not a number"))
+            })?;
+            Ok((Some(added), Some(deleted)))
+        }
+    }
+}
+
+fn split_tokens(output: &[u8]) -> Vec<&[u8]> {
+    output.split(|byte| *byte == 0).collect()
+}
+
+fn next_token(tokens: &[&[u8]], index: &mut usize) -> Result<String, Error> {
+    let token = tokens
+        .get(*index)
+        .ok_or_else(|| invalid_diff("diff record ends before its path"))?;
+    *index += 1;
+    std::str::from_utf8(token)
+        .map(str::to_owned)
+        .map_err(|_| invalid_diff("diff path is not valid UTF-8"))
+}
+
+fn invalid_diff(detail: impl Into<String>) -> Error {
+    Error::InvalidDiffOutput {
+        detail: detail.into(),
+    }
+}
+
+/// Split one NUL-terminated `git ls-tree -z` entry into metadata and path.
+fn parse_entry(entry: &[u8]) -> Result<(&str, &str), Error> {
+    let tab = entry
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .ok_or_else(|| invalid_entry(entry))?;
+    let metadata = std::str::from_utf8(&entry[..tab]).map_err(|_| invalid_entry(entry))?;
+    let path = std::str::from_utf8(&entry[tab + 1..]).map_err(|_| invalid_entry(entry))?;
+    Ok((metadata, path))
+}
+
+fn invalid_entry(entry: &[u8]) -> Error {
+    Error::InvalidTreeEntry {
+        entry: String::from_utf8_lossy(entry).into_owned(),
+    }
+}
+
+fn is_selected(path: &str, extensions: &[&str]) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extensions.contains(&extension))
+}
+
+fn git_output_owned(repo: &Path, args: &[String]) -> Result<Vec<u8>, Error> {
+    let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+    git_output(repo, &borrowed)
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::Git {
+            command: format!("git {}", args.join(" ")),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(output.stdout)
+}
+
+fn git_text(repo: &Path, args: &[&str]) -> Result<String, Error> {
+    String::from_utf8(git_output(repo, args)?).map_err(|_| Error::Git {
+        command: format!("git {}", args.join(" ")),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })
+}

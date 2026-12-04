@@ -1,0 +1,214 @@
+//! Failures of repository discovery, schema migration, candidate state, the
+//! stored structural graph, hook installation and the durable job queue.
+
+use std::error::Error as StdError;
+use std::fmt;
+use std::path::PathBuf;
+
+/// A failure of the store or of the Git identity it is keyed by.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Error {
+    /// A `git` invocation needed for repository identity exited unsuccessfully.
+    Git {
+        /// The invocation, without the repository argument.
+        command: String,
+        /// Trimmed standard error reported by Git.
+        stderr: String,
+    },
+    /// Spawning `git`, reading its output, or touching the store failed.
+    Io(std::io::Error),
+    /// A SQLite statement or transaction failed.
+    Sqlite(rusqlite::Error),
+    /// SQLite did not accept write-ahead journaling for this database.
+    JournalMode {
+        /// The journal mode SQLite reported instead.
+        mode: String,
+    },
+    /// The canonical common directory is not valid UTF-8 and cannot key a row.
+    NonUtf8Path {
+        /// The path as displayed, lossily decoded.
+        path: PathBuf,
+    },
+    /// A stored database was written by a newer schema than this build knows.
+    UnsupportedSchema {
+        /// The version recorded in the database.
+        found: i64,
+        /// The version this build writes.
+        supported: u32,
+    },
+    /// `HEAD` is detached, so no branch exists to bind.
+    DetachedHead,
+    /// The bound branch does not resolve to a commit in the repository.
+    BranchNotCommit {
+        /// The full symbolic ref name that was bound.
+        branch: String,
+    },
+    /// The supplied base revision does not resolve to a commit.
+    RevisionNotCommit {
+        /// The revision exactly as supplied by the caller.
+        rev: String,
+    },
+    /// No candidate with that identifier is stored for this repository.
+    CandidateNotFound {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    /// The candidate is already closed and cannot be closed again.
+    CandidateAlreadyClosed {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    /// No job with that identifier is stored for this repository.
+    /// The caller no longer holds an active lease on the job.
+    JobLeaseExpired {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    JobNotFound {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    /// The job already accepted a result and cannot be failed.
+    JobAlreadyFinished {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    /// No graph revision is stored for that commit in this repository.
+    GraphRevisionNotFound {
+        /// The commit exactly as supplied by the caller.
+        commit: String,
+    },
+    /// The repository's hook layout cannot be managed reversibly.
+    HooksUnsupported {
+        /// Why this build refuses to touch the layout.
+        reason: String,
+    },
+    /// A hook path this build must own holds something it did not install.
+    HooksConflict {
+        /// The hook name whose path is in the way.
+        hook: String,
+        /// What was found and why it cannot be managed.
+        reason: String,
+    },
+    /// The hook install record could not be read or understood.
+    HooksRecord {
+        /// The record file as displayed, lossily decoded.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A live daemon already holds this repository's single-writer lease.
+    DaemonRunning {
+        /// Process id the lease records, when it recorded one.
+        pid: Option<u32>,
+    },
+    /// A query over a stored graph failed.
+    ///
+    /// The cause is the same [`reviewgraph_core::Error`] the in-memory query
+    /// returns — a symbol missing from its file, or ambiguous there — so a caller
+    /// recognizes and reports both identically.
+    Graph(reviewgraph_core::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Git { command, stderr } => write!(formatter, "{command}: {stderr}"),
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::Sqlite(error) => write!(formatter, "database error: {error}"),
+            Self::JournalMode { mode } => write!(
+                formatter,
+                "could not enable write-ahead journaling; SQLite reported `{mode}`"
+            ),
+            Self::NonUtf8Path { path } => write!(
+                formatter,
+                "repository path `{}` is not valid UTF-8",
+                path.display()
+            ),
+            Self::UnsupportedSchema { found, supported } => write!(
+                formatter,
+                "database schema version {found} is newer than the supported version {supported}"
+            ),
+            Self::DetachedHead => write!(
+                formatter,
+                "HEAD is detached; pass a branch to bind a candidate"
+            ),
+            Self::BranchNotCommit { branch } => {
+                write!(formatter, "branch `{branch}` does not resolve to a commit")
+            }
+            Self::RevisionNotCommit { rev } => {
+                write!(formatter, "revision `{rev}` does not resolve to a commit")
+            }
+            Self::CandidateNotFound { id } => {
+                write!(formatter, "no candidate `{id}` in this repository")
+            }
+            Self::CandidateAlreadyClosed { id } => {
+                write!(formatter, "candidate `{id}` is already closed")
+            }
+            Self::JobLeaseExpired { id } => {
+                write!(
+                    formatter,
+                    "job `{id}` is not held by an active lease; claim it again before reporting a result"
+                )
+            }
+            Self::JobNotFound { id } => {
+                write!(formatter, "no job `{id}` in this repository")
+            }
+            Self::JobAlreadyFinished { id } => {
+                write!(
+                    formatter,
+                    "job `{id}` already accepted a result and cannot be failed"
+                )
+            }
+            Self::GraphRevisionNotFound { commit } => {
+                write!(formatter, "no stored graph revision for commit `{commit}`")
+            }
+            Self::HooksUnsupported { reason } => {
+                write!(formatter, "unsupported hook layout: {reason}")
+            }
+            Self::HooksConflict { hook, reason } => {
+                write!(formatter, "hook `{hook}` conflict: {reason}")
+            }
+            Self::HooksRecord { path, reason } => write!(
+                formatter,
+                "hook install record `{}` is unusable: {reason}",
+                path.display()
+            ),
+            Self::DaemonRunning { pid: Some(pid) } => write!(
+                formatter,
+                "a reviewgraph daemon is already running for this repository (pid {pid}); \
+                 stop it with `reviewgraph daemon stop`"
+            ),
+            Self::DaemonRunning { pid: None } => write!(
+                formatter,
+                "a reviewgraph daemon is already running for this repository; \
+                 stop it with `reviewgraph daemon stop`"
+            ),
+            Self::Graph(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Sqlite(error) => Some(error),
+            Self::Graph(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}

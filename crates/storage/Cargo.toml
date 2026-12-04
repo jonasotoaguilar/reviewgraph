@@ -1,0 +1,13 @@
+[package]
+name = "reviewgraph-storage"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+reviewgraph-core = { path = "../core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,1985 @@
+//! Repository-scoped persistence for ReviewGraph.
+//!
+//! One SQLite database per repository lives under the resolved common Git
+//! directory (`<git-common-dir>/reviewgraph/`), so every linked worktree of one
+//! clone shares it while separate clones do not. A repository row is keyed by
+//! the canonical common directory; refs record their full symbolic name and last
+//! seen commit; and a candidate is a stable identity bound to a repository, a
+//! branch ref, a pinned base revision and the committed head it was opened at.
+//!
+//! Every connection enables write-ahead journaling and foreign keys, every write
+//! is one bounded immediate transaction, and no Pi session identifier takes part
+//! in candidate identity. A commit's structural graph is persisted per revision
+//! and answered from the store with the same rules the in-memory graph applies.
+//! A stored revision no candidate references is removed only when retention is
+//! asked for and measures it as old; opening the store never collects. A hook
+//! event is stored once per repository, kind and ref or commit it concerns, so a
+//! repeated observation is recognized instead of recorded twice. Reconciliation
+//! compares those events with the commits the repository's refs reach, recording
+//! misses and marking events whose commit no ref reaches any more. The daemon
+//! that runs that reconciliation records when it started, when it last
+//! reconciled and when it last failed with the reason it reported, so its status
+//! survives the process and the machine. A review job is stored once per
+//! candidate, commit, generation and kind; claiming one takes a lease and grows
+//! its attempt count, and a result is accepted only while its generation is
+//! still current.
+
+pub mod daemon;
+mod error;
+mod git;
+pub mod hooks;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+pub use error::Error;
+
+/// The schema version this build writes and understands.
+pub const SCHEMA_VERSION: u32 = 9;
+
+/// Directory, relative to the common Git directory, that holds the store.
+const STORE_DIRECTORY: &str = "reviewgraph";
+
+/// Database file name inside [`STORE_DIRECTORY`].
+const DATABASE_FILE: &str = "reviewgraph.sqlite3";
+
+/// How long a writer waits for the one coordinated writer before failing.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Write timeout for a hook, which runs inside someone else's Git command.
+const HOOK_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Longest lease the store can record: the last second SQLite can represent,
+/// so a claim always writes an expiry instead of a null one it can never compare.
+const MAX_LEASE_SECONDS: u64 = 253_402_300_799;
+
+/// How many times a busy database is retried before the failure surfaces.
+const BUSY_RETRIES: u32 = 40;
+
+/// How long to wait between those retries.
+const BUSY_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Schema version one: repositories, refs, graph revisions and candidates.
+const MIGRATION_1: &str = "
+CREATE TABLE repositories (
+    id INTEGER PRIMARY KEY,
+    common_dir TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE refs (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    name TEXT NOT NULL,
+    last_seen_commit TEXT NOT NULL,
+    UNIQUE (repository_id, name)
+);
+
+CREATE TABLE graph_revisions (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    commit_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    UNIQUE (repository_id, commit_sha)
+);
+
+CREATE TABLE candidates (
+    id TEXT PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    branch_ref TEXT NOT NULL,
+    base_revision TEXT NOT NULL,
+    base_commit_id INTEGER NOT NULL REFERENCES graph_revisions (id),
+    head_commit TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'draining', 'frozen', 'remediating', 'closed')),
+    intent TEXT
+);
+
+CREATE UNIQUE INDEX candidates_active_branch
+    ON candidates (repository_id, branch_ref)
+    WHERE state <> 'closed';
+";
+
+/// Schema version two: closing a candidate records why and when.
+const MIGRATION_2: &str = "
+ALTER TABLE candidates ADD COLUMN closed_reason TEXT;
+ALTER TABLE candidates ADD COLUMN closed_at TEXT;
+";
+
+/// Schema version three: the structural graph of a stored revision.
+///
+/// Every row is keyed by the graph revision already stored for a commit, so a
+/// candidate's base revision and its persisted graph share one identity. Table
+/// rows describe the graph as extracted; no rule about which definitions or
+/// edges answer a query lives here.
+const MIGRATION_3: &str = "
+CREATE TABLE definitions (
+    graph_revision_id INTEGER NOT NULL REFERENCES graph_revisions (id),
+    file TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    span_start INTEGER NOT NULL,
+    span_end INTEGER NOT NULL
+);
+
+CREATE INDEX definitions_by_name
+    ON definitions (graph_revision_id, file, name);
+
+CREATE TABLE resolved_calls (
+    graph_revision_id INTEGER NOT NULL REFERENCES graph_revisions (id),
+    caller_file TEXT NOT NULL,
+    caller_name TEXT NOT NULL,
+    caller_line INTEGER NOT NULL,
+    callee_file TEXT NOT NULL,
+    callee_name TEXT NOT NULL,
+    confidence TEXT NOT NULL
+);
+
+CREATE INDEX resolved_calls_by_callee
+    ON resolved_calls (graph_revision_id, callee_file, callee_name);
+
+CREATE TABLE unresolved_call_sites (
+    graph_revision_id INTEGER NOT NULL REFERENCES graph_revisions (id),
+    file TEXT NOT NULL,
+    name TEXT NOT NULL,
+    line INTEGER NOT NULL
+);
+";
+
+/// Schema version four: the moment each stored revision was written.
+///
+/// Retention measures the age of a revision from this timestamp, so every row
+/// that stores a revision records it. SQLite refuses a non-constant default on
+/// `ADD COLUMN`, so the column has no declared default; both insert paths set
+/// the timestamp explicitly and the rows written before this version are dated
+/// at the moment of the upgrade. A row with no timestamp has no measurable age
+/// and is never collected.
+const MIGRATION_4: &str = "
+ALTER TABLE graph_revisions ADD COLUMN created_at TEXT;
+UPDATE graph_revisions SET created_at = datetime('now') WHERE created_at IS NULL;
+";
+
+/// Schema version five: the durable hook events.
+///
+/// One row is one observation: the repository, the kind of hook that saw it, the
+/// ref or commit it concerns and when it was recorded. The unique key is the
+/// deduplication rule: recording an identical event again matches the row that
+/// is already stored instead of adding a second one.
+const MIGRATION_5: &str = "
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    kind TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (repository_id, kind, reference)
+);
+";
+
+/// Schema version six: whether a recorded event's commit is still reachable.
+///
+/// Reconciliation marks an event whose commit no ref reaches any more instead
+/// of deleting it, so the stored history stays honest. The column describes the
+/// current state in both directions: a commit that becomes reachable again is
+/// present again.
+const MIGRATION_6: &str = "
+ALTER TABLE events ADD COLUMN present INTEGER NOT NULL DEFAULT 1;
+";
+
+/// Schema version seven: the durable record of the repository daemon.
+///
+/// One row per repository describes the daemon that last ran there: whether it
+/// recorded a start or a stop, when it started and ended, and when its last
+/// reconciliation succeeded or failed with the reason it reported. The row is
+/// what status answers from after the process, and the machine, are gone; which
+/// daemon is running right now is the store directory's lock file, not this row.
+const MIGRATION_7: &str = "
+CREATE TABLE daemon (
+    repository_id INTEGER PRIMARY KEY REFERENCES repositories (id),
+    state TEXT NOT NULL CHECK (state IN ('running', 'stopped')),
+    started_at TEXT NOT NULL,
+    stopped_at TEXT,
+    last_reconciled_at TEXT,
+    last_failure_at TEXT,
+    last_failure_reason TEXT
+);
+";
+
+/// Schema version eight: the durable review queue.
+///
+/// A job is one unit of review work bound to the candidate and generation it
+/// was created for, the immutable commit it reviews and its kind. The unique key
+/// is the submission identity: submitting the same work twice finds the stored
+/// row instead of writing a second one. A claim records when its lease ends and
+/// how many attempts the job has taken; a result is stored once per job, either
+/// accepted for the current generation or kept as rejected history.
+const MIGRATION_8: &str = "
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL REFERENCES candidates (id),
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'claimed', 'finished', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    lease_expires_at TEXT,
+    failure_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (repository_id, candidate_id, commit_sha, generation, kind)
+);
+
+CREATE INDEX jobs_due
+    ON jobs (repository_id, state, lease_expires_at);
+
+CREATE TABLE job_results (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs (id),
+    generation INTEGER NOT NULL,
+    accepted INTEGER NOT NULL CHECK (accepted IN (0, 1)),
+    reason TEXT,
+    recorded_at TEXT NOT NULL
+);
+";
+
+const MIGRATION_9: &str = "
+ALTER TABLE jobs ADD COLUMN lease_token TEXT;
+";
+
+/// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+    MIGRATION_7,
+    MIGRATION_8,
+    MIGRATION_9,
+];
+
+/// A repository as keyed by its canonical common Git directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repository {
+    id: i64,
+    common_dir: PathBuf,
+}
+
+impl Repository {
+    /// Canonical absolute path of the common Git directory.
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+}
+
+/// One candidate: a stable identity bound to a branch, a pinned base and a head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// Stable identifier minted once and preserved across restarts.
+    pub id: String,
+    /// Full symbolic name of the bound branch, e.g. `refs/heads/feature`.
+    pub branch_ref: String,
+    /// Base revision exactly as supplied when the candidate was opened.
+    pub base_revision: String,
+    /// Commit the base revision resolved to when the candidate was opened.
+    pub base_commit: String,
+    /// Commit the bound branch resolved to when the candidate was opened.
+    pub head_commit: String,
+    /// Review generation of this candidate.
+    pub generation: i64,
+    /// Lifecycle state, `open` for a freshly opened candidate.
+    pub state: String,
+    /// Optional statement of intent supplied when the candidate was opened.
+    pub intent: Option<String>,
+    /// Why the candidate was closed, when it was closed with a reason.
+    pub closed_reason: Option<String>,
+}
+
+/// What to bind when opening a candidate.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenCandidate<'a> {
+    /// Base revision to pin to the commit it resolves to now.
+    pub base: &'a str,
+    /// Branch to bind: a full ref name, a short branch name, or `None` for the
+    /// branch checked out in the worktree the candidate is opened from.
+    pub branch: Option<&'a str>,
+    /// Optional statement of intent recorded with the candidate.
+    pub intent: Option<&'a str>,
+}
+
+/// Rows of stored graph revisions selected by the retention rule.
+///
+/// A collection reports the same shape as a dry run of the same rule at the
+/// same cutoff, so the counts are comparable across the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retention {
+    /// The cutoff the rule applied, in the form the store records timestamps.
+    pub cutoff: String,
+    /// Stored revisions older than the cutoff that no candidate references.
+    pub graph_revisions: u64,
+    /// Definitions that belong to those revisions.
+    pub definitions: u64,
+    /// Resolved call edges that belong to those revisions.
+    pub resolved_calls: u64,
+    /// Unresolved call sites that belong to those revisions.
+    pub unresolved_call_sites: u64,
+}
+
+/// What a dry run can tell about collection without touching the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetentionPreview {
+    /// No store exists yet, so nothing can be collected.
+    NoStore,
+    /// The store predates the retention column and cannot answer until upgraded.
+    Outdated {
+        /// The schema version found on disk.
+        version: i64,
+    },
+    /// The store answered the same rule collection would apply.
+    Store(Retention),
+}
+
+/// The number of rows persisted for one graph revision.
+///
+/// A caller compares these counts across two stores of the same revision to see
+/// that the rows were replaced rather than duplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphCounts {
+    /// Extracted definitions, including module namespace symbols.
+    pub definitions: u64,
+    /// Resolved call edges stored for the revision.
+    pub resolved_calls: u64,
+    /// Call sites that produced no resolved call edge.
+    pub unresolved_call_sites: u64,
+}
+
+/// One durable hook event as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    /// Row identifier inside this store.
+    pub id: i64,
+    /// Hook that observed it, e.g. `post-commit`.
+    pub kind: String,
+    /// The ref or commit the event concerns.
+    pub reference: String,
+    /// When the store recorded it, in the form the store dates rows.
+    pub recorded_at: String,
+}
+
+/// The event a recording stored, and whether it had already been recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedEvent {
+    /// The stored row, whether this recording wrote it or found it.
+    pub event: Event,
+    /// True when an identical event was already stored, so nothing was written.
+    pub duplicate: bool,
+}
+
+/// The outcome of reconciling stored events with the commits Git's refs reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventSync {
+    /// Whether `HEAD` is detached in the worktree the reconciliation ran in.
+    ///
+    /// A detached commit is on no branch, so it is not recorded: saying so is
+    /// what keeps its absence from looking like a clean result.
+    pub detached_head: bool,
+    /// Commits that had no event before this reconciliation.
+    pub recorded: u64,
+    /// Reachable commits whose event was already stored.
+    pub already_recorded: u64,
+    /// Stored events whose commit no current ref reaches any more.
+    pub marked_missing: u64,
+}
+
+/// What the store knows about this repository's daemon, across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonRecord {
+    /// `running` while the daemon recorded its start, `stopped` once it ended.
+    pub state: String,
+    /// When the daemon last recorded its start, in the form the store dates rows.
+    pub started_at: Option<String>,
+    /// When the daemon last recorded its end, if it ended cleanly.
+    pub stopped_at: Option<String>,
+    /// When a reconciliation last completed successfully.
+    pub last_reconciled_at: Option<String>,
+    /// When a reconciliation last failed.
+    pub last_failure_at: Option<String>,
+    /// Why that reconciliation failed, exactly as the daemon reported it.
+    pub last_failure_reason: Option<String>,
+}
+
+/// One durable review job as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// Stable identifier minted when the job was first submitted.
+    pub id: String,
+    /// Candidate the job reviews for.
+    pub candidate_id: String,
+    /// Immutable commit the job reviews.
+    pub commit: String,
+    /// Candidate generation the job was created for.
+    pub generation: i64,
+    /// Kind of work, e.g. `review` or `native`.
+    pub kind: String,
+    /// Lifecycle state: `queued`, `claimed`, `finished` or `failed`.
+    pub state: String,
+    /// How many claims the job has taken.
+    pub attempts: i64,
+    /// How many claims the job may take before it is exhausted.
+    pub max_attempts: i64,
+    /// When the current lease ends, in the form the store dates rows.
+    pub lease_expires_at: Option<String>,
+    /// Why the job failed, when it failed with a recorded reason.
+    pub failure_reason: Option<String>,
+    /// When the job was first submitted, in the form the store dates rows.
+    pub created_at: String,
+}
+
+/// The job a submission stored, and whether it had already been stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedJob {
+    /// The stored row, whether this submission wrote it or found it.
+    pub job: Job,
+    /// True when the same job was already stored, so nothing was written.
+    pub duplicate: bool,
+}
+
+/// What asking the queue for one job produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// The job this claim now holds, with its lease and attempt count updated,
+    /// and the token that proves this claimant is the one holding it.
+    Claimed { job: Job, token: String },
+    /// Nothing was due, because every stored job is finished, failed or leased.
+    Empty,
+    /// A due job reached its attempt limit and was not handed out again.
+    Exhausted(Job),
+}
+
+/// What became of one result submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultOutcome {
+    /// The result belonged to the current generation and was stored now.
+    Accepted,
+    /// The result had already been accepted, so nothing was written twice.
+    Duplicate,
+    /// The job's generation is no longer current; the result is history only.
+    Rejected {
+        /// Generation the job was created for.
+        job_generation: i64,
+        /// Generation the candidate holds now.
+        candidate_generation: i64,
+    },
+}
+
+/// The job whose result was submitted, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedJob {
+    /// The stored job after the submission.
+    pub job: Job,
+    /// Whether the result was accepted, repeated or rejected as stale.
+    pub outcome: ResultOutcome,
+    /// Generation the candidate holds now.
+    pub candidate_generation: i64,
+}
+
+/// The job a failure marked, and whether it had already failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedJob {
+    /// The stored job after the failure.
+    pub job: Job,
+    /// True when the job had already failed, so nothing was rewritten.
+    pub duplicate: bool,
+}
+
+/// The store of one repository.
+pub struct Database {
+    connection: Connection,
+    path: PathBuf,
+    repository: Repository,
+}
+
+impl Database {
+    /// Open, creating if absent, the store for the repository containing `repo`.
+    pub fn open(repo: &Path) -> Result<Self, Error> {
+        let common_dir = git::common_dir(repo)?;
+        let directory = common_dir.join(STORE_DIRECTORY);
+        create_owner_only(&directory)?;
+        let path = directory.join(DATABASE_FILE);
+
+        let mut connection = retrying(|| connect(&path))?;
+        migrate(&mut connection)?;
+        let repository = upsert_repository(&mut connection, &common_dir)?;
+        Ok(Self {
+            connection,
+            path,
+            repository,
+        })
+    }
+
+    /// Absolute path of this repository's database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The repository this store belongs to.
+    pub fn repository(&self) -> &Repository {
+        &self.repository
+    }
+
+    /// Check that `request` names a branch and a base that resolve to commits,
+    /// without creating or writing the store.
+    ///
+    /// Callers run this before opening the database so a rejected request leaves
+    /// no durable state behind.
+    pub fn validate_open_request(
+        worktree: &Path,
+        request: &OpenCandidate<'_>,
+    ) -> Result<(), Error> {
+        let branch_ref = match request.branch {
+            Some(name) => full_branch_ref(name),
+            None => git::current_branch(worktree)?.ok_or(Error::DetachedHead)?,
+        };
+        git::rev_parse(worktree, &format!("{branch_ref}^{{commit}}"))?.ok_or_else(|| {
+            Error::BranchNotCommit {
+                branch: branch_ref.clone(),
+            }
+        })?;
+        let base_commit = git::rev_parse(worktree, &format!("{}^{{commit}}", request.base))?
+            .ok_or_else(|| Error::RevisionNotCommit {
+                rev: request.base.to_owned(),
+            })?;
+        git::rev_parse(worktree, &format!("{base_commit}^{{tree}}"))?.ok_or_else(|| {
+            Error::RevisionNotCommit {
+                rev: request.base.to_owned(),
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Open the store for a Git hook: no creation retry loop, short write wait.
+    ///
+    /// A hook must never delay a commit measurably, so this gives up quickly and
+    /// lets the caller log the failure for later reconciliation.
+    pub fn open_for_hook(repo: &Path) -> Result<Self, Error> {
+        let common_dir = git::common_dir(repo)?;
+        let directory = common_dir.join(STORE_DIRECTORY);
+        create_owner_only(&directory)?;
+        let path = directory.join(DATABASE_FILE);
+        let mut connection = connect_with(&path, HOOK_BUSY_TIMEOUT)?;
+        migrate(&mut connection)?;
+        let repository = upsert_repository(&mut connection, &common_dir)?;
+        Ok(Self {
+            connection,
+            path,
+            repository,
+        })
+    }
+
+    /// Open a candidate for a branch, or return the active candidate already
+    /// bound to it without changing its pinned base, head or intent.
+    ///
+    /// `worktree` is the execution context the branch and revisions are resolved
+    /// in; the store itself is shared by every worktree of the repository.
+    pub fn open_candidate(
+        &mut self,
+        worktree: &Path,
+        request: &OpenCandidate<'_>,
+    ) -> Result<Candidate, Error> {
+        let branch_ref = match request.branch {
+            Some(name) => full_branch_ref(name),
+            None => git::current_branch(worktree)?.ok_or(Error::DetachedHead)?,
+        };
+        let head_commit = git::rev_parse(worktree, &format!("{branch_ref}^{{commit}}"))?
+            .ok_or_else(|| Error::BranchNotCommit {
+                branch: branch_ref.clone(),
+            })?;
+        let base_commit = git::rev_parse(worktree, &format!("{}^{{commit}}", request.base))?
+            .ok_or_else(|| Error::RevisionNotCommit {
+                rev: request.base.to_owned(),
+            })?;
+        let tree_sha =
+            git::rev_parse(worktree, &format!("{base_commit}^{{tree}}"))?.ok_or_else(|| {
+                Error::RevisionNotCommit {
+                    rev: request.base.to_owned(),
+                }
+            })?;
+
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO refs (repository_id, name, last_seen_commit) VALUES (?1, ?2, ?3)
+             ON CONFLICT (repository_id, name)
+             DO UPDATE SET last_seen_commit = excluded.last_seen_commit",
+            params![repository_id, branch_ref, head_commit],
+        )?;
+
+        // One active candidate per branch: reopening returns the stored one, so
+        // neither its identity nor its pinned base changes.
+        if let Some(candidate) = active_candidate(&transaction, repository_id, &branch_ref)? {
+            transaction.commit()?;
+            return Ok(candidate);
+        }
+
+        transaction.execute(
+            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha, created_at)
+             VALUES (?1, ?2, ?3, datetime('now'))
+             ON CONFLICT (repository_id, commit_sha) DO NOTHING",
+            params![repository_id, base_commit, tree_sha],
+        )?;
+        let base_commit_id: i64 = transaction.query_row(
+            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+            params![repository_id, base_commit],
+            |row| row.get(0),
+        )?;
+
+        let id = mint_uuid(&transaction)?;
+        let generation = 1;
+        let state = "open";
+        transaction.execute(
+            "INSERT INTO candidates
+                (id, repository_id, branch_ref, base_revision, base_commit_id, head_commit, generation, state, intent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                repository_id,
+                branch_ref,
+                request.base,
+                base_commit_id,
+                head_commit,
+                generation,
+                state,
+                request.intent
+            ],
+        )?;
+        transaction.commit()?;
+
+        Ok(Candidate {
+            id,
+            branch_ref,
+            base_revision: request.base.to_owned(),
+            base_commit,
+            head_commit,
+            generation,
+            state: state.to_owned(),
+            closed_reason: None,
+            intent: request.intent.map(str::to_owned),
+        })
+    }
+
+    /// Every candidate stored for this repository, ordered by branch ref.
+    pub fn candidates(&self) -> Result<Vec<Candidate>, Error> {
+        select_candidates(&self.connection, self.repository.id)
+    }
+
+    /// The candidate with `id`, if this repository stores one.
+    pub fn candidate(&self, id: &str) -> Result<Option<Candidate>, Error> {
+        select_candidate(&self.connection, self.repository.id, id)
+    }
+
+    /// The active, not yet closed candidate bound to `branch`, if any.
+    pub fn active_candidate(&self, branch: &str) -> Result<Option<Candidate>, Error> {
+        active_candidate(
+            &self.connection,
+            self.repository.id,
+            &full_branch_ref(branch),
+        )
+    }
+
+    /// Close the active candidate of `branch`, or of the current branch in
+    /// `worktree` when no branch is named.
+    pub fn close_active_candidate(
+        &mut self,
+        worktree: &Path,
+        branch: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Candidate, Error> {
+        let branch_ref = match branch {
+            Some(branch) => full_branch_ref(branch),
+            None => git::current_branch(worktree)?.ok_or(Error::DetachedHead)?,
+        };
+        let id = active_candidate(&self.connection, self.repository.id, &branch_ref)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: branch_ref.clone(),
+            })?
+            .id;
+        self.close_candidate(&id, reason)
+    }
+
+    /// Close the candidate with `id`, recording why.
+    ///
+    /// Closing preserves the row and its binding: history stays queryable and a
+    /// later open on the same branch mints a new candidate instead of reviving
+    /// this one. Closing an already closed candidate is an error, so a repeated
+    /// call never silently rewrites the recorded reason.
+    pub fn close_candidate(&mut self, id: &str, reason: Option<&str>) -> Result<Candidate, Error> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<String> = transaction
+            .query_row(
+                "SELECT state FROM candidates WHERE repository_id = ?1 AND id = ?2",
+                params![self.repository.id, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match state.as_deref() {
+            None => return Err(Error::CandidateNotFound { id: id.to_owned() }),
+            Some("closed") => {
+                return Err(Error::CandidateAlreadyClosed { id: id.to_owned() });
+            }
+            Some(_) => {}
+        }
+        transaction.execute(
+            "UPDATE candidates
+                SET state = 'closed', closed_reason = ?1, closed_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![reason, self.repository.id, id],
+        )?;
+        transaction.commit()?;
+        select_candidate(&self.connection, self.repository.id, id)?
+            .ok_or_else(|| Error::CandidateNotFound { id: id.to_owned() })
+    }
+
+    /// Store the structural graph of one indexed revision, replacing whatever was
+    /// stored for that revision before.
+    ///
+    /// The commit and its tree come from the committed sources the graph was built
+    /// from, so the revision is bound to the exact Git tree it describes. The
+    /// revision row, the replaced rows and every inserted row are one immediate
+    /// transaction: a failure leaves the previously stored graph untouched, and
+    /// storing the same revision twice leaves the same rows. No query rule is
+    /// applied here — the rows are the graph's own views.
+    pub fn store_graph(&mut self, worktree: &Path, graph: &StructuralGraph) -> Result<(), Error> {
+        let commit = graph.source_commit();
+        let tree_sha =
+            git::rev_parse(worktree, &format!("{commit}^{{tree}}"))?.ok_or_else(|| {
+                Error::RevisionNotCommit {
+                    rev: commit.to_owned(),
+                }
+            })?;
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha, created_at)
+             VALUES (?1, ?2, ?3, datetime('now'))
+             ON CONFLICT (repository_id, commit_sha) DO NOTHING",
+            params![repository_id, commit, tree_sha],
+        )?;
+        let graph_revision_id: i64 = transaction.query_row(
+            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+            params![repository_id, commit],
+            |row| row.get(0),
+        )?;
+        for table in ["definitions", "resolved_calls", "unresolved_call_sites"] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE graph_revision_id = ?1"),
+                [graph_revision_id],
+            )?;
+        }
+
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO definitions
+                    (graph_revision_id, file, name, kind, line, span_start, span_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for definition in graph.definitions() {
+                statement.execute(params![
+                    graph_revision_id,
+                    definition.file,
+                    definition.name,
+                    definition.kind,
+                    definition.line,
+                    definition.span_start as i64,
+                    definition.span_end as i64,
+                ])?;
+            }
+        }
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO resolved_calls
+                    (graph_revision_id, caller_file, caller_name, caller_line,
+                     callee_file, callee_name, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for call in graph.resolved_calls() {
+                statement.execute(params![
+                    graph_revision_id,
+                    call.caller_file,
+                    call.caller_name,
+                    call.caller_line,
+                    call.callee_file,
+                    call.callee_name,
+                    call.confidence,
+                ])?;
+            }
+        }
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO unresolved_call_sites (graph_revision_id, file, name, line)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for call in graph.unresolved_calls() {
+                statement.execute(params![graph_revision_id, call.file, call.name, call.line,])?;
+            }
+        }
+
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Resolved direct callers of `name` in `file` at the stored revision `commit`.
+    ///
+    /// The answer is the one [`reviewgraph_core::StructuralGraph::direct_callers`]
+    /// gives for the same commit: the same confidence gate decides which edges are
+    /// callers, and the same definition rule decides which definitions can answer.
+    /// A symbol missing from `file`, or ambiguous there, is the same error that
+    /// query returns, never an empty list; a commit with no stored revision is
+    /// [`Error::GraphRevisionNotFound`].
+    pub fn direct_callers(
+        &self,
+        commit: &str,
+        file: &str,
+        name: &str,
+    ) -> Result<Vec<Caller>, Error> {
+        let graph_revision_id = self.stored_graph_revision(commit)?;
+        let matches = {
+            let mut statement = self.connection.prepare(
+                "SELECT kind FROM definitions
+                  WHERE graph_revision_id = ?1 AND file = ?2 AND name = ?3",
+            )?;
+            let kinds = statement.query_map(params![graph_revision_id, file, name], |row| {
+                row.get::<_, String>(0)
+            })?;
+            let mut matches = 0;
+            for kind in kinds {
+                if is_query_target_kind(&kind?) {
+                    matches += 1;
+                }
+            }
+            matches
+        };
+        if matches == 0 {
+            return Err(Error::Graph(reviewgraph_core::Error::TargetNotFound {
+                file: file.to_owned(),
+                name: name.to_owned(),
+            }));
+        }
+        if matches > 1 {
+            return Err(Error::Graph(reviewgraph_core::Error::AmbiguousTarget {
+                file: file.to_owned(),
+                name: name.to_owned(),
+                matches,
+            }));
+        }
+
+        let mut statement = self.connection.prepare(
+            "SELECT caller_file, caller_name, caller_line, confidence
+               FROM resolved_calls
+              WHERE graph_revision_id = ?1 AND callee_file = ?2 AND callee_name = ?3",
+        )?;
+        let rows = statement.query_map(params![graph_revision_id, file, name], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut callers = BTreeSet::new();
+        for row in rows {
+            let (caller_file, caller_name, caller_line, confidence) = row?;
+            if !is_resolved_tier(&confidence) {
+                continue;
+            }
+            callers.insert(Caller {
+                file: caller_file,
+                symbol: caller_name,
+                line: caller_line,
+            });
+        }
+        Ok(callers.into_iter().collect())
+    }
+
+    /// How many graph rows are stored for `commit`, or `None` when this repository
+    /// stores no revision for that commit.
+    ///
+    /// A revision row exists as soon as a candidate pins that commit, so zero
+    /// counts report a revision that was pinned but never indexed: a caller reads
+    /// the counts to see whether the graph itself was persisted.
+    pub fn graph_counts(&self, commit: &str) -> Result<Option<GraphCounts>, Error> {
+        let graph_revision_id: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+                params![self.repository.id, commit],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(graph_revision_id) = graph_revision_id else {
+            return Ok(None);
+        };
+        Ok(Some(GraphCounts {
+            definitions: row_count(&self.connection, "definitions", graph_revision_id)?,
+            resolved_calls: row_count(&self.connection, "resolved_calls", graph_revision_id)?,
+            unresolved_call_sites: row_count(
+                &self.connection,
+                "unresolved_call_sites",
+                graph_revision_id,
+            )?,
+        }))
+    }
+
+    /// Record one hook event, or report the identical event already stored.
+    ///
+    /// The insert and the read of the stored row are one immediate transaction,
+    /// so two hooks observing the same event at the same moment leave exactly one
+    /// row. Recording the same kind and reference again writes nothing and
+    /// reports it as a duplicate instead of failing, which is how a caller tells
+    /// an already-recorded event from a new one.
+    pub fn record_event(&mut self, kind: &str, reference: &str) -> Result<RecordedEvent, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = upsert_event(&transaction, repository_id, kind, reference)?;
+        transaction.commit()?;
+        Ok(recorded)
+    }
+
+    /// Reconcile stored `post-commit` events with the commits the repository's
+    /// refs actually reach.
+    ///
+    /// Every reachable commit with no event is recorded, every reachable commit
+    /// whose event is already stored is reported as already recorded, and every
+    /// stored event whose commit no ref reaches is marked missing instead of
+    /// deleted. Every write of one pass is one immediate transaction, so a
+    /// complete second run changes nothing. Only local refs are read: this never
+    /// fetches and never changes a commit or a ref.
+    pub fn sync_events(&mut self, worktree: &Path) -> Result<EventSync, Error> {
+        let repository_id = self.repository.id;
+        let detached_head = git::detached_head(worktree)?;
+        // Read the stored events before asking Git what it reaches. An event
+        // recorded concurrently after this read is not in the snapshot, so this
+        // pass can never mark a commit that was created while it ran as missing.
+        let stored = {
+            let mut statement = self.connection.prepare(
+                "SELECT reference, present FROM events
+                  WHERE repository_id = ?1 AND kind = ?2",
+            )?;
+            let rows = statement
+                .query_map(params![repository_id, crate::hooks::POST_COMMIT], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })?;
+            rows.collect::<rusqlite::Result<BTreeMap<String, bool>>>()?
+        };
+        let reachable = git::reachable_commits(worktree)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut sync = EventSync {
+            detached_head,
+            recorded: 0,
+            already_recorded: 0,
+            marked_missing: 0,
+        };
+        for commit in &reachable {
+            match stored.get(commit) {
+                Some(true) => sync.already_recorded += 1,
+                Some(false) => {
+                    transaction.execute(
+                        "UPDATE events SET present = 1
+                          WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3
+                            AND present = 0",
+                        params![repository_id, crate::hooks::POST_COMMIT, commit],
+                    )?;
+                    sync.already_recorded += 1;
+                }
+                None => {
+                    let recorded = upsert_event(
+                        &transaction,
+                        repository_id,
+                        crate::hooks::POST_COMMIT,
+                        commit,
+                    )?;
+                    if recorded.duplicate {
+                        // A hook recorded this commit while this pass ran.
+                        sync.already_recorded += 1;
+                    } else {
+                        sync.recorded += 1;
+                    }
+                }
+            }
+        }
+        for (reference, present) in &stored {
+            if *present && !reachable.contains(reference) {
+                let marked = transaction.execute(
+                    "UPDATE events SET present = 0
+                      WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3
+                        AND present = 1",
+                    params![repository_id, crate::hooks::POST_COMMIT, reference],
+                )?;
+                sync.marked_missing += marked as u64;
+            }
+        }
+        transaction.commit()?;
+        Ok(sync)
+    }
+
+    /// Record that this process has started as the repository's daemon.
+    ///
+    /// A start replaces the previous start and the stop it recorded, while the
+    /// last reconciliation and its failure stay as history.
+    pub fn record_daemon_start(&mut self) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO daemon (repository_id, state, started_at)
+             VALUES (?1, 'running', datetime('now'))
+             ON CONFLICT (repository_id) DO UPDATE
+                SET state = 'running', started_at = excluded.started_at, stopped_at = NULL",
+            [repository_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Record that a reconciliation of this daemon completed successfully.
+    pub fn record_daemon_reconciled(&mut self) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE daemon SET last_reconciled_at = datetime('now')
+              WHERE repository_id = ?1",
+            [repository_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Record that a reconciliation failed, keeping the reason it reported.
+    ///
+    /// The daemon keeps running: this row is how the failure survives the pass
+    /// that met it, and the next interval tries again.
+    pub fn record_daemon_failure(&mut self, reason: &str) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE daemon SET last_failure_at = datetime('now'), last_failure_reason = ?2
+              WHERE repository_id = ?1",
+            params![repository_id, reason],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Record that this daemon has stopped and is not writing any more.
+    pub fn record_daemon_stop(&mut self) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE daemon SET state = 'stopped', stopped_at = datetime('now')
+              WHERE repository_id = ?1",
+            [repository_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The daemon record of this repository, when a daemon has run here.
+    pub fn daemon_record(&self) -> Result<Option<DaemonRecord>, Error> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT state, started_at, stopped_at, last_reconciled_at, last_failure_at,
+                        last_failure_reason
+                   FROM daemon WHERE repository_id = ?1",
+                [self.repository.id],
+                |row| {
+                    Ok(DaemonRecord {
+                        state: row.get(0)?,
+                        started_at: row.get(1)?,
+                        stopped_at: row.get(2)?,
+                        last_reconciled_at: row.get(3)?,
+                        last_failure_at: row.get(4)?,
+                        last_failure_reason: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Submit one job for a candidate's current generation.
+    ///
+    /// The job is keyed by its repository, candidate, commit, generation and kind,
+    /// so submitting the same work twice returns the stored row and reports it as
+    /// a duplicate instead of writing a second one. The candidate's generation at
+    /// submission time is the generation the job is created for.
+    pub fn submit_job(
+        &mut self,
+        candidate_id: &str,
+        commit: &str,
+        kind: &str,
+    ) -> Result<SubmittedJob, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation: i64 = transaction
+            .query_row(
+                "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
+                params![repository_id, candidate_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate_id.to_owned(),
+            })?;
+        let id = mint_uuid(&transaction)?;
+        let inserted = transaction.execute(
+            "INSERT INTO jobs
+                (id, repository_id, candidate_id, commit_sha, generation, kind,
+                 state, attempts, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, datetime('now'), datetime('now'))
+             ON CONFLICT (repository_id, candidate_id, commit_sha, generation, kind)
+             DO NOTHING",
+            params![id, repository_id, candidate_id, commit, generation, kind],
+        )?;
+        let job = select_job_by_identity(
+            &transaction,
+            repository_id,
+            candidate_id,
+            commit,
+            generation,
+            kind,
+        )?;
+        transaction.commit()?;
+        Ok(SubmittedJob {
+            job,
+            duplicate: inserted == 0,
+        })
+    }
+
+    /// Every job stored for this repository, oldest first.
+    pub fn jobs(&self) -> Result<Vec<Job>, Error> {
+        select_jobs(&self.connection, self.repository.id)
+    }
+
+    /// Claim one due job under a lease of `lease`, growing its attempt count.
+    ///
+    /// A job is due when it has never been claimed or when its lease has ended.
+    /// The whole choice and update is one immediate transaction, so two claimants
+    /// never receive the same job. A due job that reached its attempt limit is
+    /// reported as exhausted instead of being handed out again.
+    pub fn claim_job(&mut self, lease: Duration) -> Result<Claim, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let due = due_jobs(&transaction, repository_id)?;
+        let claimable = due
+            .iter()
+            .find(|job| job.attempts < job.max_attempts)
+            .cloned();
+        let Some(job) = claimable else {
+            let exhausted = due.into_iter().next();
+            transaction.commit()?;
+            return Ok(exhausted.map_or(Claim::Empty, Claim::Exhausted));
+        };
+        let modifier = format!("+{} seconds", lease.as_secs().min(MAX_LEASE_SECONDS));
+        // The token is what makes a claim the claimant's own: a live lease alone
+        // would let any process that knows the job id speak for it.
+        let token = mint_uuid(&transaction)?;
+        transaction.execute(
+            "UPDATE jobs
+                SET state = 'claimed', attempts = attempts + 1,
+                    lease_expires_at = datetime('now', ?1), lease_token = ?4,
+                    failure_reason = NULL, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![modifier, repository_id, job.id, token],
+        )?;
+        let claimed = select_job(&transaction, repository_id, &job.id)?
+            .ok_or_else(|| Error::JobNotFound { id: job.id.clone() })?;
+        transaction.commit()?;
+        Ok(Claim::Claimed {
+            job: claimed,
+            token,
+        })
+    }
+
+    /// Accept one result for `id` only while the candidate generation still matches.
+    ///
+    /// A result for a superseded generation is stored as rejected history, never
+    /// written over a current result, and a repeat is reported instead of applied
+    /// again. Every job has at most one result row, so a repeated submission adds
+    /// no second one.
+    pub fn finish_job(&mut self, id: &str, token: &str) -> Result<FinishedJob, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        let candidate_generation: i64 = transaction
+            .query_row(
+                "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
+                params![repository_id, job.candidate_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: job.candidate_id.clone(),
+            })?;
+        let existing: Option<(i64, bool)> = transaction
+            .query_row(
+                "SELECT generation, accepted FROM job_results WHERE job_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let claimant: Option<Option<String>> = transaction
+            .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if claimant.flatten().as_deref() != Some(token) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
+        if let Some((generation, accepted)) = existing {
+            transaction.commit()?;
+            let outcome = if accepted {
+                ResultOutcome::Duplicate
+            } else {
+                ResultOutcome::Rejected {
+                    job_generation: generation,
+                    candidate_generation,
+                }
+            };
+            return Ok(FinishedJob {
+                job,
+                outcome,
+                candidate_generation,
+            });
+        }
+        // A claimant that lost its lease may not speak for the job any more,
+        // even when nobody has reclaimed it yet.
+        let held: Option<bool> = transaction
+            .query_row(
+                "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
+                        AND lease_token = ?2
+                   FROM jobs WHERE id = ?1",
+                params![id, token],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if held != Some(true) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
+        if job.generation != candidate_generation {
+            transaction.execute(
+                "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
+                 VALUES (?1, ?2, 0, 'superseded_generation', datetime('now'))",
+                params![id, job.generation],
+            )?;
+            transaction.execute(
+                "UPDATE jobs
+                    SET state = 'failed', failure_reason = 'superseded_generation',
+                        lease_expires_at = NULL, updated_at = datetime('now')
+                  WHERE repository_id = ?1 AND id = ?2",
+                params![repository_id, id],
+            )?;
+            let failed = select_job(&transaction, repository_id, id)?
+                .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+            transaction.commit()?;
+            return Ok(FinishedJob {
+                job: failed,
+                outcome: ResultOutcome::Rejected {
+                    job_generation: job.generation,
+                    candidate_generation,
+                },
+                candidate_generation,
+            });
+        }
+        transaction.execute(
+            "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
+             VALUES (?1, ?2, 1, NULL, datetime('now'))",
+            params![id, job.generation],
+        )?;
+        transaction.execute(
+            "UPDATE jobs
+                SET state = 'finished', lease_expires_at = NULL,
+                    failure_reason = NULL, updated_at = datetime('now')
+              WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, id],
+        )?;
+        let finished = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        transaction.commit()?;
+        Ok(FinishedJob {
+            job: finished,
+            outcome: ResultOutcome::Accepted,
+            candidate_generation,
+        })
+    }
+
+    /// Mark a job failed, releasing its lease and recording why.
+    ///
+    /// Repeating the failure reports the already recorded reason instead of
+    /// rewriting it; a job whose result is already accepted cannot be failed.
+    pub fn fail_job(
+        &mut self,
+        id: &str,
+        token: &str,
+        reason: Option<&str>,
+    ) -> Result<FailedJob, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        if job.state == "finished" {
+            return Err(Error::JobAlreadyFinished { id: id.to_owned() });
+        }
+        let claimant: Option<Option<String>> = transaction
+            .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if claimant.flatten().as_deref() != Some(token) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
+        if job.state == "failed" {
+            transaction.commit()?;
+            return Ok(FailedJob {
+                job,
+                duplicate: true,
+            });
+        }
+        transaction.execute(
+            "UPDATE jobs
+                SET state = 'failed', failure_reason = ?1,
+                    lease_expires_at = NULL, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![reason, repository_id, id],
+        )?;
+        let failed = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        transaction.commit()?;
+        Ok(FailedJob {
+            job: failed,
+            duplicate: false,
+        })
+    }
+
+    /// Delete stored graph revisions written before `cutoff` that no candidate
+    /// references, with the definitions, resolved calls and unresolved call sites
+    /// they own, and report what was removed.
+    ///
+    /// A revision referenced by any candidate row, open or closed, is never
+    /// removed: candidate history stays queryable. Selection and deletion are one
+    /// immediate transaction, so a failure removes nothing and a second collection
+    /// at the same cutoff removes nothing more.
+    pub fn collect_graph_revisions(&mut self, cutoff: SystemTime) -> Result<Retention, Error> {
+        let cutoff = cutoff_text(&self.connection, cutoff)?;
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let selected = collectable(&transaction, repository_id, &cutoff)?;
+        for &(graph_revision_id, _, _, _) in &selected {
+            for table in ["definitions", "resolved_calls", "unresolved_call_sites"] {
+                transaction.execute(
+                    &format!("DELETE FROM {table} WHERE graph_revision_id = ?1"),
+                    [graph_revision_id],
+                )?;
+            }
+            transaction.execute(
+                "DELETE FROM graph_revisions WHERE id = ?1",
+                [graph_revision_id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(retention(&cutoff, &selected))
+    }
+
+    /// What [`Database::collect_graph_revisions`] would remove at `cutoff`,
+    /// without removing anything.
+    pub fn collectable_graph_revisions(&self, cutoff: SystemTime) -> Result<Retention, Error> {
+        let cutoff = cutoff_text(&self.connection, cutoff)?;
+        let selected = collectable(&self.connection, self.repository.id, &cutoff)?;
+        Ok(retention(&cutoff, &selected))
+    }
+
+    /// What collection would remove, without writing anything to the store.
+    ///
+    /// Reading a WAL database creates `-wal` and `-shm` sidecars next to it, so
+    /// even a read-only handle makes a dry run change the store directory. The
+    /// preview therefore reads a private copy: the store keeps its bytes and its
+    /// files. A copy can miss frames still in a WAL, so a preview may report
+    /// less than a real run would remove, never more.
+    pub fn preview_retention(repo: &Path, cutoff: SystemTime) -> Result<RetentionPreview, Error> {
+        let path = git::common_dir(repo)?
+            .join(STORE_DIRECTORY)
+            .join(DATABASE_FILE);
+        if !path.exists() {
+            return Ok(RetentionPreview::NoStore);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let key = common_dir.to_str().ok_or_else(|| Error::NonUtf8Path {
+            path: common_dir.clone(),
+        })?;
+
+        let scratch = std::env::temp_dir().join(format!(
+            "reviewgraph-preview-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        fs::create_dir_all(&scratch)?;
+        let copy = scratch.join(DATABASE_FILE);
+        fs::copy(&path, &copy)?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+            if sidecar.exists() {
+                let _ = fs::copy(&sidecar, format!("{}{suffix}", copy.display()));
+            }
+        }
+
+        let preview = (|| -> Result<RetentionPreview, Error> {
+            let connection =
+                Connection::open_with_flags(&copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let version: i64 =
+                connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version != i64::from(SCHEMA_VERSION) {
+                return Ok(RetentionPreview::Outdated { version });
+            }
+            let repository_id: Option<i64> = connection
+                .query_row(
+                    "SELECT id FROM repositories WHERE common_dir = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(repository_id) = repository_id else {
+                return Ok(RetentionPreview::NoStore);
+            };
+            let cutoff = cutoff_text(&connection, cutoff)?;
+            let selected = collectable(&connection, repository_id, &cutoff)?;
+            Ok(RetentionPreview::Store(retention(&cutoff, &selected)))
+        })();
+        let _ = fs::remove_dir_all(&scratch);
+        preview
+    }
+
+    /// The stored graph revision id of `commit` for this repository.
+    fn stored_graph_revision(&self, commit: &str) -> Result<i64, Error> {
+        self.connection
+            .query_row(
+                "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+                params![self.repository.id, commit],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::GraphRevisionNotFound {
+                commit: commit.to_owned(),
+            })
+    }
+}
+
+/// How many rows of `table` belong to one stored graph revision.
+///
+/// `table` is always a table name literal from this module.
+fn row_count(connection: &Connection, table: &str, graph_revision_id: i64) -> Result<u64, Error> {
+    let count: i64 = connection.query_row(
+        &format!("SELECT count(*) FROM {table} WHERE graph_revision_id = ?1"),
+        [graph_revision_id],
+        |row| row.get(0),
+    )?;
+    Ok(count as u64)
+}
+
+/// Store one event if it is new, or report the identical stored row.
+///
+/// This is the one insert path for both a hook observation and reconciliation,
+/// so the unique event identity and the duplicate outcome cannot drift apart.
+fn upsert_event(
+    transaction: &rusqlite::Transaction<'_>,
+    repository_id: i64,
+    kind: &str,
+    reference: &str,
+) -> Result<RecordedEvent, Error> {
+    let inserted = transaction.execute(
+        "INSERT INTO events (repository_id, kind, reference, recorded_at)
+         VALUES (?1, ?2, ?3, datetime('now'))
+         ON CONFLICT (repository_id, kind, reference) DO NOTHING",
+        params![repository_id, kind, reference],
+    )?;
+    let event = transaction.query_row(
+        "SELECT id, kind, reference, recorded_at FROM events
+          WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3",
+        params![repository_id, kind, reference],
+        |row| {
+            Ok(Event {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                reference: row.get(2)?,
+                recorded_at: row.get(3)?,
+            })
+        },
+    )?;
+    Ok(RecordedEvent {
+        event,
+        duplicate: inserted == 0,
+    })
+}
+
+/// A revision the retention rule selects, with the rows it owns.
+type CollectableRevision = (i64, u64, u64, u64);
+
+/// The retention rule: a revision of this repository written before the cutoff
+/// that no candidate row references, open or closed.
+const COLLECTABLE_SELECT: &str = "
+SELECT r.id,
+       (SELECT count(*) FROM definitions d WHERE d.graph_revision_id = r.id),
+       (SELECT count(*) FROM resolved_calls c WHERE c.graph_revision_id = r.id),
+       (SELECT count(*) FROM unresolved_call_sites u WHERE u.graph_revision_id = r.id)
+  FROM graph_revisions r
+ WHERE r.repository_id = ?1
+   AND r.created_at < ?2
+   AND NOT EXISTS (
+       SELECT 1 FROM candidates candidate
+        WHERE candidate.base_commit_id = r.id
+           OR (candidate.repository_id = r.repository_id
+               AND candidate.head_commit = r.commit_sha)
+   )
+ ORDER BY r.id";
+
+fn collectable(
+    connection: &Connection,
+    repository_id: i64,
+    cutoff: &str,
+) -> Result<Vec<CollectableRevision>, Error> {
+    let mut statement = connection.prepare(COLLECTABLE_SELECT)?;
+    let rows = statement.query_map(params![repository_id, cutoff], |row| {
+        Ok((
+            row.get(0)?,
+            row.get::<_, i64>(1)? as u64,
+            row.get::<_, i64>(2)? as u64,
+            row.get::<_, i64>(3)? as u64,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// A cutoff instant in the form the store records timestamps.
+fn cutoff_text(connection: &Connection, cutoff: SystemTime) -> Result<String, Error> {
+    let seconds: i64 = match cutoff.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+    };
+    Ok(
+        connection.query_row("SELECT datetime(?1, 'unixepoch')", [seconds], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+fn retention(cutoff: &str, selected: &[CollectableRevision]) -> Retention {
+    Retention {
+        cutoff: cutoff.to_owned(),
+        graph_revisions: selected.len() as u64,
+        definitions: selected.iter().map(|row| row.1).sum(),
+        resolved_calls: selected.iter().map(|row| row.2).sum(),
+        unresolved_call_sites: selected.iter().map(|row| row.3).sum(),
+    }
+}
+
+/// Run `operation` again while the database reports itself busy.
+///
+/// Several processes may open the same store at the same moment. SQLite makes
+/// the winner wait on its peers rather than fail outright, but the journal-mode
+/// switch and the first migration are not covered by that wait, so a bounded
+/// retry turns a transient lock into a wait instead of a failure.
+fn retrying<T>(mut operation: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    let mut attempt = 0;
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_busy(&error) && attempt < BUSY_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(BUSY_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn is_busy(error: &Error) -> bool {
+    match error {
+        Error::Sqlite(error) => matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ),
+        _ => false,
+    }
+}
+
+/// Connect with secure permissions, write-ahead journaling and foreign keys.
+fn connect(path: &Path) -> Result<Connection, Error> {
+    connect_with(path, BUSY_TIMEOUT)
+}
+
+fn connect_with(path: &Path, busy_timeout: Duration) -> Result<Connection, Error> {
+    let connection = Connection::open(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    connection.busy_timeout(busy_timeout)?;
+    let journal_mode: String = retrying(|| {
+        connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .map_err(Error::from)
+    })?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::JournalMode { mode: journal_mode });
+    }
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(connection)
+}
+
+/// Apply every forward migration this build knows, recording the version so a
+/// second open of the same database is a no-op.
+fn migrate(connection: &mut Connection) -> Result<(), Error> {
+    // The version read, every pending migration and the version bump happen in
+    // one immediate transaction. Splitting the read from the apply lets a
+    // concurrent opener read the same version and apply the same step twice,
+    // which is exactly how `table repositories already exists` was observed.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if found > i64::from(SCHEMA_VERSION) {
+        return Err(Error::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    for (index, migration) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        transaction.execute_batch(migration)?;
+        transaction.pragma_update(None, "user_version", index as i64 + 1)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Find or create the repository row keyed by the canonical common directory.
+fn upsert_repository(connection: &mut Connection, common_dir: &Path) -> Result<Repository, Error> {
+    let common_dir_key = common_dir.to_str().ok_or_else(|| Error::NonUtf8Path {
+        path: common_dir.to_path_buf(),
+    })?;
+
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "INSERT INTO repositories (common_dir) VALUES (?1)
+         ON CONFLICT (common_dir) DO NOTHING",
+        [common_dir_key],
+    )?;
+    let id: i64 = transaction.query_row(
+        "SELECT id FROM repositories WHERE common_dir = ?1",
+        [common_dir_key],
+        |row| row.get(0),
+    )?;
+    transaction.commit()?;
+
+    Ok(Repository {
+        id,
+        common_dir: common_dir.to_path_buf(),
+    })
+}
+
+/// The candidate rows, joined to the pinned base commit they reference.
+const CANDIDATE_SELECT: &str = "
+SELECT c.id, c.branch_ref, c.base_revision, r.commit_sha, c.head_commit,
+       c.generation, c.state, c.intent, c.closed_reason
+FROM candidates c
+JOIN graph_revisions r ON r.id = c.base_commit_id";
+
+fn select_candidate(
+    connection: &Connection,
+    repository_id: i64,
+    id: &str,
+) -> Result<Option<Candidate>, Error> {
+    let statement = format!("{CANDIDATE_SELECT} WHERE c.repository_id = ?1 AND c.id = ?2");
+    Ok(connection
+        .query_row(&statement, params![repository_id, id], candidate_row)
+        .optional()?)
+}
+
+fn active_candidate(
+    connection: &Connection,
+    repository_id: i64,
+    branch_ref: &str,
+) -> Result<Option<Candidate>, Error> {
+    let statement = format!(
+        "{CANDIDATE_SELECT}
+         WHERE c.repository_id = ?1 AND c.branch_ref = ?2 AND c.state <> 'closed'"
+    );
+    Ok(connection
+        .query_row(
+            &statement,
+            params![repository_id, branch_ref],
+            candidate_row,
+        )
+        .optional()?)
+}
+
+fn select_candidates(connection: &Connection, repository_id: i64) -> Result<Vec<Candidate>, Error> {
+    let statement =
+        format!("{CANDIDATE_SELECT} WHERE c.repository_id = ?1 ORDER BY c.branch_ref, c.id");
+    let mut prepared = connection.prepare(&statement)?;
+    let rows = prepared.query_map([repository_id], candidate_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
+    Ok(Candidate {
+        id: row.get(0)?,
+        branch_ref: row.get(1)?,
+        base_revision: row.get(2)?,
+        base_commit: row.get(3)?,
+        head_commit: row.get(4)?,
+        generation: row.get(5)?,
+        state: row.get(6)?,
+        intent: row.get(7)?,
+        closed_reason: row.get(8)?,
+    })
+}
+
+/// The job columns every read selects, in [`Job`] order.
+const JOB_SELECT: &str = "
+SELECT id, candidate_id, commit_sha, generation, kind, state, attempts,
+       max_attempts, lease_expires_at, failure_reason, created_at
+FROM jobs";
+
+fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: row.get(0)?,
+        candidate_id: row.get(1)?,
+        commit: row.get(2)?,
+        generation: row.get(3)?,
+        kind: row.get(4)?,
+        state: row.get(5)?,
+        attempts: row.get(6)?,
+        max_attempts: row.get(7)?,
+        lease_expires_at: row.get(8)?,
+        failure_reason: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+fn select_job(connection: &Connection, repository_id: i64, id: &str) -> Result<Option<Job>, Error> {
+    let statement = format!("{JOB_SELECT} WHERE repository_id = ?1 AND id = ?2");
+    Ok(connection
+        .query_row(&statement, params![repository_id, id], job_row)
+        .optional()?)
+}
+
+fn select_job_by_identity(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    commit: &str,
+    generation: i64,
+    kind: &str,
+) -> Result<Job, Error> {
+    let statement = format!(
+        "{JOB_SELECT}
+         WHERE repository_id = ?1 AND candidate_id = ?2 AND commit_sha = ?3
+           AND generation = ?4 AND kind = ?5"
+    );
+    connection
+        .query_row(
+            &statement,
+            params![repository_id, candidate_id, commit, generation, kind],
+            job_row,
+        )
+        .optional()?
+        .ok_or_else(|| Error::JobNotFound {
+            id: format!("{candidate_id}/{commit}/{generation}/{kind}"),
+        })
+}
+
+fn select_jobs(connection: &Connection, repository_id: i64) -> Result<Vec<Job>, Error> {
+    let statement = format!("{JOB_SELECT} WHERE repository_id = ?1 ORDER BY created_at, rowid");
+    let mut prepared = connection.prepare(&statement)?;
+    let rows = prepared.query_map([repository_id], job_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Jobs that are due now: never claimed, or claimed under a lease that ended.
+fn due_jobs(connection: &Connection, repository_id: i64) -> Result<Vec<Job>, Error> {
+    let statement = format!(
+        "{JOB_SELECT}
+         WHERE repository_id = ?1
+           AND (state = 'queued'
+                OR (state = 'claimed' AND lease_expires_at IS NOT NULL
+                    AND lease_expires_at <= datetime('now')))
+         ORDER BY created_at, rowid"
+    );
+    let mut prepared = connection.prepare(&statement)?;
+    let rows = prepared.query_map([repository_id], job_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// A branch name as supplied, expanded to its full symbolic ref name.
+fn full_branch_ref(name: &str) -> String {
+    if name.starts_with("refs/") {
+        name.to_owned()
+    } else {
+        format!("refs/heads/{name}")
+    }
+}
+
+/// Mint a version 4 UUID from SQLite's random bytes: no dependency, no process.
+fn mint_uuid(connection: &Connection) -> Result<String, Error> {
+    let random: Vec<u8> = connection.query_row("SELECT randomblob(16)", [], |row| row.get(0))?;
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&random[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    let mut id = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push_str(&format!("{byte:02x}"));
+    }
+    Ok(id)
+}
+
+/// Common Git directory of the repository containing `repo`.
+pub fn common_directory(repo: &Path) -> Result<PathBuf, Error> {
+    git::common_dir(repo)
+}
+
+/// Absolute path of the store directory this crate uses for `repo`, existing or not.
+pub(crate) fn store_directory(repo: &Path) -> Result<PathBuf, Error> {
+    Ok(git::common_dir(repo)?.join(STORE_DIRECTORY))
+}
+
+/// Absolute path of the store this crate would use for `repo`, existing or not.
+pub fn database_path(repo: &Path) -> Result<PathBuf, Error> {
+    Ok(git::common_dir(repo)?
+        .join(STORE_DIRECTORY)
+        .join(DATABASE_FILE))
+}
+
+/// A cutoff rendered the way the store records timestamps.
+pub fn cutoff_text_for(cutoff: SystemTime) -> String {
+    let seconds: i64 = match cutoff.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+    };
+    // Matches `datetime(?1, 'unixepoch')` without needing a connection.
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        remainder / 3600,
+        (remainder % 3600) / 60,
+        remainder % 60
+    )
+}
+
+/// Days since the Unix epoch to a civil date, without a date library.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_position = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_position + 2) / 5 + 1) as u32;
+    let month = if month_position < 10 {
+        month_position + 3
+    } else {
+        month_position - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Create the store directory readable and writable by its owner only.
+pub(crate) fn create_owner_only(directory: &Path) -> Result<(), Error> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    // A directory that already existed keeps whatever mode it had, so the
+    // owner-only guarantee is enforced on every open, not only on creation.
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enables_write_ahead_journaling_and_foreign_keys() {
+        let directory = tempfile::tempdir().expect("create scratch directory");
+        let path = directory.path().join(DATABASE_FILE);
+        let connection = connect(&path).expect("connect");
+
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("read journal mode");
+        assert_eq!(journal_mode, "wal");
+        let foreign_keys: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("read foreign keys");
+        assert_eq!(foreign_keys, 1);
+    }
+
+    #[test]
+    fn mints_distinct_version_four_identifiers() {
+        let directory = tempfile::tempdir().expect("create scratch directory");
+        let path = directory.path().join(DATABASE_FILE);
+        let connection = connect(&path).expect("connect");
+
+        let first = mint_uuid(&connection).expect("mint");
+        let second = mint_uuid(&connection).expect("mint");
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 36);
+        assert_eq!(first.as_bytes()[14], b'4', "version nibble: {first}");
+        assert!(
+            matches!(first.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+            "variant nibble: {first}"
+        );
+    }
+}

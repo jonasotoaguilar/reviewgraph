@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/cli", "crates/core", "crates/storage"]
+resolver = "3"
