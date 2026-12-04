@@ -1109,12 +1109,14 @@ fn check_worker_document(args: &WorkerCheckArgs) -> Result<WorkerCheckReport, Fa
             args.tool, args.document
         ))
     })?;
-    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
-        Failure::invalid_usage(format!(
-            "{}: the document is not valid JSON: {error}",
-            args.tool
-        ))
-    })?;
+    let parsed: serde_json::Value = serde_json::from_str::<StrictJson>(&text)
+        .map(|strict| strict.0)
+        .map_err(|error| {
+            Failure::invalid_usage(format!(
+                "{}: the document is not valid JSON: {error}",
+                args.tool
+            ))
+        })?;
     contract
         .validate(&document_of(&parsed))
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
@@ -1127,6 +1129,91 @@ fn check_worker_document(args: &WorkerCheckArgs) -> Result<WorkerCheckReport, Fa
 }
 
 /// The document text, from the named file or from standard input for `-`.
+/// A JSON value that refuses a repeated key in one object.
+///
+/// `serde_json` keeps the last value of a repeated key, so two readers of the
+/// same document can disagree about what a worker sent. A document that says
+/// `"risk": "invalid", "risk": "low"` is ambiguous rather than lenient.
+struct StrictJson(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+    type Value = StrictJson;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value without repeated keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::from(value)))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::from(value)))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::from(value)))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::String(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::String(value)))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Null))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(StrictJson(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(StrictJson(serde_json::Value::Array(items)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error as _;
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(A::Error::custom(format!(
+                    "the document repeats the key `{key}`"
+                )));
+            }
+            let StrictJson(value) = map.next_value()?;
+            object.insert(key, value);
+        }
+        Ok(StrictJson(serde_json::Value::Object(object)))
+    }
+}
+
 fn read_document(args: &WorkerCheckArgs) -> std::io::Result<String> {
     if args.document == "-" {
         let mut text = String::new();

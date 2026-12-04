@@ -127,13 +127,13 @@ fn rg_start_matches_the_prd_plan() {
             ("reason", false)
         ]
     );
-    assert_eq!(kind_of(review, "lens"), Kind::Choice(LENSES));
+    assert_eq!(kind_of(review, "lens"), Kind::Lens);
     assert_eq!(kind_of(review, "checks"), Kind::Texts);
     assert_eq!(kind_of(review, "symbols"), Kind::Texts);
 
     let skipped = object_fields(start.fields(), "skipped");
     assert_eq!(shape(skipped), [("lens", true), ("reason", true)]);
-    assert_eq!(kind_of(skipped, "lens"), Kind::Choice(LENSES));
+    assert_eq!(kind_of(skipped, "lens"), Kind::Lens);
 
     // FR-19 returns immediately; scheduling is daemon-owned.
     assert_eq!(start.result(), r#"{accepted, job_ids, status: "queued"}"#);
@@ -146,6 +146,8 @@ fn rg_submit_matches_the_prd_result() {
         shape(submit.fields()),
         [
             ("verdict", true),
+            ("job_id", false),
+            ("commit", false),
             ("checks", false),
             ("findings", false),
             ("limitations", false)
@@ -247,7 +249,19 @@ fn rg_submit_matches_the_prd_result() {
         Kind::Choice(EXPLOITABILITY)
     );
     let blast = object_fields(security, "blast_radius");
-    assert_eq!(shape(blast), [("level", true), ("scope", true)]);
+    // FR-22 asks for the impact evidence; the PRD fixes no names for it, so the
+    // extras are accepted but never required.
+    assert_eq!(
+        shape(blast),
+        [
+            ("level", true),
+            ("scope", true),
+            ("rationale", false),
+            ("downstream_symbols", false),
+            ("boundaries", false),
+            ("assets", false)
+        ]
+    );
     assert_eq!(kind_of(blast, "level"), Kind::Choice(BLAST_LEVELS));
     assert_eq!(
         shape(object_fields(security, "source_control")),
@@ -373,6 +387,13 @@ fn an_empty_plan_is_accepted() {
         ("commit", Document::Text("full-git-sha")),
         ("risk", Document::Text("low")),
         ("reviews", Document::Array(Vec::new())),
+        (
+            "skipped",
+            Document::Array(vec![Document::Object(vec![
+                ("lens", Document::Text("security")),
+                ("reason", Document::Text("no lens applies")),
+            ])]),
+        ),
     ]);
     check("rg-router", "rg_start", &plan).expect("an empty plan is valid");
 }

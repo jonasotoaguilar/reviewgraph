@@ -833,3 +833,119 @@ fn worker_roles_still_reports_the_allowlists() {
     );
     assert_eq!(listed.len(), 5);
 }
+
+#[test]
+fn a_repeated_key_is_refused_instead_of_keeping_the_last_value() {
+    // Two readers of the same document must not disagree about what was sent.
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_start",
+            "--role",
+            "rg-router",
+            "--json",
+        ],
+        &ROUTER_PLAN.replacen(
+            r#""risk": "high""#,
+            r#""risk": "invalid", "risk": "high""#,
+            1,
+        ),
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    assert!(stderr(&output).contains("repeats the key `risk`"));
+}
+
+#[test]
+fn a_router_that_selects_no_lens_must_say_why() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let unjustified = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_start",
+            "--role",
+            "rg-router",
+            "--json",
+        ],
+        r#"{"candidate_id":"candidate-uuid","commit":"full-git-sha","risk":"low","reviews":[]}"#,
+    );
+    refused(&unjustified, "rg_start", "reviews");
+
+    let justified = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_start",
+            "--role",
+            "rg-router",
+            "--json",
+        ],
+        r#"{"candidate_id":"candidate-uuid","commit":"full-git-sha","risk":"low","reviews":[],
+            "skipped":[{"lens":"security","reason":"no lens applies"}]}"#,
+    );
+    accepted(&justified, "rg_start", "rg-router");
+}
+
+#[test]
+fn a_findings_verdict_needs_findings() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_submit",
+            "--job",
+            "review",
+            "--json",
+        ],
+        r#"{"verdict":"findings"}"#,
+    );
+    refused(&output, "rg_submit", "findings");
+}
+
+#[test]
+fn a_lens_may_be_named_by_its_profile_spelling() {
+    // FR-19's wire sample uses the short name; the profile files carry `rg-`.
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let aliased = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_start",
+            "--role",
+            "rg-router",
+            "--json",
+        ],
+        r#"{"candidate_id":"candidate-uuid","commit":"full-git-sha","risk":"low",
+            "reviews":[{"lens":"rg-security","checks":["security/authorization"]}]}"#,
+    );
+    accepted(&aliased, "rg_start", "rg-router");
+
+    let unknown = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_start",
+            "--role",
+            "rg-router",
+            "--json",
+        ],
+        r#"{"candidate_id":"candidate-uuid","commit":"full-git-sha","risk":"low",
+            "reviews":[{"lens":"acme/accessibility","checks":["x"]}]}"#,
+    );
+    refused(&unknown, "rg_start", "reviews[0].lens");
+}

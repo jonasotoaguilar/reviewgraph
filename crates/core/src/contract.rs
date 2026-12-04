@@ -99,6 +99,11 @@ pub enum Kind {
     LineNumber,
     /// One of a fixed set of values.
     Choice(&'static [&'static str]),
+    /// A lens identifier: a known lens, or that lens under its `rg-` profile name.
+    ///
+    /// The FR-19 wire sample uses the short name while the profile files carry the
+    /// `rg-` prefix, so both spellings name the same built-in lens.
+    Lens,
     /// An object with exactly the given fields.
     Object(&'static [Field]),
     /// An array of objects with exactly the given fields.
@@ -186,7 +191,43 @@ impl ToolContract {
                 "the document must be a JSON object".to_owned(),
             ));
         };
-        validate_fields(self.tool, "", fields, self.fields)
+        validate_fields(self.tool, "", fields, self.fields)?;
+        self.validate_rules(fields)
+    }
+
+    /// The rules a field-by-field check cannot express.
+    fn validate_rules(&self, fields: &[(&str, Document<'_>)]) -> Result<(), Error> {
+        let value = |name: &str| {
+            fields
+                .iter()
+                .find(|(field, _)| *field == name)
+                .map(|(_, value)| value)
+        };
+        let empty = |name: &str| match value(name) {
+            Some(Document::Array(items)) => items.is_empty(),
+            Some(_) => false,
+            None => true,
+        };
+        match self.tool {
+            // FR-19: a router that selects nothing must say why, because the
+            // routing decision is recorded separately from coverage.
+            "rg_start" if empty("reviews") && empty("skipped") => Err(refuse(
+                self.tool,
+                "field `reviews` is empty, so `skipped` must justify why no lens applies"
+                    .to_owned(),
+            )),
+            // FR-20: a verdict must agree with what it reports.
+            "rg_submit" => match value("verdict") {
+                Some(Document::Text(verdict)) if *verdict == "findings" && empty("findings") => {
+                    Err(refuse(
+                        self.tool,
+                        "field `verdict` is `findings`, so `findings` must not be empty".to_owned(),
+                    ))
+                }
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
     }
 }
 
@@ -207,6 +248,12 @@ const SECURITY_FIELDS: &[Field] = &[
 const BLAST_RADIUS_FIELDS: &[Field] = &[
     required("level", Kind::Choice(BLAST_LEVELS)),
     required("scope", Kind::Text),
+    // FR-22 asks for the downstream reach and what it crosses; the PRD fixes no
+    // field names for them, so they are accepted but not required.
+    optional("rationale", Kind::Text),
+    optional("downstream_symbols", Kind::Texts),
+    optional("boundaries", Kind::Texts),
+    optional("assets", Kind::Texts),
 ];
 
 /// One end of the causal trace: the evidence that establishes it.
@@ -242,17 +289,14 @@ const CHECK_FIELDS: &[Field] = &[
 
 /// One review the router selected: lens, check IDs, focus and reason.
 const REVIEW_FIELDS: &[Field] = &[
-    required("lens", Kind::Choice(LENSES)),
+    required("lens", Kind::Lens),
     required("checks", Kind::Texts),
     optional("symbols", Kind::Texts),
     optional("reason", Kind::Text),
 ];
 
 /// One lens the router set aside, with the justification that records it.
-const SKIPPED_FIELDS: &[Field] = &[
-    required("lens", Kind::Choice(LENSES)),
-    required("reason", Kind::Text),
-];
+const SKIPPED_FIELDS: &[Field] = &[required("lens", Kind::Lens), required("reason", Kind::Text)];
 
 /// FR-19: the router's whole state of evidence, or a justified empty plan.
 const START: ToolContract = ToolContract {
@@ -273,6 +317,10 @@ const SUBMIT: ToolContract = ToolContract {
     tool: "rg_submit",
     fields: &[
         required("verdict", Kind::Choice(VERDICTS)),
+        // FR-20: the daemon derives these from the capability and validates any
+        // the caller repeats, so they are accepted rather than refused.
+        optional("job_id", Kind::Text),
+        optional("commit", Kind::Text),
         optional("checks", Kind::Objects(CHECK_FIELDS)),
         optional("findings", Kind::Objects(FINDING_FIELDS)),
         optional("limitations", Kind::Texts),
@@ -442,6 +490,21 @@ fn validate_value(tool: &str, path: &str, kind: Kind, value: &Document<'_>) -> R
                 tool,
                 format!("field `{path}` must be a whole number"),
             )),
+        },
+        Kind::Lens => match value {
+            Document::Text(text) => {
+                let name = text.trim();
+                let bare = name.strip_prefix("rg-").unwrap_or(name);
+                if LENSES.contains(&bare) {
+                    Ok(())
+                } else {
+                    Err(refuse(
+                        tool,
+                        format!("field `{path}` must be one of: {}", LENSES.join(", ")),
+                    ))
+                }
+            }
+            _ => Err(refuse(tool, format!("field `{path}` must be a string"))),
         },
         Kind::Choice(allowed) => match value {
             Document::Text(text) if allowed.contains(text) => Ok(()),
