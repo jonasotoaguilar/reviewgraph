@@ -173,26 +173,41 @@ impl CommitDelta {
 pub fn read_commit_delta(repo: &Path, base: &str, head: &str) -> Result<CommitDelta, Error> {
     let base_commit = resolve_commit(repo, base)?;
     let head_commit = resolve_commit(repo, head)?;
-    let common = [
-        "diff",
-        "-z",
-        "--find-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        base_commit.as_str(),
-        head_commit.as_str(),
-        "--",
+    // Attributes normally come from the worktree, so an untracked
+    // `.gitattributes` could reclassify a committed delta and even report a text
+    // file as binary. Pinning them to the head tree keeps the answer a function
+    // of the commits alone. Git older than 2.40 has no such option; there the
+    // system attributes file is still suppressed and the worktree file is the
+    // only remaining influence.
+    let mut common = vec![
+        format!("--attr-source={head_commit}"),
+        "diff".to_owned(),
+        "-z".to_owned(),
+        "--find-renames".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
+        base_commit.clone(),
+        head_commit.clone(),
+        "--".to_owned(),
     ];
+    let supports_attr_source = git_output_owned(
+        repo,
+        &["--attr-source=HEAD".to_owned(), "version".to_owned()],
+    )
+    .is_ok();
+    if !supports_attr_source {
+        common.remove(0);
+    }
 
     let name_status = {
         let mut args = common.to_vec();
-        args.insert(1, "--name-status");
-        git_output(repo, &args)?
+        args.insert(common.len() - 6, "--name-status".to_owned());
+        git_output_owned(repo, &args)?
     };
     let numstat = {
         let mut args = common.to_vec();
-        args.insert(1, "--numstat");
-        git_output(repo, &args)?
+        args.insert(common.len() - 6, "--numstat".to_owned());
+        git_output_owned(repo, &args)?
     };
 
     let changes = parse_name_status(&name_status)?;
@@ -377,6 +392,11 @@ fn is_selected(path: &str, extensions: &[&str]) -> bool {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extensions.contains(&extension))
+}
+
+fn git_output_owned(repo: &Path, args: &[String]) -> Result<Vec<u8>, Error> {
+    let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+    git_output(repo, &borrowed)
 }
 
 fn git_output(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {

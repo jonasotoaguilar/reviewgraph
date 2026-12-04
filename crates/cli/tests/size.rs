@@ -453,3 +453,33 @@ fn json_envelope_keys_are_stable() {
         ])
     );
 }
+
+#[test]
+fn untracked_diff_attributes_cannot_reclassify_a_committed_delta() {
+    let fixture = added_lines_fixture(801);
+    let repo = fixture.dir.path();
+    let args = [
+        "size",
+        "--base",
+        fixture.base.as_str(),
+        "--head",
+        fixture.head.as_str(),
+        "--json",
+    ];
+    let before = run(repo, &args);
+    assert_eq!(before.status.code(), Some(0), "{}", stderr(&before));
+    let before = envelope(&before);
+    assert_eq!(before["data"]["changed_lines"], 801);
+    assert_eq!(before["data"]["class"], "oversized");
+
+    write(repo, ".gitattributes", "bulk.txt -diff\n");
+    assert_eq!(
+        git(repo, &["status", "--short", "--", ".gitattributes"]),
+        "?? .gitattributes\n"
+    );
+
+    let after = run(repo, &args);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr(&after));
+    assert_eq!(envelope(&after)["data"], before["data"]);
+    assert!(!repo.join(".git/reviewgraph").exists());
+}
