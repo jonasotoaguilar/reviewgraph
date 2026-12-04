@@ -20,6 +20,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Pi headless worker boundary | Verified on Pi 1.8.0 with a synthetic provider | `spikes/pi-headless` |
 | Repository database, migration, candidate identity and close | Implemented and verified | `crates/storage`, `candidate open`/`status`/`close` |
 | Structural graph persisted per revision | Implemented and verified | `store_graph`, `direct_callers`, `graph_counts` |
+| Evidence retention and collection | Implemented and verified | `reviewgraph gc`, schema version four |
 | Daemon, hooks, jobs, findings, coverage | Not started | — |
 
 ## Workstreams and dependencies
@@ -29,7 +30,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | ID | Workstream | Depends on | PRD |
 | --- | --- | --- | --- |
 | W1 | Persistence and candidate identity | — | FR-02, FR-10, §4 |
-| W2 | Event capture, hooks and daemon | W1 | FR-01, FR-03 |
+| W2 | Event capture, hooks and daemon | W1 (done) | FR-01, FR-03 |
 | W3 | Review pipeline and job queue | W1, W2 | FR-03, FR-06, FR-10 |
 | W4 | Pi worker integration and tool contracts | W3, Pi spike | FR-16 to FR-21 |
 | W5 | Unbiased finding reconciliation | W4 | FR-27 |
@@ -49,7 +50,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 2. Done: candidate identity bound to the full branch ref, a pinned base commit and tree, a head commit and a generation, minted once and stable across restarts.
 3. Done: `candidate open` and `candidate status` with the existing envelope and exit codes.
 4. Done: `candidate close` with a recorded reason, which needed schema version two.
-5. Pending: retention and garbage collection for unreferenced evidence.
+5. Done: retention and collection, with a dry run that copies the store instead of opening it, since a read-only handle still writes sidecars.
 6. Done: persist the structural graph per revision in schema version three, with stored answers proven equal to in-memory answers.
 
 **Tests.** A candidate survives a daemon restart with its base pin unchanged; advancing the base leaves an existing candidate's answers identical; two candidates of the same repository never share graph rows; a migration on an empty database reaches the current version.
