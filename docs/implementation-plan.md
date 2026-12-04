@@ -23,7 +23,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Evidence retention and collection | Implemented and verified | `reviewgraph gc`, schema version four |
 | Reversible Git hooks and durable event capture | Implemented and verified | `hooks install/status/uninstall`, schema version five |
 | Event reconciliation (`sync`) | Implemented and verified | schema version six, detached HEAD disclosed |
-| Daemon | Not started | — |
+| Daemon: reconcile on start, on hooks and on an interval | Implemented and verified | schema version seven, `daemon start|stop|status` |
 
 ## Workstreams and dependencies
 
