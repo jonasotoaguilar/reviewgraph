@@ -33,7 +33,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | --- | --- | --- | --- |
 | W1 | Persistence and candidate identity | — | FR-02, FR-10, §4 |
 | W2 | Event capture, hooks and daemon | W1 (done) | FR-01, FR-03 |
-| W3 | Review pipeline and job queue | W1, W2 | FR-03, FR-06, FR-10 |
+| W3 | Review pipeline and job queue (sizing done) | W1, W2 (done) | FR-03, FR-06, FR-10 |
 | W4 | Pi worker integration and tool contracts | W3, Pi spike | FR-16 to FR-21 |
 | W5 | Unbiased finding reconciliation | W4 | FR-27 |
 | W6 | Check catalog v2 and lens manifests | W4 | FR-05, FR-28 |
