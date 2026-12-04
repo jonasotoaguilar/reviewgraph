@@ -697,23 +697,51 @@ fn a_hook_wakes_a_pass_before_the_interval_elapses() {
 }
 
 #[test]
-fn a_wake_that_arrives_during_a_pass_is_not_swallowed() {
+fn a_wake_that_arrives_after_the_ref_snapshot_is_not_swallowed() {
     let (dir, base) = repository();
     let repo = dir.path();
     run(repo, &["sync", "--json"]);
 
-    // Holding the store's write reservation makes the startup pass wait, so a
-    // wake written in that window is deterministic rather than a race.
-    let holder = rusqlite::Connection::open(database(repo)).unwrap();
-    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // The pass reads refs through `git rev-list`. A shim holds that call open
+    // after it has already answered, which is the only moment where a wake can
+    // arrive behind a pass that has taken its snapshot. Without the shim the
+    // interleaving is a race no test can hit on purpose.
+    let shim = tempfile::tempdir().expect("create the shim directory");
+    let marker = shim.path().join("rev-list-returned");
+    let real_git = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("find git");
+    let real_git = String::from_utf8(real_git.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *rev-list*)\n  {real_git} \"$@\" || exit $?\n  : > \"{}\"\n  sleep 1\n  exit 0;;\nesac\nexec {real_git} \"$@\"\n",
+        marker.display()
+    );
+    let git_path = shim.path().join("git");
+    fs::write(&git_path, script).expect("write the shim");
+    let mut permissions = fs::metadata(&git_path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&git_path, permissions).expect("make the shim executable");
 
-    let child = start(repo, 3600);
-    wait_for("the daemon to take its lease", || {
-        let file = std::fs::OpenOptions::new().write(true).open(lease(repo));
-        let held = file.is_ok_and(|file| file.try_lock().is_err());
-        held.then_some(())
+    let interval = 3600u64.to_string();
+    let mut path = std::ffi::OsString::from(shim.path());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let child = Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
+        .current_dir(repo)
+        .env("PATH", &path)
+        .args(["daemon", "start", "--interval", &interval, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("reviewgraph daemon start runs");
+
+    wait_for("the pass to finish reading refs", || {
+        marker.is_file().then_some(())
     });
-
     git(
         repo,
         &[
@@ -722,26 +750,32 @@ fn a_wake_that_arrives_during_a_pass_is_not_swallowed() {
             "commit",
             "--allow-empty",
             "-qm",
-            "missed during pass",
+            "missed behind the pass",
         ],
     );
     let missed = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
-    let wake = common_dir(repo).join("reviewgraph").join("daemon.wake");
-    fs::write(&wake, b"wake\n").unwrap();
-    holder.execute_batch("ROLLBACK").unwrap();
+    fs::write(shim.path().join("unused"), b"").ok();
+    fs::write(
+        common_dir(repo).join("reviewgraph").join("daemon.wake"),
+        b"wake\n",
+    )
+    .expect("wake the daemon");
 
     let mut expected = vec![base, missed];
     expected.sort();
-    let observed = wait_for("the pass woken during another pass", || {
+    let observed = wait_for("the woken pass to record the missed commit", || {
         let observed = event_references(repo);
         (observed.len() >= expected.len()).then_some(observed)
     });
 
     let stopped = stop(repo);
     assert_eq!(stopped["data"]["stopped"], true);
+    let output = wait_exit(child, "the daemon to exit");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(observed, expected, "a wake behind the pass was lost");
     assert_eq!(
-        wait_exit(child, "the daemon to exit").status.code(),
-        Some(0)
+        envelope(&output)["data"]["passes"].as_u64(),
+        Some(2),
+        "a wake that arrived after the ref snapshot earned no pass of its own"
     );
-    assert_eq!(observed, expected, "a wake during a pass was lost");
 }
