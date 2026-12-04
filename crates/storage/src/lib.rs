@@ -14,13 +14,15 @@
 //! A stored revision no candidate references is removed only when retention is
 //! asked for and measures it as old; opening the store never collects. A hook
 //! event is stored once per repository, kind and ref or commit it concerns, so a
-//! repeated observation is recognized instead of recorded twice.
+//! repeated observation is recognized instead of recorded twice. Reconciliation
+//! compares those events with the commits the repository's refs reach, recording
+//! misses and marking events whose commit no ref reaches any more.
 
 mod error;
 mod git;
 pub mod hooks;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -32,7 +34,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -169,6 +171,16 @@ CREATE TABLE events (
 );
 ";
 
+/// Schema version six: whether a recorded event's commit is still reachable.
+///
+/// Reconciliation marks an event whose commit no ref reaches any more instead
+/// of deleting it, so the stored history stays honest. The column describes the
+/// current state in both directions: a commit that becomes reachable again is
+/// present again.
+const MIGRATION_6: &str = "
+ALTER TABLE events ADD COLUMN present INTEGER NOT NULL DEFAULT 1;
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -176,6 +188,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_3,
     MIGRATION_4,
     MIGRATION_5,
+    MIGRATION_6,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -293,6 +306,17 @@ pub struct RecordedEvent {
     pub event: Event,
     /// True when an identical event was already stored, so nothing was written.
     pub duplicate: bool,
+}
+
+/// The outcome of reconciling stored events with the commits Git's refs reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventSync {
+    /// Commits that had no event before this reconciliation.
+    pub recorded: u64,
+    /// Reachable commits whose event was already stored.
+    pub already_recorded: u64,
+    /// Stored events whose commit no current ref reaches any more.
+    pub marked_missing: u64,
 }
 
 /// The store of one repository.
@@ -750,30 +774,87 @@ impl Database {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = transaction.execute(
-            "INSERT INTO events (repository_id, kind, reference, recorded_at)
-             VALUES (?1, ?2, ?3, datetime('now'))
-             ON CONFLICT (repository_id, kind, reference) DO NOTHING",
-            params![repository_id, kind, reference],
-        )?;
-        let event = transaction.query_row(
-            "SELECT id, kind, reference, recorded_at FROM events
-              WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3",
-            params![repository_id, kind, reference],
-            |row| {
-                Ok(Event {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    reference: row.get(2)?,
-                    recorded_at: row.get(3)?,
-                })
-            },
-        )?;
+        let recorded = upsert_event(&transaction, repository_id, kind, reference)?;
         transaction.commit()?;
-        Ok(RecordedEvent {
-            event,
-            duplicate: inserted == 0,
-        })
+        Ok(recorded)
+    }
+
+    /// Reconcile stored `post-commit` events with the commits the repository's
+    /// refs actually reach.
+    ///
+    /// Every reachable commit with no event is recorded, every reachable commit
+    /// whose event is already stored is reported as already recorded, and every
+    /// stored event whose commit no ref reaches is marked missing instead of
+    /// deleted. Every write of one pass is one immediate transaction, so a
+    /// complete second run changes nothing. Only local refs are read: this never
+    /// fetches and never changes a commit or a ref.
+    pub fn sync_events(&mut self, worktree: &Path) -> Result<EventSync, Error> {
+        let repository_id = self.repository.id;
+        // Read the stored events before asking Git what it reaches. An event
+        // recorded concurrently after this read is not in the snapshot, so this
+        // pass can never mark a commit that was created while it ran as missing.
+        let stored = {
+            let mut statement = self.connection.prepare(
+                "SELECT reference, present FROM events
+                  WHERE repository_id = ?1 AND kind = ?2",
+            )?;
+            let rows = statement
+                .query_map(params![repository_id, crate::hooks::POST_COMMIT], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })?;
+            rows.collect::<rusqlite::Result<BTreeMap<String, bool>>>()?
+        };
+        let reachable = git::reachable_commits(worktree)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut sync = EventSync {
+            recorded: 0,
+            already_recorded: 0,
+            marked_missing: 0,
+        };
+        for commit in &reachable {
+            match stored.get(commit) {
+                Some(true) => sync.already_recorded += 1,
+                Some(false) => {
+                    transaction.execute(
+                        "UPDATE events SET present = 1
+                          WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3
+                            AND present = 0",
+                        params![repository_id, crate::hooks::POST_COMMIT, commit],
+                    )?;
+                    sync.already_recorded += 1;
+                }
+                None => {
+                    let recorded = upsert_event(
+                        &transaction,
+                        repository_id,
+                        crate::hooks::POST_COMMIT,
+                        commit,
+                    )?;
+                    if recorded.duplicate {
+                        // A hook recorded this commit while this pass ran.
+                        sync.already_recorded += 1;
+                    } else {
+                        sync.recorded += 1;
+                    }
+                }
+            }
+        }
+        for (reference, present) in &stored {
+            if *present && !reachable.contains(reference) {
+                let marked = transaction.execute(
+                    "UPDATE events SET present = 0
+                      WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3
+                        AND present = 1",
+                    params![repository_id, crate::hooks::POST_COMMIT, reference],
+                )?;
+                sync.marked_missing += marked as u64;
+            }
+        }
+        transaction.commit()?;
+        Ok(sync)
     }
 
     /// Delete stored graph revisions written before `cutoff` that no candidate
@@ -903,6 +984,41 @@ fn row_count(connection: &Connection, table: &str, graph_revision_id: i64) -> Re
         |row| row.get(0),
     )?;
     Ok(count as u64)
+}
+
+/// Store one event if it is new, or report the identical stored row.
+///
+/// This is the one insert path for both a hook observation and reconciliation,
+/// so the unique event identity and the duplicate outcome cannot drift apart.
+fn upsert_event(
+    transaction: &rusqlite::Transaction<'_>,
+    repository_id: i64,
+    kind: &str,
+    reference: &str,
+) -> Result<RecordedEvent, Error> {
+    let inserted = transaction.execute(
+        "INSERT INTO events (repository_id, kind, reference, recorded_at)
+         VALUES (?1, ?2, ?3, datetime('now'))
+         ON CONFLICT (repository_id, kind, reference) DO NOTHING",
+        params![repository_id, kind, reference],
+    )?;
+    let event = transaction.query_row(
+        "SELECT id, kind, reference, recorded_at FROM events
+          WHERE repository_id = ?1 AND kind = ?2 AND reference = ?3",
+        params![repository_id, kind, reference],
+        |row| {
+            Ok(Event {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                reference: row.get(2)?,
+                recorded_at: row.get(3)?,
+            })
+        },
+    )?;
+    Ok(RecordedEvent {
+        event,
+        duplicate: inserted == 0,
+    })
 }
 
 /// A revision the retention rule selects, with the rows it owns.

@@ -52,6 +52,8 @@ enum Command {
     Gc(GcArgs),
     /// Install, inspect and remove the hooks that capture repository events.
     Hooks(HooksArgs),
+    /// Reconcile recorded events with the commits this repository's refs reach.
+    Sync(SyncArgs),
 }
 
 #[derive(Debug, Args)]
@@ -218,6 +220,17 @@ struct HookRecordArgs {
     kind: String,
 }
 
+#[derive(Debug, Args)]
+struct SyncArgs {
+    /// Git repository to reconcile; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -330,6 +343,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 Ok(())
             }
         },
+        Command::Sync(args) => {
+            let report = synchronize(args)?;
+            if args.json {
+                print_json(&report, &[]);
+            } else {
+                print_sync_human(&report);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -363,6 +385,19 @@ fn record_event(args: &HookRecordArgs) -> Result<EventData, Failure> {
             Err(Failure::runtime(error))
         }
     }
+}
+
+/// Reconcile recorded events with the commits the repository's refs reach.
+fn synchronize(args: &SyncArgs) -> Result<SyncReport, Failure> {
+    let mut database = Database::open(&args.repo).map_err(Failure::runtime)?;
+    let sync = database.sync_events(&args.repo).map_err(Failure::runtime)?;
+    Ok(SyncReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        recorded: sync.recorded,
+        already_recorded: sync.already_recorded,
+        marked_missing: sync.marked_missing,
+    })
 }
 
 /// Open a candidate for a branch, or return the active one it already has.
@@ -572,6 +607,19 @@ fn print_event_human(event: &EventData) {
     println!(
         "event {} {} {outcome} at {}",
         event.event.kind, event.event.reference, event.event.recorded_at
+    );
+}
+
+fn print_sync_human(report: &SyncReport) {
+    println!("repository {}", report.repository);
+    println!("recorded {}", count(report.recorded, "event", "events"));
+    println!(
+        "already recorded {}",
+        count(report.already_recorded, "event", "events")
+    );
+    println!(
+        "marked {} as no longer present",
+        count(report.marked_missing, "event", "events")
     );
 }
 
@@ -975,6 +1023,16 @@ struct HooksReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     layout_detail: Option<String>,
     hooks: Vec<HookEntryReport>,
+}
+
+/// One reconciliation of stored events with the commits refs actually reach.
+#[derive(Serialize)]
+struct SyncReport {
+    repository: String,
+    database: String,
+    recorded: u64,
+    already_recorded: u64,
+    marked_missing: u64,
 }
 
 /// One managed hook name and what its path holds.

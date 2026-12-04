@@ -75,8 +75,9 @@ fn records_one_event_per_kind_and_reference_and_detects_a_repeat() {
             "kind".to_owned(),
             "reference".to_owned(),
             "recorded_at".to_owned(),
+            "present".to_owned(),
         ],
-        "an event records the repository, its kind, what it concerns and when"
+        "an event records the repository, its kind, what it concerns, when and whether it is still present"
     );
 
     let rows: Vec<(String, String)> = connection

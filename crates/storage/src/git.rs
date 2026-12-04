@@ -2,6 +2,7 @@
 //! branch and commit ids. The worktree is only the execution context; the store
 //! is keyed by the common directory every linked worktree shares.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -87,6 +88,28 @@ pub(crate) fn hooks_path(repo: &Path) -> Result<PathBuf, Error> {
         stderr: "output is not valid UTF-8".to_owned(),
     })?;
     Ok(PathBuf::from(text.trim_end_matches(['\n', '\r'])))
+}
+
+/// Every commit reachable from the repository's refs, as Git reports them now.
+///
+/// Only refs that already exist locally are read: this neither fetches nor
+/// changes a ref or a commit. The commits are deduplicated and sorted, so a
+/// caller records each one once in a stable order.
+pub(crate) fn reachable_commits(repo: &Path) -> Result<BTreeSet<String>, Error> {
+    let command = "git rev-list --all";
+    let output = run(repo, &["rev-list", "--all"])?;
+    if !output.status.success() {
+        return Err(git_failure(command, &output));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| Error::Git {
+        command: command.to_owned(),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })?;
+    Ok(text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn run(repo: &Path, args: &[&str]) -> Result<Output, Error> {
