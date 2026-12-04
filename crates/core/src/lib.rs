@@ -9,7 +9,10 @@
 mod error;
 mod git;
 mod graph;
+mod impact;
 
+pub use code2graph::SymbolKind;
 pub use error::Error;
 pub use git::{CommittedSources, read_committed_sources};
 pub use graph::{Caller, StructuralGraph, UnresolvedCall};
+pub use impact::{ChangeImpact, ChangedSymbol, SymbolChange};

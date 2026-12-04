@@ -1,7 +1,8 @@
 //! Behaviour of the committed-tree reader and the structural impact queries.
 
 use reviewgraph_core::{
-    Caller, CommittedSources, Error, StructuralGraph, UnresolvedCall, read_committed_sources,
+    Caller, ChangeImpact, ChangedSymbol, CommittedSources, Error, StructuralGraph, SymbolChange,
+    SymbolKind, UnresolvedCall, read_committed_sources,
 };
 use std::fs;
 use std::path::Path;
@@ -419,5 +420,133 @@ fn reports_every_unresolved_call_site_separately() {
                 line: 1,
             },
         ]
+    );
+}
+
+#[test]
+fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(
+        repo,
+        "src/api.ts",
+        "export function stable() { return 0; }\nexport function kept() { return 1; }\nexport function target() { return 1; }\nexport function removed() {}\n",
+    );
+    write(
+        repo,
+        "src/target-caller.ts",
+        "import { target } from './api';\nexport function targetCaller() { target(); }\n",
+    );
+    write(
+        repo,
+        "src/kept-caller.ts",
+        "import { kept } from './api';\nexport function keptCaller() { kept(); }\n",
+    );
+    write(
+        repo,
+        "src/removed-caller.ts",
+        "import { removed } from './api';\nexport function oldCaller() { removed(); }\n",
+    );
+    let base = commit(repo, "base");
+
+    git(repo, &["switch", "-qc", "candidate"]);
+    write(
+        repo,
+        "src/api.ts",
+        "export function added() {}\nexport function stable() { return 0; }\nexport function kept() { return 2; }\nexport function target() { return 2; }\n",
+    );
+    write(
+        repo,
+        "src/added-caller.ts",
+        "import { target, added } from './api';\nexport function newCaller() { target(); added(); kept(); }\n",
+    );
+    fs::remove_file(repo.join("src/removed-caller.ts")).unwrap();
+    let head = commit(repo, "candidate");
+
+    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head))
+        .expect("compare committed candidates");
+    assert_eq!(
+        impact,
+        ChangeImpact {
+            changed: vec![
+                ChangedSymbol {
+                    file: "src/added-caller.ts".into(),
+                    name: "newCaller".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Added,
+                    callers: vec![],
+                    lost_callers: vec![],
+                },
+                ChangedSymbol {
+                    file: "src/api.ts".into(),
+                    name: "added".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Added,
+                    callers: vec![Caller {
+                        file: "src/added-caller.ts".into(),
+                        symbol: "newCaller".into(),
+                        line: 2,
+                    }],
+                    lost_callers: vec![],
+                },
+                ChangedSymbol {
+                    file: "src/api.ts".into(),
+                    name: "kept".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Modified,
+                    callers: vec![Caller {
+                        file: "src/kept-caller.ts".into(),
+                        symbol: "keptCaller".into(),
+                        line: 2,
+                    }],
+                    lost_callers: vec![],
+                },
+                ChangedSymbol {
+                    file: "src/api.ts".into(),
+                    name: "removed".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Removed,
+                    callers: vec![],
+                    lost_callers: vec![Caller {
+                        file: "src/removed-caller.ts".into(),
+                        symbol: "oldCaller".into(),
+                        line: 2,
+                    }],
+                },
+                ChangedSymbol {
+                    file: "src/api.ts".into(),
+                    name: "target".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Modified,
+                    callers: vec![
+                        Caller {
+                            file: "src/added-caller.ts".into(),
+                            symbol: "newCaller".into(),
+                            line: 2,
+                        },
+                        Caller {
+                            file: "src/target-caller.ts".into(),
+                            symbol: "targetCaller".into(),
+                            line: 2,
+                        },
+                    ],
+                    lost_callers: vec![],
+                },
+                ChangedSymbol {
+                    file: "src/removed-caller.ts".into(),
+                    name: "oldCaller".into(),
+                    kind: SymbolKind::Function,
+                    change: SymbolChange::Removed,
+                    callers: vec![],
+                    lost_callers: vec![],
+                },
+            ],
+            unresolved: vec![UnresolvedCall {
+                file: "src/added-caller.ts".into(),
+                name: "kept".into(),
+                line: 2,
+            }],
+        }
     );
 }

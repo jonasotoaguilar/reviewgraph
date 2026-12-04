@@ -61,6 +61,11 @@ impl StructuralGraph {
         Ok(Self { graph, call_sites })
     }
 
+    /// Every extracted definition, including module namespace symbols.
+    pub(crate) fn symbols(&self) -> &[Symbol] {
+        &self.graph.symbols
+    }
+
     /// Resolved direct callers of `name` in `file`, sorted by file, symbol, line.
     ///
     /// Only call edges with `Scoped` or `Exact` confidence are callers. A target

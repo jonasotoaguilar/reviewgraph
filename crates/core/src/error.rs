@@ -49,6 +49,13 @@ pub enum Error {
         /// How many symbols in the file carry that name.
         matches: usize,
     },
+    /// A symbol's recorded byte span does not fit its committed source text.
+    InvalidSymbolSpan {
+        /// Repository-relative path of the offending file.
+        file: String,
+        /// Name of the offending symbol.
+        name: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -75,6 +82,12 @@ impl fmt::Display for Error {
                 matches,
             } => {
                 write!(formatter, "{matches} symbols named `{name}` in `{file}`")
+            }
+            Self::InvalidSymbolSpan { file, name } => {
+                write!(
+                    formatter,
+                    "symbol `{name}` in `{file}` has a span outside its committed source"
+                )
             }
         }
     }
