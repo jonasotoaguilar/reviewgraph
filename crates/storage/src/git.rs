@@ -29,6 +29,12 @@ pub(crate) fn common_dir(repo: &Path) -> Result<PathBuf, Error> {
 }
 
 /// Full symbolic name of the branch checked out at `repo`, or `None` when detached.
+/// Whether `HEAD` is detached, so a caller can say so instead of guessing.
+pub(crate) fn detached_head(repo: &Path) -> Result<bool, Error> {
+    let output = run(repo, &["symbolic-ref", "-q", "HEAD"])?;
+    Ok(!output.status.success())
+}
+
 pub(crate) fn current_branch(repo: &Path) -> Result<Option<String>, Error> {
     let output = run(repo, &["symbolic-ref", "--quiet", "HEAD"])?;
     if !output.status.success() {
@@ -93,11 +99,13 @@ pub(crate) fn hooks_path(repo: &Path) -> Result<PathBuf, Error> {
 /// Every commit reachable from the repository's refs, as Git reports them now.
 ///
 /// Only refs that already exist locally are read: this neither fetches nor
-/// changes a ref or a commit. The commits are deduplicated and sorted, so a
-/// caller records each one once in a stable order.
+/// changes a ref or a commit. `HEAD` is deliberately excluded: a commit that
+/// exists only on a detached HEAD is not on any branch, so recording it would
+/// claim history that a later checkout silently marks gone. The commits are
+/// deduplicated and sorted, so a caller records each one once in a stable order.
 pub(crate) fn reachable_commits(repo: &Path) -> Result<BTreeSet<String>, Error> {
-    let command = "git rev-list --all";
-    let output = run(repo, &["rev-list", "--all"])?;
+    let command = "git rev-list --branches --tags --remotes";
+    let output = run(repo, &["rev-list", "--branches", "--tags", "--remotes"])?;
     if !output.status.success() {
         return Err(git_failure(command, &output));
     }

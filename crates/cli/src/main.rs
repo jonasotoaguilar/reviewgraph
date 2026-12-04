@@ -345,8 +345,17 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
         },
         Command::Sync(args) => {
             let report = synchronize(args)?;
+            let warnings = if report.detached_head {
+                vec![Warning {
+                    kind: "detached_head",
+                    reason: "commits on HEAD are not on a branch and are not recorded",
+                    count: 1,
+                }]
+            } else {
+                Vec::new()
+            };
             if args.json {
-                print_json(&report, &[]);
+                print_json(&report, &warnings);
             } else {
                 print_sync_human(&report);
             }
@@ -394,6 +403,7 @@ fn synchronize(args: &SyncArgs) -> Result<SyncReport, Failure> {
     Ok(SyncReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
+        detached_head: sync.detached_head,
         recorded: sync.recorded,
         already_recorded: sync.already_recorded,
         marked_missing: sync.marked_missing,
@@ -612,6 +622,9 @@ fn print_event_human(event: &EventData) {
 
 fn print_sync_human(report: &SyncReport) {
     println!("repository {}", report.repository);
+    if report.detached_head {
+        println!("head detached: commits on it are not on a branch and are not recorded");
+    }
     println!("recorded {}", count(report.recorded, "event", "events"));
     println!(
         "already recorded {}",
@@ -1030,6 +1043,7 @@ struct HooksReport {
 struct SyncReport {
     repository: String,
     database: String,
+    detached_head: bool,
     recorded: u64,
     already_recorded: u64,
     marked_missing: u64,

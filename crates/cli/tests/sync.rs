@@ -415,3 +415,46 @@ fn sync_never_fetches_from_a_remote_and_never_changes_a_commit() {
         "sync changes no ref"
     );
 }
+
+#[test]
+fn sync_never_records_a_commit_that_only_a_detached_head_reaches() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    init(repo);
+    let base = commit(repo, "base");
+    assert_eq!(counts(&sync(repo)), (1, 0, 0));
+
+    git(repo, &["switch", "--detach", "-q"]);
+    let detached = commit(repo, "detached only");
+    assert!(git(repo, &["for-each-ref", "--contains", &detached]).is_empty());
+
+    let preview = sync(repo);
+    assert_eq!(counts(&preview), (0, 1, 0));
+    let report = preview;
+    assert_eq!(report["data"]["detached_head"], true);
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["kind"] == "detached_head"),
+        "{report}"
+    );
+    assert!(
+        event_states(repo).iter().all(|(oid, _)| oid != &detached),
+        "a detached-only commit was recorded"
+    );
+    assert_eq!(event_states(repo), vec![(base, true)]);
+}
+
+#[test]
+fn sync_reports_a_branch_head_as_not_detached() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    init(repo);
+    commit(repo, "base");
+
+    let report = sync(repo);
+    assert_eq!(report["data"]["detached_head"], false);
+    assert!(report["warnings"].as_array().unwrap().is_empty());
+}

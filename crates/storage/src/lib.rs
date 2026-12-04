@@ -311,6 +311,11 @@ pub struct RecordedEvent {
 /// The outcome of reconciling stored events with the commits Git's refs reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventSync {
+    /// Whether `HEAD` is detached in the worktree the reconciliation ran in.
+    ///
+    /// A detached commit is on no branch, so it is not recorded: saying so is
+    /// what keeps its absence from looking like a clean result.
+    pub detached_head: bool,
     /// Commits that had no event before this reconciliation.
     pub recorded: u64,
     /// Reachable commits whose event was already stored.
@@ -790,6 +795,7 @@ impl Database {
     /// fetches and never changes a commit or a ref.
     pub fn sync_events(&mut self, worktree: &Path) -> Result<EventSync, Error> {
         let repository_id = self.repository.id;
+        let detached_head = git::detached_head(worktree)?;
         // Read the stored events before asking Git what it reaches. An event
         // recorded concurrently after this read is not in the snapshot, so this
         // pass can never mark a commit that was created while it ran as missing.
@@ -810,6 +816,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut sync = EventSync {
+            detached_head,
             recorded: 0,
             already_recorded: 0,
             marked_missing: 0,
