@@ -128,10 +128,17 @@ pub const WORKER_ROLES: &[Role] = &[ROUTER, LENS_REVIEWER, MAPPER, HUNTER, VERIF
 /// Every job kind a worker executes and the role it binds that worker to.
 ///
 /// A kind missing here binds no role, so it is refused rather than handed a
-/// general allowance.
+/// general allowance. Review work is one kind per lens, because FR-10
+/// deduplicates work by candidate, generation and lens; the lens names are the
+/// normalized ones of [`crate::route::review_kind`].
 pub const JOB_ROLES: &[(&str, &str)] = &[
     ("route", "rg-router"),
     ("review", "lens-reviewer"),
+    ("review.security", "lens-reviewer"),
+    ("review.correctness", "lens-reviewer"),
+    ("review.resilience", "lens-reviewer"),
+    ("review.maintainability", "lens-reviewer"),
+    ("review.performance", "lens-reviewer"),
     ("map", "rg-map"),
     ("hunt", "rg-hunt"),
     ("verify", "rg-verify"),

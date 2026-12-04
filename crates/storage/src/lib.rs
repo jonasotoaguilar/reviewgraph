@@ -22,7 +22,8 @@
 //! survives the process and the machine. A review job is stored once per
 //! candidate, commit, generation and kind; claiming one takes a lease and grows
 //! its attempt count, and a result is accepted only while its generation is
-//! still current.
+//! still current. A router's plan is recorded once as that job's decision, with
+//! one review job per selected lens and the lenses it set aside.
 
 pub mod daemon;
 mod error;
@@ -35,13 +36,14 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reviewgraph_core::route::{RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -254,6 +256,64 @@ const MIGRATION_9: &str = "
 ALTER TABLE jobs ADD COLUMN lease_token TEXT;
 ";
 
+/// Schema version ten: the durable routing decision of FR-19.
+///
+/// One row is one router job's whole decision: the risk it selected and the
+/// candidate, commit and generation it decided for. A review row is one selected
+/// lens with the review job it owns, its checks and its focus symbols; a skipped
+/// row is one lens that was set aside with the justification that records it. The
+/// unique router job is the idempotency rule: a repeated submission finds the
+/// decision instead of recording a second one.
+const MIGRATION_10: &str = "
+CREATE TABLE routing_decisions (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs (id),
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    risk TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE TABLE routing_reviews (
+    decision_id INTEGER NOT NULL REFERENCES routing_decisions (id),
+    position INTEGER NOT NULL,
+    lens TEXT NOT NULL,
+    reason TEXT,
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    PRIMARY KEY (decision_id, position)
+);
+
+CREATE TABLE routing_checks (
+    decision_id INTEGER NOT NULL,
+    review_position INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    check_id TEXT NOT NULL,
+    PRIMARY KEY (decision_id, review_position, position),
+    FOREIGN KEY (decision_id, review_position)
+        REFERENCES routing_reviews (decision_id, position)
+);
+
+CREATE TABLE routing_symbols (
+    decision_id INTEGER NOT NULL,
+    review_position INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    symbol_id TEXT NOT NULL,
+    PRIMARY KEY (decision_id, review_position, position),
+    FOREIGN KEY (decision_id, review_position)
+        REFERENCES routing_reviews (decision_id, position)
+);
+
+CREATE TABLE routing_skipped (
+    decision_id INTEGER NOT NULL REFERENCES routing_decisions (id),
+    position INTEGER NOT NULL,
+    lens TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (decision_id, position)
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -265,6 +325,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_7,
     MIGRATION_8,
     MIGRATION_9,
+    MIGRATION_10,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -499,6 +560,141 @@ pub struct FailedJob {
     pub job: Job,
     /// True when the job had already failed, so nothing was rewritten.
     pub duplicate: bool,
+}
+
+/// One lens the router selected, as the store recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedReview {
+    /// The built-in lens name.
+    pub lens: String,
+    /// The queued review job this lens owns.
+    pub job_id: String,
+    /// The checks the reviewer must judge.
+    pub checks: Vec<String>,
+    /// The symbols the review focuses on.
+    pub symbols: Vec<String>,
+    /// Why the lens applies, when the router said so.
+    pub reason: Option<String>,
+}
+
+/// One accepted routing decision and the review work it owns.
+///
+/// The reply is the whole answer, whether the decision was recorded now or
+/// found already stored: a duplicate submission reports the same jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedPlan {
+    /// The router job after the submission.
+    pub job: Job,
+    /// Risk the router selected.
+    pub risk: String,
+    /// One entry per selected lens, in plan order.
+    pub reviews: Vec<RoutedReview>,
+    /// One entry per set-aside lens, in plan order.
+    pub skipped: Vec<SkippedLens>,
+    /// True when the decision was already stored, so nothing was written.
+    pub duplicate: bool,
+}
+
+/// Whether the stored decision is exactly the plan submitted again.
+fn decision_matches(
+    connection: &Connection,
+    repository_id: i64,
+    job_id: &str,
+    plan: &RoutingPlan,
+) -> Result<bool, Error> {
+    let stored: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT id, risk FROM routing_decisions
+              WHERE repository_id = ?1 AND job_id = ?2",
+            params![repository_id, job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((decision_id, risk)) = stored else {
+        return Ok(false);
+    };
+    if risk != plan.risk {
+        return Ok(false);
+    }
+    let mut reviews = connection.prepare(
+        "SELECT position, lens, reason, job_id FROM routing_reviews
+          WHERE decision_id = ?1 ORDER BY position",
+    )?;
+    let rows = reviews
+        .query_map([decision_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() != plan.reviews.len() {
+        return Ok(false);
+    }
+    for ((position, lens, reason), review) in rows.iter().zip(&plan.reviews) {
+        if lens != &review.lens || reason.as_deref() != review.reason.as_deref() {
+            return Ok(false);
+        }
+        if texts_at(
+            connection,
+            "routing_checks",
+            "check_id",
+            decision_id,
+            *position,
+        )? != review.checks
+        {
+            return Ok(false);
+        }
+        if texts_at(
+            connection,
+            "routing_symbols",
+            "symbol_id",
+            decision_id,
+            *position,
+        )? != review.symbols
+        {
+            return Ok(false);
+        }
+    }
+    let mut skipped = connection.prepare(
+        "SELECT lens, reason FROM routing_skipped
+          WHERE decision_id = ?1 ORDER BY position",
+    )?;
+    let rows = skipped
+        .query_map([decision_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() != plan.skipped.len() {
+        return Ok(false);
+    }
+    Ok(rows
+        .iter()
+        .zip(&plan.skipped)
+        .all(|((lens, reason), skip)| {
+            lens == &skip.lens && reason.as_deref() == Some(skip.reason.as_str())
+        }))
+}
+
+/// The stored identifiers of one review part, in the order they were written.
+fn texts_at(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    decision_id: i64,
+    review_position: i64,
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {column} FROM {table}
+          WHERE decision_id = ?1 AND review_position = ?2 ORDER BY position"
+    ))?;
+    let rows = statement
+        .query_map(params![decision_id, review_position], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// The store of one repository.
@@ -1148,27 +1344,8 @@ impl Database {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let generation: i64 = transaction
-            .query_row(
-                "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
-                params![repository_id, candidate_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::CandidateNotFound {
-                id: candidate_id.to_owned(),
-            })?;
-        let id = mint_uuid(&transaction)?;
-        let inserted = transaction.execute(
-            "INSERT INTO jobs
-                (id, repository_id, candidate_id, commit_sha, generation, kind,
-                 state, attempts, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, datetime('now'), datetime('now'))
-             ON CONFLICT (repository_id, candidate_id, commit_sha, generation, kind)
-             DO NOTHING",
-            params![id, repository_id, candidate_id, commit, generation, kind],
-        )?;
-        let job = select_job_by_identity(
+        let generation = candidate_generation(&transaction, repository_id, candidate_id)?;
+        let submitted = insert_job(
             &transaction,
             repository_id,
             candidate_id,
@@ -1177,10 +1354,7 @@ impl Database {
             kind,
         )?;
         transaction.commit()?;
-        Ok(SubmittedJob {
-            job,
-            duplicate: inserted == 0,
-        })
+        Ok(submitted)
     }
 
     /// Every job stored for this repository, oldest first.
@@ -1200,14 +1374,45 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let due = due_jobs(&transaction, repository_id)?;
+        // An exhausted router is recorded incomplete even while other work waits:
+        // its silence must not depend on the queue happening to be empty.
+        let mut recorded_incomplete = None;
+        for job in &due {
+            if job.attempts >= job.max_attempts
+                && job.kind == reviewgraph_core::route::ROUTE_KIND
+                && job.state == "claimed"
+                && routing_decision(&transaction, repository_id, &job.id)?.is_none()
+            {
+                let incomplete = mark_routing_incomplete(&transaction, repository_id, job)?;
+                recorded_incomplete.get_or_insert(incomplete);
+            }
+        }
+        let due = due_jobs(&transaction, repository_id)?;
         let claimable = due
             .iter()
             .find(|job| job.attempts < job.max_attempts)
             .cloned();
         let Some(job) = claimable else {
-            let exhausted = due.into_iter().next();
+            if let Some(incomplete) = recorded_incomplete {
+                transaction.commit()?;
+                return Ok(Claim::Exhausted(incomplete));
+            }
+            let Some(exhausted) = due.into_iter().next() else {
+                transaction.commit()?;
+                return Ok(Claim::Empty);
+            };
+            // A router that spent its whole attempt budget without a decision
+            // never approved anything: it is recorded incomplete, with the
+            // reason, instead of silently leaving the queue.
+            if exhausted.kind == reviewgraph_core::route::ROUTE_KIND
+                && routing_decision(&transaction, repository_id, &exhausted.id)?.is_none()
+            {
+                let incomplete = mark_routing_incomplete(&transaction, repository_id, &exhausted)?;
+                transaction.commit()?;
+                return Ok(Claim::Exhausted(incomplete));
+            }
             transaction.commit()?;
-            return Ok(exhausted.map_or(Claim::Empty, Claim::Exhausted));
+            return Ok(Claim::Exhausted(exhausted));
         };
         let modifier = format!("+{} seconds", lease.as_secs().min(MAX_LEASE_SECONDS));
         // The token is what makes a claim the claimant's own: a live lease alone
@@ -1241,25 +1446,32 @@ impl Database {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let finished = finish_job_row(&transaction, repository_id, id, token)?;
+        transaction.commit()?;
+        Ok(finished)
+    }
+
+    /// Record one router's plan as this repository's routing decision, and
+    /// enqueue one review job per selected lens.
+    ///
+    /// The decision, every review job and the router job's accepted result are
+    /// one immediate transaction: a failure records nothing and enqueues nothing,
+    /// and a decision that is already stored is reported with its own jobs
+    /// instead of being written twice. A plan that names another candidate or
+    /// commit, a job that is not router work, and a router that decided for a
+    /// superseded generation are refused before the first row is written.
+    pub fn submit_route(
+        &mut self,
+        id: &str,
+        token: &str,
+        plan: &RoutingPlan,
+    ) -> Result<RoutedPlan, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job = select_job(&transaction, repository_id, id)?
             .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
-        let candidate_generation: i64 = transaction
-            .query_row(
-                "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
-                params![repository_id, job.candidate_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::CandidateNotFound {
-                id: job.candidate_id.clone(),
-            })?;
-        let existing: Option<(i64, bool)> = transaction
-            .query_row(
-                "SELECT generation, accepted FROM job_results WHERE job_id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
         let claimant: Option<Option<String>> = transaction
             .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |row| {
                 row.get(0)
@@ -1268,80 +1480,149 @@ impl Database {
         if claimant.flatten().as_deref() != Some(token) {
             return Err(Error::JobLeaseExpired { id: id.to_owned() });
         }
-        if let Some((generation, accepted)) = existing {
-            transaction.commit()?;
-            let outcome = if accepted {
-                ResultOutcome::Duplicate
-            } else {
-                ResultOutcome::Rejected {
-                    job_generation: generation,
-                    candidate_generation,
-                }
-            };
-            return Ok(FinishedJob {
-                job,
-                outcome,
-                candidate_generation,
+        if job.kind != reviewgraph_core::route::ROUTE_KIND {
+            return Err(Error::JobNotRoutable {
+                id: id.to_owned(),
+                kind: job.kind.clone(),
             });
         }
-        // A claimant that lost its lease may not speak for the job any more,
-        // even when nobody has reclaimed it yet.
-        let held: Option<bool> = transaction
-            .query_row(
-                "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
-                        AND lease_token = ?2
-                   FROM jobs WHERE id = ?1",
-                params![id, token],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if held != Some(true) {
-            return Err(Error::JobLeaseExpired { id: id.to_owned() });
-        }
-        if job.generation != candidate_generation {
-            transaction.execute(
-                "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
-                 VALUES (?1, ?2, 0, 'superseded_generation', datetime('now'))",
-                params![id, job.generation],
-            )?;
-            transaction.execute(
-                "UPDATE jobs
-                    SET state = 'failed', failure_reason = 'superseded_generation',
-                        lease_expires_at = NULL, updated_at = datetime('now')
-                  WHERE repository_id = ?1 AND id = ?2",
-                params![repository_id, id],
-            )?;
-            let failed = select_job(&transaction, repository_id, id)?
-                .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
-            transaction.commit()?;
-            return Ok(FinishedJob {
-                job: failed,
-                outcome: ResultOutcome::Rejected {
-                    job_generation: job.generation,
-                    candidate_generation,
-                },
-                candidate_generation,
+        // A replay must be the same plan for the same job, so the binding is
+        // checked before a stored decision is reported: a changed plan must not
+        // be acknowledged as if it had been routed.
+        if plan.candidate_id != job.candidate_id {
+            return Err(Error::RoutePlanMismatch {
+                field: "candidate_id",
+                plan: plan.candidate_id.clone(),
+                job: job.candidate_id.clone(),
             });
         }
+        if plan.commit != job.commit {
+            return Err(Error::RoutePlanMismatch {
+                field: "commit",
+                plan: plan.commit.clone(),
+                job: job.commit.clone(),
+            });
+        }
+        // One router job has one routing decision: a retry reports the stored
+        // decision and its jobs, and enqueues nothing.
+        if let Some(routed) = select_routed(&transaction, repository_id, &job)? {
+            // A replay is the same plan, not merely the same binding: a plan that
+            // selects different work must be refused rather than answered with a
+            // decision it never made.
+            if !decision_matches(&transaction, repository_id, &job.id, plan)? {
+                return Err(Error::RouteReplayMismatch { id: id.to_owned() });
+            }
+            transaction.commit()?;
+            return Ok(routed);
+        }
+        // Without a stored decision, only a claimed router job can decide: a
+        // finished one would already have a decision, and a failed one is
+        // recorded incomplete for good.
+        match job.state.as_str() {
+            "finished" => return Err(Error::JobAlreadyFinished { id: id.to_owned() }),
+            "failed" => return Err(Error::JobAlreadyFailed { id: id.to_owned() }),
+            _ => {}
+        }
+        let generation = candidate_generation(&transaction, repository_id, &job.candidate_id)?;
+        // A decision for a superseded generation cannot be applied to the
+        // current one: the work would review a commit the router never saw.
+        if job.generation != generation {
+            return Err(Error::RouteGenerationSuperseded {
+                id: id.to_owned(),
+                job_generation: job.generation,
+                candidate_generation: generation,
+            });
+        }
+
         transaction.execute(
-            "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
-             VALUES (?1, ?2, 1, NULL, datetime('now'))",
-            params![id, job.generation],
+            "INSERT INTO routing_decisions
+                (job_id, repository_id, candidate_id, commit_sha, generation, risk, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))",
+            params![
+                id,
+                repository_id,
+                job.candidate_id,
+                job.commit,
+                generation,
+                plan.risk
+            ],
         )?;
-        transaction.execute(
-            "UPDATE jobs
-                SET state = 'finished', lease_expires_at = NULL,
-                    failure_reason = NULL, updated_at = datetime('now')
-              WHERE repository_id = ?1 AND id = ?2",
-            params![repository_id, id],
-        )?;
-        let finished = select_job(&transaction, repository_id, id)?
-            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        let decision_id = transaction.last_insert_rowid();
+        let mut reviews = Vec::with_capacity(plan.reviews.len());
+        for (position, review) in plan.reviews.iter().enumerate() {
+            let position = position as i64;
+            let kind = reviewgraph_core::route::review_kind(&review.lens);
+            let submitted = insert_job(
+                &transaction,
+                repository_id,
+                &job.candidate_id,
+                &job.commit,
+                generation,
+                &kind,
+            )?;
+            if !submitted.duplicate {
+                // A fresh job: nothing more to check.
+            } else if !matches!(submitted.job.state.as_str(), "queued" | "claimed") {
+                // Reusing a finished or failed review would report work as queued
+                // that already happened, so the plan is refused instead.
+                return Err(Error::ReviewAlreadyFinished {
+                    lens: review.lens.clone(),
+                    state: submitted.job.state.clone(),
+                });
+            }
+            transaction.execute(
+                "INSERT INTO routing_reviews (decision_id, position, lens, reason, job_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    decision_id,
+                    position,
+                    review.lens,
+                    review.reason.as_deref(),
+                    submitted.job.id
+                ],
+            )?;
+            for (index, check) in review.checks.iter().enumerate() {
+                transaction.execute(
+                    "INSERT INTO routing_checks (decision_id, review_position, position, check_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![decision_id, position, index as i64, check],
+                )?;
+            }
+            for (index, symbol) in review.symbols.iter().enumerate() {
+                transaction.execute(
+                    "INSERT INTO routing_symbols (decision_id, review_position, position, symbol_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![decision_id, position, index as i64, symbol],
+                )?;
+            }
+            reviews.push(RoutedReview {
+                lens: review.lens.clone(),
+                job_id: submitted.job.id,
+                checks: review.checks.clone(),
+                symbols: review.symbols.clone(),
+                reason: review.reason.clone(),
+            });
+        }
+        let mut skipped = Vec::with_capacity(plan.skipped.len());
+        for (position, entry) in plan.skipped.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO routing_skipped (decision_id, position, lens, reason)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![decision_id, position as i64, entry.lens, entry.reason],
+            )?;
+            skipped.push(entry.clone());
+        }
+
+        // The router job finishes only once its whole decision is written, so a
+        // stored decision and an accepted router job are the same fact.
+        let finished = finish_job_row(&transaction, repository_id, id, token)?;
         transaction.commit()?;
-        Ok(FinishedJob {
-            job: finished,
-            outcome: ResultOutcome::Accepted,
-            candidate_generation,
+        Ok(RoutedPlan {
+            job: finished.job,
+            risk: plan.risk.clone(),
+            reviews,
+            skipped,
+            duplicate: false,
         })
     }
 
@@ -1379,15 +1660,7 @@ impl Database {
                 duplicate: true,
             });
         }
-        transaction.execute(
-            "UPDATE jobs
-                SET state = 'failed', failure_reason = ?1,
-                    lease_expires_at = NULL, updated_at = datetime('now')
-              WHERE repository_id = ?2 AND id = ?3",
-            params![reason, repository_id, id],
-        )?;
-        let failed = select_job(&transaction, repository_id, id)?
-            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        let failed = record_failure(&transaction, repository_id, id, reason)?;
         transaction.commit()?;
         Ok(FailedJob {
             job: failed,
@@ -1836,6 +2109,296 @@ fn select_jobs(connection: &Connection, repository_id: i64) -> Result<Vec<Job>, 
     let mut prepared = connection.prepare(&statement)?;
     let rows = prepared.query_map([repository_id], job_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The recorded reason a router job carries when it never decided anything.
+const ROUTING_INCOMPLETE: &str = "routing_incomplete";
+
+/// The candidate's current generation, or the stored absence of that candidate.
+fn candidate_generation(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+) -> Result<i64, Error> {
+    connection
+        .query_row(
+            "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, candidate_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::CandidateNotFound {
+            id: candidate_id.to_owned(),
+        })
+}
+
+/// Insert one queued job for `generation`, or report the job that identity has.
+///
+/// This is the one insert path for a submission and for the review work a
+/// routing decision enqueues, so the queue's identity and duplicate outcome
+/// cannot drift between them.
+fn insert_job(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    commit: &str,
+    generation: i64,
+    kind: &str,
+) -> Result<SubmittedJob, Error> {
+    let id = mint_uuid(connection)?;
+    let inserted = connection.execute(
+        "INSERT INTO jobs
+            (id, repository_id, candidate_id, commit_sha, generation, kind,
+             state, attempts, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, datetime('now'), datetime('now'))
+         ON CONFLICT (repository_id, candidate_id, commit_sha, generation, kind)
+         DO NOTHING",
+        params![id, repository_id, candidate_id, commit, generation, kind],
+    )?;
+    let job = select_job_by_identity(
+        connection,
+        repository_id,
+        candidate_id,
+        commit,
+        generation,
+        kind,
+    )?;
+    Ok(SubmittedJob {
+        job,
+        duplicate: inserted == 0,
+    })
+}
+
+/// Accept or reject one job's result, exactly as [`Database::finish_job`] reports it.
+fn finish_job_row(
+    connection: &Connection,
+    repository_id: i64,
+    id: &str,
+    token: &str,
+) -> Result<FinishedJob, Error> {
+    let job = select_job(connection, repository_id, id)?
+        .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+    let candidate_generation: i64 = connection
+        .query_row(
+            "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, job.candidate_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::CandidateNotFound {
+            id: job.candidate_id.clone(),
+        })?;
+    let existing: Option<(i64, bool)> = connection
+        .query_row(
+            "SELECT generation, accepted FROM job_results WHERE job_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let claimant: Option<Option<String>> = connection
+        .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if claimant.flatten().as_deref() != Some(token) {
+        return Err(Error::JobLeaseExpired { id: id.to_owned() });
+    }
+    if let Some((generation, accepted)) = existing {
+        let outcome = if accepted {
+            ResultOutcome::Duplicate
+        } else {
+            ResultOutcome::Rejected {
+                job_generation: generation,
+                candidate_generation,
+            }
+        };
+        return Ok(FinishedJob {
+            job,
+            outcome,
+            candidate_generation,
+        });
+    }
+    // A claimant that lost its lease may not speak for the job any more, even
+    // when nobody has reclaimed it yet.
+    let held: Option<bool> = connection
+        .query_row(
+            "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
+                    AND lease_token = ?2
+               FROM jobs WHERE id = ?1",
+            params![id, token],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if held != Some(true) {
+        return Err(Error::JobLeaseExpired { id: id.to_owned() });
+    }
+    if job.generation != candidate_generation {
+        record_rejected_result(connection, id, job.generation, "superseded_generation")?;
+        let failed = record_failure(connection, repository_id, id, Some("superseded_generation"))?;
+        return Ok(FinishedJob {
+            job: failed,
+            outcome: ResultOutcome::Rejected {
+                job_generation: job.generation,
+                candidate_generation,
+            },
+            candidate_generation,
+        });
+    }
+    connection.execute(
+        "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
+         VALUES (?1, ?2, 1, NULL, datetime('now'))",
+        params![id, job.generation],
+    )?;
+    connection.execute(
+        "UPDATE jobs
+            SET state = 'finished', lease_expires_at = NULL,
+                failure_reason = NULL, updated_at = datetime('now')
+          WHERE repository_id = ?1 AND id = ?2",
+        params![repository_id, id],
+    )?;
+    let finished = select_job(connection, repository_id, id)?
+        .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+    Ok(FinishedJob {
+        job: finished,
+        outcome: ResultOutcome::Accepted,
+        candidate_generation,
+    })
+}
+
+/// Store the rejected result of `id` as history, once per job.
+fn record_rejected_result(
+    connection: &Connection,
+    id: &str,
+    generation: i64,
+    reason: &str,
+) -> Result<(), Error> {
+    connection.execute(
+        "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
+         VALUES (?1, ?2, 0, ?3, datetime('now'))",
+        params![id, generation, reason],
+    )?;
+    Ok(())
+}
+
+/// Mark one job failed with `reason`, releasing its lease, and return it.
+fn record_failure(
+    connection: &Connection,
+    repository_id: i64,
+    id: &str,
+    reason: Option<&str>,
+) -> Result<Job, Error> {
+    connection.execute(
+        "UPDATE jobs
+            SET state = 'failed', failure_reason = ?1,
+                lease_expires_at = NULL, updated_at = datetime('now')
+          WHERE repository_id = ?2 AND id = ?3",
+        params![reason, repository_id, id],
+    )?;
+    select_job(connection, repository_id, id)?
+        .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })
+}
+
+/// Record that a router job spent its attempts without choosing any lens.
+fn mark_routing_incomplete(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+) -> Result<Job, Error> {
+    record_rejected_result(connection, &job.id, job.generation, ROUTING_INCOMPLETE)?;
+    record_failure(connection, repository_id, &job.id, Some(ROUTING_INCOMPLETE))
+}
+
+/// The routing decision stored for `job`, with every review job it owns.
+fn select_routed(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+) -> Result<Option<RoutedPlan>, Error> {
+    let Some((decision_id, risk)) = routing_decision(connection, repository_id, &job.id)? else {
+        return Ok(None);
+    };
+    let rows: Vec<(i64, String, Option<String>, String)> = connection
+        .prepare(
+            "SELECT position, lens, reason, job_id FROM routing_reviews
+              WHERE decision_id = ?1 ORDER BY position",
+        )?
+        .query_map([decision_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut reviews = Vec::with_capacity(rows.len());
+    for (position, lens, reason, job_id) in rows {
+        reviews.push(RoutedReview {
+            lens,
+            job_id,
+            checks: routed_values(
+                connection,
+                "routing_checks",
+                "check_id",
+                decision_id,
+                position,
+            )?,
+            symbols: routed_values(
+                connection,
+                "routing_symbols",
+                "symbol_id",
+                decision_id,
+                position,
+            )?,
+            reason,
+        });
+    }
+    let skipped = connection
+        .prepare(
+            "SELECT lens, reason FROM routing_skipped WHERE decision_id = ?1 ORDER BY position",
+        )?
+        .query_map([decision_id], |row| {
+            Ok(SkippedLens {
+                lens: row.get(0)?,
+                reason: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(RoutedPlan {
+        job: job.clone(),
+        risk,
+        reviews,
+        skipped,
+        duplicate: true,
+    }))
+}
+
+/// The decision stored for one router job: its row and the risk it recorded.
+fn routing_decision(
+    connection: &Connection,
+    repository_id: i64,
+    job_id: &str,
+) -> Result<Option<(i64, String)>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT id, risk FROM routing_decisions WHERE repository_id = ?1 AND job_id = ?2",
+            params![repository_id, job_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?)
+}
+
+/// The ordered values one recorded review carries in `table`.
+///
+/// `table` and `column` are always literals from this module.
+fn routed_values(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    decision_id: i64,
+    review_position: i64,
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {column} FROM {table}
+          WHERE decision_id = ?1 AND review_position = ?2 ORDER BY position"
+    ))?;
+    let values = statement.query_map(params![decision_id, review_position], |row| row.get(0))?;
+    Ok(values.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Jobs that are due now: never claimed, or claimed under a lease that ended.

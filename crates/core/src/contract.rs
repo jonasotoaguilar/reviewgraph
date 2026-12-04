@@ -31,6 +31,18 @@ pub const LENSES: &[&str] = &[
 /// The risk levels a router may select, from FR-04.
 pub const RISK_LEVELS: &[&str] = &["low", "medium", "high"];
 
+/// The built-in lens `text` names, under either spelling.
+///
+/// FR-19's wire sample uses the short name while the profile files carry the
+/// `rg-` prefix, so both spellings name the same built-in lens. A reader that
+/// needs the lens itself asks this function instead of stripping the prefix
+/// again, so one normalization rule decides what a lens is called.
+pub fn lens_name(text: &str) -> Option<&'static str> {
+    let name = text.trim();
+    let bare = name.strip_prefix("rg-").unwrap_or(name);
+    LENSES.iter().find(|lens| **lens == bare).copied()
+}
+
 /// The terminal verdicts of FR-20.
 pub const VERDICTS: &[&str] = &[
     "passed",
@@ -513,9 +525,7 @@ fn validate_value(tool: &str, path: &str, kind: Kind, value: &Document<'_>) -> R
         },
         Kind::Lens => match value {
             Document::Text(text) => {
-                let name = text.trim();
-                let bare = name.strip_prefix("rg-").unwrap_or(name);
-                if LENSES.contains(&bare) {
+                if lens_name(text).is_some() {
                     Ok(())
                 } else {
                     Err(refuse(
