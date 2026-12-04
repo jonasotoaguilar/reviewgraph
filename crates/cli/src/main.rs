@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
+use reviewgraph_core::worker;
 use reviewgraph_core::{
     ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
     read_committed_sources, validate_max_changed_lines,
@@ -78,6 +79,8 @@ enum Command {
     Daemon(DaemonArgs),
     /// Submit, list, claim, finish and fail durable review jobs.
     Job(JobArgs),
+    /// Report the private worker roles, their tools and their prohibitions.
+    Worker(WorkerArgs),
 }
 
 #[derive(Debug, Args)]
@@ -416,6 +419,29 @@ struct JobFailArgs {
     reason: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct WorkerArgs {
+    #[command(subcommand)]
+    action: WorkerAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerAction {
+    /// Report every worker role with the tools it may call and what it may never do.
+    Roles(WorkerRolesArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkerRolesArgs {
+    /// Git repository the report names; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -627,6 +653,17 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_job_fail_human(&report);
+                }
+                Ok(())
+            }
+        },
+        Command::Worker(args) => match &args.action {
+            WorkerAction::Roles(args) => {
+                let report = worker_roles(args)?;
+                if args.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_worker_roles_human(&report);
                 }
                 Ok(())
             }
@@ -1007,6 +1044,18 @@ fn fail_job(args: &JobFailArgs) -> Result<JobFailReport, Failure> {
     })
 }
 
+/// Report the private worker roles, their tools and their prohibitions.
+///
+/// The model is native, so this reads no store: it resolves the repository the
+/// report names and nothing else is written.
+fn worker_roles(args: &WorkerRolesArgs) -> Result<WorkerRolesReport, Failure> {
+    let repository = reviewgraph_storage::common_directory(&args.repo).map_err(Failure::runtime)?;
+    Ok(WorkerRolesReport {
+        repository: path_text(&repository),
+        roles: worker::WORKER_ROLES.iter().map(RoleReport::from).collect(),
+    })
+}
+
 /// Apply the retention rule, or report what it would remove on a dry run.
 fn collect(args: &GcArgs) -> Result<(RetentionReport, Vec<Warning>), Failure> {
     if args.older_than_days < 0 {
@@ -1199,6 +1248,18 @@ fn print_job_fail_human(report: &JobFailReport) {
     match &report.job.failure_reason {
         Some(reason) => println!("job {} failed: {reason}", report.job.id),
         None => println!("job {} failed", report.job.id),
+    }
+}
+
+fn print_worker_roles_human(report: &WorkerRolesReport) {
+    println!("repository {}", report.repository);
+    for role in &report.roles {
+        println!(
+            "role {} tools {} prohibits {}",
+            role.role,
+            role.tools.join(" "),
+            role.prohibitions.join(" ")
+        );
     }
 }
 
@@ -1996,6 +2057,35 @@ impl From<Job> for JobReport {
             lease_expires_at: job.lease_expires_at,
             failure_reason: job.failure_reason,
             created_at: job.created_at,
+        }
+    }
+}
+
+/// Every private worker role, in the order the PRD's role table lists them.
+#[derive(Serialize)]
+struct WorkerRolesReport {
+    repository: String,
+    roles: Vec<RoleReport>,
+}
+
+/// One worker role: its allowlist and what it may never be given.
+#[derive(Serialize)]
+struct RoleReport {
+    role: &'static str,
+    tools: Vec<&'static str>,
+    prohibitions: Vec<&'static str>,
+}
+
+impl From<&worker::Role> for RoleReport {
+    fn from(role: &worker::Role) -> Self {
+        Self {
+            role: role.name(),
+            tools: role.tools().to_vec(),
+            prohibitions: role
+                .prohibitions()
+                .iter()
+                .map(|prohibition| prohibition.name())
+                .collect(),
         }
     }
 }

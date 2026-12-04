@@ -17,6 +17,7 @@ mod git;
 mod graph;
 mod impact;
 mod size;
+pub mod worker;
 
 pub use code2graph::SymbolKind;
 pub use error::Error;

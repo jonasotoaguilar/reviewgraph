@@ -73,6 +73,34 @@ pub enum Error {
         /// The depth exactly as supplied by the caller.
         depth: u32,
     },
+    /// A worker role name no role carries was supplied.
+    UnknownWorkerRole {
+        /// The role name exactly as supplied by the caller.
+        role: String,
+        /// The role names this build defines.
+        known: Vec<&'static str>,
+    },
+    /// A worker claimed a tool its role does not allow.
+    ToolNotInRole {
+        /// Name of the role the call was checked against.
+        role: &'static str,
+        /// The tool exactly as supplied by the caller.
+        tool: String,
+        /// The tools the role does allow.
+        allowed: Vec<&'static str>,
+    },
+    /// A job kind binds no worker role.
+    UnknownJobKind {
+        /// The job kind exactly as supplied by the caller.
+        kind: String,
+        /// The job kinds that do bind a role.
+        known: Vec<&'static str>,
+    },
+}
+
+/// The role and job-kind names as one comma-separated list for a refusal reason.
+fn join(names: &[&str]) -> String {
+    names.join(", ")
 }
 
 impl fmt::Display for Error {
@@ -116,6 +144,27 @@ impl fmt::Display for Error {
             Self::InvalidDepth { depth } => {
                 write!(formatter, "reach depth must be at least 1, got {depth}")
             }
+            Self::UnknownWorkerRole { role, known } => {
+                write!(
+                    formatter,
+                    "unknown worker role `{role}`; known roles are: {}",
+                    join(known)
+                )
+            }
+            Self::ToolNotInRole {
+                role,
+                tool,
+                allowed,
+            } => write!(
+                formatter,
+                "worker role `{role}` may not call `{tool}`; it allows: {}",
+                join(allowed)
+            ),
+            Self::UnknownJobKind { kind, known } => write!(
+                formatter,
+                "job kind `{kind}` binds no worker role; worker job kinds are: {}",
+                join(known)
+            ),
         }
     }
 }

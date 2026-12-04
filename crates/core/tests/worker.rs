@@ -1,0 +1,176 @@
+//! The private worker role table: the tools each role may call, the tools no
+//! worker may ever call and the job kinds that bind a worker to one role.
+//!
+//! Every expectation is read from the PRD's role table, so an accidental grant
+//! or removal fails here instead of reaching a worker session. The model is
+//! native: nothing below starts a process, reads a prompt or touches a store.
+
+use std::collections::BTreeSet;
+
+use reviewgraph_core::Error;
+use reviewgraph_core::worker::{
+    JOB_ROLES, Prohibition, WORKER_PROHIBITIONS, WORKER_ROLES, authorize_job_tool, authorize_tool,
+    job_role, role,
+};
+
+/// The tools the developer/orchestrator owns, from the developer tool contracts.
+const DEVELOPER_TOOLS: &[&str] = &[
+    "rg_open",
+    "rg_status",
+    "rg_findings",
+    "rg_inspect",
+    "rg_finalize",
+    "rg_reopen",
+    "rg_resolve",
+    "rg_close",
+    "rg_deep_scan",
+    "rg_scan_status",
+    "rg_scan_report",
+    "rg_verify",
+];
+
+/// The PRD's rows for the worker roles, in the order the table lists them.
+fn table() -> Vec<(&'static str, BTreeSet<&'static str>)> {
+    vec![
+        ("rg-router", BTreeSet::from(["rg_start"])),
+        (
+            "lens-reviewer",
+            BTreeSet::from(["rg_analysis", "rg_related", "rg_submit"]),
+        ),
+        ("rg-map", BTreeSet::from(["rg_map_submit", "rg_evidence"])),
+        ("rg-hunt", BTreeSet::from(["rg_submit", "rg_evidence"])),
+        (
+            "rg-verify",
+            BTreeSet::from(["rg_verify_submit", "rg_evidence"]),
+        ),
+    ]
+}
+
+fn tools_of(name: &str) -> BTreeSet<&'static str> {
+    role(name)
+        .expect("the role is defined")
+        .tools()
+        .iter()
+        .copied()
+        .collect()
+}
+
+#[test]
+fn router_allowlist_is_exactly_rg_start() {
+    // Compared as a set in both directions: one accidental addition fails here.
+    assert_eq!(tools_of("rg-router"), BTreeSet::from(["rg_start"]));
+}
+
+#[test]
+fn every_worker_role_matches_the_prd_table() {
+    let reported = WORKER_ROLES
+        .iter()
+        .map(|role| role.name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reported,
+        [
+            "rg-router",
+            "lens-reviewer",
+            "rg-map",
+            "rg-hunt",
+            "rg-verify"
+        ]
+    );
+    for (name, tools) in table() {
+        assert_eq!(tools_of(name), tools, "role {name}");
+    }
+}
+
+#[test]
+fn every_worker_role_carries_every_prohibition() {
+    let expected = [
+        Prohibition::DeveloperTools,
+        Prohibition::DirectDatabaseWrites,
+        Prohibition::ArbitraryCommandExecution,
+        Prohibition::UnrestrictedDelegation,
+    ];
+    assert_eq!(WORKER_PROHIBITIONS, expected);
+    for role in WORKER_ROLES {
+        assert_eq!(role.prohibitions(), &expected, "role {}", role.name());
+    }
+}
+
+#[test]
+fn a_developer_tool_is_refused_for_every_worker_role() {
+    for worker in WORKER_ROLES {
+        for tool in DEVELOPER_TOOLS {
+            let error = authorize_tool(worker.name(), tool)
+                .expect_err("a worker may not call a developer tool");
+            let Error::ToolNotInRole {
+                role,
+                tool: refused,
+                allowed,
+            } = &error
+            else {
+                panic!(
+                    "role {} tool {tool}: unexpected refusal {error:?}",
+                    worker.name()
+                );
+            };
+            // The reason names the role, the tool and what the role does allow.
+            assert_eq!(*role, worker.name());
+            assert_eq!(refused, tool);
+            assert_eq!(allowed, worker.tools());
+            let message = error.to_string();
+            assert!(message.contains(worker.name()), "{message}");
+            assert!(message.contains(tool), "{message}");
+            for granted in worker.tools() {
+                assert!(message.contains(granted), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unknown_role_is_refused() {
+    let error = role("general-worker").expect_err("no role carries that name");
+    assert!(
+        matches!(error, Error::UnknownWorkerRole { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("general-worker"));
+    assert!(authorize_tool("general-worker", "rg_start").is_err());
+}
+
+#[test]
+fn an_unknown_job_kind_is_refused() {
+    let error = job_role("mystery").expect_err("no role covers that kind");
+    assert!(matches!(error, Error::UnknownJobKind { .. }), "{error:?}");
+    assert!(error.to_string().contains("mystery"));
+    // Native work is done by the daemon itself; it binds no worker role.
+    assert!(job_role("native").is_err());
+    assert!(authorize_job_tool("native", "rg_status").is_err());
+}
+
+#[test]
+fn a_job_binds_its_worker_to_one_role() {
+    assert_eq!(
+        JOB_ROLES.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        ["route", "review", "map", "hunt", "verify"]
+    );
+    for (kind, name) in JOB_ROLES {
+        assert_eq!(job_role(kind).expect("kind is bound").name(), *name);
+        for tool in tools_of(name) {
+            authorize_job_tool(kind, tool).expect("a role's own tool is allowed");
+        }
+    }
+}
+
+#[test]
+fn a_job_refuses_another_roles_tool() {
+    // The job kind decides the role, so a sibling's tool is out of reach.
+    assert!(authorize_job_tool("review", "rg_start").is_err());
+    assert!(authorize_job_tool("route", "rg_submit").is_err());
+    assert!(authorize_job_tool("map", "rg_submit").is_err());
+    assert!(authorize_job_tool("hunt", "rg_verify_submit").is_err());
+    assert!(authorize_job_tool("verify", "rg_submit").is_err());
+    for tool in DEVELOPER_TOOLS {
+        assert!(authorize_job_tool("review", tool).is_err(), "tool {tool}");
+    }
+}

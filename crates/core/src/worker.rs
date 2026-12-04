@@ -1,0 +1,171 @@
+//! Private worker roles: the tools each one may call and what none may do.
+//!
+//! The PRD grants every worker exactly the tools its role needs and nothing
+//! else. This module is the native half of that boundary: a caller hands it a
+//! role or a job kind and the tool a worker claims to call, and it decides
+//! whether the call is inside the role. An unknown role or a job kind no role
+//! covers is refused; nothing here falls back to a general allowance.
+//!
+//! The decision reads only these tables. It never starts a process, reads a
+//! prompt or writes the store, so a prompt that grants itself a tool changes
+//! nothing and a tool outside the role cannot be reached by naming it.
+
+use crate::Error;
+
+/// What a worker role may never be given, whatever its allowlist says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Prohibition {
+    /// Developer tools, which only the developer session owns.
+    DeveloperTools,
+    /// Direct database writes, which only the daemon performs.
+    DirectDatabaseWrites,
+    /// Arbitrary command execution.
+    ArbitraryCommandExecution,
+    /// Unrestricted delegation to further sessions.
+    UnrestrictedDelegation,
+}
+
+impl Prohibition {
+    /// The stable name the report uses for this prohibition.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DeveloperTools => "developer_tools",
+            Self::DirectDatabaseWrites => "direct_database_writes",
+            Self::ArbitraryCommandExecution => "arbitrary_command_execution",
+            Self::UnrestrictedDelegation => "unrestricted_delegation",
+        }
+    }
+}
+
+/// Every prohibition a worker carries, in reporting order.
+pub const WORKER_PROHIBITIONS: &[Prohibition] = &[
+    Prohibition::DeveloperTools,
+    Prohibition::DirectDatabaseWrites,
+    Prohibition::ArbitraryCommandExecution,
+    Prohibition::UnrestrictedDelegation,
+];
+
+/// One private worker role and the tools it alone may call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Role {
+    name: &'static str,
+    tools: &'static [&'static str],
+    prohibitions: &'static [Prohibition],
+}
+
+impl Role {
+    /// The stable name of this role.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Exactly the tools this role may call, in reporting order.
+    pub fn tools(&self) -> &'static [&'static str] {
+        self.tools
+    }
+
+    /// What this role may never be given.
+    pub fn prohibitions(&self) -> &'static [Prohibition] {
+        self.prohibitions
+    }
+
+    /// Whether `tool` is one of this role's tools.
+    fn allows(&self, tool: &str) -> bool {
+        self.tools.contains(&tool)
+    }
+
+    /// Accept `tool` only when this role's allowlist names it.
+    pub fn authorize(&self, tool: &str) -> Result<(), Error> {
+        if self.allows(tool) {
+            return Ok(());
+        }
+        Err(Error::ToolNotInRole {
+            role: self.name,
+            tool: tool.to_owned(),
+            allowed: self.tools.to_vec(),
+        })
+    }
+}
+
+/// The router role: it proposes a plan with `rg_start` and nothing else.
+const ROUTER: Role = Role {
+    name: "rg-router",
+    tools: &["rg_start"],
+    prohibitions: WORKER_PROHIBITIONS,
+};
+
+/// Every registered lens reviewer: one submission, its analysis and history.
+const LENS_REVIEWER: Role = Role {
+    name: "lens-reviewer",
+    tools: &["rg_analysis", "rg_related", "rg_submit"],
+    prohibitions: WORKER_PROHIBITIONS,
+};
+
+/// The Deep Scan mapper: only bounded evidence and its scoped submission.
+const MAPPER: Role = Role {
+    name: "rg-map",
+    tools: &["rg_map_submit", "rg_evidence"],
+    prohibitions: WORKER_PROHIBITIONS,
+};
+
+/// The Deep Scan hunter: only a submission and bounded evidence.
+const HUNTER: Role = Role {
+    name: "rg-hunt",
+    tools: &["rg_submit", "rg_evidence"],
+    prohibitions: WORKER_PROHIBITIONS,
+};
+
+/// The independent verifier: only its decision and bounded evidence.
+const VERIFIER: Role = Role {
+    name: "rg-verify",
+    tools: &["rg_verify_submit", "rg_evidence"],
+    prohibitions: WORKER_PROHIBITIONS,
+};
+
+/// Every private worker role, in the order the PRD's role table lists them.
+pub const WORKER_ROLES: &[Role] = &[ROUTER, LENS_REVIEWER, MAPPER, HUNTER, VERIFIER];
+
+/// Every job kind a worker executes and the role it binds that worker to.
+///
+/// A kind missing here binds no role, so it is refused rather than handed a
+/// general allowance.
+pub const JOB_ROLES: &[(&str, &str)] = &[
+    ("route", "rg-router"),
+    ("review", "lens-reviewer"),
+    ("map", "rg-map"),
+    ("hunt", "rg-hunt"),
+    ("verify", "rg-verify"),
+];
+
+/// The role that carries `name`, refusing a name no role carries.
+pub fn role(name: &str) -> Result<&'static Role, Error> {
+    WORKER_ROLES
+        .iter()
+        .find(|role| role.name == name)
+        .ok_or_else(|| Error::UnknownWorkerRole {
+            role: name.to_owned(),
+            known: WORKER_ROLES.iter().map(|role| role.name).collect(),
+        })
+}
+
+/// Accept `tool` for a worker that claims `name`, refusing an unknown role.
+pub fn authorize_tool(name: &str, tool: &str) -> Result<(), Error> {
+    role(name)?.authorize(tool)
+}
+
+/// The role one job kind binds a worker to, refusing a kind no role covers.
+pub fn job_role(kind: &str) -> Result<&'static Role, Error> {
+    let (_, name) = JOB_ROLES
+        .iter()
+        .find(|(candidate, _)| *candidate == kind)
+        .ok_or_else(|| Error::UnknownJobKind {
+            kind: kind.to_owned(),
+            known: JOB_ROLES.iter().map(|(kind, _)| *kind).collect(),
+        })?;
+    role(name)
+}
+
+/// Accept `tool` for a worker bound to `kind`, refusing a kind with no role.
+pub fn authorize_job_tool(kind: &str, tool: &str) -> Result<(), Error> {
+    job_role(kind)?.authorize(tool)
+}
