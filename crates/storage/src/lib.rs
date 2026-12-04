@@ -23,27 +23,39 @@
 //! candidate, commit, generation and kind; claiming one takes a lease and grows
 //! its attempt count, and a result is accepted only while its generation is
 //! still current. A router's plan is recorded once as that job's decision, with
-//! one review job per selected lens and the lenses it set aside.
+//! one review job per selected lens and the lenses it set aside. A reviewer's
+//! analysis is recorded once per job with the validated payload it submitted,
+//! and only then does the related history of the job's commit unlock: the
+//! findings whose symbols intersect the persisted graph of that commit against
+//! its candidate base, selected by the store instead of by the model. A related
+//! query before that point is refused and that refusal is recorded as a
+//! protocol violation.
 
 pub mod daemon;
 mod error;
 mod git;
 pub mod hooks;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reviewgraph_core::contract::Document;
+use reviewgraph_core::reconcile::{
+    ANALYSIS_MISSING_REASON, RELATED_DEPTH, RELATED_TOOL, symbol_id,
+};
 use reviewgraph_core::route::{RoutingPlan, SkippedLens};
-use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
+use reviewgraph_core::{
+    Caller, DeltaChange, StructuralGraph, is_query_target_kind, is_resolved_tier,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -314,6 +326,65 @@ CREATE TABLE routing_skipped (
 );
 ";
 
+/// Schema version eleven: the recorded analysis and the findings it unlocks.
+///
+/// One analysis row is one reviewer job's validated payload, with the commit and
+/// generation it was recorded at; the unique job is the rule that a job has one
+/// analysis, so an identical repeat finds the stored row. A finding row is one
+/// reconciled finding of one candidate, keyed by the deduplication key its
+/// producer chose, carrying the state of its reconciliation lifecycle and the
+/// evidence fingerprint it was last seen with; the symbols it concerns are one
+/// row each. A protocol violation row records a refused reviewer query with the
+/// tool that made it and the reason it was refused, so a breach of the ordering
+/// FR-27 requires survives the process that committed it.
+const MIGRATION_11: &str = "
+CREATE TABLE analyses (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs (id),
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE TABLE findings (
+    id TEXT PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL REFERENCES candidates (id),
+    deduplication_key TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'resolved', 'obsolete', 'needs_revalidation')),
+    first_seen_commit TEXT NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    UNIQUE (repository_id, candidate_id, deduplication_key)
+);
+
+CREATE TABLE finding_symbols (
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    position INTEGER NOT NULL,
+    symbol_id TEXT NOT NULL,
+    PRIMARY KEY (finding_id, position)
+);
+
+CREATE INDEX finding_symbols_by_symbol
+    ON finding_symbols (symbol_id);
+
+CREATE TABLE protocol_violations (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    tool TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX protocol_violations_by_job
+    ON protocol_violations (job_id);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -326,6 +397,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_8,
     MIGRATION_9,
     MIGRATION_10,
+    MIGRATION_11,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -606,6 +678,101 @@ pub struct RoutedPlan {
     pub skipped: Vec<SkippedLens>,
     /// True when the decision was already stored, so nothing was written.
     pub duplicate: bool,
+}
+
+/// The analysis one reviewer job recorded, as the store persisted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedAnalysis {
+    /// The job whose analysis this is.
+    pub job_id: String,
+    /// The commit the analysis was recorded for.
+    pub commit: String,
+    /// The candidate generation the analysis was recorded for.
+    pub generation: i64,
+    /// When the store recorded it, in the form the store dates rows.
+    pub recorded_at: String,
+    /// True when the identical payload was already recorded, so nothing was written.
+    pub duplicate: bool,
+}
+
+/// The states a finding may hold in its reconciliation lifecycle.
+pub const FINDING_STATES: &[&str] = &["open", "resolved", "obsolete", "needs_revalidation"];
+
+/// One finding as the store persists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// Stable identifier minted when the finding was first recorded.
+    pub id: String,
+    /// Candidate the finding belongs to.
+    pub candidate_id: String,
+    /// Key the finding's producer deduplicates it by.
+    pub deduplication_key: String,
+    /// Lifecycle state: `open`, `resolved`, `obsolete` or `needs_revalidation`.
+    pub state: String,
+    /// Commit the finding was first seen at.
+    pub first_seen_commit: String,
+    /// Fingerprint of the evidence the finding was last recorded with.
+    pub evidence_fingerprint: String,
+    /// Short human title of the finding.
+    pub title: String,
+    /// Full detail of the finding.
+    pub detail: String,
+    /// The symbol scopes the finding concerns, in recorded order.
+    pub symbols: Vec<String>,
+}
+
+/// What to record when creating one finding.
+///
+/// A symbol scope is an identifier of the form `{file}#{name}`, exactly what
+/// [`reviewgraph_core::reconcile::symbol_id`] returns: the store intersects
+/// those identifiers with the definitions and resolved calls it persisted for
+/// the reviewed commit.
+#[derive(Debug, Clone, Copy)]
+pub struct NewFinding<'a> {
+    /// Candidate the finding belongs to.
+    pub candidate: &'a str,
+    /// Key the finding's producer deduplicates it by.
+    pub deduplication_key: &'a str,
+    /// Lifecycle state, one of [`FINDING_STATES`].
+    pub state: &'a str,
+    /// Commit the finding was first seen at.
+    pub first_seen_commit: &'a str,
+    /// Fingerprint of the evidence the finding was recorded with.
+    pub evidence_fingerprint: &'a str,
+    /// Short human title of the finding.
+    pub title: &'a str,
+    /// Full detail of the finding.
+    pub detail: &'a str,
+    /// The symbol scopes the finding concerns, as `{file}#{name}` identifiers.
+    pub symbols: &'a [&'a str],
+}
+
+/// A related selection that returned history, so reconciliation runs.
+pub const RECONCILIATION_APPLIED: &str = "applied";
+
+/// A related selection that returned nothing, so reconciliation is skipped.
+pub const RECONCILIATION_SKIPPED: &str = "skipped";
+
+/// The findings whose scope intersects one job's commit, as `rg_related` answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelatedFindings {
+    /// `applied` when at least one finding intersected, `skipped` when none did.
+    pub reconciliation: &'static str,
+    /// The intersecting findings, oldest first.
+    pub findings: Vec<Finding>,
+}
+
+/// One recorded refusal of a reviewer protocol rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolViolation {
+    /// The job the refused query named.
+    pub job_id: String,
+    /// The tool that was refused.
+    pub tool: String,
+    /// The stable reason it was refused.
+    pub reason: String,
+    /// When the store recorded the refusal, in the form the store dates rows.
+    pub recorded_at: String,
 }
 
 /// Whether the stored decision is exactly the plan submitted again.
@@ -1066,22 +1233,7 @@ impl Database {
         name: &str,
     ) -> Result<Vec<Caller>, Error> {
         let graph_revision_id = self.stored_graph_revision(commit)?;
-        let matches = {
-            let mut statement = self.connection.prepare(
-                "SELECT kind FROM definitions
-                  WHERE graph_revision_id = ?1 AND file = ?2 AND name = ?3",
-            )?;
-            let kinds = statement.query_map(params![graph_revision_id, file, name], |row| {
-                row.get::<_, String>(0)
-            })?;
-            let mut matches = 0;
-            for kind in kinds {
-                if is_query_target_kind(&kind?) {
-                    matches += 1;
-                }
-            }
-            matches
-        };
+        let matches = target_matches(&self.connection, graph_revision_id, file, name)?;
         if matches == 0 {
             return Err(Error::Graph(reviewgraph_core::Error::TargetNotFound {
                 file: file.to_owned(),
@@ -1096,32 +1248,12 @@ impl Database {
             }));
         }
 
-        let mut statement = self.connection.prepare(
-            "SELECT caller_file, caller_name, caller_line, confidence
-               FROM resolved_calls
-              WHERE graph_revision_id = ?1 AND callee_file = ?2 AND callee_name = ?3",
-        )?;
-        let rows = statement.query_map(params![graph_revision_id, file, name], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u32>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        let mut callers = BTreeSet::new();
-        for row in rows {
-            let (caller_file, caller_name, caller_line, confidence) = row?;
-            if !is_resolved_tier(&confidence) {
-                continue;
-            }
-            callers.insert(Caller {
-                file: caller_file,
-                symbol: caller_name,
-                line: caller_line,
-            });
-        }
-        Ok(callers.into_iter().collect())
+        Ok(resolved_callers(
+            &self.connection,
+            graph_revision_id,
+            file,
+            name,
+        )?)
     }
 
     /// How many graph rows are stored for `commit`, or `None` when this repository
@@ -1434,6 +1566,180 @@ impl Database {
                 },
             )
             .optional()?)
+    }
+
+    /// Record one reviewer's analysis as this job's analysis, unlocking its
+    /// related history, or report the identical payload already recorded.
+    ///
+    /// The analysis is the reviewer's own work, so it is accepted only from a
+    /// live lease this token holds on a reviewer-class job: lens review work or
+    /// hunt work. The payload is checked against the `rg_analysis` contract and
+    /// persisted in canonical form, so an identical repeat is recognized by
+    /// comparing the stored text and writes nothing. A different payload for a
+    /// job that already recorded one is refused, exactly as a routing replay
+    /// must repeat the stored plan; every refusal happens before the first write.
+    ///
+    /// Recording the analysis does not finish the job: `rg_analysis` is not the
+    /// job's submission, so the job keeps its lease and its state.
+    pub fn record_analysis(
+        &mut self,
+        id: &str,
+        token: &str,
+        payload: &Document<'_>,
+    ) -> Result<RecordedAnalysis, Error> {
+        // The payload is refused before the store is touched, so an invalid
+        // document leaves no row and no transaction behind.
+        let text = reviewgraph_core::reconcile::analysis_payload(payload)
+            .map_err(Error::AnalysisPayload)?;
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = reviewer_job(&transaction, repository_id, id, token)?;
+        let stored = stored_analysis_payload(&transaction, id)?;
+        match stored {
+            // One analysis per job. The same payload again is a replay that
+            // writes nothing; a different one is work this job never did.
+            Some(stored) if stored == text => {
+                let mut analysis = select_analysis(&transaction, repository_id, id)?;
+                analysis.duplicate = true;
+                transaction.commit()?;
+                Ok(analysis)
+            }
+            Some(_) => Err(Error::AnalysisReplayMismatch { id: id.to_owned() }),
+            None => {
+                transaction.execute(
+                    "INSERT INTO analyses
+                        (job_id, repository_id, candidate_id, commit_sha, generation,
+                         payload, recorded_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))",
+                    params![
+                        id,
+                        repository_id,
+                        job.candidate_id,
+                        job.commit,
+                        job.generation,
+                        text
+                    ],
+                )?;
+                let analysis = select_analysis(&transaction, repository_id, id)?;
+                transaction.commit()?;
+                Ok(analysis)
+            }
+        }
+    }
+
+    /// The findings whose scope intersects the commit of `id`, selected by the
+    /// store from the persisted graph of that commit and its candidate base.
+    ///
+    /// History stays locked until the job's analysis is recorded: a query before
+    /// that point is refused, and that refusal is recorded as a protocol
+    /// violation in the same call, because a refused query is the breach FR-27
+    /// describes. Every other refusal writes nothing.
+    ///
+    /// The selection is computed here, from the definitions and resolved calls
+    /// persisted for the job's commit and its candidate's pinned base, plus the
+    /// committed diff between those two commits. Nothing the caller supplies
+    /// takes part: the only inputs are the job and the lease that proves the
+    /// caller holds it. A selection that intersects nothing is not an error: it
+    /// answers `skipped` with an empty list and leaves the job as it was.
+    pub fn related_findings(&mut self, id: &str, token: &str) -> Result<RelatedFindings, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = reviewer_job(&transaction, repository_id, id, token)?;
+        if stored_analysis_payload(&transaction, id)?.is_none() {
+            transaction.execute(
+                "INSERT INTO protocol_violations
+                    (repository_id, job_id, tool, reason, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+                params![repository_id, id, RELATED_TOOL, ANALYSIS_MISSING_REASON],
+            )?;
+            transaction.commit()?;
+            return Err(Error::AnalysisNotRecorded { id: id.to_owned() });
+        }
+        let related = select_related(
+            &transaction,
+            repository_id,
+            &job,
+            self.repository.common_dir(),
+        )?;
+        transaction.commit()?;
+        Ok(related)
+    }
+
+    /// Create one finding row with the symbols its scope covers.
+    ///
+    /// Findings are produced by the finding slice, not by this one: this entry
+    /// point exists so tests and the next slice can create one against exactly
+    /// the rules this store enforces. A finding belongs to one candidate of this
+    /// repository, is deduplicated by its key within that candidate, and holds a
+    /// state of its reconciliation lifecycle ([`FINDING_STATES`]). A symbol scope
+    /// is the `{file}#{name}` identifier of
+    /// [`reviewgraph_core::reconcile::symbol_id`], which is what a related query
+    /// intersects with the persisted graph.
+    pub fn record_finding(&mut self, finding: &NewFinding<'_>) -> Result<Finding, Error> {
+        if !FINDING_STATES.contains(&finding.state) {
+            return Err(Error::InvalidFindingState {
+                state: finding.state.to_owned(),
+            });
+        }
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        candidate_generation(&transaction, repository_id, finding.candidate)?;
+        let id = mint_uuid(&transaction)?;
+        transaction.execute(
+            "INSERT INTO findings
+                (id, repository_id, candidate_id, deduplication_key, state,
+                 first_seen_commit, evidence_fingerprint, title, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                repository_id,
+                finding.candidate,
+                finding.deduplication_key,
+                finding.state,
+                finding.first_seen_commit,
+                finding.evidence_fingerprint,
+                finding.title,
+                finding.detail,
+            ],
+        )?;
+        for (position, symbol) in finding.symbols.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO finding_symbols (finding_id, position, symbol_id)
+                 VALUES (?1, ?2, ?3)",
+                params![id, position as i64, symbol],
+            )?;
+        }
+        let recorded = select_finding(&transaction, &id)?;
+        transaction.commit()?;
+        recorded.ok_or_else(|| Error::FindingNotFound { id })
+    }
+
+    /// Every protocol violation recorded for this repository's jobs, oldest first.
+    ///
+    /// `job` narrows the report to one job. A violation names the job, the tool
+    /// and the reason; the lease token that could have been used is never stored
+    /// and never reported.
+    pub fn protocol_violations(&self, job: Option<&str>) -> Result<Vec<ProtocolViolation>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT job_id, tool, reason, recorded_at FROM protocol_violations
+              WHERE repository_id = ?1 AND (?2 IS NULL OR job_id = ?2)
+              ORDER BY recorded_at, rowid",
+        )?;
+        let rows = statement.query_map(params![self.repository.id, job], |row| {
+            Ok(ProtocolViolation {
+                job_id: row.get(0)?,
+                tool: row.get(1)?,
+                reason: row.get(2)?,
+                recorded_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Claim one due job under a lease of `lease`, growing its attempt count.
@@ -1846,16 +2152,7 @@ impl Database {
 
     /// The stored graph revision id of `commit` for this repository.
     fn stored_graph_revision(&self, commit: &str) -> Result<i64, Error> {
-        self.connection
-            .query_row(
-                "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
-                params![self.repository.id, commit],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::GraphRevisionNotFound {
-                commit: commit.to_owned(),
-            })
+        stored_revision(&self.connection, self.repository.id, commit)
     }
 }
 
@@ -1869,6 +2166,435 @@ fn row_count(connection: &Connection, table: &str, graph_revision_id: i64) -> Re
         |row| row.get(0),
     )?;
     Ok(count as u64)
+}
+
+/// The stored graph revision id of `commit` in this repository.
+fn stored_revision(
+    connection: &Connection,
+    repository_id: i64,
+    commit: &str,
+) -> Result<i64, Error> {
+    connection
+        .query_row(
+            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+            params![repository_id, commit],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::GraphRevisionNotFound {
+            commit: commit.to_owned(),
+        })
+}
+
+/// How many definitions of `name` in `file` can answer a scope query.
+///
+/// This is the single definition of the target rule for the stored graph: the
+/// module namespace symbol never counts, every other kind does, exactly as
+/// [`reviewgraph_core::is_query_target_kind`] decides for the in-memory graph.
+fn target_matches(
+    connection: &Connection,
+    graph_revision_id: i64,
+    file: &str,
+    name: &str,
+) -> Result<usize, Error> {
+    let mut statement = connection.prepare(
+        "SELECT kind FROM definitions
+          WHERE graph_revision_id = ?1 AND file = ?2 AND name = ?3",
+    )?;
+    let kinds = statement.query_map(params![graph_revision_id, file, name], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut matches = 0;
+    for kind in kinds {
+        if is_query_target_kind(&kind?) {
+            matches += 1;
+        }
+    }
+    Ok(matches)
+}
+
+/// The resolved direct callers of one persisted definition.
+///
+/// Only call edges that pass the shared resolved-confidence gate are callers, so
+/// this query and [`reviewgraph_core::StructuralGraph::direct_callers`] agree on
+/// what a caller is.
+fn resolved_callers(
+    connection: &Connection,
+    graph_revision_id: i64,
+    file: &str,
+    name: &str,
+) -> Result<Vec<Caller>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT caller_file, caller_name, caller_line, confidence
+           FROM resolved_calls
+          WHERE graph_revision_id = ?1 AND callee_file = ?2 AND callee_name = ?3",
+    )?;
+    let rows = statement.query_map(params![graph_revision_id, file, name], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u32>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut callers = BTreeSet::new();
+    for row in rows {
+        let (caller_file, caller_name, caller_line, confidence) = row?;
+        if !is_resolved_tier(&confidence) {
+            continue;
+        }
+        callers.insert(Caller {
+            file: caller_file,
+            symbol: caller_name,
+            line: caller_line,
+        });
+    }
+    Ok(callers.into_iter().collect())
+}
+
+/// Every definition of one stored revision, in a deterministic order.
+fn stored_definitions(
+    connection: &Connection,
+    graph_revision_id: i64,
+) -> Result<Vec<(String, String, String)>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT file, name, kind FROM definitions WHERE graph_revision_id = ?1
+          ORDER BY file, name, kind, line, span_start, span_end",
+    )?;
+    let rows = statement.query_map([graph_revision_id], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The job `id`, refused unless its live lease is held by `token`.
+///
+/// This is the gate both reviewer tools pass first, so a caller that does not
+/// hold the job learns nothing and writes nothing.
+fn leased(
+    connection: &Connection,
+    repository_id: i64,
+    id: &str,
+    token: &str,
+) -> Result<Job, Error> {
+    let job = select_job(connection, repository_id, id)?
+        .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+    let held: Option<bool> = connection
+        .query_row(
+            "SELECT lease_token = ?2
+                    AND lease_expires_at IS NOT NULL
+                    AND lease_expires_at > datetime('now')
+               FROM jobs WHERE id = ?1",
+            params![id, token],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if held != Some(true) {
+        return Err(Error::JobLeaseExpired { id: id.to_owned() });
+    }
+    if job.state == "finished" || job.state == "failed" {
+        return Err(Error::JobAlreadyFinished { id: id.to_owned() });
+    }
+    Ok(job)
+}
+
+/// The job `id` when its role is reviewer-class and this token holds it.
+fn reviewer_job(
+    connection: &Connection,
+    repository_id: i64,
+    id: &str,
+    token: &str,
+) -> Result<Job, Error> {
+    let job = leased(connection, repository_id, id, token)?;
+    if reviewgraph_core::reconcile::reviewer_role(&job.kind).is_none() {
+        return Err(Error::JobNotReviewer {
+            id: job.id.clone(),
+            kind: job.kind.clone(),
+        });
+    }
+    Ok(job)
+}
+
+/// The canonical payload stored for `job`, when its analysis was recorded.
+fn stored_analysis_payload(connection: &Connection, job_id: &str) -> Result<Option<String>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT payload FROM analyses WHERE job_id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// One job's recorded analysis, as the store persisted it.
+fn select_analysis(
+    connection: &Connection,
+    repository_id: i64,
+    job_id: &str,
+) -> Result<RecordedAnalysis, Error> {
+    connection
+        .query_row(
+            "SELECT commit_sha, generation, recorded_at
+               FROM analyses WHERE repository_id = ?1 AND job_id = ?2",
+            params![repository_id, job_id],
+            |row| {
+                Ok(RecordedAnalysis {
+                    job_id: job_id.to_owned(),
+                    commit: row.get(0)?,
+                    generation: row.get(1)?,
+                    recorded_at: row.get(2)?,
+                    duplicate: false,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::AnalysisNotRecorded {
+            id: job_id.to_owned(),
+        })
+}
+
+/// The stored finding `id`, with the symbol scopes it was recorded with.
+fn select_finding(connection: &Connection, id: &str) -> Result<Option<Finding>, Error> {
+    let finding = connection
+        .query_row(
+            "SELECT id, candidate_id, deduplication_key, state, first_seen_commit,
+                    evidence_fingerprint, title, detail
+               FROM findings WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(Finding {
+                    id: row.get(0)?,
+                    candidate_id: row.get(1)?,
+                    deduplication_key: row.get(2)?,
+                    state: row.get(3)?,
+                    first_seen_commit: row.get(4)?,
+                    evidence_fingerprint: row.get(5)?,
+                    title: row.get(6)?,
+                    detail: row.get(7)?,
+                    symbols: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut finding) = finding else {
+        return Ok(None);
+    };
+    finding.symbols = finding_symbols(connection, &finding.id)?;
+    Ok(Some(finding))
+}
+
+/// The symbol scopes of one finding, in recorded order.
+fn finding_symbols(connection: &Connection, finding_id: &str) -> Result<Vec<String>, Error> {
+    let mut statement = connection
+        .prepare("SELECT symbol_id FROM finding_symbols WHERE finding_id = ?1 ORDER BY position")?;
+    let rows = statement.query_map([finding_id], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The selection `rg_related` answers for one reviewer job.
+fn select_related(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    repo: &Path,
+) -> Result<RelatedFindings, Error> {
+    let head_revision = stored_revision(connection, repository_id, &job.commit)?;
+    let base_commit = candidate_base_commit(connection, repository_id, &job.candidate_id)?;
+    let base_revision = stored_revision(connection, repository_id, &base_commit)?;
+    let changed = changed_symbols(
+        connection,
+        base_revision,
+        head_revision,
+        repo,
+        &base_commit,
+        &job.commit,
+    )?;
+    let affected = impacted_symbols(connection, head_revision, &changed)?;
+    let findings = intersecting_findings(connection, repository_id, &affected)?;
+    let reconciliation = if findings.is_empty() {
+        RECONCILIATION_SKIPPED
+    } else {
+        RECONCILIATION_APPLIED
+    };
+    Ok(RelatedFindings {
+        reconciliation,
+        findings,
+    })
+}
+
+/// The pinned base commit of one candidate.
+fn candidate_base_commit(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+) -> Result<String, Error> {
+    connection
+        .query_row(
+            "SELECT revisions.commit_sha
+               FROM candidates
+               JOIN graph_revisions AS revisions ON revisions.id = candidates.base_commit_id
+              WHERE candidates.repository_id = ?1 AND candidates.id = ?2",
+            params![repository_id, candidate_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::CandidateNotFound {
+            id: candidate_id.to_owned(),
+        })
+}
+
+/// The symbols the reviewed commit changes against its candidate base.
+///
+/// The changed files come from the committed diff of the two pinned commits, and
+/// the symbols from the graph persisted for each revision: every definition the
+/// head has in a changed file, plus every base definition a changed file loses.
+/// A persisted row carries no definition text, so a definition that still exists
+/// at the head is selected by the change of its file; a definition removed by
+/// the commit is selected by its own absence at the head.
+fn changed_symbols(
+    connection: &Connection,
+    base_revision: i64,
+    head_revision: i64,
+    repo: &Path,
+    base_commit: &str,
+    head_commit: &str,
+) -> Result<BTreeSet<(String, String)>, Error> {
+    let delta = reviewgraph_core::read_commit_delta(repo, base_commit, head_commit)
+        .map_err(Error::GitDelta)?;
+    let mut head_files = BTreeSet::new();
+    let mut base_files = BTreeSet::new();
+    for file in delta.files() {
+        match file.change() {
+            DeltaChange::Added | DeltaChange::Modified => {
+                head_files.insert(file.path().to_owned());
+            }
+            DeltaChange::Renamed => {
+                head_files.insert(file.path().to_owned());
+                if let Some(previous) = file.previous_path() {
+                    base_files.insert(previous.to_owned());
+                }
+            }
+            DeltaChange::Deleted => {
+                base_files.insert(file.path().to_owned());
+            }
+        }
+    }
+
+    let head = stored_definitions(connection, head_revision)?;
+    let base = stored_definitions(connection, base_revision)?;
+    let head_identities: BTreeSet<(String, String, String)> = head.iter().cloned().collect();
+    let mut changed = BTreeSet::new();
+    for (file, name, kind) in &head {
+        if is_query_target_kind(kind) && head_files.contains(file) {
+            changed.insert((file.clone(), name.clone()));
+        }
+    }
+    for (file, name, kind) in &base {
+        if !is_query_target_kind(kind) {
+            continue;
+        }
+        let removed = !head_identities.contains(&(file.clone(), name.clone(), kind.clone()));
+        if removed && (head_files.contains(file) || base_files.contains(file)) {
+            changed.insert((file.clone(), name.clone()));
+        }
+    }
+    Ok(changed)
+}
+
+/// The changed symbols plus every caller reachable from them at the head.
+///
+/// The traversal reads only the persisted resolved calls of the head revision and
+/// is bounded by [`RELATED_DEPTH`], visiting each caller once at its shortest
+/// distance, so a cycle terminates. A seed that the head does not define, or
+/// defines ambiguously, expands no further: a removed symbol has no head scope
+/// and a reach never starts from a guessed origin.
+fn impacted_symbols(
+    connection: &Connection,
+    head_revision: i64,
+    changed: &BTreeSet<(String, String)>,
+) -> Result<BTreeSet<String>, Error> {
+    let mut affected: BTreeSet<String> = changed
+        .iter()
+        .map(|(file, name)| symbol_id(file, name))
+        .collect();
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pending: VecDeque<((String, String), u32)> = VecDeque::new();
+    for seed in changed {
+        if visited.insert(seed.clone())
+            && target_matches(connection, head_revision, &seed.0, &seed.1)? == 1
+        {
+            pending.push_back((seed.clone(), 0));
+        }
+    }
+    while let Some(((file, name), distance)) = pending.pop_front() {
+        if distance >= RELATED_DEPTH {
+            continue;
+        }
+        for caller in resolved_callers(connection, head_revision, &file, &name)? {
+            let scope = (caller.file, caller.symbol);
+            if !visited.insert(scope.clone()) {
+                continue;
+            }
+            affected.insert(symbol_id(&scope.0, &scope.1));
+            pending.push_back((scope, distance + 1));
+        }
+    }
+    Ok(affected)
+}
+
+/// The findings of this repository whose recorded scope intersects `affected`.
+///
+/// A finding of another repository is never a candidate: the repository row is
+/// the boundary, and a finding of another candidate of the same repository is
+/// still history this commit's scope reaches. A finding whose state is
+/// `resolved` or `obsolete` is still returned when it intersects, because it is
+/// history a reviewer must see.
+fn intersecting_findings(
+    connection: &Connection,
+    repository_id: i64,
+    affected: &BTreeSet<String>,
+) -> Result<Vec<Finding>, Error> {
+    if affected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; affected.len()].join(", ");
+    let statement = format!(
+        "SELECT findings.id, findings.candidate_id, findings.deduplication_key,
+                findings.state, findings.first_seen_commit, findings.evidence_fingerprint,
+                findings.title, findings.detail
+           FROM findings
+          WHERE findings.repository_id = ?1
+            AND EXISTS (
+                SELECT 1 FROM finding_symbols
+                 WHERE finding_symbols.finding_id = findings.id
+                   AND finding_symbols.symbol_id IN ({placeholders})
+            )
+          ORDER BY findings.first_seen_commit, findings.id"
+    );
+    let mut query = connection.prepare(&statement)?;
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(affected.len() + 1);
+    values.push(&repository_id);
+    for symbol in affected {
+        values.push(symbol);
+    }
+    let rows = query.query_map(values.as_slice(), |row| {
+        Ok(Finding {
+            id: row.get(0)?,
+            candidate_id: row.get(1)?,
+            deduplication_key: row.get(2)?,
+            state: row.get(3)?,
+            first_seen_commit: row.get(4)?,
+            evidence_fingerprint: row.get(5)?,
+            title: row.get(6)?,
+            detail: row.get(7)?,
+            symbols: Vec::new(),
+        })
+    })?;
+    let mut findings = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    for finding in &mut findings {
+        finding.symbols = finding_symbols(connection, &finding.id)?;
+    }
+    Ok(findings)
 }
 
 /// Store one event if it is new, or report the identical stored row.

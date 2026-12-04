@@ -21,6 +21,7 @@ mod size;
 // and the daemon will read the same shapes.
 pub mod catalog;
 pub mod contract;
+pub mod reconcile;
 pub mod route;
 pub mod worker;
 

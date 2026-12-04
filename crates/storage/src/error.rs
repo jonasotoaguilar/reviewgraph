@@ -151,6 +151,40 @@ pub enum Error {
     /// returns — a symbol missing from its file, or ambiguous there — so a caller
     /// recognizes and reports both identically.
     Graph(reviewgraph_core::Error),
+    /// A reviewer's analysis payload does not match the `rg_analysis` contract.
+    ///
+    /// The cause is the contract refusal itself, so the caller reports the tool
+    /// and the offending field exactly as the contract named them.
+    AnalysisPayload(reviewgraph_core::Error),
+    /// Reading the committed diff of a job's pinned commits failed.
+    GitDelta(reviewgraph_core::Error),
+    /// The job already recorded a different analysis; a replay must repeat it.
+    AnalysisReplayMismatch {
+        /// The job whose stored analysis differs.
+        id: String,
+    },
+    /// The job has no recorded analysis, so its related history stays locked.
+    AnalysisNotRecorded {
+        /// The job the refused query named.
+        id: String,
+    },
+    /// The job's kind binds a role that is not reviewer-class.
+    JobNotReviewer {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+        /// The kind the stored job actually has.
+        kind: String,
+    },
+    /// A finding state is not one of the reconciliation lifecycle states.
+    InvalidFindingState {
+        /// The state exactly as supplied by the caller.
+        state: String,
+    },
+    /// No finding with that identifier is stored for this repository.
+    FindingNotFound {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -260,6 +294,28 @@ impl fmt::Display for Error {
                  stop it with `reviewgraph daemon stop`"
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
+            Self::AnalysisPayload(error) => write!(formatter, "{error}"),
+            Self::GitDelta(error) => write!(formatter, "{error}"),
+            Self::AnalysisReplayMismatch { id } => write!(
+                formatter,
+                "job `{id}` already recorded a different analysis; a replay must repeat the stored payload exactly"
+            ),
+            Self::AnalysisNotRecorded { id } => write!(
+                formatter,
+                "job `{id}` has no recorded analysis; related history stays locked until one is recorded"
+            ),
+            Self::JobNotReviewer { id, kind } => write!(
+                formatter,
+                "job `{id}` is a `{kind}` job, whose role is not reviewer-class"
+            ),
+            Self::InvalidFindingState { state } => write!(
+                formatter,
+                "finding state `{state}` is not one of: {}",
+                crate::FINDING_STATES.join(", ")
+            ),
+            Self::FindingNotFound { id } => {
+                write!(formatter, "no finding `{id}` in this repository")
+            }
         }
     }
 }
@@ -270,6 +326,8 @@ impl StdError for Error {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             Self::Graph(error) => Some(error),
+            Self::AnalysisPayload(error) => Some(error),
+            Self::GitDelta(error) => Some(error),
             _ => None,
         }
     }
