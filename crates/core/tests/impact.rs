@@ -386,3 +386,38 @@ fn rejects_revisions_that_do_not_resolve_to_a_commit() {
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
     assert_eq!(fs::read(repo.join("caller.ts")).unwrap(), worktree_caller);
 }
+
+#[test]
+fn reports_every_unresolved_call_site_separately() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(
+        repo,
+        "loose.ts",
+        "export function caller() { target(); absent(); absent(); }\n",
+    );
+    let base = commit(repo, "repeated undefined calls");
+
+    let graph = graph(repo, &base);
+    assert_eq!(
+        graph.unresolved_calls(),
+        vec![
+            UnresolvedCall {
+                file: "loose.ts".into(),
+                name: "absent".into(),
+                line: 1,
+            },
+            UnresolvedCall {
+                file: "loose.ts".into(),
+                name: "absent".into(),
+                line: 1,
+            },
+            UnresolvedCall {
+                file: "loose.ts".into(),
+                name: "target".into(),
+                line: 1,
+            },
+        ]
+    );
+}

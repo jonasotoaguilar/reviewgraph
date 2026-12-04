@@ -101,7 +101,8 @@ impl StructuralGraph {
     /// An edge is attributed to its originating reference by occurrence: the
     /// call reference and the call edge share the file and byte offset of the
     /// call token (byte offsets are unique per token, so this is exact and not a
-    /// name-based approximation).
+    /// name-based approximation). One row is reported per call site, so two
+    /// identical unresolved calls on one line stay two rows.
     pub fn unresolved_calls(&self) -> Vec<UnresolvedCall> {
         let resolved: BTreeSet<(&str, usize)> = self
             .graph
@@ -110,7 +111,7 @@ impl StructuralGraph {
             .filter(|edge| edge.role == RefRole::Call && is_resolved_call(edge.confidence))
             .map(|edge| (edge.occ.file.as_str(), edge.occ.byte))
             .collect();
-        let unresolved: BTreeSet<UnresolvedCall> = self
+        let mut unresolved: Vec<UnresolvedCall> = self
             .call_sites
             .iter()
             .filter(|reference| {
@@ -122,7 +123,8 @@ impl StructuralGraph {
                 line: reference.occ.line,
             })
             .collect();
-        unresolved.into_iter().collect()
+        unresolved.sort();
+        unresolved
     }
 
     /// The single symbol named `name` in `file`.
