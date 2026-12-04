@@ -6,6 +6,13 @@ use std::process::Command;
 
 use crate::Error;
 
+/// The committed file extensions the structural index reads.
+///
+/// One list decides which committed files take part in an index, an impact
+/// report or a related-history selection, so two readers cannot disagree about
+/// what the code under review is.
+pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx"];
+
 /// The exact committed text of every selected file in one commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedSources {

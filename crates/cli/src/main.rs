@@ -34,9 +34,6 @@ mod worker_run;
 /// The envelope schema version emitted by `--json`.
 const SCHEMA_VERSION: u32 = 1;
 
-/// Committed file extensions the structural index reads.
-const EXTENSIONS: &[&str] = &["ts", "tsx"];
-
 const EXIT_INVALID_USAGE: u8 = 2;
 const EXIT_RUNTIME_FAILURE: u8 = 5;
 
@@ -1278,6 +1275,9 @@ fn record_analysis(args: &JobAnalysisArgs) -> Result<AnalysisReport, Failure> {
     let document = document_of(&parsed);
     reconcile::analysis_payload(&document)
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // A store is only opened when it already exists: recording an analysis for a
+    // job nobody stored must not create one.
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let analysis = database
         .record_analysis(&args.job, &args.lease_token, &document)
@@ -1287,6 +1287,7 @@ fn record_analysis(args: &JobAnalysisArgs) -> Result<AnalysisReport, Failure> {
         database: path_text(database.path()),
         job_id: analysis.job_id,
         commit: analysis.commit,
+        attempt: analysis.attempt,
         generation: analysis.generation,
         recorded_at: analysis.recorded_at,
         duplicate: analysis.duplicate,
@@ -1298,9 +1299,12 @@ fn record_analysis(args: &JobAnalysisArgs) -> Result<AnalysisReport, Failure> {
 /// A query before the job's analysis is recorded is refused with a stable error
 /// kind and the refusal is already recorded as a protocol violation by the store.
 fn related_findings(args: &JobRelatedArgs) -> Result<RelatedReport, Failure> {
+    // The same existence check `worker run` uses: a refused query on a repository
+    // with no store must leave no store behind.
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let related = database
-        .related_findings(&args.job, &args.lease_token)
+        .related_findings(&args.target.repo, &args.job, &args.lease_token)
         .map_err(related_failure)?;
     Ok(RelatedReport {
         repository: path_text(database.repository().common_dir()),
@@ -1821,8 +1825,8 @@ fn print_job_analysis_human(report: &AnalysisReport) {
         "recorded"
     };
     println!(
-        "job {} analysis {outcome} commit {} generation {}",
-        report.job_id, report.commit, report.generation
+        "job {} analysis {outcome} commit {} attempt {} generation {}",
+        report.job_id, report.commit, report.attempt, report.generation
     );
 }
 
@@ -2098,9 +2102,11 @@ fn report(args: &ImpactArgs) -> Result<Report, Failure> {
     }
 
     let base_sources =
-        read_committed_sources(&args.repo, &args.base, EXTENSIONS).map_err(Failure::runtime)?;
+        read_committed_sources(&args.repo, &args.base, reviewgraph_core::SOURCE_EXTENSIONS)
+            .map_err(Failure::runtime)?;
     let head_sources =
-        read_committed_sources(&args.repo, &args.head, EXTENSIONS).map_err(Failure::runtime)?;
+        read_committed_sources(&args.repo, &args.head, reviewgraph_core::SOURCE_EXTENSIONS)
+            .map_err(Failure::runtime)?;
     let impact = ChangeImpact::between(&base_sources, &head_sources, args.depth)
         .map_err(Failure::runtime)?;
 
@@ -2752,6 +2758,7 @@ struct AnalysisReport {
     database: String,
     job_id: String,
     commit: String,
+    attempt: i64,
     generation: i64,
     recorded_at: String,
     duplicate: bool,

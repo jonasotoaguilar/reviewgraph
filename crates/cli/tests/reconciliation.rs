@@ -93,16 +93,26 @@ const CALLER: &str = "import { target } from './api';\nexport function first() {
 /// A definition no changed symbol reaches.
 const LOOSE: &str = "export function loose() { return 3; }\n";
 
-/// A repository with a candidate, two persisted revisions and a claimed job.
+/// A repository with a candidate, a committed base and head, and a claimed job.
 struct Fixture {
     dir: tempfile::TempDir,
     candidate: String,
+    base: String,
     commit: String,
     job: String,
     token: String,
 }
 
 fn fixture(kind: &str) -> Fixture {
+    build_fixture(kind, true)
+}
+
+/// The same repository with its job still queued, for a test that claims it.
+fn unclaimed_fixture(kind: &str) -> Fixture {
+    build_fixture(kind, false)
+}
+
+fn build_fixture(kind: &str, claimed: bool) -> Fixture {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -121,17 +131,6 @@ fn fixture(kind: &str) -> Fixture {
 
     write(repo, "src/api.ts", API_HEAD);
     let head = commit(repo, "head");
-    {
-        let mut database = Database::open(repo).expect("open store");
-        for revision in [&base, &head] {
-            let sources =
-                read_committed_sources(repo, revision, &["ts"]).expect("read committed sources");
-            let graph = StructuralGraph::from_sources(&sources).expect("index the revision");
-            database
-                .store_graph(repo, &graph)
-                .expect("store the revision graph");
-        }
-    }
 
     let submitted = run(
         repo,
@@ -152,23 +151,43 @@ fn fixture(kind: &str) -> Fixture {
         .as_str()
         .expect("job id")
         .to_owned();
-    let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
-    assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
-    let token = envelope(&claimed)["data"]["lease_token"]
-        .as_str()
-        .expect("lease token")
-        .to_owned();
-    assert_eq!(
-        envelope(&claimed)["data"]["job"]["id"].as_str(),
-        Some(job.as_str())
-    );
+    let token = if claimed {
+        let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+        assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
+        let body = envelope(&claimed);
+        assert_eq!(body["data"]["job"]["id"].as_str(), Some(job.as_str()));
+        body["data"]["lease_token"]
+            .as_str()
+            .expect("lease token")
+            .to_owned()
+    } else {
+        String::new()
+    };
 
     Fixture {
         dir,
         candidate,
+        base,
         commit: head,
         job,
         token,
+    }
+}
+
+/// Store the persisted graph of both revisions, as an indexed repository has it.
+///
+/// Related history must not depend on these rows, so a test that stores them
+/// proves the gate and the selection are not read from the index.
+fn store_graphs(fixture: &Fixture) {
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for revision in [&fixture.base, &fixture.commit] {
+        let sources =
+            read_committed_sources(repo, revision, &["ts"]).expect("read committed sources");
+        let graph = StructuralGraph::from_sources(&sources).expect("index the revision");
+        database
+            .store_graph(repo, &graph)
+            .expect("store the revision graph");
     }
 }
 
@@ -208,6 +227,10 @@ fn analysis(fixture: &Fixture, payload: &Path) -> Output {
 }
 
 fn related(fixture: &Fixture) -> Output {
+    related_with(fixture, &fixture.token)
+}
+
+fn related_with(fixture: &Fixture, token: &str) -> Output {
     run(
         fixture.dir.path(),
         &[
@@ -216,7 +239,24 @@ fn related(fixture: &Fixture) -> Output {
             "--job",
             &fixture.job,
             "--lease-token",
-            &fixture.token,
+            token,
+            "--json",
+        ],
+    )
+}
+
+fn analysis_with(fixture: &Fixture, token: &str, payload: &Path) -> Output {
+    run(
+        fixture.dir.path(),
+        &[
+            "job",
+            "analysis",
+            "--job",
+            &fixture.job,
+            "--lease-token",
+            token,
+            "--file",
+            payload.to_str().expect("payload path is UTF-8"),
             "--json",
         ],
     )
@@ -262,6 +302,24 @@ fn count(database: &Path, table: &str) -> i64 {
             row.get(0)
         })
         .expect("count the rows")
+}
+
+/// Every file the store keeps for one database, by name, with its bytes.
+fn store_files(database: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for candidate in [
+        database.to_path_buf(),
+        PathBuf::from(format!("{}-wal", database.display())),
+        PathBuf::from(format!("{}-shm", database.display())),
+    ] {
+        if candidate.exists() {
+            files.insert(
+                candidate.display().to_string(),
+                fs::read(&candidate).expect("read the store file"),
+            );
+        }
+    }
+    files
 }
 
 fn violation_rows(database: &Path) -> Vec<(String, String, String)> {
@@ -350,6 +408,7 @@ fn analysis_unlocks_only_the_intersecting_finding() {
     assert_eq!(body["data"]["duplicate"], false);
     assert_eq!(body["data"]["job_id"], fixture.job);
     assert_eq!(body["data"]["commit"], fixture.commit);
+    assert_eq!(body["data"]["attempt"], 1);
     assert_eq!(body["data"]["generation"], 1);
     assert!(!stdout(&output).contains(&fixture.token));
 
@@ -447,4 +506,194 @@ fn a_non_reviewer_job_cannot_record_or_read_history() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert_eq!(envelope(&output)["error"]["kind"], "invalid_usage");
     assert_eq!(count(&database_path(&fixture), "analyses"), 0);
+}
+
+#[test]
+fn a_replacement_claimant_cannot_inherit_the_unlock() {
+    let fixture = unclaimed_fixture("review.security");
+    let repo = fixture.dir.path();
+    store_graphs(&fixture);
+    findings(&fixture, &[("changed-target", "src/api.ts", "target")]);
+
+    let first = run(repo, &["job", "claim", "--lease-seconds", "2", "--json"]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first_token = envelope(&first)["data"]["lease_token"]
+        .as_str()
+        .expect("lease token")
+        .to_owned();
+    let analysis = analysis_with(&fixture, &first_token, &payload_file(&fixture, "passed"));
+    assert_eq!(analysis.status.code(), Some(0), "{}", stderr(&analysis));
+    assert_eq!(envelope(&analysis)["data"]["attempt"], 1);
+
+    // The two-second lease ends, and the next claimant takes the same job.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let second = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let second = envelope(&second);
+    let second_token = second["data"]["lease_token"]
+        .as_str()
+        .expect("lease token")
+        .to_owned();
+    assert_eq!(second["data"]["job"]["id"], fixture.job);
+    assert_eq!(second["data"]["job"]["attempts"], 2);
+
+    // The replacement has not recorded its own analysis: history stays locked.
+    let output = related_with(&fixture, &second_token);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["kind"], "analysis_not_recorded");
+    assert!(!stdout(&output).contains(&second_token));
+
+    let database = database_path(&fixture);
+    assert_eq!(
+        violation_rows(&database),
+        vec![(
+            fixture.job.clone(),
+            "rg_related".to_owned(),
+            "analysis_not_recorded".to_owned()
+        )],
+        "the replacement's refused query is the one new violation"
+    );
+
+    // The previous claim's token is refused and writes nothing.
+    let output = related_with(&fixture, &first_token);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    assert_eq!(
+        envelope(&output)["error"]["kind"],
+        "runtime_failure",
+        "the previous token is not the lock failure"
+    );
+    assert_eq!(violation_rows(&database).len(), 1);
+}
+
+#[test]
+fn a_missing_store_is_refused_without_creating_one() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    commit(repo, "base");
+    let payload = dir.path().join("analysis.json");
+    fs::write(
+        &payload,
+        json!({
+            "checks": [{ "id": "security/authorization", "status": "passed" }],
+            "findings": [],
+        })
+        .to_string(),
+    )
+    .expect("write the analysis payload");
+    let database_path =
+        reviewgraph_storage::database_path(repo).expect("resolve the database path");
+    let store_directory =
+        reviewgraph_storage::store_directory(repo).expect("resolve the store directory");
+    assert!(!database_path.exists());
+
+    let analysis = run(
+        repo,
+        &[
+            "job",
+            "analysis",
+            "--job",
+            "00000000-0000-4000-8000-000000000000",
+            "--lease-token",
+            "not-a-token",
+            "--file",
+            payload.to_str().expect("payload path is UTF-8"),
+            "--json",
+        ],
+    );
+    assert_eq!(analysis.status.code(), Some(5), "{}", stderr(&analysis));
+    assert_eq!(envelope(&analysis)["ok"], false);
+    assert!(
+        !database_path.exists() && !store_directory.exists(),
+        "a refused analysis creates no store"
+    );
+
+    let related = run(
+        repo,
+        &[
+            "job",
+            "related",
+            "--job",
+            "00000000-0000-4000-8000-000000000000",
+            "--lease-token",
+            "not-a-token",
+            "--json",
+        ],
+    );
+    assert_eq!(related.status.code(), Some(5), "{}", stderr(&related));
+    assert_eq!(envelope(&related)["ok"], false);
+    assert!(
+        !database_path.exists() && !store_directory.exists(),
+        "a refused related query creates no store"
+    );
+}
+
+#[test]
+fn a_refusal_on_an_initialized_store_leaves_it_byte_identical() {
+    let fixture = fixture("review.security");
+    let database = database_path(&fixture);
+    let before = store_files(&database);
+
+    let unknown = run(
+        fixture.dir.path(),
+        &[
+            "job",
+            "analysis",
+            "--job",
+            "00000000-0000-4000-8000-000000000000",
+            "--lease-token",
+            "not-a-token",
+            "--file",
+            payload_file(&fixture, "passed")
+                .to_str()
+                .expect("payload path is UTF-8"),
+            "--json",
+        ],
+    );
+    assert_eq!(unknown.status.code(), Some(5), "{}", stderr(&unknown));
+    assert_eq!(envelope(&unknown)["ok"], false);
+    assert_eq!(
+        store_files(&database),
+        before,
+        "an unknown job writes nothing"
+    );
+
+    let wrong_token = related_with(&fixture, "not-the-token");
+    assert_eq!(
+        wrong_token.status.code(),
+        Some(5),
+        "{}",
+        stderr(&wrong_token)
+    );
+    assert_eq!(
+        store_files(&database),
+        before,
+        "a refused related query with no live lease writes nothing"
+    );
+    assert_eq!(violation_rows(&database).len(), 0);
+}
+
+#[test]
+fn a_commit_git_cannot_read_is_a_runtime_failure_not_a_skip() {
+    let fixture = fixture("review.security");
+    let output = analysis(&fixture, &payload_file(&fixture, "passed"));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let database = database_path(&fixture);
+    let connection = rusqlite::Connection::open(&database).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE jobs SET commit_sha = ?1 WHERE id = ?2",
+            rusqlite::params!["0000000000000000000000000000000000000001", fixture.job],
+        )
+        .expect("point the job at a commit Git does not have");
+    drop(connection);
+
+    let output = related(&fixture);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["kind"], "runtime_failure");
 }

@@ -156,8 +156,12 @@ pub enum Error {
     /// The cause is the contract refusal itself, so the caller reports the tool
     /// and the offending field exactly as the contract named them.
     AnalysisPayload(reviewgraph_core::Error),
-    /// Reading the committed diff of a job's pinned commits failed.
-    GitDelta(reviewgraph_core::Error),
+    /// Reading the committed tree of a job's pinned commits failed.
+    ///
+    /// The cause is the same [`reviewgraph_core::Error`] a committed read
+    /// returns — a revision that does not resolve to a commit, or a Git failure —
+    /// so a caller reports it as a runtime failure instead of an empty history.
+    CommittedTree(reviewgraph_core::Error),
     /// The job already recorded a different analysis; a replay must repeat it.
     AnalysisReplayMismatch {
         /// The job whose stored analysis differs.
@@ -295,7 +299,7 @@ impl fmt::Display for Error {
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
             Self::AnalysisPayload(error) => write!(formatter, "{error}"),
-            Self::GitDelta(error) => write!(formatter, "{error}"),
+            Self::CommittedTree(error) => write!(formatter, "{error}"),
             Self::AnalysisReplayMismatch { id } => write!(
                 formatter,
                 "job `{id}` already recorded a different analysis; a replay must repeat the stored payload exactly"
@@ -327,7 +331,7 @@ impl StdError for Error {
             Self::Sqlite(error) => Some(error),
             Self::Graph(error) => Some(error),
             Self::AnalysisPayload(error) => Some(error),
-            Self::GitDelta(error) => Some(error),
+            Self::CommittedTree(error) => Some(error),
             _ => None,
         }
     }

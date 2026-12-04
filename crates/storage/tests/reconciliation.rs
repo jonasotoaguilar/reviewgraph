@@ -57,12 +57,14 @@ fn write(repo: &Path, path: &str, contents: &str) {
     fs::write(path, contents).expect("write fixture file");
 }
 
-/// The base revision: `target` is modified at the head, `other` is untouched.
-const API_BASE: &str =
-    "export function target() { return 1; }\nexport function other() { return 2; }\n";
+/// The base revision: `target` is modified at the head, `other` is untouched
+/// beside it in the same file, so only a symbol-granular diff separates them.
+const API_BASE: &str = "import { helper } from './dependency';\nexport function target() { return helper(); }\nexport function other() { return 2; }\n";
 /// The reviewed head: only `target`'s own definition text changes.
-const API_HEAD: &str =
-    "export function target() { return 9; }\nexport function other() { return 2; }\n";
+const API_HEAD: &str = "import { helper } from './dependency';\nexport function target() { return helper() + 1; }\nexport function other() { return 2; }\n";
+/// A dependency chain: the change calls `helper`, `helper` calls `deep`, and
+/// `deep` calls `deeper`, so the chain is one, two and three edges long.
+const DEPENDENCY: &str = "export function helper() { return deep(); }\nexport function deep() { return deeper(); }\nexport function deeper() { return 8; }\n";
 /// A caller of `target`, so the commit's impact reaches `first` too.
 const CALLER: &str = "import { target } from './api';\nexport function first() { target(); }\n";
 /// A definition no changed symbol reaches.
@@ -92,10 +94,23 @@ struct Fixture {
 }
 
 fn fixture(kind: &str, lease_seconds: u64) -> Fixture {
+    build_fixture(kind, lease_seconds, true)
+}
+
+/// A fixture whose revisions were never indexed into the store.
+///
+/// The store indexes a revision only when asked, and nothing in production asks
+/// yet, so related history must answer from Git instead of a persisted graph.
+fn unindexed_reviewer_fixture() -> Fixture {
+    build_fixture("review.security", 300, false)
+}
+
+fn build_fixture(kind: &str, lease_seconds: u64, store_graphs: bool) -> Fixture {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
     write(repo, "src/api.ts", API_BASE);
+    write(repo, "src/dependency.ts", DEPENDENCY);
     write(repo, "src/caller.ts", CALLER);
     write(repo, "src/loose.ts", LOOSE);
     let base = commit(repo, "base");
@@ -114,13 +129,15 @@ fn fixture(kind: &str, lease_seconds: u64) -> Fixture {
 
     write(repo, "src/api.ts", API_HEAD);
     let head = commit(repo, "head");
-    for revision in [&base, &head] {
-        let sources =
-            read_committed_sources(repo, revision, &["ts"]).expect("read committed sources");
-        let graph = StructuralGraph::from_sources(&sources).expect("index the revision");
-        database
-            .store_graph(repo, &graph)
-            .expect("store the revision graph");
+    if store_graphs {
+        for revision in [&base, &head] {
+            let sources =
+                read_committed_sources(repo, revision, &["ts"]).expect("read committed sources");
+            let graph = StructuralGraph::from_sources(&sources).expect("index the revision");
+            database
+                .store_graph(repo, &graph)
+                .expect("store the revision graph");
+        }
     }
 
     let submitted = database
@@ -259,7 +276,7 @@ fn related_before_analysis_is_refused_and_records_exactly_one_violation() {
     let fixture = reviewer_fixture();
     let mut database = Database::open(fixture.dir.path()).expect("open store");
 
-    match database.related_findings(&fixture.job.id, &fixture.token) {
+    match database.related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token) {
         Err(Error::AnalysisNotRecorded { id }) => assert_eq!(id, fixture.job.id),
         other => panic!("expected a refused related query, got {other:?}"),
     }
@@ -314,7 +331,7 @@ fn related_after_analysis_returns_only_the_intersecting_finding() {
     );
 
     let related = database
-        .related_findings(&fixture.job.id, &fixture.token)
+        .related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token)
         .expect("read the related findings");
     assert_eq!(related.reconciliation, RECONCILIATION_APPLIED);
     let mut ids: Vec<&str> = related
@@ -375,7 +392,7 @@ fn the_complete_candidate_history_is_not_returned_when_one_finding_intersects() 
     assert_eq!(count(database.path(), "findings"), 4);
 
     let related = database
-        .related_findings(&fixture.job.id, &fixture.token)
+        .related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token)
         .expect("read the related findings");
     assert_eq!(related.findings.len(), 1, "{:?}", related.findings);
     assert_eq!(related.findings[0], related_entry);
@@ -412,7 +429,7 @@ fn a_finding_of_another_repository_is_never_returned() {
     );
 
     let related = database
-        .related_findings(&fixture.job.id, &fixture.token)
+        .related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token)
         .expect("read the related findings");
     assert_eq!(
         related
@@ -442,7 +459,7 @@ fn an_empty_intersection_returns_skipped_and_fails_nothing() {
     let before = database.jobs().expect("list jobs");
 
     let related = database
-        .related_findings(&fixture.job.id, &fixture.token)
+        .related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token)
         .expect("an empty selection is not an error");
     assert_eq!(related.reconciliation, RECONCILIATION_SKIPPED);
     assert!(related.findings.is_empty());
@@ -464,6 +481,7 @@ fn an_identical_analysis_repeat_writes_nothing_and_a_different_one_is_refused() 
         .expect("record the analysis");
     assert!(!first.duplicate);
     assert_eq!(first.commit, fixture.head);
+    assert_eq!(first.attempt, 1);
     assert_eq!(first.generation, fixture.job.generation);
     let before = dump(database.path());
     let bytes_before = store_bytes(database.path());
@@ -528,7 +546,7 @@ fn analysis_is_refused_before_any_write_without_a_live_lease_or_reviewer_role() 
         }
         other => panic!("expected a role refusal, got {other:?}"),
     }
-    match database.related_findings(&router.job.id, &router.token) {
+    match database.related_findings(router.dir.path(), &router.job.id, &router.token) {
         Err(Error::JobNotReviewer { .. }) => {}
         other => panic!("expected a role refusal, got {other:?}"),
     }
@@ -646,4 +664,210 @@ fn legacy_rows(connection: &rusqlite::Connection) -> Vec<(String, i64)> {
         (table.to_owned(), count)
     })
     .collect()
+}
+
+/// End the job's lease without waiting for the clock, so the queue hands it out again.
+fn expire_lease(path: &Path, job: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE jobs SET lease_expires_at = datetime('now', '-1 second') WHERE id = ?1",
+            [job],
+        )
+        .expect("expire the lease");
+}
+
+#[test]
+fn a_replacement_claimant_must_record_its_own_analysis() {
+    let fixture = reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let first = database
+        .record_analysis(&fixture.job.id, &fixture.token, &payload("passed"))
+        .expect("record the first claimant's analysis");
+    assert_eq!(first.attempt, 1);
+
+    expire_lease(database.path(), &fixture.job.id);
+    let (replacement_job, replacement_token) = match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the job again")
+    {
+        Claim::Claimed { job, token } => (job, token),
+        other => panic!("expected a replacement claim, got {other:?}"),
+    };
+    assert_eq!(replacement_job.id, fixture.job.id);
+    assert_eq!(replacement_job.attempts, 2);
+    assert_ne!(replacement_token, fixture.token);
+
+    // The previous claimant's unlock is not the replacement's: the new attempt
+    // must record its own analysis before history opens for it.
+    match database.related_findings(fixture.dir.path(), &fixture.job.id, &replacement_token) {
+        Err(Error::AnalysisNotRecorded { id }) => assert_eq!(id, fixture.job.id),
+        other => panic!("expected the replacement's history to stay locked, got {other:?}"),
+    }
+    assert_eq!(violation_rows(database.path()).len(), 1);
+
+    // The previous claim's token cannot speak for the job any more either, and
+    // that refusal writes nothing.
+    match database.related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token) {
+        Err(Error::JobLeaseExpired { id }) => assert_eq!(id, fixture.job.id),
+        other => panic!("expected the previous token to be refused, got {other:?}"),
+    }
+    assert_eq!(violation_rows(database.path()).len(), 1);
+
+    // Earlier attempts stay as history: a different payload from the new attempt
+    // is not a replay of it, and the identical repeat within it still is.
+    let replacement = database
+        .record_analysis(&replacement_job.id, &replacement_token, &payload("failed"))
+        .expect("record the replacement's own analysis");
+    assert_eq!(replacement.attempt, 2);
+    assert!(!replacement.duplicate);
+    let repeat = database
+        .record_analysis(&replacement_job.id, &replacement_token, &payload("failed"))
+        .expect("an identical repeat within one attempt is a replay");
+    assert!(repeat.duplicate);
+    assert_eq!(count(database.path(), "analyses"), 2);
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
+    let attempts: Vec<i64> = connection
+        .prepare("SELECT attempt FROM analyses WHERE job_id = ?1 ORDER BY attempt")
+        .expect("prepare the analysis query")
+        .query_map([&fixture.job.id], |row| row.get(0))
+        .expect("query the analyses")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the analyses");
+    assert_eq!(attempts, [1, 2], "every attempt keeps its own analysis");
+
+    let related = database
+        .related_findings(fixture.dir.path(), &fixture.job.id, &replacement_token)
+        .expect("history unlocks for the attempt that recorded its analysis");
+    assert_eq!(related.reconciliation, RECONCILIATION_SKIPPED);
+}
+
+#[test]
+fn an_untouched_neighbour_of_a_changed_symbol_is_never_related() {
+    let fixture = reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    database
+        .record_analysis(&fixture.job.id, &fixture.token, &payload("passed"))
+        .expect("record the analysis");
+    // `other` shares its file with the changed `target` but is not itself changed.
+    finding(
+        &mut database,
+        &fixture,
+        "untouched-neighbour",
+        "open",
+        &[symbol_id("src/api.ts", "other")],
+    );
+
+    let related = database
+        .related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token)
+        .expect("read the related findings");
+    assert_eq!(related.reconciliation, RECONCILIATION_SKIPPED);
+    assert!(
+        related.findings.is_empty(),
+        "a symbol that merely shares a changed file is not related: {:?}",
+        related.findings
+    );
+}
+
+#[test]
+fn dependencies_and_callers_of_a_changed_symbol_are_related() {
+    let fixture = reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    database
+        .record_analysis(&fixture.job.id, &fixture.token, &payload("passed"))
+        .expect("record the analysis");
+    let direct = finding(
+        &mut database,
+        &fixture,
+        "dependency",
+        "open",
+        &[symbol_id("src/dependency.ts", "helper")],
+    );
+    let indirect = finding(
+        &mut database,
+        &fixture,
+        "indirect-dependency",
+        "open",
+        &[symbol_id("src/dependency.ts", "deep")],
+    );
+    let too_far = finding(
+        &mut database,
+        &fixture,
+        "third-dependency",
+        "open",
+        &[symbol_id("src/dependency.ts", "deeper")],
+    );
+    let caller = finding(
+        &mut database,
+        &fixture,
+        "impacted-caller",
+        "open",
+        &[symbol_id("src/caller.ts", "first")],
+    );
+
+    let related = database
+        .related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token)
+        .expect("read the related findings");
+    let mut returned: Vec<&str> = related
+        .findings
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    returned.sort_unstable();
+    let mut expected = vec![direct.id.as_str(), indirect.id.as_str(), caller.id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(returned, expected, "{:?}", related.findings);
+    assert!(
+        !related.findings.iter().any(|entry| entry.id == too_far.id),
+        "the dependency bound stops the chain"
+    );
+}
+
+#[test]
+fn related_history_needs_no_persisted_graph() {
+    let fixture = unindexed_reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    database
+        .record_analysis(&fixture.job.id, &fixture.token, &payload("passed"))
+        .expect("record the analysis");
+    let changed = finding(
+        &mut database,
+        &fixture,
+        "changed-target",
+        "open",
+        &[symbol_id("src/api.ts", "target")],
+    );
+
+    let related = database
+        .related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token)
+        .expect("a repository with no persisted graph still answers");
+    assert_eq!(related.reconciliation, RECONCILIATION_APPLIED);
+    assert_eq!(related.findings, vec![changed]);
+}
+
+#[test]
+fn a_commit_git_cannot_read_is_an_error_and_not_a_skip() {
+    let fixture = reviewer_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    database
+        .record_analysis(&fixture.job.id, &fixture.token, &payload("passed"))
+        .expect("record the analysis");
+    // A job can name a commit Git no longer has. History must say so instead of
+    // looking like an empty selection.
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE jobs SET commit_sha = ?1 WHERE id = ?2",
+            rusqlite::params!["0000000000000000000000000000000000000001", fixture.job.id],
+        )
+        .expect("point the job at a commit Git does not have");
+    drop(connection);
+
+    match database.related_findings(fixture.dir.path(), &fixture.job.id, &fixture.token) {
+        Err(error) => assert!(
+            error.to_string().contains("does not resolve to a commit"),
+            "a missing commit is a committed-tree failure, got: {error}"
+        ),
+        Ok(related) => panic!("expected an error, got {related:?}"),
+    }
 }

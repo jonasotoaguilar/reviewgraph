@@ -240,16 +240,25 @@ pub fn prepare(request: &Request<'_>) -> Result<Launch, PrepareError> {
     })
 }
 
+/// Refuse a repository whose store does not exist, so a refusal never creates it.
+///
+/// Every command that needs a stored job to exist checks this before opening the
+/// store: opening creates the database, and a command that cannot name a stored
+/// job must leave the repository exactly as it found it.
+pub(crate) fn require_store(repo: &Path) -> Result<(), String> {
+    let path = reviewgraph_storage::database_path(repo).map_err(|error| error.to_string())?;
+    if path.exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "no store for `{}`, so the job cannot be held",
+        repo.display()
+    ))
+}
+
 /// Refuse to run a job whose lease is not held, or whose role is not its own.
 fn verify_claim(repo: &Path, job: &str, lease_token: &str, role: &str) -> Result<(), PrepareError> {
-    let path = reviewgraph_storage::database_path(repo)
-        .map_err(|error| PrepareError::Runtime(error.to_string()))?;
-    if !path.exists() {
-        return Err(PrepareError::Runtime(format!(
-            "no store for `{}`, so the job cannot be held",
-            repo.display()
-        )));
-    }
+    require_store(repo).map_err(PrepareError::Runtime)?;
     let database =
         Database::open(repo).map_err(|error| PrepareError::Runtime(error.to_string()))?;
     let leased = database
