@@ -21,6 +21,7 @@ pub use code2graph::SymbolKind;
 pub use error::Error;
 pub use git::{CommittedSources, read_committed_sources};
 pub use graph::{
-    Caller, Reach, ReachGap, ReachGapReason, ReachableCaller, StructuralGraph, UnresolvedCall,
+    Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,
+    StructuralGraph, UnresolvedCall, is_query_target_kind, is_resolved_tier,
 };
 pub use impact::{ChangeImpact, ChangedSymbol, SymbolChange};

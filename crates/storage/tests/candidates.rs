@@ -308,7 +308,7 @@ fn the_migration_runs_twice_and_records_schema_version_one() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn closing_a_candidate_keeps_history_and_forces_a_new_one() {
 }
 
 #[test]
-fn schema_reaches_version_two_and_reapplies_nothing() {
+fn schema_reaches_version_three_and_reapplies_nothing() {
     let fixture = fixture();
     let repo = fixture.dir.path();
     let first = Database::open(repo).unwrap();
@@ -436,7 +436,7 @@ fn schema_reaches_version_two_and_reapplies_nothing() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('candidates')")
         .unwrap()

@@ -77,6 +77,53 @@ pub struct Reach {
     pub gaps: Vec<ReachGap>,
 }
 
+/// One extracted definition as a read-only view for persistence.
+///
+/// A view owns its data, so a caller can persist a graph without depending on
+/// the extractor's types. Module namespace symbols are included because a
+/// module-level call is attributed to its module symbol as the caller.
+///
+/// Derived ordering is file, name, kind, line, then byte span — the ordering
+/// [`StructuralGraph::definitions`] returns.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DefinitionView {
+    /// Repository-relative path of the file holding the definition.
+    pub file: String,
+    /// Name of the definition.
+    pub name: String,
+    /// Element kind as a stable lowercase name, for example `function` or `module`.
+    pub kind: String,
+    /// 1-based line of the definition.
+    pub line: u32,
+    /// Byte offset where the definition starts in its committed file.
+    pub span_start: usize,
+    /// Byte offset where the definition ends in its committed file.
+    pub span_end: usize,
+}
+
+/// One resolved call edge as a read-only view for persistence.
+///
+/// Only call edges precise enough to report as a resolved call appear, matching
+/// [`StructuralGraph::direct_callers`](StructuralGraph::direct_callers).
+///
+/// Derived ordering is caller file, caller name, caller line, callee file, then
+/// callee name — the ordering [`StructuralGraph::resolved_calls`] returns.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ResolvedCall {
+    /// Repository-relative path of the file holding the calling definition.
+    pub caller_file: String,
+    /// Name of the calling definition.
+    pub caller_name: String,
+    /// 1-based line of the calling definition.
+    pub caller_line: u32,
+    /// Repository-relative path of the file holding the callee definition.
+    pub callee_file: String,
+    /// Name of the callee definition.
+    pub callee_name: String,
+    /// Confidence tier of the edge as a stable lowercase name, for example `scoped`.
+    pub confidence: String,
+}
+
 /// One call site that produced no resolved call edge.
 ///
 /// Derived ordering is file, then callee name, then call-site line — the
@@ -120,6 +167,66 @@ impl StructuralGraph {
     /// Every extracted definition, including module namespace symbols.
     pub(crate) fn symbols(&self) -> &[Symbol] {
         &self.graph.symbols
+    }
+
+    /// Every extracted definition as a persistable view, sorted by file, name and kind.
+    ///
+    /// The byte span is the exact committed range of the definition, so a caller
+    /// can store the graph without holding the sources it was extracted from.
+    pub fn definitions(&self) -> Vec<DefinitionView> {
+        let mut definitions: Vec<DefinitionView> = self
+            .graph
+            .symbols
+            .iter()
+            .map(|symbol| DefinitionView {
+                file: symbol.file.clone(),
+                name: symbol.name.clone(),
+                kind: kind_name(symbol.kind).to_owned(),
+                line: symbol.line,
+                span_start: symbol.span.start,
+                span_end: symbol.span.end,
+            })
+            .collect();
+        definitions.sort();
+        definitions
+    }
+
+    /// Every resolved call edge as a persistable view, sorted by caller, then callee.
+    ///
+    /// Edges that are not calls, and call edges below the resolved-confidence gate
+    /// applied by [`direct_callers`](Self::direct_callers), are excluded, so this
+    /// view carries the same resolved calls that query reports.
+    pub fn resolved_calls(&self) -> Vec<ResolvedCall> {
+        let mut calls: Vec<ResolvedCall> = self
+            .graph
+            .edges
+            .iter()
+            .filter(|edge| edge.role == RefRole::Call && is_resolved_call(edge.confidence))
+            .filter_map(|edge| {
+                // Every call edge originates at an extracted symbol; skip synthetic
+                // sources so a caller row always names a real definition.
+                let caller = self
+                    .graph
+                    .symbols
+                    .iter()
+                    .find(|symbol| symbol.id == edge.from)?;
+                let callee = self
+                    .graph
+                    .symbols
+                    .iter()
+                    .find(|symbol| symbol.id == edge.to)?;
+                Some(ResolvedCall {
+                    caller_file: caller.file.clone(),
+                    caller_name: caller.name.clone(),
+                    caller_line: caller.line,
+                    callee_file: callee.file.clone(),
+                    callee_name: callee.name.clone(),
+                    confidence: confidence_tier(edge.confidence).to_owned(),
+                })
+            })
+            .collect();
+        calls.sort();
+        calls
     }
 
     /// Resolved direct callers of `name` in `file`, sorted by file, symbol, line.
@@ -269,7 +376,9 @@ impl StructuralGraph {
     /// extractor records (for example an exported arrow function is a `Const`).
     fn target<'graph>(&'graph self, file: &str, name: &str) -> Result<&'graph Symbol, Error> {
         let mut matches = self.graph.symbols.iter().filter(|symbol| {
-            symbol.file == file && symbol.name == name && symbol.kind != SymbolKind::Module
+            symbol.file == file
+                && symbol.name == name
+                && is_query_target_kind(kind_name(symbol.kind))
         });
         let target = matches.next().ok_or_else(|| Error::TargetNotFound {
             file: file.to_owned(),
@@ -294,8 +403,66 @@ impl StructuralGraph {
 /// resolved calls, so the wildcard arm rejects the lower tiers and any variant
 /// this crate has not been taught about.
 fn is_resolved_call(confidence: Confidence) -> bool {
+    is_resolved_tier(confidence_tier(confidence))
+}
+
+/// Whether a confidence tier, as carried by [`ResolvedCall::confidence`], is precise
+/// enough to report as a resolved call.
+///
+/// This is the single definition of the resolved-call rule: every query and view in
+/// this crate decides through it, and a caller that stores a graph filters by it
+/// instead of restating which tiers count. An unknown tier is not resolved.
+pub fn is_resolved_tier(tier: &str) -> bool {
+    tier == confidence_tier(Confidence::Scoped) || tier == confidence_tier(Confidence::Exact)
+}
+
+/// Whether a definition kind, as carried by [`DefinitionView::kind`], can answer a
+/// name query.
+///
+/// Module symbols are excluded: a module symbol is the file-level namespace node
+/// named after the file stem, not a definition of that name, and every file has
+/// one — counting it would make the ordinary query `direct_callers("target.ts",
+/// "target")` ambiguous. Every other kind stays a candidate because call edges can
+/// point at non-function definitions the extractor records (for example an
+/// exported arrow function is a `Const`). This is the single definition of that
+/// rule, shared with a caller that stores a graph.
+pub fn is_query_target_kind(kind: &str) -> bool {
+    kind != kind_name(SymbolKind::Module)
+}
+
+/// Stable lowercase name of a confidence tier.
+fn confidence_tier(confidence: Confidence) -> &'static str {
     match confidence {
-        Confidence::Scoped | Confidence::Exact => true,
-        _ => false,
+        Confidence::Heuristic => "heuristic",
+        Confidence::NameOnly => "name_only",
+        Confidence::Scoped => "scoped",
+        Confidence::Exact => "exact",
+        _ => "unknown",
+    }
+}
+
+/// Stable lowercase name of a symbol kind.
+fn kind_name(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Function => "function",
+        SymbolKind::Method => "method",
+        SymbolKind::Struct => "struct",
+        SymbolKind::Enum => "enum",
+        SymbolKind::Field => "field",
+        SymbolKind::Variant => "variant",
+        SymbolKind::Trait => "trait",
+        SymbolKind::Interface => "interface",
+        SymbolKind::Class => "class",
+        SymbolKind::TypeAlias => "type_alias",
+        SymbolKind::Const => "const",
+        SymbolKind::Static => "static",
+        SymbolKind::Module => "module",
+        SymbolKind::Impl => "impl",
+        SymbolKind::Table => "table",
+        SymbolKind::View => "view",
+        SymbolKind::Column => "column",
+        SymbolKind::Resource => "resource",
+        SymbolKind::Other => "other",
+        _ => "unknown",
     }
 }

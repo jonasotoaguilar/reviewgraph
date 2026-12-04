@@ -368,6 +368,7 @@ dependencies = [
 name = "reviewgraph-storage"
 version = "0.1.0"
 dependencies = [
+ "reviewgraph-core",
  "rusqlite",
  "tempfile",
 ]

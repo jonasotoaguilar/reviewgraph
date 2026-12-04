@@ -1,4 +1,5 @@
-//! Failures of repository discovery, schema migration and candidate state.
+//! Failures of repository discovery, schema migration, candidate state and the
+//! stored structural graph.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -58,6 +59,17 @@ pub enum Error {
         /// The identifier exactly as supplied by the caller.
         id: String,
     },
+    /// No graph revision is stored for that commit in this repository.
+    GraphRevisionNotFound {
+        /// The commit exactly as supplied by the caller.
+        commit: String,
+    },
+    /// A query over a stored graph failed.
+    ///
+    /// The cause is the same [`reviewgraph_core::Error`] the in-memory query
+    /// returns — a symbol missing from its file, or ambiguous there — so a caller
+    /// recognizes and reports both identically.
+    Graph(reviewgraph_core::Error),
 }
 
 impl fmt::Display for Error {
@@ -95,6 +107,10 @@ impl fmt::Display for Error {
             Self::CandidateAlreadyClosed { id } => {
                 write!(formatter, "candidate `{id}` is already closed")
             }
+            Self::GraphRevisionNotFound { commit } => {
+                write!(formatter, "no stored graph revision for commit `{commit}`")
+            }
+            Self::Graph(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -104,6 +120,7 @@ impl StdError for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
+            Self::Graph(error) => Some(error),
             _ => None,
         }
     }

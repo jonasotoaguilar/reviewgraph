@@ -9,22 +9,27 @@
 //!
 //! Every connection enables write-ahead journaling and foreign keys, every write
 //! is one bounded immediate transaction, and no Pi session identifier takes part
-//! in candidate identity.
+//! in candidate identity. A commit's structural graph is persisted per revision
+//! and answered from the store with the same rules the in-memory graph applies.
 
 mod error;
 mod git;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use reviewgraph_core::{
+    Caller, CommittedSources, StructuralGraph, is_query_target_kind, is_resolved_tier,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -87,8 +92,49 @@ ALTER TABLE candidates ADD COLUMN closed_reason TEXT;
 ALTER TABLE candidates ADD COLUMN closed_at TEXT;
 ";
 
+/// Schema version three: the structural graph of a stored revision.
+///
+/// Every row is keyed by the graph revision already stored for a commit, so a
+/// candidate's base revision and its persisted graph share one identity. Table
+/// rows describe the graph as extracted; no rule about which definitions or
+/// edges answer a query lives here.
+const MIGRATION_3: &str = "
+CREATE TABLE definitions (
+    graph_revision_id INTEGER NOT NULL REFERENCES graph_revisions (id),
+    file TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    span_start INTEGER NOT NULL,
+    span_end INTEGER NOT NULL
+);
+
+CREATE INDEX definitions_by_name
+    ON definitions (graph_revision_id, file, name);
+
+CREATE TABLE resolved_calls (
+    graph_revision_id INTEGER NOT NULL REFERENCES graph_revisions (id),
+    caller_file TEXT NOT NULL,
+    caller_name TEXT NOT NULL,
+    caller_line INTEGER NOT NULL,
+    callee_file TEXT NOT NULL,
+    callee_name TEXT NOT NULL,
+    confidence TEXT NOT NULL
+);
+
+CREATE INDEX resolved_calls_by_callee
+    ON resolved_calls (graph_revision_id, callee_file, callee_name);
+
+CREATE TABLE unresolved_call_sites (
+    graph_revision_id INTEGER NOT NULL REFERENCES graph_revisions (id),
+    file TEXT NOT NULL,
+    name TEXT NOT NULL,
+    line INTEGER NOT NULL
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [MIGRATION_1, MIGRATION_2];
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [MIGRATION_1, MIGRATION_2, MIGRATION_3];
 
 /// A repository as keyed by its canonical common Git directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +183,20 @@ pub struct OpenCandidate<'a> {
     pub branch: Option<&'a str>,
     /// Optional statement of intent recorded with the candidate.
     pub intent: Option<&'a str>,
+}
+
+/// The number of rows persisted for one graph revision.
+///
+/// A caller compares these counts across two stores of the same revision to see
+/// that the rows were replaced rather than duplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphCounts {
+    /// Extracted definitions, including module namespace symbols.
+    pub definitions: u64,
+    /// Resolved call edges stored for the revision.
+    pub resolved_calls: u64,
+    /// Call sites that produced no resolved call edge.
+    pub unresolved_call_sites: u64,
 }
 
 /// The store of one repository.
@@ -370,6 +430,229 @@ impl Database {
         select_candidate(&self.connection, self.repository.id, id)?
             .ok_or_else(|| Error::CandidateNotFound { id: id.to_owned() })
     }
+
+    /// Store the structural graph of one indexed revision, replacing whatever was
+    /// stored for that revision before.
+    ///
+    /// The commit and its tree come from the committed sources the graph was built
+    /// from, so the revision is bound to the exact Git tree it describes. The
+    /// revision row, the replaced rows and every inserted row are one immediate
+    /// transaction: a failure leaves the previously stored graph untouched, and
+    /// storing the same revision twice leaves the same rows. No query rule is
+    /// applied here — the rows are the graph's own views.
+    pub fn store_graph(
+        &mut self,
+        worktree: &Path,
+        sources: &CommittedSources,
+        graph: &StructuralGraph,
+    ) -> Result<(), Error> {
+        let commit = sources.commit();
+        let tree_sha =
+            git::rev_parse(worktree, &format!("{commit}^{{tree}}"))?.ok_or_else(|| {
+                Error::RevisionNotCommit {
+                    rev: commit.to_owned(),
+                }
+            })?;
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (repository_id, commit_sha) DO NOTHING",
+            params![repository_id, commit, tree_sha],
+        )?;
+        let graph_revision_id: i64 = transaction.query_row(
+            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+            params![repository_id, commit],
+            |row| row.get(0),
+        )?;
+        for table in ["definitions", "resolved_calls", "unresolved_call_sites"] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE graph_revision_id = ?1"),
+                [graph_revision_id],
+            )?;
+        }
+
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO definitions
+                    (graph_revision_id, file, name, kind, line, span_start, span_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for definition in graph.definitions() {
+                statement.execute(params![
+                    graph_revision_id,
+                    definition.file,
+                    definition.name,
+                    definition.kind,
+                    definition.line,
+                    definition.span_start as i64,
+                    definition.span_end as i64,
+                ])?;
+            }
+        }
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO resolved_calls
+                    (graph_revision_id, caller_file, caller_name, caller_line,
+                     callee_file, callee_name, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for call in graph.resolved_calls() {
+                statement.execute(params![
+                    graph_revision_id,
+                    call.caller_file,
+                    call.caller_name,
+                    call.caller_line,
+                    call.callee_file,
+                    call.callee_name,
+                    call.confidence,
+                ])?;
+            }
+        }
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO unresolved_call_sites (graph_revision_id, file, name, line)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for call in graph.unresolved_calls() {
+                statement.execute(params![graph_revision_id, call.file, call.name, call.line,])?;
+            }
+        }
+
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Resolved direct callers of `name` in `file` at the stored revision `commit`.
+    ///
+    /// The answer is the one [`reviewgraph_core::StructuralGraph::direct_callers`]
+    /// gives for the same commit: the same confidence gate decides which edges are
+    /// callers, and the same definition rule decides which definitions can answer.
+    /// A symbol missing from `file`, or ambiguous there, is the same error that
+    /// query returns, never an empty list; a commit with no stored revision is
+    /// [`Error::GraphRevisionNotFound`].
+    pub fn direct_callers(
+        &self,
+        commit: &str,
+        file: &str,
+        name: &str,
+    ) -> Result<Vec<Caller>, Error> {
+        let graph_revision_id = self.stored_graph_revision(commit)?;
+        let matches = {
+            let mut statement = self.connection.prepare(
+                "SELECT kind FROM definitions
+                  WHERE graph_revision_id = ?1 AND file = ?2 AND name = ?3",
+            )?;
+            let kinds = statement.query_map(params![graph_revision_id, file, name], |row| {
+                row.get::<_, String>(0)
+            })?;
+            let mut matches = 0;
+            for kind in kinds {
+                if is_query_target_kind(&kind?) {
+                    matches += 1;
+                }
+            }
+            matches
+        };
+        if matches == 0 {
+            return Err(Error::Graph(reviewgraph_core::Error::TargetNotFound {
+                file: file.to_owned(),
+                name: name.to_owned(),
+            }));
+        }
+        if matches > 1 {
+            return Err(Error::Graph(reviewgraph_core::Error::AmbiguousTarget {
+                file: file.to_owned(),
+                name: name.to_owned(),
+                matches,
+            }));
+        }
+
+        let mut statement = self.connection.prepare(
+            "SELECT caller_file, caller_name, caller_line, confidence
+               FROM resolved_calls
+              WHERE graph_revision_id = ?1 AND callee_file = ?2 AND callee_name = ?3",
+        )?;
+        let rows = statement.query_map(params![graph_revision_id, file, name], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut callers = BTreeSet::new();
+        for row in rows {
+            let (caller_file, caller_name, caller_line, confidence) = row?;
+            if !is_resolved_tier(&confidence) {
+                continue;
+            }
+            callers.insert(Caller {
+                file: caller_file,
+                symbol: caller_name,
+                line: caller_line,
+            });
+        }
+        Ok(callers.into_iter().collect())
+    }
+
+    /// How many graph rows are stored for `commit`, or `None` when this repository
+    /// stores no revision for that commit.
+    ///
+    /// A revision row exists as soon as a candidate pins that commit, so zero
+    /// counts report a revision that was pinned but never indexed: a caller reads
+    /// the counts to see whether the graph itself was persisted.
+    pub fn graph_counts(&self, commit: &str) -> Result<Option<GraphCounts>, Error> {
+        let graph_revision_id: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+                params![self.repository.id, commit],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(graph_revision_id) = graph_revision_id else {
+            return Ok(None);
+        };
+        Ok(Some(GraphCounts {
+            definitions: row_count(&self.connection, "definitions", graph_revision_id)?,
+            resolved_calls: row_count(&self.connection, "resolved_calls", graph_revision_id)?,
+            unresolved_call_sites: row_count(
+                &self.connection,
+                "unresolved_call_sites",
+                graph_revision_id,
+            )?,
+        }))
+    }
+
+    /// The stored graph revision id of `commit` for this repository.
+    fn stored_graph_revision(&self, commit: &str) -> Result<i64, Error> {
+        self.connection
+            .query_row(
+                "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+                params![self.repository.id, commit],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::GraphRevisionNotFound {
+                commit: commit.to_owned(),
+            })
+    }
+}
+
+/// How many rows of `table` belong to one stored graph revision.
+///
+/// `table` is always a table name literal from this module.
+fn row_count(connection: &Connection, table: &str, graph_revision_id: i64) -> Result<u64, Error> {
+    let count: i64 = connection.query_row(
+        &format!("SELECT count(*) FROM {table} WHERE graph_revision_id = ?1"),
+        [graph_revision_id],
+        |row| row.get(0),
+    )?;
+    Ok(count as u64)
 }
 
 /// Run `operation` again while the database reports itself busy.
