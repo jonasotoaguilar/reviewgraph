@@ -174,3 +174,26 @@ fn a_job_refuses_another_roles_tool() {
         assert!(authorize_job_tool("review", tool).is_err(), "tool {tool}");
     }
 }
+
+#[test]
+fn malformed_worker_bindings_do_not_inherit_permissions() {
+    for name in ["", "developer", "RG-VERIFY", "rg-verify "] {
+        assert!(matches!(
+            authorize_tool(name, "rg_verify_submit"),
+            Err(Error::UnknownWorkerRole { role, .. }) if role == name
+        ));
+    }
+    for kind in ["", "native", "verify "] {
+        assert!(matches!(
+            authorize_job_tool(kind, "rg_verify_submit"),
+            Err(Error::UnknownJobKind { kind: refused, .. }) if refused == kind
+        ));
+    }
+    assert!(matches!(
+        authorize_job_tool("verify", "rg_related"),
+        Err(Error::ToolNotInRole {
+            role: "rg-verify",
+            ..
+        })
+    ));
+}

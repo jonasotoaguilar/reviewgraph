@@ -23,6 +23,12 @@ use crate::Error;
 /// File inside the store directory that carries the single-writer lease.
 const LEASE_FILE: &str = "daemon.lock";
 
+/// How long a reader waits for a new lease holder to publish its pid.
+const PID_PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often a reader checks whether the pid was published.
+const PID_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// File inside the store directory that asks one daemon to stop.
 const STOP_FILE: &str = "daemon.stop";
 
@@ -32,6 +38,15 @@ const STOP_FILE: &str = "daemon.stop";
 /// out, so it leaves this mark instead: cheap to write, harmless when nobody is
 /// listening, and read by the daemon between its interval sleeps.
 const WAKE_FILE: &str = "daemon.wake";
+
+/// Put back what a failed acquire cleared, so the holder's pid survives.
+fn restore(file: &mut File, contents: &str) -> Result<(), Error> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(contents.as_bytes())?;
+    file.flush()?;
+    Ok(())
+}
 
 /// The daemon coordination files of one repository, resolved once.
 #[derive(Debug)]
@@ -112,11 +127,6 @@ impl DaemonPaths {
             }
             Err(error) => return Err(Error::Io(error)),
         };
-        let mut contents = String::new();
-        let recorded = match file.read_to_string(&mut contents) {
-            Ok(_) => contents.trim().parse::<u32>().ok(),
-            Err(_) => None,
-        };
         match file.try_lock() {
             // Nobody held the lock, so this process may take it: whatever the
             // file says is the leftover of a daemon that has exited.
@@ -124,10 +134,26 @@ impl DaemonPaths {
                 running: false,
                 pid: None,
             }),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(LeaseState {
-                running: true,
-                pid: recorded,
-            }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Taking the lock and publishing the pid are two steps, so a
+                // locked lease can still name the previous daemon for a moment.
+                // Reporting that pid would point status and stop at a process
+                // that is already gone, so wait for the holder to publish.
+                let mut pid = None;
+                let deadline = std::time::Instant::now() + PID_PUBLISH_WAIT;
+                while pid.is_none() {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(PID_POLL);
+                    let mut contents = String::new();
+                    let mut retry = OpenOptions::new().read(true).open(&self.lease)?;
+                    if retry.read_to_string(&mut contents).is_ok() {
+                        pid = contents.trim().parse::<u32>().ok();
+                    }
+                }
+                Ok(LeaseState { running: true, pid })
+            }
             Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
         }
     }
@@ -142,17 +168,25 @@ impl DaemonPaths {
             .truncate(false)
             .mode(0o600)
             .open(&self.lease)?;
+        // The pid is cleared before the lock is tried, so a reader can never see
+        // a previous daemon's pid on a lease that a new daemon is taking; it sees
+        // an empty lease until this process publishes its own. A holder that is
+        // still alive keeps its pid because it is put back when the lock is busy.
+        let mut contents = String::new();
+        let _ = file.read_to_string(&mut contents);
+        let previous = contents.clone();
+        file.set_len(0)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
-                let mut contents = String::new();
-                let pid = match file.read_to_string(&mut contents) {
-                    Ok(_) => contents.trim().parse().ok(),
-                    Err(_) => None,
-                };
+                restore(&mut file, &previous)?;
+                let pid = previous.trim().parse().ok();
                 return Err(Error::DaemonRunning { pid });
             }
-            Err(std::fs::TryLockError::Error(error)) => return Err(Error::Io(error)),
+            Err(std::fs::TryLockError::Error(error)) => {
+                restore(&mut file, &previous)?;
+                return Err(Error::Io(error));
+            }
         }
         let pid = std::process::id();
         file.set_len(0)?;

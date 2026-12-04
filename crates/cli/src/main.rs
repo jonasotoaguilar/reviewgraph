@@ -433,10 +433,6 @@ enum WorkerAction {
 
 #[derive(Debug, Args)]
 struct WorkerRolesArgs {
-    /// Git repository the report names; defaults to the current directory.
-    #[arg(long, value_name = "PATH", default_value = ".")]
-    repo: PathBuf,
-
     /// Emit one stable JSON envelope on stdout instead of the human report.
     #[arg(long)]
     json: bool,
@@ -659,7 +655,7 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
         },
         Command::Worker(args) => match &args.action {
             WorkerAction::Roles(args) => {
-                let report = worker_roles(args)?;
+                let report = worker_roles();
                 if args.json {
                     print_json(&report, &[]);
                 } else {
@@ -1046,14 +1042,12 @@ fn fail_job(args: &JobFailArgs) -> Result<JobFailReport, Failure> {
 
 /// Report the private worker roles, their tools and their prohibitions.
 ///
-/// The model is native, so this reads no store: it resolves the repository the
-/// report names and nothing else is written.
-fn worker_roles(args: &WorkerRolesArgs) -> Result<WorkerRolesReport, Failure> {
-    let repository = reviewgraph_storage::common_directory(&args.repo).map_err(Failure::runtime)?;
-    Ok(WorkerRolesReport {
-        repository: path_text(&repository),
+/// The roles are the same in every repository, so this answers from the model
+/// alone: it resolves nothing, reads no store and runs no process.
+fn worker_roles() -> WorkerRolesReport {
+    WorkerRolesReport {
         roles: worker::WORKER_ROLES.iter().map(RoleReport::from).collect(),
-    })
+    }
 }
 
 /// Apply the retention rule, or report what it would remove on a dry run.
@@ -1252,7 +1246,6 @@ fn print_job_fail_human(report: &JobFailReport) {
 }
 
 fn print_worker_roles_human(report: &WorkerRolesReport) {
-    println!("repository {}", report.repository);
     for role in &report.roles {
         println!(
             "role {} tools {} prohibits {}",
@@ -2064,7 +2057,6 @@ impl From<Job> for JobReport {
 /// Every private worker role, in the order the PRD's role table lists them.
 #[derive(Serialize)]
 struct WorkerRolesReport {
-    repository: String,
     roles: Vec<RoleReport>,
 }
 

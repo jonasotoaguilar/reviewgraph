@@ -221,7 +221,10 @@ fn daemon_row_at(database: &Path) -> Option<DaemonRow> {
             },
         )
         .optional()
-        .expect("read the daemon record")
+        // Another process creates the store and migrates it in one step, so a
+        // reader can briefly see the file without its tables; that is "not yet",
+        // not a failure.
+        .unwrap_or(None)
 }
 
 fn daemon_row(repo: &Path) -> Option<DaemonRow> {

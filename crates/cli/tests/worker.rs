@@ -72,14 +72,9 @@ fn the_report_lists_every_role_with_its_tools_and_prohibitions() {
     assert_eq!(envelope["ok"], true);
     assert_eq!(envelope["error"], Value::Null);
     assert_eq!(envelope["warnings"], serde_json::json!([]));
-    assert_eq!(
-        envelope["data"]["repository"],
-        git(
-            repo.path(),
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"]
-        )
-        .trim_end_matches(['\n', '\r'])
-    );
+    // The roles are the same in every repository, so the report names none and
+    // needs no repository to answer.
+    assert_eq!(envelope["data"]["repository"], Value::Null);
 
     let roles = envelope["data"]["roles"]
         .as_array()
@@ -160,27 +155,22 @@ fn the_human_report_lists_each_roles_tools_and_prohibitions() {
 }
 
 #[test]
-fn the_report_names_the_repository_it_is_given() {
+fn the_report_answers_without_a_repository_or_a_git_executable() {
     let repo = repository();
     let elsewhere = tempfile::tempdir().expect("create scratch directory");
+    let empty_path = tempfile::tempdir().expect("create an empty executable path");
     let output = Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
         .current_dir(elsewhere.path())
-        .args([
-            "worker",
-            "roles",
-            "--repo",
-            repo.path().to_str().expect("the path is UTF-8"),
-            "--json",
-        ])
+        .env("PATH", empty_path.path())
+        .args(["worker", "roles", "--json"])
         .output()
         .expect("reviewgraph binary runs");
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let expected = std::fs::canonicalize(repo.path().join(".git")).expect("canonical git dir");
-    assert_eq!(
-        envelope(&output)["data"]["repository"],
-        expected.display().to_string()
-    );
+    assert_eq!(envelope(&output)["ok"], true);
+    assert_eq!(envelope(&output)["data"]["repository"], Value::Null);
+    assert!(!elsewhere.path().join(".git").exists());
+    assert!(!repo.path().join(".git/reviewgraph").exists());
 }
 
 #[test]
