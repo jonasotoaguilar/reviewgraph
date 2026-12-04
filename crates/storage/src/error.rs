@@ -83,6 +83,11 @@ pub enum Error {
         /// What is wrong with it.
         reason: String,
     },
+    /// A live daemon already holds this repository's single-writer lease.
+    DaemonRunning {
+        /// Process id the lease records, when it recorded one.
+        pid: Option<u32>,
+    },
     /// A query over a stored graph failed.
     ///
     /// The cause is the same [`reviewgraph_core::Error`] the in-memory query
@@ -139,6 +144,16 @@ impl fmt::Display for Error {
                 formatter,
                 "hook install record `{}` is unusable: {reason}",
                 path.display()
+            ),
+            Self::DaemonRunning { pid: Some(pid) } => write!(
+                formatter,
+                "a reviewgraph daemon is already running for this repository (pid {pid}); \
+                 stop it with `reviewgraph daemon stop`"
+            ),
+            Self::DaemonRunning { pid: None } => write!(
+                formatter,
+                "a reviewgraph daemon is already running for this repository; \
+                 stop it with `reviewgraph daemon stop`"
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
         }

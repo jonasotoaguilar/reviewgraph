@@ -308,7 +308,7 @@ fn the_migration_runs_twice_and_records_the_schema_version() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(SCHEMA_VERSION, 7);
 }
 
 #[test]
@@ -436,7 +436,7 @@ fn schema_reaches_the_current_version_and_reapplies_nothing() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('candidates')")
         .unwrap()
@@ -457,6 +457,18 @@ fn schema_reaches_the_current_version_and_reapplies_nothing() {
     assert!(
         revision_columns.contains(&"created_at".to_owned()),
         "a stored revision records when it was written: {revision_columns:?}"
+    );
+
+    let daemon_columns: Vec<String> = connection
+        .prepare("SELECT name FROM pragma_table_info('daemon')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        daemon_columns.contains(&"last_failure_reason".to_owned()),
+        "the daemon record keeps why a reconciliation failed: {daemon_columns:?}"
     );
 
     drop(connection);

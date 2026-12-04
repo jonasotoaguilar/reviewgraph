@@ -1,5 +1,6 @@
-//! `reviewgraph` command line: committed-tree impact reports, review candidates
-//! and evidence retention for one repository.
+//! `reviewgraph` command line: committed-tree impact reports, review candidates,
+//! evidence retention, hooks and the daemon that reconciles recorded events for
+//! one repository.
 //!
 //! Human-readable output is the default. `--json` emits one stable envelope on
 //! stdout; every failure message also goes to stderr. Request ids are generated
@@ -8,10 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::{ChangeImpact, ReachGapReason, SymbolChange, read_committed_sources};
+use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, Database, Error as StorageError, OpenCandidate, RecordedEvent, RetentionPreview,
@@ -29,6 +31,15 @@ const EXIT_RUNTIME_FAILURE: u8 = 5;
 
 /// Whole seconds in one day, the unit retention is supplied in.
 const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Default seconds between two reconciliations of the daemon.
+const DEFAULT_DAEMON_INTERVAL: u64 = 60;
+
+/// How often the daemon looks for a stop request while it waits for its interval.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// How long `daemon stop` waits for the daemon to finish its pass and exit.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -54,6 +65,8 @@ enum Command {
     Hooks(HooksArgs),
     /// Reconcile recorded events with the commits this repository's refs reach.
     Sync(SyncArgs),
+    /// Start, stop and inspect the daemon that reconciles this repository.
+    Daemon(DaemonArgs),
 }
 
 #[derive(Debug, Args)]
@@ -231,6 +244,43 @@ struct SyncArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct DaemonArgs {
+    #[command(subcommand)]
+    action: DaemonAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAction {
+    /// Reconcile at startup, then on the interval, until asked to stop.
+    Start(DaemonStartArgs),
+    /// Ask the running daemon to finish its pass and exit.
+    Stop(DaemonTargetArgs),
+    /// Report whether a daemon runs here and when it last reconciled.
+    Status(DaemonTargetArgs),
+}
+
+#[derive(Debug, Args)]
+struct DaemonStartArgs {
+    #[command(flatten)]
+    target: DaemonTargetArgs,
+
+    /// Seconds between reconciliations, after the one at startup.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_DAEMON_INTERVAL)]
+    interval: u64,
+}
+
+#[derive(Debug, Args)]
+struct DaemonTargetArgs {
+    /// Git repository to serve; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -361,6 +411,35 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
             }
             Ok(())
         }
+        Command::Daemon(args) => match &args.action {
+            DaemonAction::Start(args) => {
+                let report = start_daemon(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_daemon_human(&report);
+                }
+                Ok(())
+            }
+            DaemonAction::Stop(target) => {
+                let report = stop_daemon(target)?;
+                if target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_daemon_stop_human(&report);
+                }
+                Ok(())
+            }
+            DaemonAction::Status(target) => {
+                let report = daemon_status(target)?;
+                if target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_daemon_status_human(&report);
+                }
+                Ok(())
+            }
+        },
     }
 }
 
@@ -407,6 +486,150 @@ fn synchronize(args: &SyncArgs) -> Result<SyncReport, Failure> {
         recorded: sync.recorded,
         already_recorded: sync.already_recorded,
         marked_missing: sync.marked_missing,
+    })
+}
+
+/// Reconcile at startup, then on the interval, until asked to stop.
+///
+/// The daemon is the repository's only reconciliation writer, so it takes the
+/// store directory's lease before it touches anything and keeps it until it has
+/// recorded its stop. A pass that fails is recorded with its reason and retried
+/// on the next interval: it never ends the daemon.
+fn start_daemon(args: &DaemonStartArgs) -> Result<DaemonRunReport, Failure> {
+    if args.interval == 0 {
+        return Err(Failure::invalid_usage(
+            "the daemon interval must be at least 1 second, got 0".to_owned(),
+        ));
+    }
+    let interval = Duration::from_secs(args.interval);
+    let paths = daemon::DaemonPaths::resolve(&args.target.repo).map_err(Failure::runtime)?;
+    let lease = paths.acquire().map_err(|error| match error {
+        StorageError::DaemonRunning { .. } => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
+    })?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    database.record_daemon_start().map_err(Failure::runtime)?;
+    eprintln!(
+        "daemon pid {} reconciling `{}` every {}s",
+        lease.pid(),
+        path_text(database.repository().common_dir()),
+        args.interval
+    );
+
+    let mut passes = 0u64;
+    let mut failures = 0u64;
+    loop {
+        passes += 1;
+        match database.sync_events(&args.target.repo) {
+            Ok(_) => database
+                .record_daemon_reconciled()
+                .map_err(Failure::runtime)?,
+            Err(error) => {
+                let reason = error.to_string();
+                eprintln!("reconciliation failed: {reason}");
+                database
+                    .record_daemon_failure(&reason)
+                    .map_err(Failure::runtime)?;
+                failures += 1;
+            }
+        }
+        if wait_for_stop(&paths, lease.pid(), interval) {
+            break;
+        }
+    }
+    paths.clear_stop().map_err(Failure::runtime)?;
+    database.record_daemon_stop().map_err(Failure::runtime)?;
+    drop(lease);
+
+    Ok(DaemonRunReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        pid: std::process::id(),
+        interval: args.interval,
+        passes,
+        failures,
+    })
+}
+
+/// Wait out one interval, returning early when this daemon has been asked to stop.
+fn wait_for_stop(paths: &daemon::DaemonPaths, pid: u32, interval: Duration) -> bool {
+    let deadline = Instant::now() + interval;
+    loop {
+        if paths.stop_requested(pid) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(STOP_POLL.min(remaining));
+    }
+}
+
+/// Ask the running daemon to finish its pass and exit, and report what happened.
+fn stop_daemon(target: &DaemonTargetArgs) -> Result<DaemonStopReport, Failure> {
+    let paths = daemon::DaemonPaths::resolve(&target.repo).map_err(Failure::runtime)?;
+    let state = paths.state().map_err(Failure::runtime)?;
+    let report = |stopped: bool, pid: Option<u32>| DaemonStopReport {
+        repository: path_text(paths.common_dir()),
+        stopped,
+        pid,
+    };
+    if !state.running {
+        return Ok(report(false, None));
+    }
+    // A stop is addressed to one process, so a request an earlier daemon left
+    // behind can never end this one.
+    let Some(pid) = state.pid else {
+        return Err(Failure::runtime(
+            "the running daemon has not recorded its process id yet; retry the stop",
+        ));
+    };
+    paths.request_stop(pid).map_err(Failure::runtime)?;
+
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        if !paths.state().map_err(Failure::runtime)?.running {
+            return Ok(report(true, Some(pid)));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::runtime(format!(
+                "daemon pid {pid} did not stop within {}s",
+                STOP_TIMEOUT.as_secs()
+            )));
+        }
+        std::thread::sleep(STOP_POLL);
+    }
+}
+
+/// Report whether a daemon runs here, and what the store remembers of it.
+fn daemon_status(target: &DaemonTargetArgs) -> Result<DaemonStatusReport, Failure> {
+    // Which daemon is running is the lease; when it started, last reconciled and
+    // last failed is the store, so both answers survive a restart of the machine.
+    let paths = daemon::DaemonPaths::resolve(&target.repo).map_err(Failure::runtime)?;
+    let lease = paths.state().map_err(Failure::runtime)?;
+    let database = Database::open(&target.repo).map_err(Failure::runtime)?;
+    let record = database.daemon_record().map_err(Failure::runtime)?;
+
+    Ok(DaemonStatusReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        running: lease.running,
+        pid: lease.running.then_some(lease.pid).flatten(),
+        started_at: if lease.running {
+            record.as_ref().and_then(|record| record.started_at.clone())
+        } else {
+            None
+        },
+        last_reconciled_at: record
+            .as_ref()
+            .and_then(|record| record.last_reconciled_at.clone()),
+        last_failure_at: record
+            .as_ref()
+            .and_then(|record| record.last_failure_at.clone()),
+        last_failure_reason: record
+            .as_ref()
+            .and_then(|record| record.last_failure_reason.clone()),
     })
 }
 
@@ -634,6 +857,44 @@ fn print_sync_human(report: &SyncReport) {
         "marked {} as no longer present",
         count(report.marked_missing, "event", "events")
     );
+}
+
+fn print_daemon_human(report: &DaemonRunReport) {
+    println!("repository {}", report.repository);
+    println!("daemon pid {}", report.pid);
+    println!(
+        "ran {} every {}s, {}",
+        count(report.passes, "pass", "passes"),
+        report.interval,
+        count(report.failures, "failure", "failures")
+    );
+}
+
+fn print_daemon_stop_human(report: &DaemonStopReport) {
+    match (report.stopped, report.pid) {
+        (true, Some(pid)) => println!("stopped pid {pid}"),
+        (true, None) => println!("stopped"),
+        (false, _) => println!("no daemon running"),
+    }
+}
+
+fn print_daemon_status_human(report: &DaemonStatusReport) {
+    println!("repository {}", report.repository);
+    match (report.running, report.pid, &report.started_at) {
+        (true, Some(pid), Some(started_at)) => println!("running pid {pid} started {started_at}"),
+        (true, Some(pid), None) => println!("running pid {pid}"),
+        (true, None, _) => println!("running"),
+        (false, _, _) => println!("stopped"),
+    }
+    if let Some(reconciled_at) = &report.last_reconciled_at {
+        println!("last reconciled {reconciled_at}");
+    }
+    if let Some(failed_at) = &report.last_failure_at {
+        match &report.last_failure_reason {
+            Some(reason) => println!("last failed {failed_at}: {reason}"),
+            None => println!("last failed {failed_at}"),
+        }
+    }
 }
 
 fn print_retention_human(report: &RetentionReport) {
@@ -1047,6 +1308,38 @@ struct SyncReport {
     recorded: u64,
     already_recorded: u64,
     marked_missing: u64,
+}
+
+/// One foreground run of the daemon, reported as it ends.
+#[derive(Serialize)]
+struct DaemonRunReport {
+    repository: String,
+    database: String,
+    pid: u32,
+    interval: u64,
+    passes: u64,
+    failures: u64,
+}
+
+/// What a stop request found and did.
+#[derive(Serialize)]
+struct DaemonStopReport {
+    repository: String,
+    stopped: bool,
+    pid: Option<u32>,
+}
+
+/// Whether a daemon runs here now, and what the store remembers of it.
+#[derive(Serialize)]
+struct DaemonStatusReport {
+    repository: String,
+    database: String,
+    running: bool,
+    pid: Option<u32>,
+    started_at: Option<String>,
+    last_reconciled_at: Option<String>,
+    last_failure_at: Option<String>,
+    last_failure_reason: Option<String>,
 }
 
 /// One managed hook name and what its path holds.

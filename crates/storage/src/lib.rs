@@ -16,8 +16,12 @@
 //! event is stored once per repository, kind and ref or commit it concerns, so a
 //! repeated observation is recognized instead of recorded twice. Reconciliation
 //! compares those events with the commits the repository's refs reach, recording
-//! misses and marking events whose commit no ref reaches any more.
+//! misses and marking events whose commit no ref reaches any more. The daemon
+//! that runs that reconciliation records when it started, when it last
+//! reconciled and when it last failed with the reason it reported, so its status
+//! survives the process and the machine.
 
+pub mod daemon;
 mod error;
 mod git;
 pub mod hooks;
@@ -34,7 +38,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -181,6 +185,25 @@ const MIGRATION_6: &str = "
 ALTER TABLE events ADD COLUMN present INTEGER NOT NULL DEFAULT 1;
 ";
 
+/// Schema version seven: the durable record of the repository daemon.
+///
+/// One row per repository describes the daemon that last ran there: whether it
+/// recorded a start or a stop, when it started and ended, and when its last
+/// reconciliation succeeded or failed with the reason it reported. The row is
+/// what status answers from after the process, and the machine, are gone; which
+/// daemon is running right now is the store directory's lock file, not this row.
+const MIGRATION_7: &str = "
+CREATE TABLE daemon (
+    repository_id INTEGER PRIMARY KEY REFERENCES repositories (id),
+    state TEXT NOT NULL CHECK (state IN ('running', 'stopped')),
+    started_at TEXT NOT NULL,
+    stopped_at TEXT,
+    last_reconciled_at TEXT,
+    last_failure_at TEXT,
+    last_failure_reason TEXT
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -189,6 +212,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_4,
     MIGRATION_5,
     MIGRATION_6,
+    MIGRATION_7,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -322,6 +346,23 @@ pub struct EventSync {
     pub already_recorded: u64,
     /// Stored events whose commit no current ref reaches any more.
     pub marked_missing: u64,
+}
+
+/// What the store knows about this repository's daemon, across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonRecord {
+    /// `running` while the daemon recorded its start, `stopped` once it ended.
+    pub state: String,
+    /// When the daemon last recorded its start, in the form the store dates rows.
+    pub started_at: Option<String>,
+    /// When the daemon last recorded its end, if it ended cleanly.
+    pub stopped_at: Option<String>,
+    /// When a reconciliation last completed successfully.
+    pub last_reconciled_at: Option<String>,
+    /// When a reconciliation last failed.
+    pub last_failure_at: Option<String>,
+    /// Why that reconciliation failed, exactly as the daemon reported it.
+    pub last_failure_reason: Option<String>,
 }
 
 /// The store of one repository.
@@ -862,6 +903,97 @@ impl Database {
         }
         transaction.commit()?;
         Ok(sync)
+    }
+
+    /// Record that this process has started as the repository's daemon.
+    ///
+    /// A start replaces the previous start and the stop it recorded, while the
+    /// last reconciliation and its failure stay as history.
+    pub fn record_daemon_start(&mut self) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO daemon (repository_id, state, started_at)
+             VALUES (?1, 'running', datetime('now'))
+             ON CONFLICT (repository_id) DO UPDATE
+                SET state = 'running', started_at = excluded.started_at, stopped_at = NULL",
+            [repository_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Record that a reconciliation of this daemon completed successfully.
+    pub fn record_daemon_reconciled(&mut self) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE daemon SET last_reconciled_at = datetime('now')
+              WHERE repository_id = ?1",
+            [repository_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Record that a reconciliation failed, keeping the reason it reported.
+    ///
+    /// The daemon keeps running: this row is how the failure survives the pass
+    /// that met it, and the next interval tries again.
+    pub fn record_daemon_failure(&mut self, reason: &str) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE daemon SET last_failure_at = datetime('now'), last_failure_reason = ?2
+              WHERE repository_id = ?1",
+            params![repository_id, reason],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Record that this daemon has stopped and is not writing any more.
+    pub fn record_daemon_stop(&mut self) -> Result<(), Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE daemon SET state = 'stopped', stopped_at = datetime('now')
+              WHERE repository_id = ?1",
+            [repository_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The daemon record of this repository, when a daemon has run here.
+    pub fn daemon_record(&self) -> Result<Option<DaemonRecord>, Error> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT state, started_at, stopped_at, last_reconciled_at, last_failure_at,
+                        last_failure_reason
+                   FROM daemon WHERE repository_id = ?1",
+                [self.repository.id],
+                |row| {
+                    Ok(DaemonRecord {
+                        state: row.get(0)?,
+                        started_at: row.get(1)?,
+                        stopped_at: row.get(2)?,
+                        last_reconciled_at: row.get(3)?,
+                        last_failure_at: row.get(4)?,
+                        last_failure_reason: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Delete stored graph revisions written before `cutoff` that no candidate
