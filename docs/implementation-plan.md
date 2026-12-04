@@ -18,7 +18,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Impact CLI with human and JSON output | Implemented | `reviewgraph impact` |
 | Extractor accuracy | Measured: 52 % recall, 68.9 % precision on a 340-file corpus | `odd/tasks/resolver-recall-measurement.md` |
 | Pi headless worker boundary | Verified on Pi 1.8.0 with a synthetic provider | `spikes/pi-headless` |
-| Repository database, migration and candidate identity | Implemented | `crates/storage`, `candidate open`/`status` |
+| Repository database, migration, candidate identity and close | Implemented and verified | `crates/storage`, `candidate open`/`status`/`close` |
 | Daemon, hooks, jobs, findings, coverage | Not started | — |
 
 ## Workstreams and dependencies
@@ -47,8 +47,9 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 1. Done: schema version one with repositories, refs, graph revisions and candidates, an idempotent forward migration, owner-only permissions, WAL and busy timeout, and one immediate transaction per write.
 2. Done: candidate identity bound to the full branch ref, a pinned base commit and tree, a head commit and a generation, minted once and stable across restarts.
 3. Done: `candidate open` and `candidate status` with the existing envelope and exit codes.
-4. Pending: `candidate close`, retention and garbage collection for unreferenced evidence.
-5. Pending: persist the structural graph per revision, reusing the index in `crates/core`.
+4. Done: `candidate close` with a recorded reason, which needed schema version two.
+5. Pending: retention and garbage collection for unreferenced evidence.
+6. Pending: persist the structural graph per revision, reusing the index in `crates/core`.
 
 **Tests.** A candidate survives a daemon restart with its base pin unchanged; advancing the base leaves an existing candidate's answers identical; two candidates of the same repository never share graph rows; a migration on an empty database reaches the current version.
 
