@@ -100,6 +100,86 @@ pub enum Document<'a> {
     Object(Vec<(&'a str, Document<'a>)>),
 }
 
+impl Document<'_> {
+    /// The document as canonical JSON text.
+    ///
+    /// Object fields are written in name order and a whole number is written as
+    /// an integer, so two documents that carry the same values produce the same
+    /// text. A store can therefore persist one payload and recognize an
+    /// identical repeat by comparing the stored text with the new one.
+    pub fn canonical_json(&self) -> String {
+        let mut text = String::new();
+        self.write_canonical(&mut text);
+        text
+    }
+
+    fn write_canonical(&self, text: &mut String) {
+        match self {
+            Self::Null => text.push_str("null"),
+            Self::Bool(true) => text.push_str("true"),
+            Self::Bool(false) => text.push_str("false"),
+            Self::Number(number) => {
+                // A line number is a whole value; writing it as `2.0` would make
+                // two spellings of one document compare as different payloads.
+                if number.is_finite()
+                    && number.fract() == 0.0
+                    && number.abs() < 9_007_199_254_740_992.0
+                {
+                    text.push_str(&format!("{}", *number as i64));
+                } else {
+                    text.push_str(&number.to_string());
+                }
+            }
+            Self::Text(value) => write_canonical_text(text, value),
+            Self::Array(items) => {
+                text.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        text.push(',');
+                    }
+                    item.write_canonical(text);
+                }
+                text.push(']');
+            }
+            Self::Object(fields) => {
+                let mut sorted: Vec<&(&str, Self)> = fields.iter().collect();
+                sorted.sort_by(|left, right| left.0.cmp(right.0));
+                text.push('{');
+                for (index, (name, value)) in sorted.iter().enumerate() {
+                    if index > 0 {
+                        text.push(',');
+                    }
+                    write_canonical_text(text, name);
+                    text.push(':');
+                    value.write_canonical(text);
+                }
+                text.push('}');
+            }
+        }
+    }
+}
+
+/// One JSON string literal, escaped exactly as JSON requires.
+fn write_canonical_text(text: &mut String, value: &str) {
+    text.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            '\t' => text.push_str("\\t"),
+            '\u{08}' => text.push_str("\\b"),
+            '\u{0c}' => text.push_str("\\f"),
+            control if (control as u32) < 0x20 => {
+                text.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => text.push(other),
+        }
+    }
+    text.push('"');
+}
+
 /// The value a contract field accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -403,11 +483,15 @@ pub const TOOL_CONTRACTS: &[ToolContract] = &[START, SUBMIT, ANALYSIS, RELATED, 
 /// looked at and an unauthorized caller learns nothing about it.
 pub fn authorized_contract(role: &str, tool: &str) -> Result<&'static ToolContract, Error> {
     authorize_tool(role, tool)?;
-    contract(tool)
+    tool_contract(tool)
 }
 
 /// The contract for `tool`, refusing a tool no contract covers.
-fn contract(tool: &str) -> Result<&'static ToolContract, Error> {
+///
+/// This answers from the contract table alone, without authorizing a role: a
+/// store that persists a validated payload checks the shape here, and
+/// [`authorized_contract`] applies the role table on top of it.
+pub fn tool_contract(tool: &str) -> Result<&'static ToolContract, Error> {
     TOOL_CONTRACTS
         .iter()
         .find(|contract| contract.tool == tool)

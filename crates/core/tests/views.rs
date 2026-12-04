@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 use reviewgraph_core::{
-    DefinitionView, ResolvedCall, StructuralGraph, is_query_target_kind, is_resolved_tier,
+    Callee, DefinitionView, ResolvedCall, StructuralGraph, is_query_target_kind, is_resolved_tier,
     read_committed_sources,
 };
 
@@ -211,4 +211,38 @@ fn exposes_the_resolved_call_and_query_target_rules_once() {
     assert!(is_query_target_kind("function"));
     assert!(is_query_target_kind("const"));
     assert!(!is_query_target_kind("module"));
+}
+
+#[test]
+fn reports_the_resolved_callees_of_a_definition() {
+    let repo = fixture();
+    let graph = graph_of(repo.path());
+
+    assert_eq!(
+        graph
+            .direct_callees("src/caller.ts", "first")
+            .expect("callees"),
+        vec![
+            Callee {
+                file: "src/api.ts".to_owned(),
+                symbol: "leaf".to_owned(),
+                line: 1,
+            },
+            Callee {
+                file: "src/api.ts".to_owned(),
+                symbol: "target".to_owned(),
+                line: 2,
+            },
+        ],
+        "both calls of `first` are dependencies, ordered by file and name"
+    );
+    assert_eq!(
+        graph
+            .direct_callees("src/api.ts", "target")
+            .expect("callees"),
+        vec![],
+        "a definition that calls nothing has no dependency"
+    );
+    // A target the graph cannot identify is an error, never an empty list.
+    assert!(graph.direct_callees("src/api.ts", "missing").is_err());
 }

@@ -151,6 +151,55 @@ pub enum Error {
     /// returns — a symbol missing from its file, or ambiguous there — so a caller
     /// recognizes and reports both identically.
     Graph(reviewgraph_core::Error),
+    /// A reviewer's analysis payload does not match the `rg_analysis` contract.
+    ///
+    /// The cause is the contract refusal itself, so the caller reports the tool
+    /// and the offending field exactly as the contract named them.
+    AnalysisPayload(reviewgraph_core::Error),
+    /// Reading the committed tree of a job's pinned commits failed.
+    ///
+    /// The cause is the same [`reviewgraph_core::Error`] a committed read
+    /// returns — a revision that does not resolve to a commit, or a Git failure —
+    /// so a caller reports it as a runtime failure instead of an empty history.
+    CommittedTree(reviewgraph_core::Error),
+    /// The job already recorded a different analysis; a replay must repeat it.
+    AnalysisReplayMismatch {
+        /// The job whose stored analysis differs.
+        id: String,
+    },
+    /// The job has no recorded analysis, so its related history stays locked.
+    AnalysisNotRecorded {
+        /// The job the refused query named.
+        id: String,
+    },
+    /// The job's kind binds a role that is not reviewer-class.
+    JobNotReviewer {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+        /// The kind the stored job actually has.
+        kind: String,
+    },
+    /// A stored job names a commit that is not a full object id.
+    ///
+    /// The job is judged at the commit it was submitted for, so a symbolic ref
+    /// that would resolve to whatever it points at now is refused instead of
+    /// being resolved: the answer would silently drift between two queries.
+    JobCommitNotPinned {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+        /// The commit exactly as the stored job carries it.
+        commit: String,
+    },
+    /// A finding state is not one of the reconciliation lifecycle states.
+    InvalidFindingState {
+        /// The state exactly as supplied by the caller.
+        state: String,
+    },
+    /// No finding with that identifier is stored for this repository.
+    FindingNotFound {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -260,6 +309,32 @@ impl fmt::Display for Error {
                  stop it with `reviewgraph daemon stop`"
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
+            Self::AnalysisPayload(error) => write!(formatter, "{error}"),
+            Self::CommittedTree(error) => write!(formatter, "{error}"),
+            Self::AnalysisReplayMismatch { id } => write!(
+                formatter,
+                "job `{id}` already recorded a different analysis; a replay must repeat the stored payload exactly"
+            ),
+            Self::AnalysisNotRecorded { id } => write!(
+                formatter,
+                "job `{id}` has no recorded analysis; related history stays locked until one is recorded"
+            ),
+            Self::JobNotReviewer { id, kind } => write!(
+                formatter,
+                "job `{id}` is a `{kind}` job, whose role is not reviewer-class"
+            ),
+            Self::JobCommitNotPinned { id, commit } => write!(
+                formatter,
+                "job `{id}` stores commit `{commit}`, which is not a pinned commit id; a job is judged at the immutable commit it was submitted for"
+            ),
+            Self::InvalidFindingState { state } => write!(
+                formatter,
+                "finding state `{state}` is not one of: {}",
+                crate::FINDING_STATES.join(", ")
+            ),
+            Self::FindingNotFound { id } => {
+                write!(formatter, "no finding `{id}` in this repository")
+            }
         }
     }
 }
@@ -270,6 +345,8 @@ impl StdError for Error {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             Self::Graph(error) => Some(error),
+            Self::AnalysisPayload(error) => Some(error),
+            Self::CommittedTree(error) => Some(error),
             _ => None,
         }
     }

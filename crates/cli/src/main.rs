@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
+use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::worker;
 use reviewgraph_core::{
@@ -23,7 +24,7 @@ use reviewgraph_core::{
 use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
-    Candidate, Claim, Database, Error as StorageError, Job, OpenCandidate, RecordedEvent,
+    Candidate, Claim, Database, Error as StorageError, Finding, Job, OpenCandidate, RecordedEvent,
     ResultOutcome, RetentionPreview,
 };
 use serde::Serialize;
@@ -33,11 +34,11 @@ mod worker_run;
 /// The envelope schema version emitted by `--json`.
 const SCHEMA_VERSION: u32 = 1;
 
-/// Committed file extensions the structural index reads.
-const EXTENSIONS: &[&str] = &["ts", "tsx"];
-
 const EXIT_INVALID_USAGE: u8 = 2;
 const EXIT_RUNTIME_FAILURE: u8 = 5;
+
+/// The stable failure kind of a stored job whose commit is not a pinned id.
+const COMMIT_NOT_PINNED_KIND: &str = "job_commit_not_pinned";
 
 /// Whole seconds in one day, the unit retention is supplied in.
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -350,6 +351,12 @@ enum JobAction {
     Finish(JobFinishArgs),
     /// Mark a job failed, releasing its lease.
     Fail(JobFailArgs),
+    /// Record a reviewer's `rg_analysis` payload, unlocking related history.
+    Analysis(JobAnalysisArgs),
+    /// Report the findings whose scope intersects a job's commit.
+    Related(JobRelatedArgs),
+    /// Report the protocol violations recorded for this repository's jobs.
+    Violations(JobViolationsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -427,6 +434,48 @@ struct JobFailArgs {
     /// Why the job failed; preserved with the record.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct JobAnalysisArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Job whose analysis is being recorded.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+
+    /// `rg_analysis` payload document, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    file: String,
+}
+
+#[derive(Debug, Args)]
+struct JobRelatedArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Reviewer job whose commit is being related to stored history.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+}
+
+#[derive(Debug, Args)]
+struct JobViolationsArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Job whose violations to report; defaults to every job of the repository.
+    #[arg(long, value_name = "ID")]
+    job: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -765,6 +814,33 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_job_fail_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Analysis(args) => {
+                let report = record_analysis(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_analysis_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Related(args) => {
+                let report = related_findings(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_related_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Violations(args) => {
+                let report = job_violations(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_violations_human(&report);
                 }
                 Ok(())
             }
@@ -1112,12 +1188,15 @@ fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
             "the job kind must be a non-empty name without surrounding space".to_owned(),
         ));
     }
-    if let Err(error) = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit) {
-        return Err(Failure::invalid_usage(error.to_string()));
-    }
+    // The job is judged at one immutable commit, so a revision is resolved to the
+    // commit it names now, before the store is opened and before the job identity
+    // is computed: `HEAD` and its full id are then the same job, and a query days
+    // later cannot drift to whatever the ref points at then.
+    let commit = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let submitted = database
-        .submit_job(&args.candidate, &args.commit, kind)
+        .submit_job(&args.candidate, &commit, kind)
         .map_err(Failure::runtime)?;
     Ok(JobSubmitReport {
         repository: path_text(database.repository().common_dir()),
@@ -1190,6 +1269,112 @@ fn fail_job(args: &JobFailArgs) -> Result<JobFailReport, Failure> {
         job: JobReport::from(failed.job),
         duplicate: failed.duplicate,
     })
+}
+
+/// Record a reviewer's own analysis, which is what unlocks its related history.
+///
+/// The payload is checked against the `rg_analysis` contract before the store is
+/// opened, so a refused document creates and writes nothing; the store checks it
+/// again at its own boundary. Nothing here reads history or finishes the job.
+fn record_analysis(args: &JobAnalysisArgs) -> Result<AnalysisReport, Failure> {
+    let parsed = read_tool_document(reconcile::ANALYSIS_TOOL, &args.file)?;
+    let document = document_of(&parsed);
+    reconcile::analysis_payload(&document)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // A store is only opened when it already exists: recording an analysis for a
+    // job nobody stored must not create one.
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let analysis = database
+        .record_analysis(&args.job, &args.lease_token, &document)
+        .map_err(analysis_failure)?;
+    Ok(AnalysisReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job_id: analysis.job_id,
+        commit: analysis.commit,
+        attempt: analysis.attempt,
+        generation: analysis.generation,
+        recorded_at: analysis.recorded_at,
+        duplicate: analysis.duplicate,
+    })
+}
+
+/// Report the findings the store selects for a job's commit.
+///
+/// A query before the job's analysis is recorded is refused with a stable error
+/// kind and the refusal is already recorded as a protocol violation by the store.
+fn related_findings(args: &JobRelatedArgs) -> Result<RelatedReport, Failure> {
+    // The same existence check `worker run` uses: a refused query on a repository
+    // with no store must leave no store behind.
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let related = database
+        .related_findings(&args.target.repo, &args.job, &args.lease_token)
+        .map_err(related_failure)?;
+    Ok(RelatedReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: args.job.clone(),
+        reconciliation: related.reconciliation,
+        findings: related
+            .findings
+            .into_iter()
+            .map(FindingReport::from)
+            .collect(),
+    })
+}
+
+/// Report the protocol violations recorded for this repository's jobs.
+fn job_violations(args: &JobViolationsArgs) -> Result<ViolationsReport, Failure> {
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let violations = database
+        .protocol_violations(args.job.as_deref())
+        .map_err(Failure::runtime)?;
+    Ok(ViolationsReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        violations: violations
+            .into_iter()
+            .map(|violation| ViolationReport {
+                job_id: violation.job_id,
+                tool: violation.tool,
+                reason: violation.reason,
+                recorded_at: violation.recorded_at,
+            })
+            .collect(),
+    })
+}
+
+/// Classify an analysis refusal: a payload, a replay or a role is usage.
+fn analysis_failure(error: StorageError) -> Failure {
+    if matches!(
+        &error,
+        StorageError::AnalysisPayload(_)
+            | StorageError::AnalysisReplayMismatch { .. }
+            | StorageError::JobNotReviewer { .. }
+    ) {
+        return Failure::invalid_usage(error.to_string());
+    }
+    if matches!(&error, StorageError::JobCommitNotPinned { .. }) {
+        return Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string());
+    }
+    Failure::runtime(error)
+}
+
+/// Classify a related refusal: a locked history is a runtime failure with its
+/// own stable kind, because the refusal is the protocol breach itself.
+fn related_failure(error: StorageError) -> Failure {
+    match &error {
+        StorageError::AnalysisNotRecorded { .. } => {
+            Failure::runtime_kind(reconcile::ANALYSIS_MISSING_REASON, error.to_string())
+        }
+        StorageError::JobNotReviewer { .. } => Failure::invalid_usage(error.to_string()),
+        StorageError::JobCommitNotPinned { .. } => {
+            Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
 }
 
 /// Accept one router's plan: record the decision and enqueue its review work.
@@ -1645,6 +1830,43 @@ fn print_job_fail_human(report: &JobFailReport) {
     }
 }
 
+fn print_job_analysis_human(report: &AnalysisReport) {
+    let outcome = if report.duplicate {
+        "already recorded"
+    } else {
+        "recorded"
+    };
+    println!(
+        "job {} analysis {outcome} commit {} attempt {} generation {}",
+        report.job_id, report.commit, report.attempt, report.generation
+    );
+}
+
+fn print_job_related_human(report: &RelatedReport) {
+    println!("reconciliation {}", report.reconciliation);
+    for finding in &report.findings {
+        println!(
+            "finding {} {} {} symbols {}",
+            finding.id,
+            finding.state,
+            finding.title,
+            finding.symbols.join(" ")
+        );
+    }
+    println!("related findings {}", report.findings.len());
+}
+
+fn print_job_violations_human(report: &ViolationsReport) {
+    println!("repository {}", report.repository);
+    for violation in &report.violations {
+        println!(
+            "violation {} {} job {} at {}",
+            violation.tool, violation.reason, violation.job_id, violation.recorded_at
+        );
+    }
+    println!("violations {}", report.violations.len());
+}
+
 fn print_router_submit_human(report: &RouterSubmitReport) {
     let outcome = if report.duplicate {
         "already accepted"
@@ -1892,9 +2114,11 @@ fn report(args: &ImpactArgs) -> Result<Report, Failure> {
     }
 
     let base_sources =
-        read_committed_sources(&args.repo, &args.base, EXTENSIONS).map_err(Failure::runtime)?;
+        read_committed_sources(&args.repo, &args.base, reviewgraph_core::SOURCE_EXTENSIONS)
+            .map_err(Failure::runtime)?;
     let head_sources =
-        read_committed_sources(&args.repo, &args.head, EXTENSIONS).map_err(Failure::runtime)?;
+        read_committed_sources(&args.repo, &args.head, reviewgraph_core::SOURCE_EXTENSIONS)
+            .map_err(Failure::runtime)?;
     let impact = ChangeImpact::between(&base_sources, &head_sources, args.depth)
         .map_err(Failure::runtime)?;
 
@@ -2134,6 +2358,17 @@ impl Failure {
         Self {
             kind: "runtime_failure",
             message: error.to_string(),
+            code: EXIT_RUNTIME_FAILURE,
+            reported: false,
+        }
+    }
+
+    /// A runtime failure with its own stable kind, so a caller can tell this
+    /// refusal from every other failure the command can report.
+    fn runtime_kind(kind: &'static str, message: String) -> Self {
+        Self {
+            kind,
+            message,
             code: EXIT_RUNTIME_FAILURE,
             reported: false,
         }
@@ -2526,6 +2761,76 @@ struct JobFailReport {
     database: String,
     job: JobReport,
     duplicate: bool,
+}
+
+/// One recorded reviewer analysis: what it covered and whether it was a replay.
+#[derive(Serialize)]
+struct AnalysisReport {
+    repository: String,
+    database: String,
+    job_id: String,
+    commit: String,
+    attempt: i64,
+    generation: i64,
+    recorded_at: String,
+    duplicate: bool,
+}
+
+/// The related selection of one reviewer job.
+#[derive(Serialize)]
+struct RelatedReport {
+    repository: String,
+    database: String,
+    job: String,
+    reconciliation: &'static str,
+    findings: Vec<FindingReport>,
+}
+
+/// One finding as the related query reports it.
+#[derive(Serialize)]
+struct FindingReport {
+    id: String,
+    candidate_id: String,
+    deduplication_key: String,
+    state: String,
+    first_seen_commit: String,
+    evidence_fingerprint: String,
+    title: String,
+    detail: String,
+    symbols: Vec<String>,
+}
+
+impl From<Finding> for FindingReport {
+    fn from(finding: Finding) -> Self {
+        Self {
+            id: finding.id,
+            candidate_id: finding.candidate_id,
+            deduplication_key: finding.deduplication_key,
+            state: finding.state,
+            first_seen_commit: finding.first_seen_commit,
+            evidence_fingerprint: finding.evidence_fingerprint,
+            title: finding.title,
+            detail: finding.detail,
+            symbols: finding.symbols,
+        }
+    }
+}
+
+/// The protocol violations recorded for this repository's jobs.
+#[derive(Serialize)]
+struct ViolationsReport {
+    repository: String,
+    database: String,
+    violations: Vec<ViolationReport>,
+}
+
+/// One recorded protocol violation: the job, the refused tool and why.
+#[derive(Serialize)]
+struct ViolationReport {
+    job_id: String,
+    tool: String,
+    reason: String,
+    recorded_at: String,
 }
 
 /// One accepted plan: the router job, its decision and the work it enqueued.

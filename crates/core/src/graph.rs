@@ -21,6 +21,21 @@ pub struct Caller {
     pub line: u32,
 }
 
+/// One resolved direct callee of a queried symbol.
+///
+/// The row identifies the called definition, exactly as a [`Caller`] identifies
+/// the calling one. Derived ordering is file, then symbol name, then definition
+/// line — the ordering [`StructuralGraph::direct_callees`] returns.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Callee {
+    /// Repository-relative path of the file holding the called definition.
+    pub file: String,
+    /// Name of the called definition.
+    pub symbol: String,
+    /// 1-based line where the called definition is defined.
+    pub line: u32,
+}
+
 /// One caller reachable through resolved call edges, with its shortest distance.
 ///
 /// Derived ordering is distance, then file, then symbol name, then definition
@@ -276,6 +291,40 @@ impl StructuralGraph {
             });
         }
         Ok(callers.into_iter().collect())
+    }
+
+    /// Resolved direct callees of `name` in `file`, sorted by file, symbol, line.
+    ///
+    /// Only call edges with `Scoped` or `Exact` confidence are callees, the same
+    /// gate [`direct_callers`](Self::direct_callers) applies to callers, so a
+    /// dependency read here is exactly a call the graph resolves. A target that
+    /// is missing from `file`, or ambiguous there, is an error rather than an
+    /// empty result: an empty list always means "no resolved callee".
+    pub fn direct_callees(&self, file: &str, name: &str) -> Result<Vec<Callee>, Error> {
+        let target = self.target(file, name)?;
+        let mut callees = BTreeSet::new();
+        for edge in &self.graph.edges {
+            if edge.role != RefRole::Call || !is_resolved_call(edge.confidence) {
+                continue;
+            }
+            if edge.from != target.id {
+                continue;
+            }
+            let Some(callee) = self
+                .graph
+                .symbols
+                .iter()
+                .find(|symbol| symbol.id == edge.to)
+            else {
+                continue;
+            };
+            callees.insert(Callee {
+                file: callee.file.clone(),
+                symbol: callee.name.clone(),
+                line: callee.line,
+            });
+        }
+        Ok(callees.into_iter().collect())
     }
 
     /// Every caller reachable from `name` in `file` through at most `depth` resolved call edges.

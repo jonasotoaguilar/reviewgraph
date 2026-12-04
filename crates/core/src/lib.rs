@@ -21,17 +21,19 @@ mod size;
 // and the daemon will read the same shapes.
 pub mod catalog;
 pub mod contract;
+pub mod reconcile;
 pub mod route;
 pub mod worker;
 
 pub use code2graph::SymbolKind;
 pub use error::Error;
+pub use git::SOURCE_EXTENSIONS;
 pub use git::{
     CommitDelta, CommittedSources, DeltaChange, FileDelta, read_commit_delta,
     read_committed_sources, resolve_commit,
 };
 pub use graph::{
-    Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,
+    Callee, Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,
     StructuralGraph, UnresolvedCall, is_query_target_kind, is_resolved_tier,
 };
 pub use impact::{ChangeImpact, ChangedSymbol, SymbolChange};
