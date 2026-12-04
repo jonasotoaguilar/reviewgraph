@@ -1,0 +1,178 @@
+# ReviewGraph implementation plan
+
+Plan for building the engine described in `PRD.md`. It turns the product requirements into ordered workstreams with their requirements, tasks, dependencies, tests and acceptance criteria. The PRD owns product intent; this file owns delivery order.
+
+## Quick path
+
+1. Read the current state below to see what already exists on a branch.
+2. Pick the next runnable workstream from the dependency table.
+3. Open its feature document under `odd/tasks/`, which holds the specs and the progress for that unit.
+
+## Current state
+
+| Area | State | Evidence |
+| --- | --- | --- |
+| Committed-tree reader and structural index | Implemented | `crates/core`, tests on real Git fixtures |
+| Changed-symbol diff and impact surface | Implemented | `ChangeImpact::between` |
+| Bounded transitive reach with visible gaps | Implemented | `StructuralGraph::reach` |
+| Impact CLI with human and JSON output | Implemented | `reviewgraph impact` |
+| Extractor accuracy | Measured: 52 % recall, 68.9 % precision on a 340-file corpus | `odd/tasks/resolver-recall-measurement.md` |
+| Pi headless worker boundary | Verified on Pi 1.8.0 with a synthetic provider | `spikes/pi-headless` |
+| Storage, daemon, hooks, candidates, findings | Not started | — |
+
+## Workstreams and dependencies
+
+`W1` runs first because everything persists against its model. The reconciliation and catalog work (`W5`, `W6`) sits after findings exist and does not block the native pipeline.
+
+| ID | Workstream | Depends on | PRD |
+| --- | --- | --- | --- |
+| W1 | Persistence and candidate identity | — | FR-02, FR-10, §4 |
+| W2 | Event capture, hooks and daemon | W1 | FR-01, FR-03 |
+| W3 | Review pipeline and job queue | W1, W2 | FR-03, FR-06, FR-10 |
+| W4 | Pi worker integration and tool contracts | W3, Pi spike | FR-16 to FR-21 |
+| W5 | Unbiased finding reconciliation | W4 | FR-27 |
+| W6 | Check catalog v2 and lens manifests | W4 | FR-05, FR-28 |
+| W7 | Independent challenge and verification | W4 | FR-22, FR-23 |
+| W8 | Native analyzers, secrets and dependencies | W1 | FR-15 |
+| W9 | Deep Scan | W5, W7 | FR-24, FR-25 |
+| W10 | Base promotion and reconciliation across candidates | W5 | FR-14 |
+
+## W1 — Persistence and candidate identity
+
+**Requirements.** One database per repository under the resolved common Git directory, WAL, foreign keys and migrations. A candidate is a stable identity bound to a base revision and a head, never to a Pi session. Advancing the base never changes a candidate's effective code.
+
+**Tasks.**
+
+1. Schema and migrations for repositories, refs, revisions and candidates.
+2. Persist the structural graph per revision, reusing the existing index in `crates/core`.
+3. Candidate open, status and close on the CLI, with the versioned envelope already in `reviewgraph impact`.
+4. Retention and garbage collection for unreferenced evidence.
+
+**Tests.** A candidate survives a daemon restart with its base pin unchanged; advancing the base leaves an existing candidate's answers identical; two candidates of the same repository never share graph rows; a migration on an empty database reaches the current version.
+
+**Acceptance.** AC-01, AC-02, AC-03, AC-06.
+
+## W2 — Event capture, hooks and daemon
+
+**Requirements.** Nonblocking, reversible hooks that record durable events and never break a commit. Reconciliation recovers events that hooks missed. Hooks never call a model.
+
+**Tasks.**
+
+1. Hook dispatcher with conflict detection and reversible install and uninstall.
+2. Durable event log with deduplication across overlapping hook events.
+3. User-level daemon with start, stop and status, plus startup reconciliation.
+4. Recovery of amend, rebase, force update, deletion and multi-commit commands.
+
+**Tests.** A commit with hooks failing still succeeds; a lost event is recovered by reconciliation; duplicate events produce one review job; a rebase and a force update do not corrupt candidate state.
+
+**Acceptance.** AC-01, AC-02, AC-20.
+
+## W3 — Review pipeline and job queue
+
+**Requirements.** Durable queue with leases, atomic graph mutation plus enqueue, and stale-result rejection. Oversized commits are recorded, indexed and reported as gaps, never silently approved.
+
+**Tasks.**
+
+1. Commit sizing policy with the 400/800 thresholds and explicit file classification.
+2. Job queue with leases, attempts and generation checks.
+3. Semantic router job that submits a plan through `rg_start`, including an empty plan.
+4. Finalize that freezes a pinned report and lists every gap.
+
+**Tests.** A duplicate submission yields one job; a late result for an old generation is rejected and retained as history; an oversized commit appears as a gap at finalization; a router that never submits falls back conservatively instead of approving.
+
+**Acceptance.** AC-04, AC-05, AC-07 to AC-12, AC-17.
+
+## W4 — Pi worker integration and tool contracts
+
+**Requirements.** Every reviewer is a fresh headless Pi process with exactly the tools its role allows, verified at the effective inventory rather than the parsed arguments. Acknowledgement is never a result.
+
+**Tasks.**
+
+1. Owned Pi package with profiles, prompts and the developer tools.
+2. Worker roles with capability-bound tools and no shell, file or graph mutation access.
+3. Daemon-side role and capability validation, independent of the prompt.
+4. Tool contracts for `rg_start`, `rg_submit`, `rg_analysis`, `rg_related`, `rg_verify_submit`.
+
+**Tests.** The worker's declared inventory equals its allowed set; a submission that never arrives leaves the job incomplete instead of approved; a worker cannot call a tool outside its role; the CLI envelope and exit codes hold under the package.
+
+**Acceptance.** AC-19, AC-21, AC-31.
+
+## W5 — Unbiased finding reconciliation
+
+**Requirements.** FR-27. The reviewer records its independent analysis before history is unlocked, receives only graph-selected related findings, and proposes one operation per finding. The daemon validates and persists; absence is never resolution.
+
+**Tasks.**
+
+1. Record the analysis and gate access to history on it.
+2. Graph query that selects related findings from changed and impacted symbols, dependencies and flows.
+3. Persist proposals and apply validated operations with SHA and fingerprint checks.
+4. History of every transition, with evidence and reason.
+5. Finalization output: pending findings plus a summary of auto-resolved ones.
+
+**Tests.** A `rg_related` call before the analysis is recorded is refused and logged; a duplicate finding becomes `enrich` instead of a second finding; a finding that stops appearing stays `open`; a fix made by a worker who never saw the finding is resolved from current code evidence; a stale result cannot overwrite a newer reconciliation; an empty related set skips reconciliation without failing the job.
+
+**Acceptance.** AC-34 to AC-39.
+
+## W6 — Check catalog v2 and lens manifests
+
+**Requirements.** FR-28 and the v2 rows in FR-05. One record shape drives routing, review, invalidation and prompts. No check passes by inheritance and no finding comes from style or from a pattern alone.
+
+**Tasks.**
+
+1. Catalog records with the eight new checks and their declared evidence.
+2. Lens manifests and prompts derived from the catalog, versioned together.
+3. Router selection from applicability, with the new checks reachable but never forced.
+4. Invalidation limited to the evidence dependencies each check declares.
+
+**Tests.** Each new check is selected only when its applicability holds; installing a catalog version invalidates only dependent coverage; a check with no evidence yields `inconclusive`, not `passed`; an E2E test or a missing benchmark alone never produces a finding.
+
+**Acceptance.** AC-40, AC-21.
+
+## W7 — Independent challenge and verification
+
+**Requirements.** FR-22 and FR-23. A hypotéresis is challenged before publication, and verification state is separate from lifecycle state.
+
+**Tasks.** Challenge job with counterevidence; optional runtime validation behind separate authorization; distinct severity, confidence, reachability and exploitability.
+
+**Tests.** A hypothesis with a guard the reviewer missed is rejected by the challenger; a runtime check that cannot initialize is inconclusive; finalize never presents a tentative finding as confirmed.
+
+**Acceptance.** AC-22 to AC-24, AC-29, AC-33.
+
+## W8 — Native analyzers, secrets and dependencies
+
+**Requirements.** FR-15. Each module can be disabled, reports `completed`, `skipped`, `unsupported`, `failed` or `stale`, and never runs untrusted project code.
+
+**Tasks.** Rule-backed structural analysis, secret detection with redaction before any provider call, dependency advisories with local caching, local documentation retrieval.
+
+**Tests.** A secret in the diff produces a redacted finding and never reaches a prompt; an analyzer that is disabled reports `skipped`; absence of the advisory cache is visible instead of a silent pass.
+
+**Acceptance.** AC-18.
+
+## W9 — Deep Scan
+
+**Requirements.** FR-25. An explicitly authorized, budgeted audit of a pinned tree, resumable after restart, never automatic.
+
+**Tasks.** Attack Surface Map inventory, mapper and hunter fleet, partition planner, checkpoints and budget accounting, baseline promotion.
+
+**Tests.** A scan stops at its budget with a resumable checkpoint; a path across partitions is linked or reported as a gap; a scan never freezes an active candidate.
+
+**Acceptance.** AC-23, AC-25 to AC-28, AC-32.
+
+## W10 — Base promotion and cross-candidate reconciliation
+
+**Requirements.** FR-14. Promotion is validated against the integrated tree, never by patch identity alone.
+
+**Tasks.** Promotion records with provenance; conservative invalidation on merge; cross-candidate interaction checks.
+
+**Tests.** A patch-equivalent change that no longer compiles in the integrated tree keeps its coverage stale; a promoted finding retains its identity and history.
+
+**Acceptance.** AC-13 to AC-16.
+
+## Known limits carried into delivery
+
+| Limit | Consequence | Where recorded |
+| --- | --- | --- |
+| Callees named with one or two characters produce no reference | Invisible callers | `crates/core` crate docs |
+| Nested and locally bound definitions are not addressable | Queries on them fail; the call site appears as a gap | `odd/tasks/local-definition-coverage.md` |
+| Resolved edges to local definitions are not in the symbol list | Known but not queryable | `odd/tasks/resolver-recall-measurement.md` |
+| External and built-in callees are not classified | Reported as unresolved, adding noise | `odd/tasks/native-impact-foundation.md` |

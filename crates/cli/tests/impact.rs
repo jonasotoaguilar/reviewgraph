@@ -339,3 +339,69 @@ fn reports_lost_callers_and_unattributed_calls() {
         serde_json::json!([{ "file": "caller.ts", "symbol": "first", "line": 2 }])
     );
 }
+
+#[test]
+fn cli_depth_bounds_committed_reach_and_ignores_dirty_sources() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "leaf.ts", "export function leaf() { return 1; }\n");
+    write(
+        repo,
+        "retired.ts",
+        "export function retired() { return 0; }\n",
+    );
+    for (n, prev) in [(1, "leaf"), (2, "layer1"), (3, "layer2"), (4, "layer3")] {
+        write(
+            repo,
+            &format!("layer{n}.ts"),
+            &format!(
+                "import {{ {prev} }} from './{prev}';\n\
+                 export function layer{n}() {{ return {prev}(); }}\n"
+            ),
+        );
+    }
+    let base = commit(repo, "base");
+    write(repo, "leaf.ts", "export function leaf() { return 2; }\n");
+    fs::remove_file(repo.join("retired.ts")).unwrap();
+    write(repo, "extra.ts", "export function extra() { return 3; }\n");
+    let head = commit(repo, "candidate");
+
+    write(repo, "leaf.ts", "export function stagedOnly() {}\n");
+    git(repo, &["add", "leaf.ts"]);
+    write(repo, "leaf.ts", "export function worktreeOnly() {}\n");
+    write(repo, "untracked.ts", "export function untrackedOnly() {}\n");
+
+    let plain = run(repo, &["impact", "--base", &base]);
+    assert_eq!(plain.status.code(), Some(0));
+    assert_eq!(stderr(&plain), "");
+    assert_eq!(
+        stdout(&plain),
+        format!(
+            "base {base} head {head}\nadded extra.ts extra\nmodified leaf.ts leaf\n\
+             \x20 reach 1 layer1.ts layer1:2\n\
+             \x20 reach 2 layer2.ts layer2:2\n\
+             \x20 reach 3 layer3.ts layer3:2\nremoved retired.ts retired\n"
+        )
+    );
+
+    for (depth, count) in [("1", 1), ("4", 4)] {
+        let output = run(
+            repo,
+            &["impact", "--base", &base, "--depth", depth, "--json"],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stderr(&output), "");
+        let envelope: Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(envelope["schema_version"], 1);
+        assert_eq!(envelope["ok"], true);
+        let reach = envelope["data"]["changed_symbols"][1]["reach"]
+            .as_array()
+            .unwrap();
+        assert_eq!(reach.len(), count);
+        for (i, row) in reach.iter().enumerate() {
+            assert_eq!(row["distance"], i + 1);
+            assert_eq!(row["symbol"], format!("layer{}", i + 1));
+        }
+    }
+}
