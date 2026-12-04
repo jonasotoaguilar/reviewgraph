@@ -43,6 +43,9 @@ const DATABASE_FILE: &str = "reviewgraph.sqlite3";
 /// How long a writer waits for the one coordinated writer before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Write timeout for a hook, which runs inside someone else's Git command.
+const HOOK_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// How many times a busy database is retried before the failure surfaces.
 const BUSY_RETRIES: u32 = 40;
 
@@ -355,6 +358,25 @@ impl Database {
             }
         })?;
         Ok(())
+    }
+
+    /// Open the store for a Git hook: no creation retry loop, short write wait.
+    ///
+    /// A hook must never delay a commit measurably, so this gives up quickly and
+    /// lets the caller log the failure for later reconciliation.
+    pub fn open_for_hook(repo: &Path) -> Result<Self, Error> {
+        let common_dir = git::common_dir(repo)?;
+        let directory = common_dir.join(STORE_DIRECTORY);
+        create_owner_only(&directory)?;
+        let path = directory.join(DATABASE_FILE);
+        let mut connection = connect_with(&path, HOOK_BUSY_TIMEOUT)?;
+        migrate(&mut connection)?;
+        let repository = upsert_repository(&mut connection, &common_dir)?;
+        Ok(Self {
+            connection,
+            path,
+            repository,
+        })
     }
 
     /// Open a candidate for a branch, or return the active candidate already
@@ -976,9 +998,13 @@ fn is_busy(error: &Error) -> bool {
 
 /// Connect with secure permissions, write-ahead journaling and foreign keys.
 fn connect(path: &Path) -> Result<Connection, Error> {
+    connect_with(path, BUSY_TIMEOUT)
+}
+
+fn connect_with(path: &Path, busy_timeout: Duration) -> Result<Connection, Error> {
     let connection = Connection::open(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.busy_timeout(busy_timeout)?;
     let journal_mode: String = retrying(|| {
         connection
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))

@@ -470,3 +470,66 @@ fn hooks_never_change_core_hooks_path() {
         "uninstalling leaves core.hooksPath unset"
     );
 }
+
+#[test]
+fn a_failed_install_leaves_the_hook_directory_untouched() {
+    let dir = fixture();
+    let repo = dir.path();
+    write_foreign_hook(repo, "post-commit", "echo foreign\n");
+    let before = hook_directory(repo);
+    fs::create_dir_all(store_dir(repo).join("hooks.record.new")).unwrap();
+
+    assert_eq!(run(repo, &["hooks", "install"]).status.code(), Some(5));
+    assert_eq!(hook_directory(repo), before);
+    assert_eq!(run(repo, &["hooks", "uninstall"]).status.code(), Some(0));
+    assert_eq!(hook_directory(repo), before);
+}
+
+#[test]
+fn a_busy_store_never_puts_its_timeout_on_a_commit() {
+    let dir = fixture();
+    let repo = dir.path();
+    assert_eq!(run(repo, &["hooks", "install"]).status.code(), Some(0));
+    commit(repo, "seed the event store");
+
+    let holder = rusqlite::Connection::open(database(repo)).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    commit(repo, "store writer is busy");
+    let elapsed = started.elapsed();
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "a commit waited {elapsed:?} on the store"
+    );
+}
+
+#[test]
+fn a_blocked_store_still_leaves_a_failure_log() {
+    fn holds_log(path: &Path) -> bool {
+        if path.is_dir() {
+            return fs::read_dir(path)
+                .unwrap()
+                .any(|entry| holds_log(&entry.unwrap().path()));
+        }
+        fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(b"post-commit:".len())
+                .any(|window| window == b"post-commit:")
+        })
+    }
+
+    let dir = fixture();
+    let repo = dir.path();
+    assert_eq!(run(repo, &["hooks", "install"]).status.code(), Some(0));
+    fs::rename(store_dir(repo), common_dir(repo).join("offline-store")).unwrap();
+    fs::write(store_dir(repo), b"blocked store\n").unwrap();
+
+    commit(repo, "store path is occupied");
+    assert_eq!(fs::read(store_dir(repo)).unwrap(), b"blocked store\n");
+    assert!(
+        holds_log(&common_dir(repo)),
+        "no failure log anywhere under the common directory"
+    );
+}

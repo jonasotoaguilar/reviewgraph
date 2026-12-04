@@ -127,25 +127,49 @@ pub fn install(repo: &Path) -> Result<HookStatus, Error> {
         .map(|name| plan(&hooks_dir, name, record.get(name)))
         .collect::<Result<Vec<_>, _>>()?;
 
-    for plan in &plans {
-        let chained_path = plan.chained.as_ref().map(|name| hooks_dir.join(name));
-        if let Some(foreign) = &plan.foreign {
-            fs::rename(
-                foreign,
-                chained_path
-                    .as_deref()
-                    .expect("a plan that preserves a hook names its file"),
-            )?;
-        }
-        write_hook(
-            &plan.path,
-            &dispatcher(&binary, plan.name, chained_path.as_deref()),
-        )?;
-    }
+    // The record is published before the directory is touched. Preparing it
+    // first means a store that cannot hold the record fails here, with the
+    // hooks still exactly as they were, instead of stranding a dispatcher that
+    // no record can describe and no uninstall can undo.
     for plan in &plans {
         record.set(plan.name, plan.chained.clone());
     }
-    record.save(&store)?;
+    record.prepare(&store)?;
+
+    let mut applied: Vec<&Plan> = Vec::new();
+    for plan in &plans {
+        let chained_path = plan.chained.as_ref().map(|name| hooks_dir.join(name));
+        let outcome = (|| -> Result<(), Error> {
+            if let Some(foreign) = &plan.foreign {
+                fs::rename(
+                    foreign,
+                    chained_path
+                        .as_deref()
+                        .expect("a plan that preserves a hook names its file"),
+                )?;
+            }
+            write_hook(
+                &plan.path,
+                &dispatcher(&binary, plan.name, chained_path.as_deref()),
+            )
+        })();
+        if let Err(error) = outcome {
+            // Undo what this attempt changed, so a failed install leaves the
+            // hook directory as it was found.
+            for done in applied {
+                let _ = fs::remove_file(&done.path);
+                if let (Some(foreign), Some(chained)) =
+                    (done.foreign.as_ref(), done.chained.as_ref())
+                {
+                    let _ = fs::rename(foreign, hooks_dir.join(chained));
+                }
+            }
+            let _ = fs::remove_file(store.join(format!("{RECORD_FILE}.new")));
+            return Err(error);
+        }
+        applied.push(plan);
+    }
+    record.publish(&store)?;
 
     status(repo)
 }
@@ -251,7 +275,10 @@ pub fn record_post_commit(repo: &Path) -> Result<RecordedEvent, Error> {
         git::rev_parse(repo, "HEAD^{commit}")?.ok_or_else(|| Error::RevisionNotCommit {
             rev: "HEAD".to_owned(),
         })?;
-    let mut database = Database::open(repo)?;
+    // A hook runs inside someone's `git commit`, so it must not spend the normal
+    // write timeout waiting for a store that another process holds. Failing fast
+    // is correct here: reconciliation recovers the event from Git itself.
+    let mut database = Database::open_for_hook(repo)?;
     database.record_event(POST_COMMIT, &commit)
 }
 
@@ -262,16 +289,37 @@ pub fn record_post_commit(repo: &Path) -> Result<RecordedEvent, Error> {
 /// durable state later, so a lost recording is recovered instead of lost.
 pub fn log_failure(repo: &Path, message: &str) -> Result<PathBuf, Error> {
     let store = crate::store_directory(repo)?;
-    create_owner_only(&store)?;
-    let path = store.join(LOG_FILE);
     let one_line = message.replace(['\n', '\r'], " ");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)?;
-    writeln!(file, "{} {one_line}", cutoff_text_for(SystemTime::now()))?;
-    Ok(path)
+    let line = format!("{} {one_line}\n", cutoff_text_for(SystemTime::now()));
+    let mut first_error = None;
+    // The store may itself be the thing that failed, so the log falls back to
+    // the common Git directory. A failure that cannot be written down anywhere
+    // is the one case a hook cannot report.
+    for candidate in [
+        store.join(LOG_FILE),
+        crate::git::common_dir(repo)?.join(LOG_FILE),
+    ] {
+        let directory = candidate
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| store.clone());
+        let attempt = create_owner_only(&directory).and_then(|()| {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&candidate)?;
+            file.write_all(line.as_bytes())?;
+            Ok(candidate.clone())
+        });
+        match attempt {
+            Ok(path) => return Ok(path),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.expect("at least one log location was attempted"))
 }
 
 /// A repository's hook directory and whether this build may manage it.
@@ -613,8 +661,11 @@ impl Record {
         }
     }
 
-    /// Write the record so a reader never sees a half-written one.
-    fn save(&self, store: &Path) -> Result<(), Error> {
+    /// Write the pending record, leaving the published one untouched.
+    ///
+    /// This is the step that can fail for store reasons, so callers run it
+    /// before mutating anything they may need to undo.
+    fn prepare(&self, store: &Path) -> Result<(), Error> {
         let mut text = format!("{RECORD_VERSION}\n");
         for entry in &self.entries {
             text.push_str(&format!(
@@ -623,7 +674,6 @@ impl Record {
                 entry.chained.as_deref().unwrap_or("-")
             ));
         }
-        let path = store.join(RECORD_FILE);
         let pending = store.join(format!("{RECORD_FILE}.new"));
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -634,7 +684,15 @@ impl Record {
         file.write_all(text.as_bytes())?;
         fs::set_permissions(&pending, fs::Permissions::from_mode(0o600))?;
         drop(file);
-        fs::rename(&pending, &path)?;
+        Ok(())
+    }
+
+    /// Publish the pending record written by [`Record::prepare`].
+    fn publish(&self, store: &Path) -> Result<(), Error> {
+        fs::rename(
+            store.join(format!("{RECORD_FILE}.new")),
+            store.join(RECORD_FILE),
+        )?;
         Ok(())
     }
 }
