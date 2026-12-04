@@ -1272,11 +1272,29 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let due = due_jobs(&transaction, repository_id)?;
+        // An exhausted router is recorded incomplete even while other work waits:
+        // its silence must not depend on the queue happening to be empty.
+        let mut recorded_incomplete = None;
+        for job in &due {
+            if job.attempts >= job.max_attempts
+                && job.kind == reviewgraph_core::route::ROUTE_KIND
+                && job.state == "claimed"
+                && routing_decision(&transaction, repository_id, &job.id)?.is_none()
+            {
+                let incomplete = mark_routing_incomplete(&transaction, repository_id, job)?;
+                recorded_incomplete.get_or_insert(incomplete);
+            }
+        }
+        let due = due_jobs(&transaction, repository_id)?;
         let claimable = due
             .iter()
             .find(|job| job.attempts < job.max_attempts)
             .cloned();
         let Some(job) = claimable else {
+            if let Some(incomplete) = recorded_incomplete {
+                transaction.commit()?;
+                return Ok(Claim::Exhausted(incomplete));
+            }
             let Some(exhausted) = due.into_iter().next() else {
                 transaction.commit()?;
                 return Ok(Claim::Empty);
@@ -1360,25 +1378,15 @@ impl Database {
         if claimant.flatten().as_deref() != Some(token) {
             return Err(Error::JobLeaseExpired { id: id.to_owned() });
         }
-        // One router job has one routing decision: a retry reports the stored
-        // decision and its jobs, and enqueues nothing.
-        if let Some(routed) = select_routed(&transaction, repository_id, &job)? {
-            transaction.commit()?;
-            return Ok(routed);
-        }
         if job.kind != reviewgraph_core::route::ROUTE_KIND {
             return Err(Error::JobNotRoutable {
                 id: id.to_owned(),
                 kind: job.kind.clone(),
             });
         }
-        // Only a claimed router job can decide: a finished job already has a
-        // decision, and a failed one is recorded incomplete for good.
-        match job.state.as_str() {
-            "finished" => return Err(Error::JobAlreadyFinished { id: id.to_owned() }),
-            "failed" => return Err(Error::JobAlreadyFailed { id: id.to_owned() }),
-            _ => {}
-        }
+        // A replay must be the same plan for the same job, so the binding is
+        // checked before a stored decision is reported: a changed plan must not
+        // be acknowledged as if it had been routed.
         if plan.candidate_id != job.candidate_id {
             return Err(Error::RoutePlanMismatch {
                 field: "candidate_id",
@@ -1392,6 +1400,20 @@ impl Database {
                 plan: plan.commit.clone(),
                 job: job.commit.clone(),
             });
+        }
+        // One router job has one routing decision: a retry reports the stored
+        // decision and its jobs, and enqueues nothing.
+        if let Some(routed) = select_routed(&transaction, repository_id, &job)? {
+            transaction.commit()?;
+            return Ok(routed);
+        }
+        // Without a stored decision, only a claimed router job can decide: a
+        // finished one would already have a decision, and a failed one is
+        // recorded incomplete for good.
+        match job.state.as_str() {
+            "finished" => return Err(Error::JobAlreadyFinished { id: id.to_owned() }),
+            "failed" => return Err(Error::JobAlreadyFailed { id: id.to_owned() }),
+            _ => {}
         }
         let generation = candidate_generation(&transaction, repository_id, &job.candidate_id)?;
         // A decision for a superseded generation cannot be applied to the
@@ -1430,6 +1452,16 @@ impl Database {
                 generation,
                 &kind,
             )?;
+            if !submitted.duplicate {
+                // A fresh job: nothing more to check.
+            } else if !matches!(submitted.job.state.as_str(), "queued" | "claimed") {
+                // Reusing a finished or failed review would report work as queued
+                // that already happened, so the plan is refused instead.
+                return Err(Error::ReviewAlreadyFinished {
+                    lens: review.lens.clone(),
+                    state: submitted.job.state.clone(),
+                });
+            }
             transaction.execute(
                 "INSERT INTO routing_reviews (decision_id, position, lens, reason, job_id)
                  VALUES (?1, ?2, ?3, ?4, ?5)",

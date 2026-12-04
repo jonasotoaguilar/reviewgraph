@@ -360,7 +360,9 @@ fn a_second_start_is_refused_and_the_first_keeps_running() {
 
     let mut child = start(repo, 1);
     let pid = wait_for("the daemon to start", || running_pid(repo));
-    let before = daemon_row(repo).expect("the store records the daemon");
+    // Taking the lease and recording the start are two steps, so the row can
+    // appear a moment after the lease does.
+    let before = wait_for("the store to record the daemon", || daemon_row(repo));
     let (held, lease_pid) = lease_state(repo);
     assert!(held, "the running daemon holds the lease");
     assert_eq!(lease_pid, Some(pid as u32));

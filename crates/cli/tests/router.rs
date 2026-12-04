@@ -267,6 +267,8 @@ fn submits_a_plan_and_enqueues_one_review_job_per_review() {
         BTreeSet::from([
             "repository",
             "database",
+            "accepted",
+            "status",
             "job",
             "risk",
             "duplicate",
@@ -661,4 +663,107 @@ fn prints_a_human_report_for_an_accepted_and_a_repeated_plan() {
         "{}",
         stdout(&repeated)
     );
+}
+
+#[test]
+fn a_changed_binding_is_not_an_idempotent_replay() {
+    let fixture = fixture();
+    let (job, token) = claimed_router_job(&fixture);
+    let reviews = [("correctness", &["correctness/data_integrity"][..])];
+    let document = plan_file(
+        &fixture,
+        &plan(&fixture.candidate, &fixture.commit, &reviews, &[]),
+    );
+    let first = submit(&fixture, &job, &token, &document);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+
+    let database = database_path(&fixture);
+    let before = fs::read(&database).expect("read the store");
+    let changed = plan_file(
+        &fixture,
+        &plan("another-candidate", &fixture.commit, &reviews, &[]),
+    );
+    let rejected = submit(&fixture, &job, &token, &changed);
+    assert_eq!(rejected.status.code(), Some(2), "{}", stdout(&rejected));
+    assert!(stderr(&rejected).contains("routing plan field `candidate_id`"));
+    assert_eq!(fs::read(&database).expect("read the store"), before);
+}
+
+#[test]
+fn a_review_that_already_finished_is_not_reported_as_queued() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let reviews = [("correctness", &["correctness/data_integrity"][..])];
+
+    // Finish the correctness review before the router plans that lens.
+    let submitted = run(
+        fixture.dir.path(),
+        &[
+            "job",
+            "submit",
+            "--candidate",
+            &fixture.candidate,
+            "--commit",
+            &fixture.commit,
+            "--kind",
+            "review.correctness",
+            "--json",
+        ],
+    );
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    let claimed = run(
+        fixture.dir.path(),
+        &["job", "claim", "--lease-seconds", "300", "--json"],
+    );
+    assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
+    let claimed = envelope(&claimed);
+    let review_id = claimed["data"]["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .to_owned();
+    let token = claimed["data"]["lease_token"]
+        .as_str()
+        .expect("lease token")
+        .to_owned();
+    let finished = run(
+        fixture.dir.path(),
+        &[
+            "job",
+            "finish",
+            "--job",
+            &review_id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
+    assert_eq!(finished.status.code(), Some(0), "{}", stderr(&finished));
+
+    let (job, router_token) = claimed_router_job(&fixture);
+    let document = plan_file(
+        &fixture,
+        &plan(&fixture.candidate, &fixture.commit, &reviews, &[]),
+    );
+    let refused = submit(&fixture, &job, &router_token, &document);
+    assert_eq!(refused.status.code(), Some(5), "{}", stdout(&refused));
+    assert!(stderr(&refused).contains("already has a finished review"));
+    assert_eq!(count(&database, "routing_decisions"), 0);
+}
+
+#[test]
+fn a_check_can_only_be_judged_by_the_lens_that_owns_it() {
+    let fixture = fixture();
+    let (job, token) = claimed_router_job(&fixture);
+    let document = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("performance", &["correctness/data_integrity"])],
+            &[],
+        ),
+    );
+    let refused = submit(&fixture, &job, &token, &document);
+    assert_eq!(refused.status.code(), Some(2), "{}", stdout(&refused));
+    assert!(stderr(&refused).contains("belongs to `correctness`"));
 }

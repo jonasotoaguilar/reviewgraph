@@ -60,6 +60,13 @@ pub enum Error {
         id: String,
     },
     /// No job with that identifier is stored for this repository.
+    /// The lens named by a plan already has a finished review job.
+    ReviewAlreadyFinished {
+        /// Lens the plan assigned work to.
+        lens: String,
+        /// State the stored job already reached.
+        state: String,
+    },
     /// The caller no longer holds an active lease on the job.
     JobLeaseExpired {
         /// The identifier exactly as supplied by the caller.
@@ -175,6 +182,12 @@ impl fmt::Display for Error {
             }
             Self::CandidateAlreadyClosed { id } => {
                 write!(formatter, "candidate `{id}` is already closed")
+            }
+            Self::ReviewAlreadyFinished { lens, state } => {
+                write!(
+                    formatter,
+                    "the `{lens}` lens already has a {state} review for this commit, so the plan cannot queue it again"
+                )
             }
             Self::JobLeaseExpired { id } => {
                 write!(

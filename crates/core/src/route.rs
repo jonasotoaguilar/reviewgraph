@@ -101,6 +101,15 @@ pub fn plan(document: &Document<'_>) -> Result<RoutingPlan, Error> {
                     "field `{path}.checks[{position}]` names `{check}`, which is not a built-in check"
                 )));
             }
+            // Check identifiers are namespaced by the lens that owns them, so a
+            // check assigned to the wrong lens would be judged by a reviewer
+            // that has no rubric for it.
+            let owner = check.split('/').next().unwrap_or_default();
+            if owner != lens {
+                return Err(refuse(format!(
+                    "field `{path}.checks[{position}]` names `{check}`, which belongs to `{owner}`, not to `{lens}`"
+                )));
+            }
         }
         let symbols = match field(entry, "symbols") {
             Some(_) => texts(entry, "symbols", &format!("{path}.symbols"))?,

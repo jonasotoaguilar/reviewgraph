@@ -1137,6 +1137,8 @@ fn submit_route(args: &RouterSubmitArgs) -> Result<RouterSubmitReport, Failure> 
     Ok(RouterSubmitReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
+        accepted: true,
+        status: "queued",
         job: JobReport::from(routed.job),
         risk: routed.risk,
         duplicate: routed.duplicate,
@@ -2345,6 +2347,10 @@ struct JobFailReport {
 /// One accepted plan: the router job, its decision and the work it enqueued.
 #[derive(Serialize)]
 struct RouterSubmitReport {
+    /// FR-19's acknowledgement, so a caller need not infer it from counts.
+    accepted: bool,
+    /// Always `queued` on acceptance.
+    status: &'static str,
     repository: String,
     database: String,
     job: JobReport,
