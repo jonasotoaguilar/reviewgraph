@@ -553,6 +553,19 @@ pub struct FinishedJob {
     pub candidate_generation: i64,
 }
 
+/// One stored result row of a job: the durable fact a worker run may be judged by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobResult {
+    /// Candidate generation the result was submitted for.
+    pub generation: i64,
+    /// True when the result belonged to the current generation and was accepted.
+    pub accepted: bool,
+    /// Why the result was rejected, when it was.
+    pub reason: Option<String>,
+    /// When the result was recorded, in the form the store dates rows.
+    pub recorded_at: String,
+}
+
 /// The job a failure marked, and whether it had already failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedJob {
@@ -1360,6 +1373,32 @@ impl Database {
     /// Every job stored for this repository, oldest first.
     pub fn jobs(&self) -> Result<Vec<Job>, Error> {
         select_jobs(&self.connection, self.repository.id)
+    }
+
+    /// The durable result row of `id`, when the store has one.
+    ///
+    /// This is a read: it neither claims the job nor changes its result. A
+    /// caller uses it to tell a durable submission from a process that merely
+    /// exited zero.
+    pub fn job_result(&self, id: &str) -> Result<Option<JobResult>, Error> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT results.generation, results.accepted, results.reason, results.recorded_at
+                   FROM job_results AS results
+                   JOIN jobs ON jobs.id = results.job_id
+                  WHERE jobs.repository_id = ?1 AND jobs.id = ?2",
+                params![self.repository.id, id],
+                |row| {
+                    Ok(JobResult {
+                        generation: row.get(0)?,
+                        accepted: row.get(1)?,
+                        reason: row.get(2)?,
+                        recorded_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Claim one due job under a lease of `lease`, growing its attempt count.
@@ -2449,7 +2488,7 @@ pub fn common_directory(repo: &Path) -> Result<PathBuf, Error> {
 }
 
 /// Absolute path of the store directory this crate uses for `repo`, existing or not.
-pub(crate) fn store_directory(repo: &Path) -> Result<PathBuf, Error> {
+pub fn store_directory(repo: &Path) -> Result<PathBuf, Error> {
     Ok(git::common_dir(repo)?.join(STORE_DIRECTORY))
 }
 

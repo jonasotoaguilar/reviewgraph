@@ -28,6 +28,8 @@ use reviewgraph_storage::{
 };
 use serde::Serialize;
 
+mod worker_run;
+
 /// The envelope schema version emitted by `--json`.
 const SCHEMA_VERSION: u32 = 1;
 
@@ -45,6 +47,9 @@ const DEFAULT_DAEMON_INTERVAL: u64 = 60;
 
 /// Default lease granted to one claimed review job.
 const DEFAULT_JOB_LEASE_SECONDS: u64 = 60;
+
+/// Default seconds one headless worker may run before it is killed.
+const DEFAULT_WORKER_TIMEOUT_SECONDS: u64 = 180;
 
 /// How often the daemon looks for a stop request while it waits for its interval.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -466,6 +471,8 @@ enum WorkerAction {
     Roles(WorkerRolesArgs),
     /// Accept or refuse a worker tool document for the role that must hold it.
     Check(WorkerCheckArgs),
+    /// Start one headless worker and classify what came back.
+    Run(WorkerRunArgs),
 }
 
 #[derive(Debug, Args)]
@@ -498,6 +505,53 @@ struct WorkerRolesArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct WorkerRunArgs {
+    /// Git repository whose store holds the isolated agent directory; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Worker role whose allowlist the process receives.
+    #[arg(long, value_name = "ROLE")]
+    role: String,
+
+    /// Durable job the worker executes.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token proving this caller holds the job; never placed in the prompt.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+
+    /// Immutable prompt file passed as the worker's system prompt.
+    #[arg(long, value_name = "PATH")]
+    prompt: PathBuf,
+
+    /// Provider/model the worker must use.
+    #[arg(long, value_name = "PROVIDER/MODEL")]
+    model: String,
+
+    /// Seconds the worker may run before it and its children are killed.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_WORKER_TIMEOUT_SECONDS)]
+    timeout: u64,
+
+    /// Pi binary to run; defaults to `pi`.
+    #[arg(long, value_name = "PATH", default_value = "pi")]
+    binary: String,
+
+    /// Explicit worker extension; defaults to the package module for the role.
+    #[arg(long, value_name = "PATH")]
+    extension: Option<PathBuf>,
+
+    /// File whose appearance requests cancellation of the run.
+    #[arg(long, value_name = "PATH")]
+    cancel_file: Option<PathBuf>,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -522,10 +576,12 @@ fn main() -> ExitCode {
     match dispatch(&cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            if wants_json {
-                print_json_failure(failure.kind, &failure.message);
+            if !failure.reported {
+                if wants_json {
+                    print_json_failure(failure.kind, &failure.message);
+                }
+                eprintln!("{}", failure.message);
             }
-            eprintln!("{}", failure.message);
             ExitCode::from(failure.code)
         }
     }
@@ -742,6 +798,22 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_worker_check_human(&report);
                 }
                 Ok(())
+            }
+            WorkerAction::Run(args) => {
+                let report = run_worker(args)?;
+                if args.json {
+                    print_worker_run_json(&report);
+                } else {
+                    print_worker_run_human(&report);
+                }
+                // A classified run that did not submit is incomplete, not a
+                // command failure: its report is already on stdout and only the
+                // exit code says the run produced no result.
+                if report.succeeded() {
+                    Ok(())
+                } else {
+                    Err(Failure::reported(EXIT_RUNTIME_FAILURE))
+                }
             }
         },
     }
@@ -1218,6 +1290,34 @@ fn check_worker_document(args: &WorkerCheckArgs) -> Result<WorkerCheckReport, Fa
     })
 }
 
+/// Start one headless worker from its role and job, then classify the run.
+///
+/// Everything that can be refused from the request alone is checked by
+/// [`worker_run::prepare`] before a process exists; only the run itself can
+/// produce a non-zero outcome afterwards.
+fn run_worker(args: &WorkerRunArgs) -> Result<worker_run::RunReport, Failure> {
+    let request = worker_run::Request {
+        repo: &args.repo,
+        role: &args.role,
+        job: &args.job,
+        lease_token: &args.lease_token,
+        prompt: &args.prompt,
+        model: &args.model,
+        timeout_seconds: args.timeout,
+        binary: &args.binary,
+        extension: args.extension.as_deref(),
+        cancel_file: args.cancel_file.as_deref(),
+    };
+    let launch = worker_run::prepare(&request).map_err(|error| {
+        if error.is_usage() {
+            Failure::invalid_usage(error.message().to_owned())
+        } else {
+            Failure::runtime(error.message())
+        }
+    })?;
+    Ok(worker_run::execute(&launch))
+}
+
 /// The document text, from the named file or from standard input for `-`.
 /// A JSON value that refuses a repeated key in one object.
 ///
@@ -1578,6 +1678,77 @@ fn print_worker_roles_human(report: &WorkerRolesReport) {
 fn print_worker_check_human(report: &WorkerCheckReport) {
     println!("worker {} valid for role {}", report.tool, report.role);
     println!("result {}", report.result);
+}
+
+/// Print the classified run on the stable envelope. The data always carries the
+/// outcome and its evidence; `ok` is true only when a durable submission was
+/// seen, so a failed or incomplete run cannot be read as a successful command.
+fn print_worker_run_json(report: &worker_run::RunReport) {
+    let error = (!report.succeeded()).then(|| ErrorPayload {
+        kind: match report.outcome {
+            "timed_out" => "worker_timed_out",
+            "cancelled" => "worker_cancelled",
+            "failed" => "runtime_failure",
+            _ => "worker_incomplete",
+        },
+        message: match report.outcome {
+            "timed_out" => format!(
+                "worker job {} timed out after {}s",
+                report.job, report.timeout_seconds
+            ),
+            "cancelled" => format!("worker job {} was cancelled", report.job),
+            "failed" => format!("worker job {} failed: {}", report.job, report.stderr),
+            _ => format!("worker job {} completed without a submission", report.job),
+        },
+    });
+    let envelope = Envelope {
+        schema_version: SCHEMA_VERSION,
+        ok: report.succeeded(),
+        data: Some(report),
+        warnings: &[],
+        error,
+        request_id: request_id(),
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&envelope).expect("the envelope is serializable")
+    );
+}
+
+fn print_worker_run_human(report: &worker_run::RunReport) {
+    println!(
+        "worker {} role {} outcome {}",
+        report.job, report.role, report.outcome
+    );
+    println!("model {}", report.model);
+    println!("tools {}", report.tools.join(" "));
+    println!("agent dir {}", report.agent_dir);
+    println!(
+        "acknowledged {} submitted {} exit {}",
+        report.acknowledged,
+        report.submitted,
+        report
+            .exit_code
+            .map_or_else(|| "none".to_owned(), |code| code.to_string())
+    );
+    if let Some(tool) = &report.submission_tool {
+        println!("submission tool {tool}");
+    }
+    if report.timed_out {
+        println!("timed out after {}s", report.timeout_seconds);
+    }
+    if report.cancelled {
+        println!("cancelled");
+    }
+    if let Some(signal) = report.signal {
+        println!("signal {signal}");
+    }
+    if report.malformed > 0 {
+        println!("malformed records {}", report.malformed);
+    }
+    if !report.stderr.is_empty() {
+        println!("stderr {}", report.stderr);
+    }
 }
 
 fn print_hooks_human(report: &HooksReport) {
@@ -1945,6 +2116,8 @@ struct Failure {
     kind: &'static str,
     message: String,
     code: u8,
+    /// True when the command already printed the outcome it is exiting for.
+    reported: bool,
 }
 
 impl Failure {
@@ -1953,6 +2126,7 @@ impl Failure {
             kind: "invalid_usage",
             message,
             code: EXIT_INVALID_USAGE,
+            reported: false,
         }
     }
 
@@ -1961,6 +2135,16 @@ impl Failure {
             kind: "runtime_failure",
             message: error.to_string(),
             code: EXIT_RUNTIME_FAILURE,
+            reported: false,
+        }
+    }
+
+    fn reported(code: u8) -> Self {
+        Self {
+            kind: "worker_not_submitted",
+            message: String::new(),
+            code,
+            reported: true,
         }
     }
 }

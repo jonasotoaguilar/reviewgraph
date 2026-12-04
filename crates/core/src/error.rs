@@ -110,6 +110,15 @@ pub enum Error {
         /// What is wrong, naming the offending field by its path.
         detail: String,
     },
+    /// A worker role names a tool this build does not know.
+    UnknownWorkerRoleTool {
+        /// Name of the role that names the tool.
+        role: String,
+        /// The tool exactly as the role table declares it.
+        tool: String,
+        /// Every worker tool this build knows.
+        known: Vec<&'static str>,
+    },
 }
 
 /// The role and job-kind names as one comma-separated list for a refusal reason.
@@ -187,6 +196,11 @@ impl fmt::Display for Error {
             Self::InvalidWorkerDocument { tool, detail } => {
                 write!(formatter, "{tool}: {detail}")
             }
+            Self::UnknownWorkerRoleTool { role, tool, known } => write!(
+                formatter,
+                "worker role `{role}` names `{tool}`, which is not a known worker tool; known worker tools are: {}",
+                join(known)
+            ),
         }
     }
 }

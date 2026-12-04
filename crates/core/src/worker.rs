@@ -37,6 +37,27 @@ impl Prohibition {
     }
 }
 
+/// Every private worker tool this build knows how to place on a worker.
+///
+/// A role's allowlist is read from this table, never from a prompt or a caller:
+/// a name outside it is refused before a process is started.
+pub const WORKER_TOOLS: &[&str] = &[
+    "rg_start",
+    "rg_analysis",
+    "rg_related",
+    "rg_submit",
+    "rg_map_submit",
+    "rg_evidence",
+    "rg_verify_submit",
+];
+
+/// The worker tools whose successful execution is a durable job submission.
+///
+/// The analysis, related and evidence tools return acknowledgements or reads;
+/// they never stand in for the job's result.
+pub const SUBMISSION_TOOLS: &[&str] =
+    &["rg_start", "rg_submit", "rg_map_submit", "rg_verify_submit"];
+
 /// Every prohibition a worker carries, in reporting order.
 pub const WORKER_PROHIBITIONS: &[Prohibition] = &[
     Prohibition::DeveloperTools,
@@ -72,6 +93,23 @@ impl Role {
     /// Whether `tool` is one of this role's tools.
     fn allows(&self, tool: &str) -> bool {
         self.tools.contains(&tool)
+    }
+
+    /// Refuse a role that names a tool this build does not know.
+    ///
+    /// The check reads the role table, so a caller cannot widen an allowlist by
+    /// supplying one, and an unknown name is caught before launch rather than
+    /// handed to the process.
+    pub fn validate_inventory(&self) -> Result<(), Error> {
+        validate_role_tools(self.name, self.tools)
+    }
+
+    /// Exactly the tools whose successful execution is this role's submission.
+    pub fn submission_tools(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.tools
+            .iter()
+            .copied()
+            .filter(|tool| SUBMISSION_TOOLS.contains(tool))
     }
 
     /// Accept `tool` only when this role's allowlist names it.
@@ -143,6 +181,24 @@ pub const JOB_ROLES: &[(&str, &str)] = &[
     ("hunt", "rg-hunt"),
     ("verify", "rg-verify"),
 ];
+
+/// Accept a role's tool list only when every name is a known worker tool.
+///
+/// This is a check over a handed-in list, not an authorization: the launcher
+/// passes the tools of a resolved [`Role`], so the allowlist still comes from the
+/// role model rather than from a caller.
+pub fn validate_role_tools(role: &str, tools: &[&str]) -> Result<(), Error> {
+    for tool in tools {
+        if !WORKER_TOOLS.contains(tool) {
+            return Err(Error::UnknownWorkerRoleTool {
+                role: role.to_owned(),
+                tool: (*tool).to_owned(),
+                known: WORKER_TOOLS.to_vec(),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// The role that carries `name`, refusing a name no role carries.
 pub fn role(name: &str) -> Result<&'static Role, Error> {
