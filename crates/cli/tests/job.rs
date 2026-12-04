@@ -61,6 +61,14 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
 }
 
+/// The lease token a successful claim reports, required to report its result.
+fn claim_token(claimed: &Value) -> String {
+    claimed["data"]["lease_token"]
+        .as_str()
+        .expect("a claim reports its lease token")
+        .to_owned()
+}
+
 fn envelope(output: &Output) -> Value {
     serde_json::from_str(&stdout(output)).expect("stdout is one JSON object")
 }
@@ -209,12 +217,13 @@ fn submits_lists_claims_and_finishes_jobs_with_a_repeatable_envelope() {
     assert_eq!(jobs[0]["id"], id.as_str());
 
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    let token = claim_token(&envelope(&claimed));
     assert_eq!(claimed.status.code(), Some(0));
     assert_eq!(stderr(&claimed), "");
     let claimed = envelope(&claimed);
     assert_eq!(
         keys(&claimed["data"]),
-        BTreeSet::from(["repository", "database", "outcome", "job"])
+        BTreeSet::from(["repository", "database", "outcome", "lease_token", "job"])
     );
     assert_eq!(claimed["data"]["outcome"], "claimed");
     assert_eq!(claimed["data"]["job"]["id"], id.as_str());
@@ -227,9 +236,21 @@ fn submits_lists_claims_and_finishes_jobs_with_a_repeatable_envelope() {
     assert_eq!(stderr(&empty), "");
     let empty = envelope(&empty);
     assert_eq!(empty["data"]["outcome"], "empty");
+    assert_eq!(empty["data"]["lease_token"], Value::Null);
     assert_eq!(empty["data"]["job"], Value::Null);
 
-    let finished = run(repo, &["job", "finish", "--job", &id, "--json"]);
+    let finished = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
     assert_eq!(finished.status.code(), Some(0));
     assert_eq!(stderr(&finished), "");
     let finished = envelope(&finished);
@@ -248,7 +269,18 @@ fn submits_lists_claims_and_finishes_jobs_with_a_repeatable_envelope() {
     assert_eq!(finished["data"]["job"]["lease_expires_at"], Value::Null);
     assert_eq!(finished["data"]["current_generation"], 1);
 
-    let accepted_repeat = run(repo, &["job", "finish", "--job", &id, "--json"]);
+    let accepted_repeat = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
     assert_eq!(accepted_repeat.status.code(), Some(0));
     assert_eq!(stderr(&accepted_repeat), "");
     let accepted_repeat = envelope(&accepted_repeat);
@@ -277,6 +309,8 @@ fn fails_a_job_and_reports_the_recorded_failure_on_repeat() {
         .as_str()
         .expect("job id")
         .to_owned();
+    let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    let token = claim_token(&envelope(&claimed));
 
     let failed = run(
         repo,
@@ -285,6 +319,8 @@ fn fails_a_job_and_reports_the_recorded_failure_on_repeat() {
             "fail",
             "--job",
             &id,
+            "--lease-token",
+            &token,
             "--reason",
             "provider failed",
             "--json",
@@ -304,6 +340,8 @@ fn fails_a_job_and_reports_the_recorded_failure_on_repeat() {
             "fail",
             "--job",
             &id,
+            "--lease-token",
+            &token,
             "--reason",
             "a later reason",
             "--json",
@@ -337,9 +375,21 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
     }
     // A result may only be reported by a claimant holding the lease.
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    let token = claim_token(&envelope(&claimed));
     assert_eq!(claimed.status.code(), Some(0));
 
-    let stale = run(repo, &["job", "finish", "--job", &old_id, "--json"]);
+    let stale = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &old_id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
     assert_eq!(stale.status.code(), Some(0));
     assert_eq!(stderr(&stale), "");
     let stale = envelope(&stale);
@@ -348,7 +398,18 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
     assert_eq!(stale["data"]["job"]["generation"], 1);
     assert_eq!(stale["data"]["current_generation"], 2);
 
-    let repeat = run(repo, &["job", "finish", "--job", &old_id, "--json"]);
+    let repeat = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &old_id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
     assert_eq!(repeat.status.code(), Some(0));
     let repeat = envelope(&repeat);
     assert_eq!(repeat["data"]["outcome"], "rejected");
@@ -366,12 +427,35 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
         .expect("current job id")
         .to_owned();
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    let token = claim_token(&envelope(&claimed));
     assert_eq!(claimed.status.code(), Some(0));
-    let accepted = run(repo, &["job", "finish", "--job", &current_id, "--json"]);
+    let accepted = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &current_id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
     assert_eq!(accepted.status.code(), Some(0));
     assert_eq!(envelope(&accepted)["data"]["outcome"], "accepted");
 
-    let again = run(repo, &["job", "finish", "--job", &old_id, "--json"]);
+    let again = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &old_id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
     assert_eq!(again.status.code(), Some(0));
     assert_eq!(envelope(&again)["data"]["outcome"], "rejected");
     assert_eq!(
@@ -403,6 +487,7 @@ fn reports_an_exhausted_job_without_handing_it_out_again() {
     }
 
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    let token = claim_token(&envelope(&claimed));
     assert_eq!(claimed.status.code(), Some(0));
     let claimed = envelope(&claimed);
     assert_eq!(claimed["data"]["outcome"], "claimed");
@@ -453,7 +538,18 @@ fn reports_invalid_usage_and_runtime_failure_with_the_existing_codes() {
     assert_eq!(invalid["ok"], false);
     assert_eq!(invalid["error"]["kind"], "invalid_usage");
 
-    let missing = run(repo, &["job", "finish", "--job", "missing", "--json"]);
+    let missing = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            "missing",
+            "--lease-token",
+            "missing-token",
+            "--json",
+        ],
+    );
     assert_eq!(missing.status.code(), Some(5));
     let missing = envelope(&missing);
     assert_eq!(missing["ok"], false);
@@ -567,14 +663,82 @@ fn a_result_needs_a_live_lease() {
         .expect("job id")
         .to_owned();
 
-    let unclaimed = run(repo, &["job", "finish", "--job", &id, "--json"]);
+    let unclaimed = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &id,
+            "--lease-token",
+            "no-claim",
+            "--json",
+        ],
+    );
     assert_eq!(unclaimed.status.code(), Some(5), "{}", stdout(&unclaimed));
     assert!(stderr(&unclaimed).contains("active lease"));
 
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "1", "--json"]);
+    let token = claim_token(&envelope(&claimed));
     assert_eq!(claimed.status.code(), Some(0));
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let expired = run(repo, &["job", "finish", "--job", &id, "--json"]);
+    let expired = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
     assert_eq!(expired.status.code(), Some(5), "{}", stdout(&expired));
     assert!(stderr(&expired).contains("active lease"));
+}
+
+#[test]
+fn an_expired_claimant_cannot_finish_after_another_claim() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let submitted = submit(repo, &fixture.candidate, &fixture.commit, "review");
+    let id = submitted["data"]["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .to_owned();
+    let database = PathBuf::from(
+        submitted["data"]["database"]
+            .as_str()
+            .expect("database path"),
+    );
+
+    let first = run(repo, &["job", "claim", "--lease-seconds", "1", "--json"]);
+    assert_eq!(first.status.code(), Some(0));
+    let first_token = claim_token(&envelope(&first));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    let second = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    assert_eq!(second.status.code(), Some(0));
+    let second = envelope(&second);
+    assert_eq!(second["data"]["job"]["id"], id.as_str());
+    assert_eq!(second["data"]["job"]["attempts"], 2);
+
+    let stale = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &id,
+            "--lease-token",
+            &first_token,
+            "--json",
+        ],
+    );
+    assert_eq!(stale.status.code(), Some(5), "{}", stdout(&stale));
+    assert!(
+        result_rows(&database).is_empty(),
+        "a stale claimant wrote a result"
+    );
 }

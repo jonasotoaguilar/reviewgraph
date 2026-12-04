@@ -61,6 +61,17 @@ fn changed_rows(path: &Path, statement: &str) -> Vec<(String, String, String)> {
         .expect("collect the rows")
 }
 
+/// Claim the next due job and return the token that proves this claimant holds it.
+fn claim_token(database: &mut Database) -> String {
+    match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim a due job")
+    {
+        Claim::Claimed { token, .. } => token,
+        other => panic!("expected a claim, got {other:?}"),
+    }
+}
+
 fn count(path: &Path, table: &str) -> i64 {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
     connection
@@ -176,7 +187,7 @@ fn an_expired_lease_is_reclaimed_and_grows_the_attempt_count() {
         .claim_job(Duration::from_secs(300))
         .expect("claim the job")
     {
-        Claim::Claimed(job) => job,
+        Claim::Claimed { job, .. } => job,
         other => panic!("expected a claimed job, got {other:?}"),
     };
     assert_eq!(first.id, submitted.job.id);
@@ -210,7 +221,7 @@ fn an_expired_lease_is_reclaimed_and_grows_the_attempt_count() {
         .claim_job(Duration::from_secs(300))
         .expect("claim the expired job")
     {
-        Claim::Claimed(job) => job,
+        Claim::Claimed { job, .. } => job,
         other => panic!("expected the expired job to be reclaimable, got {other:?}"),
     };
     assert_eq!(second.id, first.id, "anyone claims the same expired job");
@@ -248,7 +259,7 @@ fn a_job_at_its_attempt_limit_is_not_handed_out_again() {
         .claim_job(Duration::from_secs(300))
         .expect("claim the only attempt")
     {
-        Claim::Claimed(job) => job,
+        Claim::Claimed { job, .. } => job,
         other => panic!("expected the first attempt to be handed out, got {other:?}"),
     };
     assert_eq!(claimed.attempts, 1);
@@ -315,7 +326,7 @@ fn two_concurrent_claims_leave_exactly_one_holder() {
     assert_eq!(
         claims
             .iter()
-            .filter(|claim| matches!(claim, Claim::Claimed(_)))
+            .filter(|claim| matches!(claim, Claim::Claimed { .. }))
             .count(),
         1,
         "exactly one claimant holds the job: {claims:?}"
@@ -362,11 +373,9 @@ fn a_result_for_a_superseded_generation_is_rejected_and_kept_as_history() {
             .expect("supersede the candidate generation");
     }
 
-    database
-        .claim_job(Duration::from_secs(300))
-        .expect("claim the queued job");
+    let token = claim_token(&mut database);
     let stale = database
-        .finish_job(&old.job.id)
+        .finish_job(&old.job.id, &token)
         .expect("finish the old job");
     assert!(matches!(
         stale.outcome,
@@ -399,7 +408,7 @@ fn a_result_for_a_superseded_generation_is_rejected_and_kept_as_history() {
     drop(connection);
 
     let repeat = database
-        .finish_job(&old.job.id)
+        .finish_job(&old.job.id, &token)
         .expect("finish the old job again");
     assert!(matches!(repeat.outcome, ResultOutcome::Rejected { .. }));
     assert_eq!(
@@ -414,17 +423,15 @@ fn a_result_for_a_superseded_generation_is_rejected_and_kept_as_history() {
     assert!(!current.duplicate);
     assert_ne!(current.job.id, old.job.id);
     assert_eq!(current.job.generation, 2);
-    database
-        .claim_job(Duration::from_secs(300))
-        .expect("claim the current job");
+    let token = claim_token(&mut database);
     let accepted = database
-        .finish_job(&current.job.id)
+        .finish_job(&current.job.id, &token)
         .expect("finish the current job");
     assert_eq!(accepted.outcome, ResultOutcome::Accepted);
     assert_eq!(accepted.job.state, "finished");
 
     let again = database
-        .finish_job(&old.job.id)
+        .finish_job(&old.job.id, &token)
         .expect("finish the old job once more");
     assert!(matches!(again.outcome, ResultOutcome::Rejected { .. }));
     let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
@@ -454,18 +461,16 @@ fn a_repeated_accepted_result_is_reported_not_applied_twice() {
         .submit_job(&fixture.candidate.id, &fixture.commit, "review")
         .expect("submit a job");
 
-    database
-        .claim_job(Duration::from_secs(300))
-        .expect("claim the queued job");
+    let token = claim_token(&mut database);
     let first = database
-        .finish_job(&submitted.job.id)
+        .finish_job(&submitted.job.id, &token)
         .expect("accept the result");
     assert_eq!(first.outcome, ResultOutcome::Accepted);
     assert_eq!(first.job.state, "finished");
     assert_eq!(first.job.lease_expires_at, None);
 
     let repeat = database
-        .finish_job(&submitted.job.id)
+        .finish_job(&submitted.job.id, &token)
         .expect("accept the same result again");
     assert_eq!(repeat.outcome, ResultOutcome::Duplicate);
     assert_eq!(repeat.job.state, "finished");
@@ -493,17 +498,17 @@ fn failing_a_job_releases_its_lease_and_repeating_reports_the_recorded_failure()
     let submitted = database
         .submit_job(&fixture.candidate.id, &fixture.commit, "review")
         .expect("submit a job");
-    let claimed = match database
+    let (claimed, token) = match database
         .claim_job(Duration::from_secs(300))
         .expect("claim the job")
     {
-        Claim::Claimed(job) => job,
+        Claim::Claimed { job, token } => (job, token),
         other => panic!("expected a claimed job, got {other:?}"),
     };
     assert!(claimed.lease_expires_at.is_some());
 
     let failed = database
-        .fail_job(&submitted.job.id, Some("provider failed"))
+        .fail_job(&submitted.job.id, &token, Some("provider failed"))
         .expect("fail the job");
     assert!(!failed.duplicate);
     assert_eq!(failed.job.state, "failed");
@@ -514,7 +519,7 @@ fn failing_a_job_releases_its_lease_and_repeating_reports_the_recorded_failure()
     assert_eq!(failed.job.lease_expires_at, None);
 
     let repeat = database
-        .fail_job(&submitted.job.id, Some("a later reason"))
+        .fail_job(&submitted.job.id, &token, Some("a later reason"))
         .expect("fail the job again");
     assert!(repeat.duplicate);
     assert_eq!(
@@ -547,15 +552,19 @@ fn queue_operations_never_start_a_review_or_write_a_graph_revision() {
     let native = database
         .submit_job(&fixture.candidate.id, &fixture.commit, "native")
         .expect("submit a native job");
-    let claimed = database
+    let (claimed, token) = match database
         .claim_job(Duration::from_secs(300))
-        .expect("claim one job");
-    assert!(matches!(claimed, Claim::Claimed(_)));
+        .expect("claim one job")
+    {
+        Claim::Claimed { job, token } => (job, token),
+        other => panic!("expected a claimed job, got {other:?}"),
+    };
     database
-        .finish_job(&review.job.id)
-        .expect("finish the review job");
+        .finish_job(&claimed.id, &token)
+        .expect("finish the claimed job");
+    let next = claim_token(&mut database);
     database
-        .fail_job(&native.job.id, Some("not applicable"))
+        .fail_job(&native.job.id, &next, Some("not applicable"))
         .expect("fail the native job");
 
     let after = (

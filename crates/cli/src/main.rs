@@ -392,6 +392,10 @@ struct JobFinishArgs {
     /// Job whose result is being submitted.
     #[arg(long, value_name = "ID")]
     job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
 }
 
 #[derive(Debug, Args)]
@@ -402,6 +406,10 @@ struct JobFailArgs {
     /// Job to mark failed.
     #[arg(long, value_name = "ID")]
     job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
 
     /// Why the job failed; preserved with the record.
     #[arg(long, value_name = "TEXT")]
@@ -951,15 +959,16 @@ fn claim_job(args: &JobClaimArgs) -> Result<JobClaimReport, Failure> {
     let claim = database
         .claim_job(Duration::from_secs(args.lease_seconds))
         .map_err(Failure::runtime)?;
-    let (outcome, job) = match claim {
-        Claim::Claimed(job) => ("claimed", Some(job)),
-        Claim::Empty => ("empty", None),
-        Claim::Exhausted(job) => ("exhausted", Some(job)),
+    let (outcome, job, token) = match claim {
+        Claim::Claimed { job, token } => ("claimed", Some(job), Some(token)),
+        Claim::Empty => ("empty", None, None),
+        Claim::Exhausted(job) => ("exhausted", Some(job), None),
     };
     Ok(JobClaimReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
         outcome,
+        lease_token: token,
         job: job.map(JobReport::from),
     })
 }
@@ -967,7 +976,9 @@ fn claim_job(args: &JobClaimArgs) -> Result<JobClaimReport, Failure> {
 /// Accept a job's result, or report why it was rejected or already applied.
 fn finish_job(args: &JobFinishArgs) -> Result<JobResultReport, Failure> {
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
-    let finished = database.finish_job(&args.job).map_err(Failure::runtime)?;
+    let finished = database
+        .finish_job(&args.job, &args.lease_token)
+        .map_err(Failure::runtime)?;
     let outcome = match finished.outcome {
         ResultOutcome::Accepted => "accepted",
         ResultOutcome::Duplicate => "duplicate",
@@ -986,7 +997,7 @@ fn finish_job(args: &JobFinishArgs) -> Result<JobResultReport, Failure> {
 fn fail_job(args: &JobFailArgs) -> Result<JobFailReport, Failure> {
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let failed = database
-        .fail_job(&args.job, args.reason.as_deref())
+        .fail_job(&args.job, &args.lease_token, args.reason.as_deref())
         .map_err(Failure::runtime)?;
     Ok(JobFailReport {
         repository: path_text(database.repository().common_dir()),
@@ -1925,6 +1936,7 @@ struct JobClaimReport {
     repository: String,
     database: String,
     outcome: &'static str,
+    lease_token: Option<String>,
     job: Option<JobReport>,
 }
 

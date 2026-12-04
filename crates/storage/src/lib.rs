@@ -41,7 +41,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -250,6 +250,10 @@ CREATE TABLE job_results (
 );
 ";
 
+const MIGRATION_9: &str = "
+ALTER TABLE jobs ADD COLUMN lease_token TEXT;
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -260,6 +264,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_6,
     MIGRATION_7,
     MIGRATION_8,
+    MIGRATION_9,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -451,8 +456,9 @@ pub struct SubmittedJob {
 /// What asking the queue for one job produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
-    /// The job this claim now holds, with its lease and attempt count updated.
-    Claimed(Job),
+    /// The job this claim now holds, with its lease and attempt count updated,
+    /// and the token that proves this claimant is the one holding it.
+    Claimed { job: Job, token: String },
     /// Nothing was due, because every stored job is finished, failed or leased.
     Empty,
     /// A due job reached its attempt limit and was not handed out again.
@@ -1204,18 +1210,24 @@ impl Database {
             return Ok(exhausted.map_or(Claim::Empty, Claim::Exhausted));
         };
         let modifier = format!("+{} seconds", lease.as_secs().min(MAX_LEASE_SECONDS));
+        // The token is what makes a claim the claimant's own: a live lease alone
+        // would let any process that knows the job id speak for it.
+        let token = mint_uuid(&transaction)?;
         transaction.execute(
             "UPDATE jobs
                 SET state = 'claimed', attempts = attempts + 1,
-                    lease_expires_at = datetime('now', ?1),
+                    lease_expires_at = datetime('now', ?1), lease_token = ?4,
                     failure_reason = NULL, updated_at = datetime('now')
               WHERE repository_id = ?2 AND id = ?3",
-            params![modifier, repository_id, job.id],
+            params![modifier, repository_id, job.id, token],
         )?;
         let claimed = select_job(&transaction, repository_id, &job.id)?
             .ok_or_else(|| Error::JobNotFound { id: job.id.clone() })?;
         transaction.commit()?;
-        Ok(Claim::Claimed(claimed))
+        Ok(Claim::Claimed {
+            job: claimed,
+            token,
+        })
     }
 
     /// Accept one result for `id` only while the candidate generation still matches.
@@ -1224,7 +1236,7 @@ impl Database {
     /// written over a current result, and a repeat is reported instead of applied
     /// again. Every job has at most one result row, so a repeated submission adds
     /// no second one.
-    pub fn finish_job(&mut self, id: &str) -> Result<FinishedJob, Error> {
+    pub fn finish_job(&mut self, id: &str, token: &str) -> Result<FinishedJob, Error> {
         let repository_id = self.repository.id;
         let transaction = self
             .connection
@@ -1269,8 +1281,9 @@ impl Database {
         let held: Option<bool> = transaction
             .query_row(
                 "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
+                        AND lease_token = ?2
                    FROM jobs WHERE id = ?1",
-                [id],
+                params![id, token],
                 |row| row.get(0),
             )
             .optional()?;
@@ -1286,7 +1299,7 @@ impl Database {
             transaction.execute(
                 "UPDATE jobs
                     SET state = 'failed', failure_reason = 'superseded_generation',
-                        lease_expires_at = NULL, updated_at = datetime('now')
+                        lease_expires_at = NULL, lease_token = NULL, updated_at = datetime('now')
                   WHERE repository_id = ?1 AND id = ?2",
                 params![repository_id, id],
             )?;
@@ -1328,7 +1341,12 @@ impl Database {
     ///
     /// Repeating the failure reports the already recorded reason instead of
     /// rewriting it; a job whose result is already accepted cannot be failed.
-    pub fn fail_job(&mut self, id: &str, reason: Option<&str>) -> Result<FailedJob, Error> {
+    pub fn fail_job(
+        &mut self,
+        id: &str,
+        token: &str,
+        reason: Option<&str>,
+    ) -> Result<FailedJob, Error> {
         let repository_id = self.repository.id;
         let transaction = self
             .connection
@@ -1348,7 +1366,7 @@ impl Database {
         transaction.execute(
             "UPDATE jobs
                 SET state = 'failed', failure_reason = ?1,
-                    lease_expires_at = NULL, updated_at = datetime('now')
+                    lease_expires_at = NULL, lease_token = NULL, updated_at = datetime('now')
               WHERE repository_id = ?2 AND id = ?3",
             params![reason, repository_id, id],
         )?;
