@@ -1,5 +1,5 @@
 //! Failures of repository discovery, schema migration, candidate state, the
-//! stored structural graph and hook installation.
+//! stored structural graph, hook installation and the durable job queue.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -56,6 +56,16 @@ pub enum Error {
     },
     /// The candidate is already closed and cannot be closed again.
     CandidateAlreadyClosed {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    /// No job with that identifier is stored for this repository.
+    JobNotFound {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    /// The job already accepted a result and cannot be failed.
+    JobAlreadyFinished {
         /// The identifier exactly as supplied by the caller.
         id: String,
     },
@@ -130,6 +140,15 @@ impl fmt::Display for Error {
             }
             Self::CandidateAlreadyClosed { id } => {
                 write!(formatter, "candidate `{id}` is already closed")
+            }
+            Self::JobNotFound { id } => {
+                write!(formatter, "no job `{id}` in this repository")
+            }
+            Self::JobAlreadyFinished { id } => {
+                write!(
+                    formatter,
+                    "job `{id}` already accepted a result and cannot be failed"
+                )
             }
             Self::GraphRevisionNotFound { commit } => {
                 write!(formatter, "no stored graph revision for commit `{commit}`")

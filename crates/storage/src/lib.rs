@@ -19,7 +19,10 @@
 //! misses and marking events whose commit no ref reaches any more. The daemon
 //! that runs that reconciliation records when it started, when it last
 //! reconciled and when it last failed with the reason it reported, so its status
-//! survives the process and the machine.
+//! survives the process and the machine. A review job is stored once per
+//! candidate, commit, generation and kind; claiming one takes a lease and grows
+//! its attempt count, and a result is accepted only while its generation is
+//! still current.
 
 pub mod daemon;
 mod error;
@@ -38,7 +41,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -51,6 +54,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Write timeout for a hook, which runs inside someone else's Git command.
 const HOOK_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Longest lease the store can record: the last second SQLite can represent,
+/// so a claim always writes an expiry instead of a null one it can never compare.
+const MAX_LEASE_SECONDS: u64 = 253_402_300_799;
 
 /// How many times a busy database is retried before the failure surfaces.
 const BUSY_RETRIES: u32 = 40;
@@ -204,6 +211,45 @@ CREATE TABLE daemon (
 );
 ";
 
+/// Schema version eight: the durable review queue.
+///
+/// A job is one unit of review work bound to the candidate and generation it
+/// was created for, the immutable commit it reviews and its kind. The unique key
+/// is the submission identity: submitting the same work twice finds the stored
+/// row instead of writing a second one. A claim records when its lease ends and
+/// how many attempts the job has taken; a result is stored once per job, either
+/// accepted for the current generation or kept as rejected history.
+const MIGRATION_8: &str = "
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL REFERENCES candidates (id),
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'claimed', 'finished', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    lease_expires_at TEXT,
+    failure_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (repository_id, candidate_id, commit_sha, generation, kind)
+);
+
+CREATE INDEX jobs_due
+    ON jobs (repository_id, state, lease_expires_at);
+
+CREATE TABLE job_results (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs (id),
+    generation INTEGER NOT NULL,
+    accepted INTEGER NOT NULL CHECK (accepted IN (0, 1)),
+    reason TEXT,
+    recorded_at TEXT NOT NULL
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -213,6 +259,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_5,
     MIGRATION_6,
     MIGRATION_7,
+    MIGRATION_8,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -363,6 +410,89 @@ pub struct DaemonRecord {
     pub last_failure_at: Option<String>,
     /// Why that reconciliation failed, exactly as the daemon reported it.
     pub last_failure_reason: Option<String>,
+}
+
+/// One durable review job as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// Stable identifier minted when the job was first submitted.
+    pub id: String,
+    /// Candidate the job reviews for.
+    pub candidate_id: String,
+    /// Immutable commit the job reviews.
+    pub commit: String,
+    /// Candidate generation the job was created for.
+    pub generation: i64,
+    /// Kind of work, e.g. `review` or `native`.
+    pub kind: String,
+    /// Lifecycle state: `queued`, `claimed`, `finished` or `failed`.
+    pub state: String,
+    /// How many claims the job has taken.
+    pub attempts: i64,
+    /// How many claims the job may take before it is exhausted.
+    pub max_attempts: i64,
+    /// When the current lease ends, in the form the store dates rows.
+    pub lease_expires_at: Option<String>,
+    /// Why the job failed, when it failed with a recorded reason.
+    pub failure_reason: Option<String>,
+    /// When the job was first submitted, in the form the store dates rows.
+    pub created_at: String,
+}
+
+/// The job a submission stored, and whether it had already been stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedJob {
+    /// The stored row, whether this submission wrote it or found it.
+    pub job: Job,
+    /// True when the same job was already stored, so nothing was written.
+    pub duplicate: bool,
+}
+
+/// What asking the queue for one job produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// The job this claim now holds, with its lease and attempt count updated.
+    Claimed(Job),
+    /// Nothing was due, because every stored job is finished, failed or leased.
+    Empty,
+    /// A due job reached its attempt limit and was not handed out again.
+    Exhausted(Job),
+}
+
+/// What became of one result submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultOutcome {
+    /// The result belonged to the current generation and was stored now.
+    Accepted,
+    /// The result had already been accepted, so nothing was written twice.
+    Duplicate,
+    /// The job's generation is no longer current; the result is history only.
+    Rejected {
+        /// Generation the job was created for.
+        job_generation: i64,
+        /// Generation the candidate holds now.
+        candidate_generation: i64,
+    },
+}
+
+/// The job whose result was submitted, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedJob {
+    /// The stored job after the submission.
+    pub job: Job,
+    /// Whether the result was accepted, repeated or rejected as stale.
+    pub outcome: ResultOutcome,
+    /// Generation the candidate holds now.
+    pub candidate_generation: i64,
+}
+
+/// The job a failure marked, and whether it had already failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedJob {
+    /// The stored job after the failure.
+    pub job: Job,
+    /// True when the job had already failed, so nothing was rewritten.
+    pub duplicate: bool,
 }
 
 /// The store of one repository.
@@ -996,6 +1126,228 @@ impl Database {
             .optional()?)
     }
 
+    /// Submit one job for a candidate's current generation.
+    ///
+    /// The job is keyed by its repository, candidate, commit, generation and kind,
+    /// so submitting the same work twice returns the stored row and reports it as
+    /// a duplicate instead of writing a second one. The candidate's generation at
+    /// submission time is the generation the job is created for.
+    pub fn submit_job(
+        &mut self,
+        candidate_id: &str,
+        commit: &str,
+        kind: &str,
+    ) -> Result<SubmittedJob, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation: i64 = transaction
+            .query_row(
+                "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
+                params![repository_id, candidate_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate_id.to_owned(),
+            })?;
+        let id = mint_uuid(&transaction)?;
+        let inserted = transaction.execute(
+            "INSERT INTO jobs
+                (id, repository_id, candidate_id, commit_sha, generation, kind,
+                 state, attempts, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, datetime('now'), datetime('now'))
+             ON CONFLICT (repository_id, candidate_id, commit_sha, generation, kind)
+             DO NOTHING",
+            params![id, repository_id, candidate_id, commit, generation, kind],
+        )?;
+        let job = select_job_by_identity(
+            &transaction,
+            repository_id,
+            candidate_id,
+            commit,
+            generation,
+            kind,
+        )?;
+        transaction.commit()?;
+        Ok(SubmittedJob {
+            job,
+            duplicate: inserted == 0,
+        })
+    }
+
+    /// Every job stored for this repository, oldest first.
+    pub fn jobs(&self) -> Result<Vec<Job>, Error> {
+        select_jobs(&self.connection, self.repository.id)
+    }
+
+    /// Claim one due job under a lease of `lease`, growing its attempt count.
+    ///
+    /// A job is due when it has never been claimed or when its lease has ended.
+    /// The whole choice and update is one immediate transaction, so two claimants
+    /// never receive the same job. A due job that reached its attempt limit is
+    /// reported as exhausted instead of being handed out again.
+    pub fn claim_job(&mut self, lease: Duration) -> Result<Claim, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let due = due_jobs(&transaction, repository_id)?;
+        let claimable = due
+            .iter()
+            .find(|job| job.attempts < job.max_attempts)
+            .cloned();
+        let Some(job) = claimable else {
+            let exhausted = due.into_iter().next();
+            transaction.commit()?;
+            return Ok(exhausted.map_or(Claim::Empty, Claim::Exhausted));
+        };
+        let modifier = format!("+{} seconds", lease.as_secs().min(MAX_LEASE_SECONDS));
+        transaction.execute(
+            "UPDATE jobs
+                SET state = 'claimed', attempts = attempts + 1,
+                    lease_expires_at = datetime('now', ?1),
+                    failure_reason = NULL, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![modifier, repository_id, job.id],
+        )?;
+        let claimed = select_job(&transaction, repository_id, &job.id)?
+            .ok_or_else(|| Error::JobNotFound { id: job.id.clone() })?;
+        transaction.commit()?;
+        Ok(Claim::Claimed(claimed))
+    }
+
+    /// Accept one result for `id` only while the candidate generation still matches.
+    ///
+    /// A result for a superseded generation is stored as rejected history, never
+    /// written over a current result, and a repeat is reported instead of applied
+    /// again. Every job has at most one result row, so a repeated submission adds
+    /// no second one.
+    pub fn finish_job(&mut self, id: &str) -> Result<FinishedJob, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        let candidate_generation: i64 = transaction
+            .query_row(
+                "SELECT generation FROM candidates WHERE repository_id = ?1 AND id = ?2",
+                params![repository_id, job.candidate_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: job.candidate_id.clone(),
+            })?;
+        let existing: Option<(i64, bool)> = transaction
+            .query_row(
+                "SELECT generation, accepted FROM job_results WHERE job_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((generation, accepted)) = existing {
+            transaction.commit()?;
+            let outcome = if accepted {
+                ResultOutcome::Duplicate
+            } else {
+                ResultOutcome::Rejected {
+                    job_generation: generation,
+                    candidate_generation,
+                }
+            };
+            return Ok(FinishedJob {
+                job,
+                outcome,
+                candidate_generation,
+            });
+        }
+        if job.generation != candidate_generation {
+            transaction.execute(
+                "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
+                 VALUES (?1, ?2, 0, 'superseded_generation', datetime('now'))",
+                params![id, job.generation],
+            )?;
+            transaction.execute(
+                "UPDATE jobs
+                    SET state = 'failed', failure_reason = 'superseded_generation',
+                        lease_expires_at = NULL, updated_at = datetime('now')
+                  WHERE repository_id = ?1 AND id = ?2",
+                params![repository_id, id],
+            )?;
+            let failed = select_job(&transaction, repository_id, id)?
+                .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+            transaction.commit()?;
+            return Ok(FinishedJob {
+                job: failed,
+                outcome: ResultOutcome::Rejected {
+                    job_generation: job.generation,
+                    candidate_generation,
+                },
+                candidate_generation,
+            });
+        }
+        transaction.execute(
+            "INSERT INTO job_results (job_id, generation, accepted, reason, recorded_at)
+             VALUES (?1, ?2, 1, NULL, datetime('now'))",
+            params![id, job.generation],
+        )?;
+        transaction.execute(
+            "UPDATE jobs
+                SET state = 'finished', lease_expires_at = NULL,
+                    failure_reason = NULL, updated_at = datetime('now')
+              WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, id],
+        )?;
+        let finished = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        transaction.commit()?;
+        Ok(FinishedJob {
+            job: finished,
+            outcome: ResultOutcome::Accepted,
+            candidate_generation,
+        })
+    }
+
+    /// Mark a job failed, releasing its lease and recording why.
+    ///
+    /// Repeating the failure reports the already recorded reason instead of
+    /// rewriting it; a job whose result is already accepted cannot be failed.
+    pub fn fail_job(&mut self, id: &str, reason: Option<&str>) -> Result<FailedJob, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        if job.state == "finished" {
+            return Err(Error::JobAlreadyFinished { id: id.to_owned() });
+        }
+        if job.state == "failed" {
+            transaction.commit()?;
+            return Ok(FailedJob {
+                job,
+                duplicate: true,
+            });
+        }
+        transaction.execute(
+            "UPDATE jobs
+                SET state = 'failed', failure_reason = ?1,
+                    lease_expires_at = NULL, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![reason, repository_id, id],
+        )?;
+        let failed = select_job(&transaction, repository_id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        transaction.commit()?;
+        Ok(FailedJob {
+            job: failed,
+            duplicate: false,
+        })
+    }
+
     /// Delete stored graph revisions written before `cutoff` that no candidate
     /// references, with the definitions, resolved calls and unresolved call sites
     /// they own, and report what was removed.
@@ -1376,6 +1728,82 @@ fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
         intent: row.get(7)?,
         closed_reason: row.get(8)?,
     })
+}
+
+/// The job columns every read selects, in [`Job`] order.
+const JOB_SELECT: &str = "
+SELECT id, candidate_id, commit_sha, generation, kind, state, attempts,
+       max_attempts, lease_expires_at, failure_reason, created_at
+FROM jobs";
+
+fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: row.get(0)?,
+        candidate_id: row.get(1)?,
+        commit: row.get(2)?,
+        generation: row.get(3)?,
+        kind: row.get(4)?,
+        state: row.get(5)?,
+        attempts: row.get(6)?,
+        max_attempts: row.get(7)?,
+        lease_expires_at: row.get(8)?,
+        failure_reason: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+fn select_job(connection: &Connection, repository_id: i64, id: &str) -> Result<Option<Job>, Error> {
+    let statement = format!("{JOB_SELECT} WHERE repository_id = ?1 AND id = ?2");
+    Ok(connection
+        .query_row(&statement, params![repository_id, id], job_row)
+        .optional()?)
+}
+
+fn select_job_by_identity(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    commit: &str,
+    generation: i64,
+    kind: &str,
+) -> Result<Job, Error> {
+    let statement = format!(
+        "{JOB_SELECT}
+         WHERE repository_id = ?1 AND candidate_id = ?2 AND commit_sha = ?3
+           AND generation = ?4 AND kind = ?5"
+    );
+    connection
+        .query_row(
+            &statement,
+            params![repository_id, candidate_id, commit, generation, kind],
+            job_row,
+        )
+        .optional()?
+        .ok_or_else(|| Error::JobNotFound {
+            id: format!("{candidate_id}/{commit}/{generation}/{kind}"),
+        })
+}
+
+fn select_jobs(connection: &Connection, repository_id: i64) -> Result<Vec<Job>, Error> {
+    let statement = format!("{JOB_SELECT} WHERE repository_id = ?1 ORDER BY created_at, rowid");
+    let mut prepared = connection.prepare(&statement)?;
+    let rows = prepared.query_map([repository_id], job_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Jobs that are due now: never claimed, or claimed under a lease that ended.
+fn due_jobs(connection: &Connection, repository_id: i64) -> Result<Vec<Job>, Error> {
+    let statement = format!(
+        "{JOB_SELECT}
+         WHERE repository_id = ?1
+           AND (state = 'queued'
+                OR (state = 'claimed' AND lease_expires_at IS NOT NULL
+                    AND lease_expires_at <= datetime('now')))
+         ORDER BY created_at, rowid"
+    );
+    let mut prepared = connection.prepare(&statement)?;
+    let rows = prepared.query_map([repository_id], job_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// A branch name as supplied, expanded to its full symbolic ref name.

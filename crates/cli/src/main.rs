@@ -19,7 +19,8 @@ use reviewgraph_core::{
 use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
-    Candidate, Database, Error as StorageError, OpenCandidate, RecordedEvent, RetentionPreview,
+    Candidate, Claim, Database, Error as StorageError, Job, OpenCandidate, RecordedEvent,
+    ResultOutcome, RetentionPreview,
 };
 use serde::Serialize;
 
@@ -37,6 +38,9 @@ const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Default seconds between two reconciliations of the daemon.
 const DEFAULT_DAEMON_INTERVAL: u64 = 60;
+
+/// Default lease granted to one claimed review job.
+const DEFAULT_JOB_LEASE_SECONDS: u64 = 60;
 
 /// How often the daemon looks for a stop request while it waits for its interval.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -72,6 +76,8 @@ enum Command {
     Sync(SyncArgs),
     /// Start, stop and inspect the daemon that reconciles this repository.
     Daemon(DaemonArgs),
+    /// Submit, list, claim, finish and fail durable review jobs.
+    Job(JobArgs),
 }
 
 #[derive(Debug, Args)]
@@ -313,6 +319,95 @@ struct DaemonTargetArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct JobArgs {
+    #[command(subcommand)]
+    action: JobAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum JobAction {
+    /// Store a job for a candidate's current generation, or return the stored one.
+    Submit(JobSubmitArgs),
+    /// Report the jobs this repository stores, oldest first.
+    List(JobListArgs),
+    /// Claim one due job under a lease, growing its attempt count.
+    Claim(JobClaimArgs),
+    /// Accept the result of a job whose generation is still current.
+    Finish(JobFinishArgs),
+    /// Mark a job failed, releasing its lease.
+    Fail(JobFailArgs),
+}
+
+#[derive(Debug, Args)]
+struct JobTargetArgs {
+    /// Git repository holding the queue; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct JobSubmitArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Candidate the job is created for.
+    #[arg(long, value_name = "ID")]
+    candidate: String,
+
+    /// Commit the job reviews.
+    #[arg(long, value_name = "SHA")]
+    commit: String,
+
+    /// Kind of work, e.g. `review` or `native`.
+    #[arg(long, value_name = "KIND")]
+    kind: String,
+}
+
+#[derive(Debug, Args)]
+struct JobListArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+}
+
+#[derive(Debug, Args)]
+struct JobClaimArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// How long the claim holds the job, in whole seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_JOB_LEASE_SECONDS)]
+    lease_seconds: u64,
+}
+
+#[derive(Debug, Args)]
+struct JobFinishArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Job whose result is being submitted.
+    #[arg(long, value_name = "ID")]
+    job: String,
+}
+
+#[derive(Debug, Args)]
+struct JobFailArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Job to mark failed.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Why the job failed; preserved with the record.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -477,6 +572,53 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_daemon_status_human(&report);
+                }
+                Ok(())
+            }
+        },
+        Command::Job(args) => match &args.action {
+            JobAction::Submit(args) => {
+                let report = submit_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_submit_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::List(args) => {
+                let report = list_jobs(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_list_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Claim(args) => {
+                let report = claim_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_claim_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Finish(args) => {
+                let report = finish_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_result_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Fail(args) => {
+                let report = fail_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_fail_human(&report);
                 }
                 Ok(())
             }
@@ -766,6 +908,82 @@ fn candidate_failure(error: StorageError) -> Failure {
     }
 }
 
+/// Submit one job for the candidate's current generation.
+fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let submitted = database
+        .submit_job(&args.candidate, &args.commit, &args.kind)
+        .map_err(Failure::runtime)?;
+    Ok(JobSubmitReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: JobReport::from(submitted.job),
+        duplicate: submitted.duplicate,
+    })
+}
+
+/// Report the stored queue, oldest first.
+fn list_jobs(args: &JobListArgs) -> Result<JobListReport, Failure> {
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let jobs = database.jobs().map_err(Failure::runtime)?;
+    Ok(JobListReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        jobs: jobs.into_iter().map(JobReport::from).collect(),
+    })
+}
+
+/// Claim one due job, or report clearly that none is available.
+fn claim_job(args: &JobClaimArgs) -> Result<JobClaimReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let claim = database
+        .claim_job(Duration::from_secs(args.lease_seconds))
+        .map_err(Failure::runtime)?;
+    let (outcome, job) = match claim {
+        Claim::Claimed(job) => ("claimed", Some(job)),
+        Claim::Empty => ("empty", None),
+        Claim::Exhausted(job) => ("exhausted", Some(job)),
+    };
+    Ok(JobClaimReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        outcome,
+        job: job.map(JobReport::from),
+    })
+}
+
+/// Accept a job's result, or report why it was rejected or already applied.
+fn finish_job(args: &JobFinishArgs) -> Result<JobResultReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let finished = database.finish_job(&args.job).map_err(Failure::runtime)?;
+    let outcome = match finished.outcome {
+        ResultOutcome::Accepted => "accepted",
+        ResultOutcome::Duplicate => "duplicate",
+        ResultOutcome::Rejected { .. } => "rejected",
+    };
+    Ok(JobResultReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: JobReport::from(finished.job),
+        outcome,
+        current_generation: finished.candidate_generation,
+    })
+}
+
+/// Mark a job failed, keeping a recorded failure on a repeat.
+fn fail_job(args: &JobFailArgs) -> Result<JobFailReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let failed = database
+        .fail_job(&args.job, args.reason.as_deref())
+        .map_err(Failure::runtime)?;
+    Ok(JobFailReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: JobReport::from(failed.job),
+        duplicate: failed.duplicate,
+    })
+}
+
 /// Apply the retention rule, or report what it would remove on a dry run.
 fn collect(args: &GcArgs) -> Result<(RetentionReport, Vec<Warning>), Failure> {
     if args.older_than_days < 0 {
@@ -874,6 +1092,83 @@ fn print_status_human(report: &StatusReport) {
             candidate.generation,
             candidate.state
         );
+    }
+}
+
+fn print_job_submit_human(report: &JobSubmitReport) {
+    let outcome = if report.duplicate {
+        "already submitted"
+    } else {
+        "submitted"
+    };
+    println!(
+        "job {} {outcome} candidate {} commit {} generation {} kind {}",
+        report.job.id,
+        report.job.candidate_id,
+        report.job.commit,
+        report.job.generation,
+        report.job.kind
+    );
+}
+
+fn print_job_list_human(report: &JobListReport) {
+    println!("repository {}", report.repository);
+    for job in &report.jobs {
+        print_job_line(job);
+    }
+}
+
+fn print_job_line(job: &JobReport) {
+    let mut line = format!(
+        "job {} {} {} candidate {} commit {} generation {} attempts {}/{}",
+        job.id,
+        job.state,
+        job.kind,
+        job.candidate_id,
+        job.commit,
+        job.generation,
+        job.attempts,
+        job.max_attempts
+    );
+    if let Some(lease) = &job.lease_expires_at {
+        line.push_str(&format!(" lease {lease}"));
+    }
+    if let Some(reason) = &job.failure_reason {
+        line.push_str(&format!(" failure {reason}"));
+    }
+    println!("{line}");
+}
+
+fn print_job_claim_human(report: &JobClaimReport) {
+    match (report.outcome, &report.job) {
+        ("claimed", Some(job)) => print_job_line(job),
+        ("exhausted", Some(job)) => println!(
+            "job {} exhausted after {} of {} attempts",
+            job.id, job.attempts, job.max_attempts
+        ),
+        _ => println!("no claimable job"),
+    }
+}
+
+fn print_job_result_human(report: &JobResultReport) {
+    match report.outcome {
+        "accepted" => println!("job {} result accepted", report.job.id),
+        "duplicate" => println!("job {} result already accepted", report.job.id),
+        _ => println!(
+            "job {} result rejected: generation {} superseded by {}",
+            report.job.id, report.job.generation, report.current_generation
+        ),
+    }
+}
+
+fn print_job_fail_human(report: &JobFailReport) {
+    if report.duplicate {
+        println!("job {} already failed", report.job.id);
+        return;
+    }
+    match &report.job.failure_reason {
+        Some(reason) => println!("job {} failed: {reason}", report.job.id),
+        None => println!("job {} failed", report.job.id),
     }
 }
 
@@ -1591,6 +1886,85 @@ impl From<Candidate> for CandidateReport {
             state: candidate.state,
             intent: candidate.intent,
             closed_reason: candidate.closed_reason,
+        }
+    }
+}
+
+/// One submission: the stored job, and whether it already existed.
+#[derive(Serialize)]
+struct JobSubmitReport {
+    repository: String,
+    database: String,
+    job: JobReport,
+    duplicate: bool,
+}
+
+/// Every job stored for one repository.
+#[derive(Serialize)]
+struct JobListReport {
+    repository: String,
+    database: String,
+    jobs: Vec<JobReport>,
+}
+
+/// What one claim produced: a job, exhaustion or nothing.
+#[derive(Serialize)]
+struct JobClaimReport {
+    repository: String,
+    database: String,
+    outcome: &'static str,
+    job: Option<JobReport>,
+}
+
+/// What became of one submitted result.
+#[derive(Serialize)]
+struct JobResultReport {
+    repository: String,
+    database: String,
+    job: JobReport,
+    outcome: &'static str,
+    current_generation: i64,
+}
+
+/// One recorded job failure, and whether it was already recorded.
+#[derive(Serialize)]
+struct JobFailReport {
+    repository: String,
+    database: String,
+    job: JobReport,
+    duplicate: bool,
+}
+
+/// One job as the CLI reports it: identity, binding, lease and attempts.
+#[derive(Serialize)]
+struct JobReport {
+    id: String,
+    candidate_id: String,
+    commit: String,
+    generation: i64,
+    kind: String,
+    state: String,
+    attempts: i64,
+    max_attempts: i64,
+    lease_expires_at: Option<String>,
+    failure_reason: Option<String>,
+    created_at: String,
+}
+
+impl From<Job> for JobReport {
+    fn from(job: Job) -> Self {
+        Self {
+            id: job.id,
+            candidate_id: job.candidate_id,
+            commit: job.commit,
+            generation: job.generation,
+            kind: job.kind,
+            state: job.state,
+            attempts: job.attempts,
+            max_attempts: job.max_attempts,
+            lease_expires_at: job.lease_expires_at,
+            failure_reason: job.failure_reason,
+            created_at: job.created_at,
         }
     }
 }
