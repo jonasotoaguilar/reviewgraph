@@ -465,7 +465,14 @@ fn record_event(args: &HookRecordArgs) -> Result<EventData, Failure> {
         )));
     }
     match hooks::record_post_commit(&args.target.repo) {
-        Ok(recorded) => Ok(EventData::from(recorded)),
+        Ok(recorded) => {
+            // A pass reconciles more than this one commit, which is how a commit
+            // made while the hooks were bypassed is noticed right away rather
+            // than at the next interval. The daemon may not be running; the mark
+            // costs a file write and is read by whoever is listening.
+            daemon::DaemonPaths::request_pass(&args.target.repo);
+            Ok(EventData::from(recorded))
+        }
         Err(error) => {
             // A hook must never fail the Git command that ran it, so the failure
             // is appended beside the store and reconciliation can recover it.
@@ -533,7 +540,7 @@ fn start_daemon(args: &DaemonStartArgs) -> Result<DaemonRunReport, Failure> {
                 failures += 1;
             }
         }
-        if wait_for_stop(&paths, lease.pid(), interval) {
+        if wait_for_wake_or_stop(&paths, lease.pid(), interval) {
             break;
         }
     }
@@ -551,12 +558,22 @@ fn start_daemon(args: &DaemonStartArgs) -> Result<DaemonRunReport, Failure> {
     })
 }
 
-/// Wait out one interval, returning early when this daemon has been asked to stop.
-fn wait_for_stop(paths: &daemon::DaemonPaths, pid: u32, interval: Duration) -> bool {
+/// Wait out one interval, returning early when asked to stop or woken by a hook.
+///
+/// A hook cannot know whether a daemon is listening and must not wait to find
+/// out, so it leaves a mark and this loop turns the mark into a pass. Returning
+/// `true` means stop; a wake returns `false` early so the next pass runs now.
+fn wait_for_wake_or_stop(paths: &daemon::DaemonPaths, pid: u32, interval: Duration) -> bool {
     let deadline = Instant::now() + interval;
+    let mut seen = paths.wake_stamp();
     loop {
         if paths.stop_requested(pid) {
             return true;
+        }
+        let stamp = paths.wake_stamp();
+        if stamp != seen {
+            seen = stamp;
+            return false;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

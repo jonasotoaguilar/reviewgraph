@@ -652,3 +652,46 @@ fn the_daemon_never_fetches_from_a_remote() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(envelope(&output)["data"]["failures"], 0);
 }
+
+#[test]
+fn a_hook_wakes_a_pass_before_the_interval_elapses() {
+    let (dir, base) = repository();
+    let repo = dir.path();
+    let child = start(repo, 3600);
+    wait_for("the startup pass", || {
+        daemon_row(repo).and_then(|row| row.last_reconciled_at)
+    });
+
+    let installed = run(repo, &["hooks", "install", "--json"]);
+    assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
+    git(
+        repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "missed",
+        ],
+    );
+    let missed = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let hooked = commit(repo, "hooked");
+    let mut expected = vec![base, missed, hooked];
+    expected.sort();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let observed = loop {
+        let observed = event_references(repo);
+        if observed == expected || Instant::now() >= deadline {
+            break observed;
+        }
+        sleep(POLL);
+    };
+
+    assert_eq!(stop(repo)["data"]["stopped"], true);
+    let output = wait_exit(child, "the daemon to exit after stop");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(observed, expected, "a hook did not wake reconciliation");
+    assert_eq!(envelope(&output)["data"]["passes"], 2);
+}

@@ -12,10 +12,11 @@
 //! to this one. What has to outlive the process is recorded in the store, not
 //! here: see [`crate::Database::record_daemon_start`] and its neighbours.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Error;
 
@@ -25,6 +26,13 @@ const LEASE_FILE: &str = "daemon.lock";
 /// File inside the store directory that asks one daemon to stop.
 const STOP_FILE: &str = "daemon.stop";
 
+/// File whose modification time wakes a waiting daemon for an extra pass.
+///
+/// A hook cannot know whether a daemon is running, and must never wait to find
+/// out, so it leaves this mark instead: cheap to write, harmless when nobody is
+/// listening, and read by the daemon between its interval sleeps.
+const WAKE_FILE: &str = "daemon.wake";
+
 /// The daemon coordination files of one repository, resolved once.
 #[derive(Debug)]
 pub struct DaemonPaths {
@@ -32,6 +40,7 @@ pub struct DaemonPaths {
     store: PathBuf,
     lease: PathBuf,
     stop: PathBuf,
+    wake: PathBuf,
 }
 
 impl DaemonPaths {
@@ -43,8 +52,45 @@ impl DaemonPaths {
             common_dir,
             lease: store.join(LEASE_FILE),
             stop: store.join(STOP_FILE),
+            wake: store.join(WAKE_FILE),
             store,
         })
+    }
+
+    /// Ask any listening daemon to reconcile now, and never fail the caller.
+    ///
+    /// This runs inside someone's commit, so it writes a file and returns; a
+    /// store that cannot hold the mark is not worth failing a commit over, and
+    /// the next periodic pass covers that case anyway.
+    pub fn request_pass(repo: &Path) -> Option<SystemTime> {
+        let path = Self::resolve(repo).ok()?.wake;
+        let stamp = SystemTime::now();
+        let written = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| {
+                file.write_all(
+                    format!(
+                        "{}\n",
+                        stamp
+                            .duration_since(UNIX_EPOCH)
+                            .map(|elapsed| elapsed.as_nanos())
+                            .unwrap_or_default()
+                    )
+                    .as_bytes(),
+                )
+            });
+        written.ok().map(|()| stamp)
+    }
+
+    /// When a pass was last requested, if anyone ever asked.
+    pub fn wake_stamp(&self) -> Option<SystemTime> {
+        fs::metadata(&self.wake)
+            .and_then(|metadata| metadata.modified())
+            .ok()
     }
 
     /// Canonical common Git directory the store and the lease belong to.
