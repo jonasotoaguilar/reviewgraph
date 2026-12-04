@@ -1,0 +1,12 @@
+[package]
+name = "reviewgraph-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+code2graph = { version = "=0.1.1", default-features = false, features = ["typescript"] }
+
+[dev-dependencies]
+tempfile = "3"

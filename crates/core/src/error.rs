@@ -1,0 +1,103 @@
+//! Errors surfaced at the Git-object boundary and by the structural index.
+
+use std::error::Error as StdError;
+use std::fmt;
+
+/// A failure of a committed-tree read or of a query over the structural graph.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Error {
+    /// The supplied revision does not resolve to a commit in the repository.
+    RevisionNotCommit {
+        /// The revision exactly as supplied by the caller.
+        rev: String,
+    },
+    /// A `git` invocation exited unsuccessfully.
+    Git {
+        /// The invocation, without the repository argument.
+        command: String,
+        /// Trimmed standard error reported by Git.
+        stderr: String,
+    },
+    /// Spawning `git` or reading its output failed.
+    Io(std::io::Error),
+    /// A `git ls-tree` entry could not be classified.
+    InvalidTreeEntry {
+        /// The entry as read, lossily decoded for the message.
+        entry: String,
+    },
+    /// A selected committed file is not valid UTF-8 text.
+    NonUtf8Source {
+        /// Repository-relative path of the offending file.
+        path: String,
+    },
+    /// Extraction or resolution of the committed sources failed.
+    Code(code2graph::CodegraphError),
+    /// The selected file has no symbol of that name.
+    TargetNotFound {
+        /// Repository-relative path of the selected file.
+        file: String,
+        /// The requested symbol name.
+        name: String,
+    },
+    /// The selected file has more than one symbol of that name.
+    AmbiguousTarget {
+        /// Repository-relative path of the selected file.
+        file: String,
+        /// The requested symbol name.
+        name: String,
+        /// How many symbols in the file carry that name.
+        matches: usize,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RevisionNotCommit { rev } => {
+                write!(formatter, "revision `{rev}` does not resolve to a commit")
+            }
+            Self::Git { command, stderr } => write!(formatter, "{command}: {stderr}"),
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::InvalidTreeEntry { entry } => {
+                write!(formatter, "invalid Git tree entry `{entry}`")
+            }
+            Self::NonUtf8Source { path } => {
+                write!(formatter, "committed source `{path}` is not valid UTF-8")
+            }
+            Self::Code(error) => write!(formatter, "{error}"),
+            Self::TargetNotFound { file, name } => {
+                write!(formatter, "no symbol named `{name}` in `{file}`")
+            }
+            Self::AmbiguousTarget {
+                file,
+                name,
+                matches,
+            } => {
+                write!(formatter, "{matches} symbols named `{name}` in `{file}`")
+            }
+        }
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Code(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<code2graph::CodegraphError> for Error {
+    fn from(error: code2graph::CodegraphError) -> Self {
+        Self::Code(error)
+    }
+}
