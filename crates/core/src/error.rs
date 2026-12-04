@@ -96,6 +96,20 @@ pub enum Error {
         /// The job kinds that do bind a role.
         known: Vec<&'static str>,
     },
+    /// No worker tool contract covers the supplied tool name.
+    UnknownWorkerTool {
+        /// The tool name exactly as supplied by the caller.
+        tool: String,
+        /// The tools this build contracts.
+        known: Vec<&'static str>,
+    },
+    /// A worker document does not match its tool contract.
+    InvalidWorkerDocument {
+        /// The tool whose contract refused the document.
+        tool: String,
+        /// What is wrong, naming the offending field by its path.
+        detail: String,
+    },
 }
 
 /// The role and job-kind names as one comma-separated list for a refusal reason.
@@ -165,6 +179,14 @@ impl fmt::Display for Error {
                 "job kind `{kind}` binds no worker role; worker job kinds are: {}",
                 join(known)
             ),
+            Self::UnknownWorkerTool { tool, known } => write!(
+                formatter,
+                "no worker tool contract for `{tool}`; contracted tools are: {}",
+                join(known)
+            ),
+            Self::InvalidWorkerDocument { tool, detail } => {
+                write!(formatter, "{tool}: {detail}")
+            }
         }
     }
 }

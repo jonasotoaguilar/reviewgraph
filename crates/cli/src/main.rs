@@ -7,11 +7,13 @@
 //! from the invocation clock and process id, so no UUID dependency is needed.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
+use reviewgraph_core::contract;
 use reviewgraph_core::worker;
 use reviewgraph_core::{
     ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
@@ -429,6 +431,31 @@ struct WorkerArgs {
 enum WorkerAction {
     /// Report every worker role with the tools it may call and what it may never do.
     Roles(WorkerRolesArgs),
+    /// Accept or refuse a worker tool document for the role that must hold it.
+    Check(WorkerCheckArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkerCheckArgs {
+    /// Worker tool whose contract checks the document.
+    #[arg(long, value_name = "NAME")]
+    tool: String,
+
+    /// Worker role that must hold the tool.
+    #[arg(long, value_name = "ROLE", required_unless_present = "job")]
+    role: Option<String>,
+
+    /// Job kind whose role must hold the tool.
+    #[arg(long, value_name = "KIND", conflicts_with = "role")]
+    job: Option<String>,
+
+    /// JSON document to check, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    document: String,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -660,6 +687,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_worker_roles_human(&report);
+                }
+                Ok(())
+            }
+            WorkerAction::Check(args) => {
+                let report = check_worker_document(args)?;
+                if args.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_worker_check_human(&report);
                 }
                 Ok(())
             }
@@ -1050,6 +1086,77 @@ fn worker_roles() -> WorkerRolesReport {
     }
 }
 
+/// Accept or refuse one worker tool document for the role that holds it.
+///
+/// The role is checked before the document is read, so a caller without the
+/// tool learns nothing about a document. A refused document is invalid usage,
+/// never a runtime failure: nothing here opens a store or runs a process.
+fn check_worker_document(args: &WorkerCheckArgs) -> Result<WorkerCheckReport, Failure> {
+    let role = match (&args.role, &args.job) {
+        (Some(name), _) => worker::role(name),
+        (None, Some(kind)) => worker::job_role(kind),
+        (None, None) => unreachable!("clap requires a role or a job kind"),
+    }
+    .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // The role and the tool are settled before the document is read: a caller
+    // without the tool is refused without its document being looked at.
+    let contract = contract::authorized_contract(role.name(), &args.tool)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+
+    let text = read_document(args).map_err(|error| {
+        Failure::invalid_usage(format!(
+            "cannot read the `{}` document from `{}`: {error}",
+            args.tool, args.document
+        ))
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        Failure::invalid_usage(format!(
+            "{}: the document is not valid JSON: {error}",
+            args.tool
+        ))
+    })?;
+    contract
+        .validate(&document_of(&parsed))
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+
+    Ok(WorkerCheckReport {
+        tool: contract.tool(),
+        role: role.name(),
+        result: contract.result(),
+    })
+}
+
+/// The document text, from the named file or from standard input for `-`.
+fn read_document(args: &WorkerCheckArgs) -> std::io::Result<String> {
+    if args.document == "-" {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        return Ok(text);
+    }
+    std::fs::read_to_string(&args.document)
+}
+
+/// The parsed JSON as the contract checks it.
+fn document_of(value: &serde_json::Value) -> contract::Document<'_> {
+    match value {
+        serde_json::Value::Null => contract::Document::Null,
+        serde_json::Value::Bool(flag) => contract::Document::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            contract::Document::Number(number.as_f64().unwrap_or(f64::NAN))
+        }
+        serde_json::Value::String(text) => contract::Document::Text(text),
+        serde_json::Value::Array(items) => {
+            contract::Document::Array(items.iter().map(document_of).collect())
+        }
+        serde_json::Value::Object(fields) => contract::Document::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), document_of(value)))
+                .collect(),
+        ),
+    }
+}
+
 /// Apply the retention rule, or report what it would remove on a dry run.
 fn collect(args: &GcArgs) -> Result<(RetentionReport, Vec<Warning>), Failure> {
     if args.older_than_days < 0 {
@@ -1254,6 +1361,11 @@ fn print_worker_roles_human(report: &WorkerRolesReport) {
             role.prohibitions.join(" ")
         );
     }
+}
+
+fn print_worker_check_human(report: &WorkerCheckReport) {
+    println!("worker {} valid for role {}", report.tool, report.role);
+    println!("result {}", report.result);
 }
 
 fn print_hooks_human(report: &HooksReport) {
@@ -2058,6 +2170,14 @@ impl From<Job> for JobReport {
 #[derive(Serialize)]
 struct WorkerRolesReport {
     roles: Vec<RoleReport>,
+}
+
+/// One accepted worker document: the contract it matched and what it returns.
+#[derive(Serialize)]
+struct WorkerCheckReport {
+    tool: &'static str,
+    role: &'static str,
+    result: &'static str,
 }
 
 /// One worker role: its allowlist and what it may never be given.
