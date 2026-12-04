@@ -24,6 +24,8 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Reversible Git hooks and durable event capture | Implemented and verified | `hooks install/status/uninstall`, schema version five |
 | Event reconciliation (`sync`) | Implemented and verified | schema version six, detached HEAD disclosed |
 | Daemon: reconcile on start, on hooks and on an interval | Implemented and verified | schema version seven, `daemon start|stop|status` |
+| Commit sizing policy | Implemented and verified | `size`, thresholds 400/800 |
+| Durable job queue with leases | Implemented and verified | `job submit/list/claim/finish/fail`, schema version nine |
 
 ## Workstreams and dependencies
 
@@ -33,7 +35,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | --- | --- | --- | --- |
 | W1 | Persistence and candidate identity | — | FR-02, FR-10, §4 |
 | W2 | Event capture, hooks and daemon | W1 (done) | FR-01, FR-03 |
-| W3 | Review pipeline and job queue (sizing done) | W1, W2 (done) | FR-03, FR-06, FR-10 |
+| W3 | Review pipeline and job queue (sizing and queue done) | W1, W2 (done) | FR-03, FR-06, FR-10 |
 | W4 | Pi worker integration and tool contracts | W3, Pi spike | FR-16 to FR-21 |
 | W5 | Unbiased finding reconciliation | W4 | FR-27 |
 | W6 | Check catalog v2 and lens manifests | W4 | FR-05, FR-28 |
