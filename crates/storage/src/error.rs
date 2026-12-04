@@ -156,6 +156,21 @@ pub enum Error {
     /// The cause is the contract refusal itself, so the caller reports the tool
     /// and the offending field exactly as the contract named them.
     AnalysisPayload(reviewgraph_core::Error),
+    /// A reconciliation payload does not match the `rg_submit` contract.
+    ///
+    /// The cause is the contract refusal itself, so an operation outside the
+    /// table or a missing operation field is reported exactly as named.
+    ReconcilePayload(reviewgraph_core::Error),
+    /// The job already reconciled a different payload for this claim attempt.
+    ReconcileReplayMismatch {
+        /// The job whose stored reconciliation differs.
+        id: String,
+    },
+    /// The claim has not read its related history, so reconciliation stays closed.
+    RelatedNotRead {
+        /// The job the refused reconciliation named.
+        id: String,
+    },
     /// Reading the committed tree of a job's pinned commits failed.
     ///
     /// The cause is the same [`reviewgraph_core::Error`] a committed read
@@ -310,6 +325,15 @@ impl fmt::Display for Error {
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
             Self::AnalysisPayload(error) => write!(formatter, "{error}"),
+            Self::ReconcilePayload(error) => write!(formatter, "{error}"),
+            Self::ReconcileReplayMismatch { id } => write!(
+                formatter,
+                "job `{id}` already reconciled a different payload for this claim attempt; a replay must repeat the stored payload exactly"
+            ),
+            Self::RelatedNotRead { id } => write!(
+                formatter,
+                "job `{id}` has not read its related history for this claim; read it with `rg_related` before proposing operations"
+            ),
             Self::CommittedTree(error) => write!(formatter, "{error}"),
             Self::AnalysisReplayMismatch { id } => write!(
                 formatter,
@@ -346,6 +370,7 @@ impl StdError for Error {
             Self::Sqlite(error) => Some(error),
             Self::Graph(error) => Some(error),
             Self::AnalysisPayload(error) => Some(error),
+            Self::ReconcilePayload(error) => Some(error),
             Self::CommittedTree(error) => Some(error),
             _ => None,
         }

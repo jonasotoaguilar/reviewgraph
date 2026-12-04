@@ -9,9 +9,10 @@
 use reviewgraph_core::Error;
 use reviewgraph_core::contract::{
     BLAST_LEVELS, CHECK_OUTCOMES, CONFIDENCES, Document, EXPLOITABILITY, Field, Kind, LENSES,
-    REACHABILITY, RISK_LEVELS, SEVERITIES, TOOL_CONTRACTS, ToolContract, VERDICTS,
+    OPERATIONS, REACHABILITY, RISK_LEVELS, SEVERITIES, TOOL_CONTRACTS, ToolContract, VERDICTS,
     VERIFICATION_DECISIONS, authorized_contract,
 };
+use reviewgraph_core::reconcile::{OperationKind, evidence_fingerprint};
 
 /// The contract for `tool`, read from the table the daemon and the CLI share.
 fn contract_of(tool: &str) -> &'static ToolContract {
@@ -150,6 +151,7 @@ fn rg_submit_matches_the_prd_result() {
             ("commit", false),
             ("checks", false),
             ("findings", false),
+            ("operations", false),
             ("limitations", false)
         ]
     );
@@ -275,6 +277,233 @@ fn rg_submit_matches_the_prd_result() {
         shape(object_fields(security, "missing_mitigation")),
         [("description", true)]
     );
+}
+
+/// The seven operations of FR-27's operations table.
+const OPERATION_TABLE: [&str; 7] = [
+    "create",
+    "retain",
+    "enrich",
+    "resolve",
+    "obsolete",
+    "reopen",
+    "inconclusive",
+];
+
+/// One finding the contract already defines, as a `create` states it.
+fn proposed_finding() -> Vec<(&'static str, Document<'static>)> {
+    vec![
+        ("check_id", Document::Text("check-id-1")),
+        ("category", Document::Text("authorization")),
+        ("severity", Document::Text("high")),
+        ("confidence", Document::Text("high")),
+        ("symbol_id", Document::Text("target")),
+        ("path", Document::Text("src/api.ts")),
+        ("line_start", Document::Number(4.0)),
+        ("line_end", Document::Number(8.0)),
+        ("title", Document::Text("Missing ownership check")),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text("evidence-1")]),
+        ),
+        ("causal_explanation", Document::Text("The sink runs first")),
+        ("suggestion", Document::Text("Validate ownership")),
+    ]
+}
+
+/// An `rg_submit` payload carrying exactly `operations`.
+fn submit_with(operations: Vec<Document<'static>>) -> Document<'static> {
+    Document::Object(vec![
+        ("verdict", Document::Text("passed")),
+        ("operations", Document::Array(operations)),
+    ])
+}
+
+#[test]
+fn rg_submit_accepts_the_seven_reconciliation_operations() {
+    // FR-27 step 3: a reviewer proposes operations on existing findings through
+    // `rg_submit`, so the contract names all seven of the table's operations.
+    let submit = contract_of("rg_submit");
+    let operations = object_fields(submit.fields(), "operations");
+    assert_eq!(
+        kind_of(operations, "operation"),
+        Kind::Choice(OPERATIONS),
+        "one operation is one closed choice"
+    );
+    assert_eq!(OPERATIONS, OPERATION_TABLE);
+    for field in object_fields(submit.fields(), "findings") {
+        assert!(
+            operations.iter().any(|entry| entry.name() == field.name()),
+            "`create` states `{}`, as a finding does",
+            field.name()
+        );
+    }
+    assert_eq!(
+        object_fields(operations, "security"),
+        object_fields(object_fields(submit.fields(), "findings"), "security"),
+        "a created finding's security payload is the finding's own shape"
+    );
+    // Only `operation` is required at the shape level; the rule below decides
+    // what each operation must carry.
+    assert_eq!(
+        shape(operations)
+            .iter()
+            .filter(|(_, required)| *required)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        ["operation"]
+    );
+}
+
+#[test]
+fn a_create_states_its_finding_and_an_existing_operation_echoes_its_fingerprint() {
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push((
+        "deduplication_key",
+        Document::Text("missing-ownership-check"),
+    ));
+    check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![Document::Object(create)]),
+    )
+    .expect("a create that states its finding is valid");
+
+    for operation in OPERATION_TABLE.iter().filter(|name| **name != "create") {
+        let proposal = Document::Object(vec![
+            ("operation", Document::Text(operation)),
+            ("finding", Document::Text("finding-key")),
+            ("fingerprint", Document::Text("fingerprint")),
+            ("evidence_ids", Document::Array(Vec::new())),
+            ("reason", Document::Text("the reviewer's reason")),
+        ]);
+        check("lens-reviewer", "rg_submit", &submit_with(vec![proposal]))
+            .unwrap_or_else(|error| panic!("`{operation}` is a valid operation: {error}"));
+    }
+}
+
+#[test]
+fn an_operation_is_refused_when_it_names_nothing_or_must_state_more() {
+    // No operation outside the table is a request the daemon could apply.
+    let unknown = submit_with(vec![Document::Object(vec![
+        ("operation", Document::Text("supersede")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ])]);
+    let refusal =
+        check("lens-reviewer", "rg_submit", &unknown).expect_err("an unknown operation is refused");
+    let message = refusal.to_string();
+    assert!(message.contains("operations[0].operation"), "{message}");
+    for operation in OPERATION_TABLE {
+        assert!(message.contains(operation), "`{message}` names {operation}");
+    }
+
+    // An operation on an existing finding without the target or the fingerprint
+    // it was shown could be applied to the wrong finding or over newer state.
+    for missing in ["finding", "fingerprint"] {
+        let mut proposal = vec![
+            ("operation", Document::Text("retain")),
+            ("finding", Document::Text("finding-key")),
+            ("fingerprint", Document::Text("fingerprint")),
+        ];
+        proposal.retain(|(name, _)| *name != missing);
+        let refusal = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![Document::Object(proposal)]),
+        )
+        .expect_err("the target and the fingerprint are both required");
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("operations[0].{missing}")),
+            "{refusal}"
+        );
+    }
+
+    // A create names no existing finding, and it must state the finding it
+    // proposes: a title is part of that shape.
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push(("deduplication_key", Document::Text("deduplication-key")));
+    create.retain(|(name, _)| *name != "title");
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![Document::Object(create)]),
+    )
+    .expect_err("a create without its title is refused");
+    assert!(
+        refusal.to_string().contains("operations[0].title"),
+        "{refusal}"
+    );
+
+    // A field of a proposed finding on an operation that targets an existing one
+    // is refused rather than silently ignored.
+    let misdirected = submit_with(vec![Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        ("title", Document::Text("a title that would go nowhere")),
+    ])]);
+    let refusal = check("lens-reviewer", "rg_submit", &misdirected)
+        .expect_err("a field the operation does not accept is refused");
+    assert!(
+        refusal.to_string().contains("operations[0].title"),
+        "{refusal}"
+    );
+
+    // A create has no existing target, so an echo of a fingerprint is refused.
+    let mut echoed = proposed_finding();
+    echoed.push(("operation", Document::Text("create")));
+    echoed.push(("deduplication_key", Document::Text("deduplication-key")));
+    echoed.push(("fingerprint", Document::Text("fingerprint")));
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![Document::Object(echoed)]),
+    )
+    .expect_err("a create carries no fingerprint to echo");
+    assert!(
+        refusal.to_string().contains("operations[0].fingerprint"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn the_operation_names_round_trip_through_the_engine_enum() {
+    for (index, name) in OPERATION_TABLE.iter().enumerate() {
+        let kind = OperationKind::from_name(name)
+            .unwrap_or_else(|| panic!("`{name}` is a known operation"));
+        assert_eq!(kind.name(), *name);
+        assert_eq!(kind as usize, index, "the enum follows the table's order");
+    }
+    assert!(OperationKind::from_name("supersede").is_none());
+}
+
+#[test]
+fn the_fingerprint_changes_with_the_evidence_it_hashes() {
+    // A stale proposal is recognized by comparing this value, so it must depend
+    // on both the prior fingerprint and the evidence attached since.
+    let first = evidence_fingerprint("prior", &["evidence-1".to_owned()]);
+    assert_eq!(
+        first,
+        evidence_fingerprint("prior", &["evidence-1".to_owned()])
+    );
+    assert_ne!(
+        first,
+        evidence_fingerprint("prior", &["evidence-2".to_owned()])
+    );
+    assert_ne!(
+        first,
+        evidence_fingerprint("other", &["evidence-1".to_owned()])
+    );
+    assert_ne!(
+        first,
+        evidence_fingerprint("prior", &["evidence-1".to_owned(), "evidence-2".to_owned()])
+    );
+    assert_eq!(first.len(), 16, "a fingerprint is a stable short hash");
 }
 
 #[test]

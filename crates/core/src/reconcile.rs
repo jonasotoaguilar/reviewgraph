@@ -21,10 +21,15 @@
 //!   the change is outside the related scope even when it is part of the same
 //!   data flow. The bound is deliberate — it keeps the selection bounded and
 //!   predictable — and is not widened by this slice.
-//! - A refusal on a schema-10 store opens that store and upgrades it to schema 11
+//! - A refusal on a schema-10 store opens that store and upgrades it to schema 12
 //!   before refusing, because knowing whether the job exists at all requires the
 //!   store. The upgrade is maintenance of the store, not reconciliation state,
 //!   and every refusal after it still writes no reconciliation row.
+//! - The `passed` check outcome a `resolve` should unlock belongs to coverage
+//!   (W6), not here: this module and the store change the finding's state only.
+//! - FR-23's independent challenge before a created finding or a resolution is
+//!   published belongs to W7, so a created finding is stored `open` and is not
+//!   marked challenged.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
@@ -35,6 +40,9 @@ use crate::{ChangeImpact, Error, SOURCE_EXTENSIONS, StructuralGraph, read_commit
 
 /// The tool a reviewer records its own analysis with.
 pub const ANALYSIS_TOOL: &str = "rg_analysis";
+
+/// The tool a reviewer submits its reconciliation proposals with.
+pub const SUBMIT_TOOL: &str = "rg_submit";
 
 /// The tool that asks for the related history of one commit.
 pub const RELATED_TOOL: &str = "rg_related";
@@ -48,6 +56,46 @@ pub const REVIEWER_ROLES: &[&str] = &["lens-reviewer", "rg-hunt"];
 /// A refused query is a protocol violation, so the store records this reason
 /// with the job and the tool instead of merely answering with an error.
 pub const ANALYSIS_MISSING_REASON: &str = "analysis_not_recorded";
+
+/// The recorded reason an operation is refused because its target was not in the
+/// related set this claim was shown.
+///
+/// A reviewer may only operate on history the engine selected for it, so naming
+/// any other finding is the protocol breach FR-27 describes and is recorded as a
+/// violation instead of merely refused.
+pub const NOT_RELATED_REASON: &str = "finding_not_related";
+
+/// The recorded reason an operation is refused because the finding moved on.
+///
+/// The finding's fingerprint or the candidate's generation changed since the
+/// reviewer was shown the finding, so the proposal describes state that no longer
+/// holds. It stays in the history and is never applied.
+pub const STALE_REASON: &str = "stale";
+
+/// The prefix a refused `create` records with the finding it duplicated.
+pub const DUPLICATE_OF_PREFIX: &str = "duplicate_of:";
+
+/// The recorded reason an operation is refused for carrying no evidence.
+pub const MISSING_EVIDENCE_REASON: &str = "missing_evidence";
+
+/// The recorded reason an operation is refused for stating no reason.
+pub const MISSING_REASON_REASON: &str = "missing_reason";
+
+/// The recorded reason an operation is refused because its evidence names a
+/// commit other than the job's pinned one.
+pub const EVIDENCE_NOT_AT_COMMIT_REASON: &str = "evidence_not_at_commit";
+
+/// The recorded reason an `enrich` is refused because its evidence is already
+/// attached to the finding.
+pub const EVIDENCE_ALREADY_ATTACHED_REASON: &str = "evidence_already_attached";
+
+/// The recorded reason a `reopen` is refused because the finding is neither
+/// resolved nor obsolete.
+pub const INVALID_STATE_REASON: &str = "invalid_state";
+
+/// The recorded reason an operation is refused because its target names no
+/// stored finding of this repository.
+pub const UNKNOWN_FINDING_REASON: &str = "unknown_finding";
 
 /// How many resolved call edges of impact a related finding is selected through.
 ///
@@ -81,6 +129,215 @@ pub fn reviewer_role(kind: &str) -> Option<&'static Role> {
 pub fn analysis_payload(document: &Document<'_>) -> Result<String, Error> {
     contract::tool_contract(ANALYSIS_TOOL)?.validate(document)?;
     Ok(document.canonical_json())
+}
+
+/// The seven operations of FR-27's operations table, as the daemon applies them.
+///
+/// The contract states the same names as data; this type is what the store
+/// matches on, so an operation outside the table cannot reach the store as a
+/// value at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OperationKind {
+    /// Record a finding no related finding represents.
+    Create,
+    /// Keep an existing finding whose condition is still present.
+    Retain,
+    /// Add evidence to an existing finding.
+    Enrich,
+    /// Close a finding the current code corrects.
+    Resolve,
+    /// Close a finding whose behavior no longer exists.
+    Obsolete,
+    /// Reactivate a resolved finding whose problem returned.
+    Reopen,
+    /// Keep a finding pending because the evidence is insufficient.
+    Inconclusive,
+}
+
+impl OperationKind {
+    /// The operation name FR-27's table uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Retain => "retain",
+            Self::Enrich => "enrich",
+            Self::Resolve => "resolve",
+            Self::Obsolete => "obsolete",
+            Self::Reopen => "reopen",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// The operation `name` names, or `None` when the table has no such row.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "create" => Some(Self::Create),
+            "retain" => Some(Self::Retain),
+            "enrich" => Some(Self::Enrich),
+            "resolve" => Some(Self::Resolve),
+            "obsolete" => Some(Self::Obsolete),
+            "reopen" => Some(Self::Reopen),
+            "inconclusive" => Some(Self::Inconclusive),
+            _ => None,
+        }
+    }
+}
+
+/// The finding a `create` operation proposes, in the store's own vocabulary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedFinding {
+    /// Key the reviewer deduplicates the finding by within its candidate.
+    pub deduplication_key: String,
+    /// Short human title of the finding.
+    pub title: String,
+    /// Full detail: the causal explanation followed by the suggestion.
+    pub detail: String,
+    /// The `{file}#{name}` scope the finding concerns, from [`finding_scope`].
+    pub scope: String,
+}
+
+/// One validated reconciliation operation, as the reviewer proposed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operation {
+    /// Which of the seven operations this is.
+    pub kind: OperationKind,
+    /// The deduplication key or identifier of the target; absent for `create`.
+    pub finding: Option<String>,
+    /// The evidence fingerprint the reviewer was shown, echoed back.
+    pub fingerprint: Option<String>,
+    /// The evidence the operation attaches or rests on.
+    pub evidence_ids: Vec<String>,
+    /// The reviewer's reason, when it gave one.
+    pub reason: Option<String>,
+    /// The finding a `create` proposes; absent for every other operation.
+    pub create: Option<ProposedFinding>,
+}
+
+/// The canonical text and the validated operations of one `rg_submit` payload.
+///
+/// The contract refuses a document that does not match FR-27's shape before any
+/// operation is read, and the canonical form is what the store persists: an
+/// identical repeat within one claim attempt is a replay, recognized by comparing
+/// the stored text with the text submitted again.
+pub fn reconciliation_payload(document: &Document<'_>) -> Result<(String, Vec<Operation>), Error> {
+    contract::tool_contract(SUBMIT_TOOL)?.validate(document)?;
+    Ok((document.canonical_json(), operations_of(document)))
+}
+
+/// The operations one validated payload carries, in submission order.
+fn operations_of(document: &Document<'_>) -> Vec<Operation> {
+    let Document::Object(fields) = document else {
+        return Vec::new();
+    };
+    let Some(Document::Array(items)) = field(fields, "operations") else {
+        return Vec::new();
+    };
+    items.iter().filter_map(operation_of).collect()
+}
+
+/// One operation, read from a payload the contract already accepted.
+///
+/// A value the contract required is present here; the fallbacks keep a malformed
+/// document from panicking the daemon, and the store's own precondition checks
+/// then refuse it with a recorded reason instead.
+fn operation_of(item: &Document<'_>) -> Option<Operation> {
+    let Document::Object(fields) = item else {
+        return None;
+    };
+    let kind = OperationKind::from_name(&text(fields, "operation")?)?;
+    let create = (kind == OperationKind::Create).then(|| ProposedFinding {
+        deduplication_key: text(fields, "deduplication_key").unwrap_or_default(),
+        title: text(fields, "title").unwrap_or_default(),
+        detail: format!(
+            "{}\n{}",
+            text(fields, "causal_explanation").unwrap_or_default(),
+            text(fields, "suggestion").unwrap_or_default()
+        ),
+        scope: finding_scope(
+            &text(fields, "path").unwrap_or_default(),
+            &text(fields, "symbol_id").unwrap_or_default(),
+        ),
+    });
+    Some(Operation {
+        kind,
+        finding: text(fields, "finding"),
+        fingerprint: text(fields, "fingerprint"),
+        evidence_ids: texts(fields, "evidence_ids"),
+        reason: text(fields, "reason"),
+        create,
+    })
+}
+
+/// One field of an object document, when it is present.
+fn field<'a>(fields: &'a [(&'a str, Document<'a>)], name: &str) -> Option<&'a Document<'a>> {
+    fields
+        .iter()
+        .find(|(field, _)| *field == name)
+        .map(|(_, value)| value)
+}
+
+/// One string field of an object document, when it is present and a string.
+fn text(fields: &[(&str, Document<'_>)], name: &str) -> Option<String> {
+    match field(fields, name) {
+        Some(Document::Text(value)) => Some((*value).to_owned()),
+        _ => None,
+    }
+}
+
+/// One array-of-strings field of an object document, in document order.
+fn texts(fields: &[(&str, Document<'_>)], name: &str) -> Vec<String> {
+    match field(fields, name) {
+        Some(Document::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Document::Text(value) => Some((*value).to_owned()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The `{file}#{name}` scope a proposed finding concerns.
+///
+/// The contract names both the path and the symbol. A symbol already written as
+/// `{file}#{name}` is used as it stands and a bare name is qualified with its
+/// path, so one scope identifier means one thing however the reviewer spelled it.
+pub fn finding_scope(path: &str, symbol: &str) -> String {
+    if symbol.contains('#') {
+        symbol.to_owned()
+    } else {
+        symbol_id(path, symbol)
+    }
+}
+
+/// The evidence fingerprint an applied change leaves on its finding.
+///
+/// A deterministic hash of the finding's prior fingerprint and the evidence the
+/// change attached, so two runs over the same history agree and a proposal that
+/// echoes an older fingerprint is recognized as stale instead of overwriting a
+/// newer reconciliation.
+pub fn evidence_fingerprint(prior: &str, evidence: &[String]) -> String {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    feed(prior.as_bytes());
+    for item in evidence {
+        feed(&[0]);
+        feed(item.as_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+/// The finding a `duplicate_of` refusal names, when the reason carries one.
+pub fn duplicate_of(reason: &str) -> Option<&str> {
+    reason.strip_prefix(DUPLICATE_OF_PREFIX)
 }
 
 /// The stable identifier of one symbol's finding scope: `{file}#{name}`.

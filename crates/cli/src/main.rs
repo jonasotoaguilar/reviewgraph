@@ -25,7 +25,7 @@ use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, Claim, Database, Error as StorageError, Finding, Job, OpenCandidate, RecordedEvent,
-    ResultOutcome, RetentionPreview,
+    ResultOutcome, RetentionPreview, Transition,
 };
 use serde::Serialize;
 
@@ -39,6 +39,10 @@ const EXIT_RUNTIME_FAILURE: u8 = 5;
 
 /// The stable failure kind of a stored job whose commit is not a pinned id.
 const COMMIT_NOT_PINNED_KIND: &str = "job_commit_not_pinned";
+
+/// The stable failure kind of a reconciliation attempted before the claim read
+/// its related history.
+const RELATED_NOT_READ_KIND: &str = "related_not_recorded";
 
 /// Whole seconds in one day, the unit retention is supplied in.
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -355,6 +359,10 @@ enum JobAction {
     Analysis(JobAnalysisArgs),
     /// Report the findings whose scope intersects a job's commit.
     Related(JobRelatedArgs),
+    /// Validate a reviewer's `rg_submit` proposals and apply the ones that hold.
+    Reconcile(JobReconcileArgs),
+    /// Report one finding's reconciliation history, oldest first.
+    Transitions(JobTransitionsArgs),
     /// Report the protocol violations recorded for this repository's jobs.
     Violations(JobViolationsArgs),
 }
@@ -466,6 +474,34 @@ struct JobRelatedArgs {
     /// Lease token printed by `job claim`; it proves this caller holds the job.
     #[arg(long, value_name = "TOKEN")]
     lease_token: String,
+}
+
+#[derive(Debug, Args)]
+struct JobReconcileArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Reviewer job whose proposals are being reconciled.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+
+    /// `rg_submit` payload document, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    file: String,
+}
+
+#[derive(Debug, Args)]
+struct JobTransitionsArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Finding whose history is listed, by identifier or deduplication key.
+    #[arg(long, value_name = "ID|KEY")]
+    finding: String,
 }
 
 #[derive(Debug, Args)]
@@ -832,6 +868,24 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_job_related_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Reconcile(args) => {
+                let report = reconcile_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_reconcile_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Transitions(args) => {
+                let report = job_transitions(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_transitions_human(&report);
                 }
                 Ok(())
             }
@@ -1323,6 +1377,86 @@ fn related_findings(args: &JobRelatedArgs) -> Result<RelatedReport, Failure> {
             .map(FindingReport::from)
             .collect(),
     })
+}
+
+/// Validate a reviewer's proposals and apply the ones that hold.
+///
+/// The payload is checked against the `rg_submit` contract before the store is
+/// opened, so a malformed submission creates and writes nothing. A refusal inside
+/// the submission is not a failure of the command: the operation is reported with
+/// its reason and the command exits zero, because the refusals are the answer.
+fn reconcile_job(args: &JobReconcileArgs) -> Result<ReconcileReport, Failure> {
+    let parsed = read_tool_document(reconcile::SUBMIT_TOOL, &args.file)?;
+    let document = document_of(&parsed);
+    reconcile::reconciliation_payload(&document)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // A store is only opened when it already exists: reconciling a job nobody
+    // stored must not create one.
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let reconciled = database
+        .reconcile(&args.target.repo, &args.job, &args.lease_token, &document)
+        .map_err(reconcile_failure)?;
+    Ok(ReconcileReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: reconciled.job_id,
+        attempt: reconciled.attempt,
+        commit: reconciled.commit,
+        generation: reconciled.generation,
+        recorded_at: reconciled.recorded_at,
+        duplicate: reconciled.duplicate,
+        counts: TransitionCounts {
+            applied: reconciled.applied,
+            refused: reconciled.refused,
+            stale: reconciled.stale,
+        },
+        operations: reconciled
+            .transitions
+            .into_iter()
+            .map(TransitionReport::from)
+            .collect(),
+    })
+}
+
+/// Report one finding's reconciliation history.
+///
+/// Every proposal that named the finding is listed, applied or not, so a refused
+/// or delayed one is as visible as the transition that took effect.
+fn job_transitions(args: &JobTransitionsArgs) -> Result<TransitionsReport, Failure> {
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let transitions = database
+        .transitions(&args.finding)
+        .map_err(Failure::runtime)?;
+    Ok(TransitionsReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        finding: args.finding.clone(),
+        transitions: transitions
+            .into_iter()
+            .map(TransitionReport::from)
+            .collect(),
+    })
+}
+
+/// Classify a reconciliation refusal: a payload, a replay or a role is usage.
+fn reconcile_failure(error: StorageError) -> Failure {
+    match &error {
+        StorageError::ReconcilePayload(_)
+        | StorageError::ReconcileReplayMismatch { .. }
+        | StorageError::JobNotReviewer { .. } => Failure::invalid_usage(error.to_string()),
+        StorageError::AnalysisNotRecorded { .. } => {
+            Failure::runtime_kind(reconcile::ANALYSIS_MISSING_REASON, error.to_string())
+        }
+        StorageError::RelatedNotRead { .. } => {
+            Failure::runtime_kind(RELATED_NOT_READ_KIND, error.to_string())
+        }
+        StorageError::JobCommitNotPinned { .. } => {
+            Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
 }
 
 /// Report the protocol violations recorded for this repository's jobs.
@@ -1854,6 +1988,59 @@ fn print_job_related_human(report: &RelatedReport) {
         );
     }
     println!("related findings {}", report.findings.len());
+}
+
+fn print_job_reconcile_human(report: &ReconcileReport) {
+    println!(
+        "job {} attempt {} at {}: {} applied, {} refused, {} stale{}",
+        report.job,
+        report.attempt,
+        report.commit,
+        report.counts.applied,
+        report.counts.refused,
+        report.counts.stale,
+        if report.duplicate {
+            " (already reconciled)"
+        } else {
+            ""
+        }
+    );
+    for operation in &report.operations {
+        print_transition_human(operation);
+    }
+}
+
+fn print_job_transitions_human(report: &TransitionsReport) {
+    println!("finding {}", report.finding);
+    for transition in &report.transitions {
+        print_transition_human(transition);
+    }
+    println!("transitions {}", report.transitions.len());
+}
+
+fn print_transition_human(transition: &TransitionReport) {
+    let states = format!(
+        "{} -> {}",
+        transition.from_state.as_deref().unwrap_or("none"),
+        transition.to_state.as_deref().unwrap_or("none")
+    );
+    let detail = transition
+        .rejection_reason
+        .as_deref()
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
+    println!(
+        "{} {} {} {states}{detail}",
+        transition.outcome,
+        transition.operation,
+        transition.finding_id.as_deref().unwrap_or("none")
+    );
+    if !transition.evidence_ids.is_empty() {
+        println!("evidence {}", transition.evidence_ids.join(" "));
+    }
+    if let Some(reason) = &transition.reason {
+        println!("reason {reason}");
+    }
 }
 
 fn print_job_violations_human(report: &ViolationsReport) {
@@ -2794,6 +2981,8 @@ struct FindingReport {
     deduplication_key: String,
     state: String,
     first_seen_commit: String,
+    /// The fingerprint a reconciliation operation echoes back as `fingerprint`.
+    fingerprint: String,
     evidence_fingerprint: String,
     title: String,
     detail: String,
@@ -2808,10 +2997,92 @@ impl From<Finding> for FindingReport {
             deduplication_key: finding.deduplication_key,
             state: finding.state,
             first_seen_commit: finding.first_seen_commit,
+            fingerprint: finding.evidence_fingerprint.clone(),
             evidence_fingerprint: finding.evidence_fingerprint,
             title: finding.title,
             detail: finding.detail,
             symbols: finding.symbols,
+        }
+    }
+}
+
+/// One claim attempt's reconciliation: what was applied, refused and stale.
+#[derive(Serialize)]
+struct ReconcileReport {
+    repository: String,
+    database: String,
+    job: String,
+    attempt: i64,
+    commit: String,
+    generation: i64,
+    recorded_at: String,
+    duplicate: bool,
+    counts: TransitionCounts,
+    operations: Vec<TransitionReport>,
+}
+
+/// How many proposals each outcome accounted for.
+#[derive(Serialize)]
+struct TransitionCounts {
+    applied: u64,
+    refused: u64,
+    stale: u64,
+}
+
+/// One finding's reconciliation history.
+#[derive(Serialize)]
+struct TransitionsReport {
+    repository: String,
+    database: String,
+    /// The identifier exactly as the caller supplied it.
+    finding: String,
+    transitions: Vec<TransitionReport>,
+}
+
+/// One proposal as the store kept it, applied or not.
+#[derive(Serialize)]
+struct TransitionReport {
+    operation: String,
+    /// `applied`, `stale` or `refused`.
+    outcome: &'static str,
+    finding_id: Option<String>,
+    from_state: Option<String>,
+    to_state: Option<String>,
+    evidence_ids: Vec<String>,
+    reason: Option<String>,
+    rejection_reason: Option<String>,
+    duplicate_of: Option<String>,
+    fingerprint_seen: Option<String>,
+    fingerprint_current: Option<String>,
+    commit: String,
+    recorded_at: String,
+}
+
+impl From<Transition> for TransitionReport {
+    fn from(transition: Transition) -> Self {
+        let outcome = if transition.applied {
+            "applied"
+        } else if transition.rejection_reason.as_deref() == Some(reconcile::STALE_REASON) {
+            "stale"
+        } else {
+            "refused"
+        };
+        // The evidence is stored as the canonical JSON array the store wrote.
+        let evidence_ids = serde_json::from_str(&transition.evidence).unwrap_or_default();
+        Self {
+            operation: transition.operation,
+            outcome,
+            finding_id: transition.finding_id,
+            from_state: transition.from_state,
+            to_state: transition.to_state,
+            evidence_ids,
+            reason: transition.reason,
+            rejection_reason: transition.rejection_reason,
+            duplicate_of: transition.duplicate_of,
+            fingerprint_seen: transition.fingerprint_seen,
+            fingerprint_current: transition.fingerprint_current,
+            commit: transition.commit,
+            recorded_at: transition.recorded_at,
         }
     }
 }

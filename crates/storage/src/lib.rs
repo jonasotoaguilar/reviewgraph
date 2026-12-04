@@ -29,7 +29,13 @@
 //! for that attempt: the findings whose symbols intersect the change computed
 //! from the committed trees of the job's commit and its candidate base, selected
 //! by the engine instead of by the model. A related query before that point is
-//! refused and that refusal is recorded as a protocol violation.
+//! refused and that refusal is recorded as a protocol violation. Once a claim has
+//! read that history, its reconciliation proposals are validated one by one
+//! against the pinned commit and the finding's evidence fingerprint, applied when
+//! they hold and recorded with their reason when they do not, so a delayed
+//! proposal is kept as history instead of overwriting a newer reconciliation.
+//! Every proposal is recorded, applied or not, and a finding no proposal names is
+//! never transitioned.
 
 pub mod daemon;
 mod error;
@@ -43,7 +49,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::contract::Document;
-use reviewgraph_core::reconcile::{ANALYSIS_MISSING_REASON, RELATED_TOOL};
+use reviewgraph_core::reconcile::{
+    ANALYSIS_MISSING_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
+    EVIDENCE_NOT_AT_COMMIT_REASON, INVALID_STATE_REASON, MISSING_EVIDENCE_REASON,
+    MISSING_REASON_REASON, NOT_RELATED_REASON, Operation, OperationKind, RELATED_TOOL,
+    STALE_REASON, SUBMIT_TOOL, UNKNOWN_FINDING_REASON, duplicate_of, evidence_fingerprint,
+};
 use reviewgraph_core::route::{RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -51,7 +62,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -384,6 +395,66 @@ CREATE INDEX protocol_violations_by_job
     ON protocol_violations (job_id);
 ";
 
+/// Schema version twelve: the reconciliation of a reviewer's proposals.
+///
+/// A reconciliation row is one claim attempt's validated payload, with the commit
+/// and generation it was validated against; the unique job and attempt is the rule
+/// that one claim reconciles once, so an identical repeat is a replay and a
+/// different payload is refused. A transition row is one proposal, applied or not,
+/// with the states it moved between, the evidence and reason it carried, the pinned
+/// commit it was validated against and the fingerprint it echoed beside the one the
+/// finding held: a stale proposal is therefore kept as history instead of being
+/// dropped or applied. An evidence row is one identifier attached to a finding, so
+/// `enrich` can refuse evidence that is already attached instead of counting it
+/// twice. The analysis row gains the moment its claim successfully read history,
+/// which is what gates reconciliation on the read the ordering requires.
+const MIGRATION_12: &str = "
+ALTER TABLE analyses ADD COLUMN related_at TEXT;
+
+CREATE TABLE reconciliations (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    attempt INTEGER NOT NULL,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (job_id, attempt)
+);
+
+CREATE TABLE finding_transitions (
+    id INTEGER PRIMARY KEY,
+    finding_id TEXT REFERENCES findings (id),
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    claim_attempt INTEGER NOT NULL,
+    operation TEXT NOT NULL,
+    from_state TEXT,
+    to_state TEXT,
+    applied INTEGER NOT NULL CHECK (applied IN (0, 1)),
+    rejection_reason TEXT,
+    evidence TEXT NOT NULL,
+    reason TEXT,
+    commit_sha TEXT NOT NULL,
+    fingerprint_seen TEXT,
+    fingerprint_current TEXT,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX finding_transitions_by_finding
+    ON finding_transitions (finding_id, id);
+
+CREATE INDEX finding_transitions_by_attempt
+    ON finding_transitions (job_id, claim_attempt, id);
+
+CREATE TABLE finding_evidence (
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (finding_id, evidence_id)
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -397,6 +468,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_9,
     MIGRATION_10,
     MIGRATION_11,
+    MIGRATION_12,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -699,7 +771,7 @@ pub struct RecordedAnalysis {
 /// The states a finding may hold in its reconciliation lifecycle.
 pub const FINDING_STATES: &[&str] = &["open", "resolved", "obsolete", "needs_revalidation"];
 
-/// One finding as the store persists it.
+/// One stored finding as the store persists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     /// Stable identifier minted when the finding was first recorded.
@@ -713,6 +785,9 @@ pub struct Finding {
     /// Commit the finding was first seen at.
     pub first_seen_commit: String,
     /// Fingerprint of the evidence the finding was last recorded with.
+    ///
+    /// This is the fingerprint a reconciliation operation echoes: a proposal that
+    /// carries any other value describes state the finding has already moved past.
     pub evidence_fingerprint: String,
     /// Short human title of the finding.
     pub title: String,
@@ -753,6 +828,71 @@ pub const RECONCILIATION_APPLIED: &str = "applied";
 
 /// A related selection that returned nothing, so reconciliation is skipped.
 pub const RECONCILIATION_SKIPPED: &str = "skipped";
+
+/// One proposal as the store validated it, applied or not.
+///
+/// Every proposal leaves one of these, so a refusal is data the caller reads
+/// rather than an error, and a stale proposal stays in the history next to the
+/// reconciliation it could not overwrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    /// Row identifier, which is also the order the proposals were submitted in.
+    pub id: i64,
+    /// The finding the proposal concerned; `None` for a refused `create`.
+    pub finding_id: Option<String>,
+    /// The operation exactly as the reviewer proposed it.
+    pub operation: String,
+    /// The claim attempt that proposed it.
+    pub attempt: i64,
+    /// State the finding held when the proposal was validated.
+    pub from_state: Option<String>,
+    /// State the finding holds after the proposal; the proposed one when refused.
+    pub to_state: Option<String>,
+    /// True when the proposal was applied to the finding.
+    pub applied: bool,
+    /// Why it was not applied: a stable reason, or `duplicate_of:<id>` naming the
+    /// finding a refused `create` duplicated.
+    pub rejection_reason: Option<String>,
+    /// The finding a refused `create` duplicated, when there was one.
+    pub duplicate_of: Option<String>,
+    /// The evidence the proposal carried, as canonical JSON text.
+    pub evidence: String,
+    /// The reviewer's reason, when it gave one.
+    pub reason: Option<String>,
+    /// The pinned commit the proposal was validated against.
+    pub commit: String,
+    /// The fingerprint the reviewer echoed, when it echoed one.
+    pub fingerprint_seen: Option<String>,
+    /// The fingerprint the finding held when the proposal was validated.
+    pub fingerprint_current: Option<String>,
+    /// When the store recorded the transition, in the form the store dates rows.
+    pub recorded_at: String,
+}
+
+/// One claim attempt's whole reconciliation: applied and refused proposals alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciliation {
+    /// The job whose claim reconciled.
+    pub job_id: String,
+    /// The pinned commit every proposal was validated against.
+    pub commit: String,
+    /// The claim attempt that reconciled.
+    pub attempt: i64,
+    /// The candidate generation the job was created for.
+    pub generation: i64,
+    /// When the store recorded it, in the form the store dates rows.
+    pub recorded_at: String,
+    /// True when the identical payload was already reconciled, so nothing was written.
+    pub duplicate: bool,
+    /// One transition per proposal, in submission order.
+    pub transitions: Vec<Transition>,
+    /// How many proposals were applied.
+    pub applied: u64,
+    /// How many were refused with a reason other than staleness.
+    pub refused: u64,
+    /// How many were refused because the finding or the candidate moved on.
+    pub stale: u64,
+}
 
 /// The findings whose scope intersects one job's commit, as `rg_related` answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1688,8 +1828,145 @@ impl Database {
             return Err(Error::AnalysisNotRecorded { id: id.to_owned() });
         }
         let related = select_related(&transaction, repository_id, &job, repo)?;
+        // A successful read is what unlocks reconciliation for this attempt, and
+        // it is recorded on the claim's own analysis row so a replacement claimant
+        // does not inherit it. A repeated read keeps the first moment instead of
+        // rewriting it, so reading twice says no more than reading once.
+        transaction.execute(
+            "UPDATE analyses SET related_at = COALESCE(related_at, datetime('now'))
+              WHERE job_id = ?1 AND attempt = ?2",
+            params![id, job.attempts],
+        )?;
         transaction.commit()?;
         Ok(related)
+    }
+
+    /// Validate a reviewer's proposals and apply the ones that hold.
+    ///
+    /// A proposal is a request, not a mutation: the daemon validates each one
+    /// against the job's pinned commit and the finding's evidence fingerprint,
+    /// applies the ones that hold and records the rest with the reason they did
+    /// not, all in one immediate transaction. One refused proposal never drops the
+    /// others, and a proposal the finding has moved past is kept as stale history
+    /// instead of overwriting a newer reconciliation. A finding no proposal names
+    /// is not transitioned: absence from a submission is never a resolution.
+    ///
+    /// Reconciliation is gated on the claim that proposes it: the attempt must
+    /// have recorded its own analysis and successfully read the related history,
+    /// and may only operate on a finding that read selected. Naming any other
+    /// finding is refused with the transition and recorded as a protocol
+    /// violation. The selection is recomputed from the same engine rule at this
+    /// point, so a finding recorded between the read and the submission is visible
+    /// here, exactly as it is visible to a later related query.
+    ///
+    /// Named limits of this slice, recorded rather than built here:
+    ///
+    /// - The `passed` check outcome a `resolve` should unlock belongs to the
+    ///   coverage slice (W6); this store changes the finding's state and nothing
+    ///   else.
+    /// - FR-23's independent challenge before a created finding or a resolution is
+    ///   published belongs to W7, so a created finding is stored `open` and is not
+    ///   marked challenged.
+    /// - An `enrich` adds the evidence it names and records the reviewer's reason;
+    ///   the detail, symbols, scope and impact FR-27 also allows have no field in
+    ///   the contracted operation, so this slice does not write them.
+    /// - The `findings` array a submission also carries is left to the finding
+    ///   slice; a `create` operation is the only new finding this store writes
+    ///   from a reconciliation, and it is written `open`.
+    pub fn reconcile(
+        &mut self,
+        repo: &Path,
+        id: &str,
+        token: &str,
+        payload: &Document<'_>,
+    ) -> Result<Reconciliation, Error> {
+        // The payload is refused before the store is touched, so an invalid
+        // document leaves no row and no transaction behind.
+        let (text, operations) = reviewgraph_core::reconcile::reconciliation_payload(payload)
+            .map_err(Error::ReconcilePayload)?;
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = reviewer_job(&transaction, repository_id, id, token)?;
+        pinned_commit(&job)?;
+        let attempt = job.attempts;
+        if stored_analysis_payload(&transaction, id, attempt)?.is_none() {
+            return Err(Error::AnalysisNotRecorded { id: id.to_owned() });
+        }
+        if !history_read(&transaction, id, attempt)? {
+            return Err(Error::RelatedNotRead { id: id.to_owned() });
+        }
+        match stored_reconciliation_payload(&transaction, id, attempt)? {
+            // One reconciliation per claim attempt. The same payload again is a
+            // replay that writes nothing and reports the stored outcome; a
+            // different one is work this claim never did.
+            Some(stored) if stored == text => {
+                let mut reconciliation =
+                    select_reconciliation(&transaction, repository_id, id, attempt)?;
+                reconciliation.duplicate = true;
+                transaction.commit()?;
+                return Ok(reconciliation);
+            }
+            Some(_) => return Err(Error::ReconcileReplayMismatch { id: id.to_owned() }),
+            None => {}
+        }
+
+        let related = select_related(&transaction, repository_id, &job, repo)?;
+        // The claim's related read is the snapshot every proposal is validated
+        // against: the reviewer saw one fingerprint per finding, so two proposals
+        // for the same finding are compared with the value it was shown, not with
+        // the one the first of them has just written.
+        let shown: BTreeMap<String, String> = related
+            .findings
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.evidence_fingerprint.clone()))
+            .collect();
+        let current_generation =
+            candidate_generation(&transaction, repository_id, &job.candidate_id)?;
+        transaction.execute(
+            "INSERT INTO reconciliations
+                (job_id, attempt, repository_id, candidate_id, commit_sha,
+                 generation, payload, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
+            params![
+                id,
+                attempt,
+                repository_id,
+                job.candidate_id,
+                job.commit,
+                job.generation,
+                text
+            ],
+        )?;
+        for operation in &operations {
+            apply_operation(
+                &transaction,
+                repository_id,
+                &job,
+                attempt,
+                current_generation,
+                &shown,
+                operation,
+            )?;
+        }
+        let reconciliation = select_reconciliation(&transaction, repository_id, id, attempt)?;
+        transaction.commit()?;
+        Ok(reconciliation)
+    }
+
+    /// The reconciliation history of one finding, oldest first.
+    ///
+    /// Every proposal that named the finding is listed, applied or not, with its
+    /// evidence and reason, so a refusal and a stale result are as visible as the
+    /// transition that took effect. `finding` is the finding's identifier or its
+    /// deduplication key; an identifier that names no finding lists nothing.
+    pub fn transitions(&self, finding: &str) -> Result<Vec<Transition>, Error> {
+        let id = match finding_identifier(&self.connection, self.repository.id, finding)? {
+            Some(id) => id,
+            None => return Ok(Vec::new()),
+        };
+        select_finding_transitions(&self.connection, &id)
     }
 
     /// Create one finding row with the symbols its scope covers.
@@ -1713,34 +1990,9 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         candidate_generation(&transaction, repository_id, finding.candidate)?;
-        let id = mint_uuid(&transaction)?;
-        transaction.execute(
-            "INSERT INTO findings
-                (id, repository_id, candidate_id, deduplication_key, state,
-                 first_seen_commit, evidence_fingerprint, title, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                repository_id,
-                finding.candidate,
-                finding.deduplication_key,
-                finding.state,
-                finding.first_seen_commit,
-                finding.evidence_fingerprint,
-                finding.title,
-                finding.detail,
-            ],
-        )?;
-        for (position, symbol) in finding.symbols.iter().enumerate() {
-            transaction.execute(
-                "INSERT INTO finding_symbols (finding_id, position, symbol_id)
-                 VALUES (?1, ?2, ?3)",
-                params![id, position as i64, symbol],
-            )?;
-        }
-        let recorded = select_finding(&transaction, &id)?;
+        let recorded = insert_finding(&transaction, repository_id, finding)?;
         transaction.commit()?;
-        recorded.ok_or_else(|| Error::FindingNotFound { id })
+        Ok(recorded)
     }
 
     /// Every protocol violation recorded for this repository's jobs, oldest first.
@@ -2385,6 +2637,590 @@ fn select_analysis(
         .ok_or_else(|| Error::AnalysisNotRecorded {
             id: job_id.to_owned(),
         })
+}
+
+/// Insert one finding row and its symbol scopes, returning the stored row.
+///
+/// This is the one insert path for a finding: the finding slice's own entry point
+/// and the `create` operation of a reconciliation both write it, so the row's
+/// shape, its scope positions and its deduplication key cannot drift apart.
+fn insert_finding(
+    connection: &Connection,
+    repository_id: i64,
+    finding: &NewFinding<'_>,
+) -> Result<Finding, Error> {
+    let id = mint_uuid(connection)?;
+    connection.execute(
+        "INSERT INTO findings
+            (id, repository_id, candidate_id, deduplication_key, state,
+             first_seen_commit, evidence_fingerprint, title, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            id,
+            repository_id,
+            finding.candidate,
+            finding.deduplication_key,
+            finding.state,
+            finding.first_seen_commit,
+            finding.evidence_fingerprint,
+            finding.title,
+            finding.detail,
+        ],
+    )?;
+    for (position, symbol) in finding.symbols.iter().enumerate() {
+        connection.execute(
+            "INSERT INTO finding_symbols (finding_id, position, symbol_id)
+             VALUES (?1, ?2, ?3)",
+            params![id, position as i64, symbol],
+        )?;
+    }
+    select_finding(connection, &id)?.ok_or_else(|| Error::FindingNotFound { id })
+}
+
+/// Whether this claim attempt successfully read its related history.
+///
+/// The moment is recorded on the claim's own analysis row, so the gate belongs to
+/// the attempt that read, not to the job: a replacement claimant must read for
+/// itself before it may reconcile.
+fn history_read(connection: &Connection, job_id: &str, attempt: i64) -> Result<bool, Error> {
+    let related_at: Option<Option<String>> = connection
+        .query_row(
+            "SELECT related_at FROM analyses WHERE job_id = ?1 AND attempt = ?2",
+            params![job_id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(matches!(related_at, Some(Some(_))))
+}
+
+/// The canonical payload stored for one claim attempt's reconciliation.
+fn stored_reconciliation_payload(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+) -> Result<Option<String>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT payload FROM reconciliations WHERE job_id = ?1 AND attempt = ?2",
+            params![job_id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// One claim attempt's reconciliation, with every transition it recorded.
+fn select_reconciliation(
+    connection: &Connection,
+    repository_id: i64,
+    job_id: &str,
+    attempt: i64,
+) -> Result<Reconciliation, Error> {
+    let (commit, generation, recorded_at) = connection.query_row(
+        "SELECT commit_sha, generation, recorded_at FROM reconciliations
+          WHERE repository_id = ?1 AND job_id = ?2 AND attempt = ?3",
+        params![repository_id, job_id, attempt],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let transitions = select_attempt_transitions(connection, job_id, attempt)?;
+    let applied = transitions
+        .iter()
+        .filter(|transition| transition.applied)
+        .count() as u64;
+    let stale = transitions
+        .iter()
+        .filter(|transition| {
+            !transition.applied && transition.rejection_reason.as_deref() == Some(STALE_REASON)
+        })
+        .count() as u64;
+    Ok(Reconciliation {
+        job_id: job_id.to_owned(),
+        commit,
+        attempt,
+        generation,
+        recorded_at,
+        duplicate: false,
+        refused: transitions.len() as u64 - applied - stale,
+        applied,
+        stale,
+        transitions,
+    })
+}
+
+/// The finding `identifier` names, by its own id or by its deduplication key.
+fn finding_identifier(
+    connection: &Connection,
+    repository_id: i64,
+    identifier: &str,
+) -> Result<Option<String>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT id FROM findings
+              WHERE repository_id = ?1 AND (id = ?2 OR deduplication_key = ?2)
+              ORDER BY id = ?2 DESC, rowid
+              LIMIT 1",
+            params![repository_id, identifier],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The operations of one claim attempt, in submission order.
+fn select_attempt_transitions(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+) -> Result<Vec<Transition>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "{TRANSITION_SELECT} WHERE job_id = ?1 AND claim_attempt = ?2 ORDER BY id"
+    ))?;
+    let rows = statement.query_map(params![job_id, attempt], transition_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The reconciliation history of one finding, oldest first.
+fn select_finding_transitions(
+    connection: &Connection,
+    finding_id: &str,
+) -> Result<Vec<Transition>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "{TRANSITION_SELECT} WHERE finding_id = ?1 ORDER BY id"
+    ))?;
+    let rows = statement.query_map([finding_id], transition_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The columns every transition read selects, in [`transition_row`]'s order.
+const TRANSITION_SELECT: &str = "SELECT id, finding_id, operation, claim_attempt, from_state,
+        to_state, applied, rejection_reason, evidence, reason, commit_sha,
+        fingerprint_seen, fingerprint_current, recorded_at
+   FROM finding_transitions";
+
+/// One transition row as the store reports it.
+fn transition_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Transition> {
+    let rejection_reason: Option<String> = row.get(7)?;
+    Ok(Transition {
+        id: row.get(0)?,
+        finding_id: row.get(1)?,
+        operation: row.get(2)?,
+        attempt: row.get(3)?,
+        from_state: row.get(4)?,
+        to_state: row.get(5)?,
+        applied: row.get(6)?,
+        duplicate_of: rejection_reason
+            .as_deref()
+            .and_then(duplicate_of)
+            .map(str::to_owned),
+        rejection_reason,
+        evidence: row.get(8)?,
+        reason: row.get(9)?,
+        commit: row.get(10)?,
+        fingerprint_seen: row.get(11)?,
+        fingerprint_current: row.get(12)?,
+        recorded_at: row.get(13)?,
+    })
+}
+
+/// One transition about to be recorded, with every column it writes.
+struct NewTransition {
+    finding_id: Option<String>,
+    job_id: String,
+    attempt: i64,
+    operation: String,
+    from_state: Option<String>,
+    to_state: Option<String>,
+    applied: bool,
+    rejection_reason: Option<String>,
+    evidence: String,
+    reason: Option<String>,
+    commit: String,
+    fingerprint_seen: Option<String>,
+    fingerprint_current: Option<String>,
+}
+
+/// Record one transition, applied or not.
+///
+/// Every proposal takes this path, so a refusal and a stale result are as durable
+/// as the change that took effect and no proposal is ever silently dropped.
+fn record_transition(connection: &Connection, transition: &NewTransition) -> Result<(), Error> {
+    connection.execute(
+        "INSERT INTO finding_transitions
+            (finding_id, job_id, claim_attempt, operation, from_state, to_state,
+             applied, rejection_reason, evidence, reason, commit_sha,
+             fingerprint_seen, fingerprint_current, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'))",
+        params![
+            transition.finding_id,
+            transition.job_id,
+            transition.attempt,
+            transition.operation,
+            transition.from_state,
+            transition.to_state,
+            transition.applied,
+            transition.rejection_reason,
+            transition.evidence,
+            transition.reason,
+            transition.commit,
+            transition.fingerprint_seen,
+            transition.fingerprint_current,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The evidence attached to one finding, in attachment order.
+fn attached_evidence(connection: &Connection, finding_id: &str) -> Result<Vec<String>, Error> {
+    let mut statement = connection
+        .prepare("SELECT evidence_id FROM finding_evidence WHERE finding_id = ?1 ORDER BY rowid")?;
+    let rows = statement.query_map([finding_id], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Attach evidence to one finding, keeping the identifiers already there.
+fn attach_evidence(
+    connection: &Connection,
+    finding_id: &str,
+    evidence: &[String],
+) -> Result<(), Error> {
+    for evidence_id in evidence {
+        connection.execute(
+            "INSERT INTO finding_evidence (finding_id, evidence_id) VALUES (?1, ?2)
+             ON CONFLICT (finding_id, evidence_id) DO NOTHING",
+            params![finding_id, evidence_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// The evidence of one proposal as canonical JSON text, the form the transition
+/// row keeps it in.
+fn evidence_json(evidence: &[String]) -> String {
+    Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()).canonical_json()
+}
+
+/// Whether one evidence identifier names a commit rather than an artifact.
+///
+/// A SHA-1 repository writes 40 hex digits and a SHA-256 repository 64, exactly as
+/// a pinned job commit does.
+fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether one evidence identifier belongs to `commit`.
+///
+/// Evidence identifiers are opaque to this store; the only one it can read is a
+/// full commit id, which must be the job's pinned commit. Every other identifier
+/// is attributed to that commit by the transition's own `commit_sha`, so evidence
+/// offered for another revision is refused instead of silently recorded.
+fn evidence_at_pinned_commit(evidence_id: &str, commit: &str) -> bool {
+    !is_commit_id(evidence_id) || evidence_id == commit
+}
+
+/// The finding `identifier` names, by its own id or by its deduplication key.
+fn find_finding(
+    connection: &Connection,
+    repository_id: i64,
+    identifier: &str,
+) -> Result<Option<Finding>, Error> {
+    match finding_identifier(connection, repository_id, identifier)? {
+        Some(id) => select_finding(connection, &id),
+        None => Ok(None),
+    }
+}
+
+/// The finding of one candidate that a deduplication key names.
+fn finding_by_key(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    deduplication_key: &str,
+) -> Result<Option<Finding>, Error> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT id FROM findings
+              WHERE repository_id = ?1 AND candidate_id = ?2 AND deduplication_key = ?3",
+            params![repository_id, candidate_id, deduplication_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => select_finding(connection, &id),
+        None => Ok(None),
+    }
+}
+
+/// Whether a reviewer stated no reason at all.
+fn reason_missing(reason: Option<&str>) -> bool {
+    reason.is_none_or(|text| text.trim().is_empty())
+}
+
+/// Validate and apply one proposal, recording the transition either way.
+///
+/// Every refusal returns `Ok`: a proposal that does not hold is data the caller
+/// reads, not a failure of the submission. Only a database failure is an error,
+/// and that aborts the whole transaction so no partial reconciliation remains.
+fn apply_operation(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    attempt: i64,
+    current_generation: i64,
+    shown: &BTreeMap<String, String>,
+    operation: &Operation,
+) -> Result<(), Error> {
+    let evidence = evidence_json(&operation.evidence_ids);
+    let stale = job.generation < current_generation;
+    let record = |finding_id: Option<String>,
+                  from_state: Option<String>,
+                  to_state: Option<String>,
+                  applied: bool,
+                  rejection_reason: Option<String>,
+                  fingerprint_current: Option<String>| {
+        record_transition(
+            connection,
+            &NewTransition {
+                finding_id,
+                job_id: job.id.clone(),
+                attempt,
+                operation: operation.kind.name().to_owned(),
+                from_state,
+                to_state,
+                applied,
+                rejection_reason,
+                evidence: evidence.clone(),
+                reason: operation.reason.clone(),
+                commit: job.commit.clone(),
+                fingerprint_seen: operation.fingerprint.clone(),
+                fingerprint_current,
+            },
+        )
+    };
+    // One refusal of an existing finding: it keeps its state, keeps its
+    // fingerprint, and records the state it was proposed for beside the reason.
+    let refuse = |finding: &Finding, rejection: &str| {
+        record(
+            Some(finding.id.clone()),
+            Some(finding.state.clone()),
+            Some(
+                operation_state(operation.kind)
+                    .unwrap_or(finding.state.as_str())
+                    .to_owned(),
+            ),
+            false,
+            Some(rejection.to_owned()),
+            Some(finding.evidence_fingerprint.clone()),
+        )
+    };
+
+    if operation.kind == OperationKind::Create {
+        // The contract refuses a `create` that does not state the finding it
+        // proposes, so a validated operation always carries it.
+        let proposed = operation
+            .create
+            .clone()
+            .expect("a validated `create` states the finding it proposes");
+        if stale {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(STALE_REASON.to_owned()),
+                None,
+            );
+        }
+        // A key that names an existing finding of this candidate is the same
+        // finding said twice; the daemon reports it instead of writing a second.
+        if let Some(existing) = finding_by_key(
+            connection,
+            repository_id,
+            &job.candidate_id,
+            &proposed.deduplication_key,
+        )? {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(format!("{DUPLICATE_OF_PREFIX}{}", existing.id)),
+                None,
+            );
+        }
+        if operation.evidence_ids.is_empty() {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(MISSING_EVIDENCE_REASON.to_owned()),
+                None,
+            );
+        }
+        if !operation
+            .evidence_ids
+            .iter()
+            .all(|id| evidence_at_pinned_commit(id, &job.commit))
+        {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(EVIDENCE_NOT_AT_COMMIT_REASON.to_owned()),
+                None,
+            );
+        }
+        let fingerprint = evidence_fingerprint("", &operation.evidence_ids);
+        let scope = proposed.scope.clone();
+        let created = insert_finding(
+            connection,
+            repository_id,
+            &NewFinding {
+                candidate: &job.candidate_id,
+                deduplication_key: &proposed.deduplication_key,
+                state: "open",
+                first_seen_commit: &job.commit,
+                evidence_fingerprint: &fingerprint,
+                title: &proposed.title,
+                detail: &proposed.detail,
+                symbols: &[scope.as_str()],
+            },
+        )?;
+        attach_evidence(connection, &created.id, &operation.evidence_ids)?;
+        return record(
+            Some(created.id),
+            None,
+            Some("open".to_owned()),
+            true,
+            None,
+            Some(fingerprint),
+        );
+    }
+
+    // Every other operation names a finding of this repository, and only one the
+    // related read of this claim selected: history the engine did not send is not
+    // a target, and naming it is the protocol breach FR-27 records.
+    let identifier = operation.finding.as_deref().unwrap_or_default();
+    let Some(finding) = find_finding(connection, repository_id, identifier)? else {
+        return record(
+            None,
+            None,
+            None,
+            false,
+            Some(UNKNOWN_FINDING_REASON.to_owned()),
+            None,
+        );
+    };
+    let Some(shown_fingerprint) = shown.get(&finding.id) else {
+        connection.execute(
+            "INSERT INTO protocol_violations
+                (repository_id, job_id, tool, reason, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+            params![repository_id, job.id, SUBMIT_TOOL, NOT_RELATED_REASON],
+        )?;
+        return refuse(&finding, NOT_RELATED_REASON);
+    };
+    // A proposal describes the finding as the reviewer saw it. Once either the
+    // finding's fingerprint or the candidate's generation has moved, it describes
+    // state that no longer holds and is kept as stale history, never applied.
+    let seen = operation.fingerprint.as_deref().unwrap_or_default();
+    if stale || seen != shown_fingerprint {
+        return record(
+            Some(finding.id.clone()),
+            Some(finding.state.clone()),
+            Some(
+                operation_state(operation.kind)
+                    .unwrap_or(finding.state.as_str())
+                    .to_owned(),
+            ),
+            false,
+            Some(STALE_REASON.to_owned()),
+            Some(shown_fingerprint.clone()),
+        );
+    }
+
+    let attached = attached_evidence(connection, &finding.id)?;
+    let new_evidence: Vec<String> = operation
+        .evidence_ids
+        .iter()
+        .filter(|id| !attached.contains(id))
+        .cloned()
+        .collect();
+    let rejection = match operation.kind {
+        // `retain` states that the condition is still present in the current code.
+        // That is the reviewer's reading of the change, which this store cannot
+        // re-derive from the row it holds, so it is applied as stated.
+        OperationKind::Retain => None,
+        OperationKind::Enrich if operation.evidence_ids.is_empty() => Some(MISSING_EVIDENCE_REASON),
+        OperationKind::Enrich if new_evidence.len() != operation.evidence_ids.len() => {
+            Some(EVIDENCE_ALREADY_ATTACHED_REASON)
+        }
+        OperationKind::Enrich => None,
+        OperationKind::Resolve | OperationKind::Obsolete if operation.evidence_ids.is_empty() => {
+            Some(MISSING_EVIDENCE_REASON)
+        }
+        OperationKind::Resolve | OperationKind::Obsolete
+            if reason_missing(operation.reason.as_deref()) =>
+        {
+            Some(MISSING_REASON_REASON)
+        }
+        OperationKind::Resolve | OperationKind::Obsolete => None,
+        OperationKind::Reopen if !matches!(finding.state.as_str(), "resolved" | "obsolete") => {
+            Some(INVALID_STATE_REASON)
+        }
+        OperationKind::Reopen if operation.evidence_ids.is_empty() => Some(MISSING_EVIDENCE_REASON),
+        OperationKind::Reopen => None,
+        OperationKind::Inconclusive if reason_missing(operation.reason.as_deref()) => {
+            Some(MISSING_REASON_REASON)
+        }
+        OperationKind::Inconclusive => None,
+        OperationKind::Create => None,
+    };
+    if let Some(rejection) = rejection {
+        return refuse(&finding, rejection);
+    }
+    if !operation
+        .evidence_ids
+        .iter()
+        .all(|id| evidence_at_pinned_commit(id, &job.commit))
+    {
+        return refuse(&finding, EVIDENCE_NOT_AT_COMMIT_REASON);
+    }
+
+    attach_evidence(connection, &finding.id, &new_evidence)?;
+    let fingerprint = if new_evidence.is_empty() {
+        finding.evidence_fingerprint.clone()
+    } else {
+        evidence_fingerprint(&finding.evidence_fingerprint, &new_evidence)
+    };
+    let to_state = operation_state(operation.kind)
+        .unwrap_or(finding.state.as_str())
+        .to_owned();
+    if to_state != finding.state || fingerprint != finding.evidence_fingerprint {
+        connection.execute(
+            "UPDATE findings SET state = ?1, evidence_fingerprint = ?2 WHERE id = ?3",
+            params![to_state, fingerprint, finding.id],
+        )?;
+    }
+    record(
+        Some(finding.id.clone()),
+        Some(finding.state.clone()),
+        Some(to_state),
+        true,
+        None,
+        Some(finding.evidence_fingerprint),
+    )
+}
+
+/// The state one operation moves a finding to, or `None` when it keeps the state.
+fn operation_state(kind: OperationKind) -> Option<&'static str> {
+    match kind {
+        OperationKind::Create => Some("open"),
+        OperationKind::Retain | OperationKind::Enrich => None,
+        OperationKind::Resolve => Some("resolved"),
+        OperationKind::Obsolete => Some("obsolete"),
+        OperationKind::Reopen => Some("open"),
+        OperationKind::Inconclusive => Some("needs_revalidation"),
+    }
 }
 
 /// The stored finding `id`, with the symbol scopes it was recorded with.

@@ -54,6 +54,21 @@ pub const VERDICTS: &[&str] = &[
 /// The outcomes a check record defines, from FR-05 and FR-28.
 pub const CHECK_OUTCOMES: &[&str] = &["passed", "failed", "not_applicable", "inconclusive"];
 
+/// The reconciliation operations of FR-27's operations table.
+///
+/// A reviewer proposes one of these for each finding it compares with its own
+/// analysis; the daemon validates and applies them. Nothing outside this table is
+/// an operation the daemon could apply, so the contract accepts no other value.
+pub const OPERATIONS: &[&str] = &[
+    "create",
+    "retain",
+    "enrich",
+    "resolve",
+    "obsolete",
+    "reopen",
+    "inconclusive",
+];
+
 /// Finding severities, from FR-22.
 pub const SEVERITIES: &[&str] = &["info", "low", "medium", "high", "critical"];
 
@@ -309,15 +324,18 @@ impl ToolContract {
                     .to_owned(),
             )),
             // FR-20: a verdict must agree with what it reports.
-            "rg_submit" => match value("verdict") {
-                Some(Document::Text(verdict)) if *verdict == "findings" && empty("findings") => {
-                    Err(refuse(
+            "rg_submit" => {
+                if let Some(Document::Text(verdict)) = value("verdict")
+                    && *verdict == "findings"
+                    && empty("findings")
+                {
+                    return Err(refuse(
                         self.tool,
                         "field `verdict` is `findings`, so `findings` must not be empty".to_owned(),
-                    ))
+                    ));
                 }
-                _ => Ok(()),
-            },
+                validate_operations(self.tool, value("operations"))
+            }
             // FR-23: a decision names one hypothesis or an authorized batch. An
             // explicit target that names both, or names no hypothesis at all, is
             // ambiguous, and a decision attached to the wrong hypothesis is worse
@@ -399,6 +417,36 @@ const CHECK_FIELDS: &[Field] = &[
     optional("reason", Kind::Text),
 ];
 
+/// One proposed reconciliation operation, from FR-27's operations table.
+///
+/// A `create` states the finding it proposes with the same fields a finding has
+/// elsewhere in this contract (they are repeated here because one object shape
+/// cannot be the union of two), plus the deduplication key that names it. Every
+/// other operation names its target with `finding` and echoes the `fingerprint`
+/// it was shown, so a delayed proposal is recognizable as stale. Which fields an
+/// operation must carry is decided by [`ToolContract::validate_rules`], because
+/// the requirement depends on the operation named in the same object.
+const OPERATION_FIELDS: &[Field] = &[
+    required("operation", Kind::Choice(OPERATIONS)),
+    optional("finding", Kind::Text),
+    optional("fingerprint", Kind::Text),
+    optional("evidence_ids", Kind::Texts),
+    optional("reason", Kind::Text),
+    optional("deduplication_key", Kind::Text),
+    optional("check_id", Kind::Text),
+    optional("category", Kind::Text),
+    optional("severity", Kind::Choice(SEVERITIES)),
+    optional("confidence", Kind::Choice(CONFIDENCES)),
+    optional("symbol_id", Kind::Text),
+    optional("path", Kind::Text),
+    optional("line_start", Kind::LineNumber),
+    optional("line_end", Kind::LineNumber),
+    optional("title", Kind::Text),
+    optional("causal_explanation", Kind::Text),
+    optional("suggestion", Kind::Text),
+    optional("security", Kind::Object(SECURITY_FIELDS)),
+];
+
 /// One review the router selected: lens, check IDs, focus and reason.
 const REVIEW_FIELDS: &[Field] = &[
     required("lens", Kind::Lens),
@@ -435,6 +483,9 @@ const SUBMIT: ToolContract = ToolContract {
         optional("commit", Kind::Text),
         optional("checks", Kind::Objects(CHECK_FIELDS)),
         optional("findings", Kind::Objects(FINDING_FIELDS)),
+        // FR-27 step 3: the reviewer's proposals on existing findings travel in
+        // the same submission as its own findings, and are requests, not writes.
+        optional("operations", Kind::Objects(OPERATION_FIELDS)),
         optional("limitations", Kind::Texts),
     ],
     result: "acceptance acknowledgement; findings are staged for validation, not published",
@@ -454,7 +505,7 @@ const ANALYSIS: ToolContract = ToolContract {
 const RELATED: ToolContract = ToolContract {
     tool: "rg_related",
     fields: &[],
-    result: "the findings whose scope intersects this commit; empty when none does",
+    result: "the findings whose scope intersects this commit, each with the fingerprint an operation echoes; empty when none does",
 };
 
 /// FR-23: one verifier decision, single hypothesis or authorized batch.
@@ -557,6 +608,104 @@ fn validate_fields(
             .find(|field| field.name == *name)
             .expect("every document field was checked against the contract");
         validate_value(tool, &child(path, name), field.kind, value)?;
+    }
+    Ok(())
+}
+
+/// Refuse an operation that cannot be applied as it is written.
+///
+/// The shape check has already accepted the fields and refused any name outside
+/// them; this decides which of them each operation must carry. A `create` states
+/// the finding it proposes and names no target, and every other operation names
+/// its target and echoes the fingerprint it was shown, because an operation that
+/// cannot be checked against a specific finding is not a request the daemon can
+/// keep.
+fn validate_operations(tool: &str, operations: Option<&Document<'_>>) -> Result<(), Error> {
+    let Some(Document::Array(items)) = operations else {
+        return Ok(());
+    };
+    for (index, item) in items.iter().enumerate() {
+        // An item that is not an object, or carries no operation name, was
+        // already refused by the shape check with its own path.
+        let Document::Object(fields) = item else {
+            continue;
+        };
+        let Some(Document::Text(operation)) = fields
+            .iter()
+            .find(|(name, _)| *name == "operation")
+            .map(|(_, value)| value)
+        else {
+            continue;
+        };
+        let path = indexed("operations", index);
+        let present = |name: &str| fields.iter().any(|(field, _)| *field == name);
+        if *operation == "create" {
+            for field in FINDING_FIELDS {
+                if field.is_required() && !present(field.name()) {
+                    return Err(refuse(
+                        tool,
+                        format!(
+                            "missing required field `{}` for operation `create`",
+                            child(&path, field.name())
+                        ),
+                    ));
+                }
+            }
+            if !present("deduplication_key") {
+                return Err(refuse(
+                    tool,
+                    format!(
+                        "missing required field `{}` for operation `create`",
+                        child(&path, "deduplication_key")
+                    ),
+                ));
+            }
+            for name in ["finding", "fingerprint"] {
+                if present(name) {
+                    return Err(refuse(
+                        tool,
+                        format!(
+                            "field `{}` is not accepted for operation `create`",
+                            child(&path, name)
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
+        for name in ["finding", "fingerprint"] {
+            if !present(name) {
+                return Err(refuse(
+                    tool,
+                    format!(
+                        "missing required field `{}` for operation `{operation}`",
+                        child(&path, name)
+                    ),
+                ));
+            }
+        }
+        for field in FINDING_FIELDS {
+            // The evidence is a field of the operation itself, not one it moves
+            // into a finding, so it stays accepted here.
+            if field.name() != "evidence_ids" && present(field.name()) {
+                return Err(refuse(
+                    tool,
+                    format!(
+                        "field `{}` is not accepted for operation `{operation}`",
+                        child(&path, field.name())
+                    ),
+                ));
+            }
+        }
+        if present("deduplication_key") {
+            return Err(refuse(
+                tool,
+                format!(
+                    "field `{}` is not accepted for operation `{operation}`",
+                    child(&path, "deduplication_key")
+                ),
+            ));
+        }
     }
     Ok(())
 }
