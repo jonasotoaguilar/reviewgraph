@@ -782,3 +782,63 @@ fn a_wake_that_arrives_after_the_ref_snapshot_is_not_swallowed() {
         "a wake that arrived after the ref snapshot earned no pass of its own"
     );
 }
+
+#[test]
+fn a_losing_start_leaves_the_winner_pid_intact() {
+    let (dir, _base) = repository();
+    let repo = dir.path();
+    let child = start(repo, 60);
+    let winner = wait_for("the winner to publish its pid", || {
+        fs::read_to_string(lease(repo))
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+    });
+
+    let loser = run(repo, &["daemon", "start", "--interval", "60", "--json"]);
+    assert_eq!(loser.status.code(), Some(2), "{}", stdout(&loser));
+    assert_eq!(
+        fs::read_to_string(lease(repo))
+            .expect("read the lease")
+            .trim()
+            .parse::<u32>()
+            .ok(),
+        Some(winner),
+        "a losing start overwrote the holder's pid"
+    );
+    assert_eq!(stop(repo)["data"]["stopped"], true);
+    assert_eq!(
+        wait_exit(child, "the daemon to exit").status.code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn a_dead_pid_is_never_reported_as_the_running_daemon() {
+    let (dir, _base) = repository();
+    let repo = dir.path();
+    let child = start(repo, 60);
+    wait_for("the lease", || {
+        fs::read_to_string(lease(repo))
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .map(|_| ())
+    });
+
+    // The file now names the holder. Replacing it with a pid no process owns is
+    // what a reader would see mid-handover; it must not be reported as running.
+    let holder = fs::read(lease(repo)).expect("read the lease");
+    fs::write(lease(repo), b"4294967295\n").expect("write a dead pid");
+    let status = run(repo, &["daemon", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status = envelope(&status);
+    assert_eq!(status["data"]["running"], true);
+    assert_eq!(status["data"]["pid"], serde_json::Value::Null);
+
+    // The daemon is still running; its pid is only needed to stop it.
+    fs::write(lease(repo), holder).expect("restore the holder pid");
+    assert_eq!(stop(repo)["data"]["stopped"], true);
+    assert_eq!(
+        wait_exit(child, "the daemon to exit").status.code(),
+        Some(0)
+    );
+}

@@ -23,6 +23,18 @@ use crate::Error;
 /// File inside the store directory that carries the single-writer lease.
 const LEASE_FILE: &str = "daemon.lock";
 
+/// Whether a process id names a running process.
+///
+/// Where the platform exposes no cheap answer the pid is trusted, because a
+/// wrong "dead" verdict would hide a live daemon.
+fn is_alive(pid: u32) -> bool {
+    let processes = Path::new("/proc");
+    if !processes.is_dir() {
+        return true;
+    }
+    processes.join(pid.to_string()).is_dir()
+}
+
 /// How long a reader waits for a new lease holder to publish its pid.
 const PID_PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -38,15 +50,6 @@ const STOP_FILE: &str = "daemon.stop";
 /// out, so it leaves this mark instead: cheap to write, harmless when nobody is
 /// listening, and read by the daemon between its interval sleeps.
 const WAKE_FILE: &str = "daemon.wake";
-
-/// Put back what a failed acquire cleared, so the holder's pid survives.
-fn restore(file: &mut File, contents: &str) -> Result<(), Error> {
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(contents.as_bytes())?;
-    file.flush()?;
-    Ok(())
-}
 
 /// The daemon coordination files of one repository, resolved once.
 #[derive(Debug)]
@@ -127,6 +130,9 @@ impl DaemonPaths {
             }
             Err(error) => return Err(Error::Io(error)),
         };
+        let mut seen = String::new();
+        let _ = file.read_to_string(&mut seen);
+        file.seek(SeekFrom::Start(0))?;
         match file.try_lock() {
             // Nobody held the lock, so this process may take it: whatever the
             // file says is the leftover of a daemon that has exited.
@@ -135,21 +141,25 @@ impl DaemonPaths {
                 pid: None,
             }),
             Err(std::fs::TryLockError::WouldBlock) => {
-                // Taking the lock and publishing the pid are two steps, so a
-                // locked lease can still name the previous daemon for a moment.
-                // Reporting that pid would point status and stop at a process
-                // that is already gone, so wait for the holder to publish.
-                let mut pid = None;
+                // Locking and publishing the pid are two steps, so a locked
+                // lease can still name the daemon before it for a moment. What
+                // is there now is therefore not trusted: the reader waits for
+                // the file to change, which is how a new holder publishes.
+                // A pid whose process no longer exists can only be the daemon
+                // before this one, so it is not reported: the reader waits for
+                // the live holder to publish instead. A live pid is the holder.
+                let mut pid = seen.trim().parse::<u32>().ok().filter(|pid| is_alive(*pid));
                 let deadline = std::time::Instant::now() + PID_PUBLISH_WAIT;
-                while pid.is_none() {
-                    if std::time::Instant::now() >= deadline {
-                        break;
-                    }
+                while pid.is_none() && std::time::Instant::now() < deadline {
                     std::thread::sleep(PID_POLL);
                     let mut contents = String::new();
                     let mut retry = OpenOptions::new().read(true).open(&self.lease)?;
                     if retry.read_to_string(&mut contents).is_ok() {
-                        pid = contents.trim().parse::<u32>().ok();
+                        pid = contents
+                            .trim()
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|pid| is_alive(*pid));
                     }
                 }
                 Ok(LeaseState { running: true, pid })
@@ -168,25 +178,20 @@ impl DaemonPaths {
             .truncate(false)
             .mode(0o600)
             .open(&self.lease)?;
-        // The pid is cleared before the lock is tried, so a reader can never see
-        // a previous daemon's pid on a lease that a new daemon is taking; it sees
-        // an empty lease until this process publishes its own. A holder that is
-        // still alive keeps its pid because it is put back when the lock is busy.
-        let mut contents = String::new();
-        let _ = file.read_to_string(&mut contents);
-        let previous = contents.clone();
-        file.set_len(0)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
-                restore(&mut file, &previous)?;
-                let pid = previous.trim().parse().ok();
+                // A starter that loses writes nothing: the winner may have
+                // published its pid already, and putting back what this process
+                // saw before the attempt would erase it.
+                let mut contents = String::new();
+                let pid = match file.read_to_string(&mut contents) {
+                    Ok(_) => contents.trim().parse().ok(),
+                    Err(_) => None,
+                };
                 return Err(Error::DaemonRunning { pid });
             }
-            Err(std::fs::TryLockError::Error(error)) => {
-                restore(&mut file, &previous)?;
-                return Err(Error::Io(error));
-            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(Error::Io(error)),
         }
         let pid = std::process::id();
         file.set_len(0)?;
