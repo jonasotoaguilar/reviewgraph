@@ -858,3 +858,31 @@ fn reports_bounded_reach_and_gaps_for_each_changed_symbol() {
         }
     );
 }
+
+#[test]
+fn resolves_member_calls_on_a_locally_typed_receiver() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(
+        repo,
+        "store.ts",
+        "export class Store {\n  load(): number { return 1; }\n}\n",
+    );
+    write(
+        repo,
+        "runner.ts",
+        "import { Store } from './store';\nexport function run(): number {\n  const store = new Store();\n  return store.load();\n}\n",
+    );
+    let base = commit(repo, "typed receiver call");
+
+    let graph = graph(repo, &base);
+    assert_eq!(
+        graph.direct_callers("store.ts", "load").unwrap(),
+        vec![Caller {
+            file: "runner.ts".into(),
+            symbol: "run".into(),
+            line: 2,
+        }]
+    );
+}

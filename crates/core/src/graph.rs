@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use code2graph::resolve::{Resolver, ScopeGraphResolver};
+use code2graph::resolve::{LayeredResolver, Resolver};
 use code2graph::{CodeGraph, Confidence, RefRole, Reference, Symbol, SymbolKind, extract_path};
 
 use crate::{CommittedSources, Error};
@@ -107,7 +107,7 @@ impl StructuralGraph {
         for (file, source) in sources.files() {
             facts.push(extract_path(file, source)?);
         }
-        let graph = ScopeGraphResolver.resolve(&facts)?;
+        let graph = LayeredResolver::default_scoped().resolve(&facts)?;
         let call_sites = facts
             .iter()
             .flat_map(|facts| facts.references.iter())
