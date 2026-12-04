@@ -949,3 +949,42 @@ fn a_lens_may_be_named_by_its_profile_spelling() {
     );
     refused(&unknown, "rg_start", "reviews[0].lens");
 }
+
+#[test]
+fn a_verifier_target_must_be_unambiguous() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    for payload in [
+        r#"{"decision":"inconclusive","rationale":"Incomplete evidence","hypothesis_id":"h1","hypothesis_ids":["h2"]}"#,
+        r#"{"decision":"inconclusive","rationale":"Incomplete evidence","hypothesis_ids":[]}"#,
+    ] {
+        let output = check_stdin(
+            dir.path(),
+            &[
+                "worker",
+                "check",
+                "--tool",
+                "rg_verify_submit",
+                "--job",
+                "verify",
+                "--json",
+            ],
+            payload,
+        );
+        refused(&output, "rg_verify_submit", "hypothesis_ids");
+    }
+
+    let batch = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_verify_submit",
+            "--job",
+            "verify",
+            "--json",
+        ],
+        r#"{"decision":"confirmed","rationale":"Guard holds","hypothesis_ids":["h1","h2"]}"#,
+    );
+    accepted(&batch, "rg_verify_submit", "rg-verify");
+}

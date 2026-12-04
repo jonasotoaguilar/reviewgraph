@@ -226,6 +226,26 @@ impl ToolContract {
                 }
                 _ => Ok(()),
             },
+            // FR-23: a decision names one hypothesis or an authorized batch. An
+            // explicit target that names both, or names no hypothesis at all, is
+            // ambiguous, and a decision attached to the wrong hypothesis is worse
+            // than a refused document. An omitted target is left to the capability.
+            "rg_verify_submit" => {
+                let single = value("hypothesis_id").is_some();
+                let batch = value("hypothesis_ids");
+                match (single, batch) {
+                    (true, Some(_)) => Err(refuse(
+                        self.tool,
+                        "field `hypothesis_ids` must not be combined with `hypothesis_id`"
+                            .to_owned(),
+                    )),
+                    (_, Some(Document::Array(items))) if items.is_empty() => Err(refuse(
+                        self.tool,
+                        "field `hypothesis_ids` is empty, so it names no hypothesis".to_owned(),
+                    )),
+                    _ => Ok(()),
+                }
+            }
             _ => Ok(()),
         }
     }
