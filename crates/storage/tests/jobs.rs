@@ -423,9 +423,9 @@ fn a_result_for_a_superseded_generation_is_rejected_and_kept_as_history() {
     assert!(!current.duplicate);
     assert_ne!(current.job.id, old.job.id);
     assert_eq!(current.job.generation, 2);
-    let token = claim_token(&mut database);
+    let current_token = claim_token(&mut database);
     let accepted = database
-        .finish_job(&current.job.id, &token)
+        .finish_job(&current.job.id, &current_token)
         .expect("finish the current job");
     assert_eq!(accepted.outcome, ResultOutcome::Accepted);
     assert_eq!(accepted.job.state, "finished");

@@ -1164,7 +1164,14 @@ fn print_job_line(job: &JobReport) {
 
 fn print_job_claim_human(report: &JobClaimReport) {
     match (report.outcome, &report.job) {
-        ("claimed", Some(job)) => print_job_line(job),
+        ("claimed", Some(job)) => {
+            print_job_line(job);
+            // The token is the only proof this claimant holds the job; without
+            // printing it, a human could not report the result at all.
+            if let Some(token) = &report.lease_token {
+                println!("lease token {token}");
+            }
+        }
         ("exhausted", Some(job)) => println!(
             "job {} exhausted after {} of {} attempts",
             job.id, job.attempts, job.max_attempts

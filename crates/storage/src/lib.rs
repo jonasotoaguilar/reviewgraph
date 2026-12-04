@@ -1260,6 +1260,14 @@ impl Database {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        let claimant: Option<Option<String>> = transaction
+            .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if claimant.flatten().as_deref() != Some(token) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
         if let Some((generation, accepted)) = existing {
             transaction.commit()?;
             let outcome = if accepted {
@@ -1299,7 +1307,7 @@ impl Database {
             transaction.execute(
                 "UPDATE jobs
                     SET state = 'failed', failure_reason = 'superseded_generation',
-                        lease_expires_at = NULL, lease_token = NULL, updated_at = datetime('now')
+                        lease_expires_at = NULL, updated_at = datetime('now')
                   WHERE repository_id = ?1 AND id = ?2",
                 params![repository_id, id],
             )?;
@@ -1356,6 +1364,14 @@ impl Database {
         if job.state == "finished" {
             return Err(Error::JobAlreadyFinished { id: id.to_owned() });
         }
+        let claimant: Option<Option<String>> = transaction
+            .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if claimant.flatten().as_deref() != Some(token) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
         if job.state == "failed" {
             transaction.commit()?;
             return Ok(FailedJob {
@@ -1366,7 +1382,7 @@ impl Database {
         transaction.execute(
             "UPDATE jobs
                 SET state = 'failed', failure_reason = ?1,
-                    lease_expires_at = NULL, lease_token = NULL, updated_at = datetime('now')
+                    lease_expires_at = NULL, updated_at = datetime('now')
               WHERE repository_id = ?2 AND id = ?3",
             params![reason, repository_id, id],
         )?;

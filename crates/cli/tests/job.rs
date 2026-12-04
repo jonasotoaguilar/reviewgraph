@@ -375,8 +375,8 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
     }
     // A result may only be reported by a claimant holding the lease.
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
-    let token = claim_token(&envelope(&claimed));
     assert_eq!(claimed.status.code(), Some(0));
+    let old_token = claim_token(&envelope(&claimed));
 
     let stale = run(
         repo,
@@ -386,7 +386,7 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
             "--job",
             &old_id,
             "--lease-token",
-            &token,
+            &old_token,
             "--json",
         ],
     );
@@ -406,7 +406,7 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
             "--job",
             &old_id,
             "--lease-token",
-            &token,
+            &old_token,
             "--json",
         ],
     );
@@ -452,7 +452,7 @@ fn rejects_a_stale_result_and_keeps_the_current_one() {
             "--job",
             &old_id,
             "--lease-token",
-            &token,
+            &old_token,
             "--json",
         ],
     );
@@ -487,7 +487,6 @@ fn reports_an_exhausted_job_without_handing_it_out_again() {
     }
 
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
-    let token = claim_token(&envelope(&claimed));
     assert_eq!(claimed.status.code(), Some(0));
     let claimed = envelope(&claimed);
     assert_eq!(claimed["data"]["outcome"], "claimed");
