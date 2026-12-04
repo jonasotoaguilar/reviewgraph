@@ -842,3 +842,48 @@ fn a_dead_pid_is_never_reported_as_the_running_daemon() {
         Some(0)
     );
 }
+
+#[test]
+fn an_exited_but_unreaped_daemon_is_not_the_holder() {
+    let (dir, _base) = repository();
+    let repo = dir.path();
+    let child = start(repo, 60);
+    let holder = wait_for("the lease", || {
+        fs::read_to_string(lease(repo))
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+    });
+
+    // A process that has exited but has not been reaped still has an entry under
+    // /proc, so "the pid exists" is not "the daemon is alive". Leaving such a
+    // pid in the lease must not become the answer.
+    let mut zombie = Command::new("true")
+        .spawn()
+        .expect("spawn a short-lived process");
+    let zombie_pid = zombie.id();
+    wait_for("the process to become a zombie", || {
+        let stat = fs::read_to_string(format!("/proc/{zombie_pid}/stat")).ok()?;
+        stat.rsplit_once(')')
+            .map(|(_, rest)| rest.trim_start().starts_with('Z'))
+            .filter(|zombie| *zombie)
+            .map(|_| ())
+    });
+    fs::write(lease(repo), format!("{zombie_pid}\n")).expect("write a zombie pid");
+
+    let status = run(repo, &["daemon", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status = envelope(&status);
+    assert_eq!(status["data"]["running"], true);
+    assert_eq!(
+        status["data"]["pid"],
+        serde_json::Value::Null,
+        "an exited process was reported as the daemon"
+    );
+
+    fs::write(lease(repo), holder).expect("restore the holder pid");
+    let stopped = stop(repo);
+    assert_eq!(stopped["data"]["stopped"], true);
+    let output = wait_exit(child, "the daemon to exit");
+    assert_eq!(output.status.code(), Some(0));
+    let _ = zombie.wait();
+}

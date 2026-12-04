@@ -32,7 +32,18 @@ fn is_alive(pid: u32) -> bool {
     if !processes.is_dir() {
         return true;
     }
-    processes.join(pid.to_string()).is_dir()
+    let stat = processes.join(pid.to_string()).join("stat");
+    let Ok(stat) = fs::read_to_string(&stat) else {
+        return false;
+    };
+    // The state follows the parenthesised command name, which may itself contain
+    // spaces and brackets, so the last `)` is what separates it.
+    match stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) {
+        // A zombie has exited and only awaits reaping, so it must never be
+        // reported as the lease holder: it cannot be stopped.
+        Some(rest) => !matches!(rest.chars().next(), Some('Z') | Some('X') | None),
+        None => false,
+    }
 }
 
 /// How long a reader waits for a new lease holder to publish its pid.
