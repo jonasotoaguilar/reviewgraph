@@ -740,4 +740,95 @@ fn an_expired_claimant_cannot_finish_after_another_claim() {
         result_rows(&database).is_empty(),
         "a stale claimant wrote a result"
     );
+
+    let second_token = claim_token(&second);
+    let stale_fail = run(
+        repo,
+        &[
+            "job",
+            "fail",
+            "--job",
+            &id,
+            "--lease-token",
+            &first_token,
+            "--reason",
+            "stale claimant supplied this",
+        ],
+    );
+    assert_eq!(stale_fail.status.code(), Some(5), "{}", stdout(&stale_fail));
+
+    let finish = |token: &str| {
+        run(
+            repo,
+            &[
+                "job",
+                "finish",
+                "--job",
+                &id,
+                "--lease-token",
+                token,
+                "--json",
+            ],
+        )
+    };
+    let accepted = finish(&second_token);
+    assert_eq!(accepted.status.code(), Some(0));
+    assert_eq!(envelope(&accepted)["data"]["outcome"], "accepted");
+
+    let duplicate = finish(&second_token);
+    assert_eq!(duplicate.status.code(), Some(0));
+    assert_eq!(envelope(&duplicate)["data"]["outcome"], "duplicate");
+
+    let stale_repeat = finish(&first_token);
+    assert_eq!(
+        stale_repeat.status.code(),
+        Some(5),
+        "{}",
+        stdout(&stale_repeat)
+    );
+    assert_eq!(result_rows(&database).len(), 1);
+}
+
+#[test]
+fn the_human_claim_token_is_usable_and_never_listed() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let submitted = submit(repo, &fixture.candidate, &fixture.commit, "review");
+    let id = submitted["data"]["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .to_owned();
+
+    let claim = run(repo, &["job", "claim", "--lease-seconds", "300"]);
+    assert_eq!(claim.status.code(), Some(0));
+    let claim_stdout = stdout(&claim);
+    let token = claim_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("lease token "))
+        .expect("a human claim prints its token")
+        .to_owned();
+
+    for args in [&["job", "list"][..], &["job", "list", "--json"][..]] {
+        let listed = run(repo, args);
+        assert_eq!(listed.status.code(), Some(0));
+        assert!(
+            !stdout(&listed).contains(&token),
+            "a listing leaked a token"
+        );
+    }
+
+    let finished = run(
+        repo,
+        &[
+            "job",
+            "finish",
+            "--job",
+            &id,
+            "--lease-token",
+            &token,
+            "--json",
+        ],
+    );
+    assert_eq!(finished.status.code(), Some(0), "{}", stderr(&finished));
+    assert_eq!(envelope(&finished)["data"]["outcome"], "accepted");
 }
