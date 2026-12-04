@@ -36,19 +36,7 @@ pub fn read_committed_sources(
     rev: &str,
     extensions: &[&str],
 ) -> Result<CommittedSources, Error> {
-    let commit = git_text(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{rev}^{{commit}}"),
-        ],
-    )
-    .map_err(|_| Error::RevisionNotCommit {
-        rev: rev.to_owned(),
-    })?;
-    let commit = commit.trim().to_owned();
+    let commit = resolve_commit(repo, rev)?;
     let listing = git_output(repo, &["ls-tree", "--full-tree", "-r", "-z", &commit])?;
 
     let mut files = BTreeMap::new();
@@ -81,6 +69,290 @@ pub fn read_committed_sources(
     }
 
     Ok(CommittedSources { commit, files })
+}
+
+/// How one path changed between two commits, as Git reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaChange {
+    /// The path does not exist in the base and does in the head.
+    Added,
+    /// The path exists in the base and not in the head.
+    Deleted,
+    /// The path exists in both commits with different content or mode.
+    Modified,
+    /// Git matched the path to a differently named base path.
+    Renamed,
+}
+
+impl DeltaChange {
+    /// The stable name reports use for this change.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Deleted => "deleted",
+            Self::Modified => "modified",
+            Self::Renamed => "renamed",
+        }
+    }
+}
+
+/// One changed file of a committed diff, with Git's line counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDelta {
+    change: DeltaChange,
+    path: String,
+    previous_path: Option<String>,
+    added: Option<u64>,
+    deleted: Option<u64>,
+}
+
+impl FileDelta {
+    /// How the path changed.
+    pub fn change(&self) -> DeltaChange {
+        self.change
+    }
+
+    /// Repository-relative path in the head commit.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Repository-relative path in the base commit, for a rename.
+    pub fn previous_path(&self) -> Option<&str> {
+        self.previous_path.as_deref()
+    }
+
+    /// Lines added, or `None` for a binary file with no line count.
+    pub fn added(&self) -> Option<u64> {
+        self.added
+    }
+
+    /// Lines deleted, or `None` for a binary file with no line count.
+    pub fn deleted(&self) -> Option<u64> {
+        self.deleted
+    }
+
+    /// Whether Git reports this file as binary.
+    pub fn is_binary(&self) -> bool {
+        self.added.is_none()
+    }
+}
+
+/// The exact committed diff of two revisions, never worktree state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDelta {
+    base: String,
+    head: String,
+    files: Vec<FileDelta>,
+}
+
+impl CommitDelta {
+    /// The full object id the base revision resolved to.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The full object id the head revision resolved to.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
+    /// Every changed file, ordered by its head path.
+    pub fn files(&self) -> &[FileDelta] {
+        &self.files
+    }
+}
+
+/// Read the committed diff of `base..head` with explicit file classification.
+///
+/// Line counts come from `git diff --numstat` over the two committed trees, so
+/// staged, unstaged, and untracked worktree state never participates. Rename
+/// detection is explicit (`-M`) and external diff drivers and text conversion
+/// are disabled, so nothing reads the worktree. A binary file has no line
+/// count: its counts stay absent instead of becoming zero.
+pub fn read_commit_delta(repo: &Path, base: &str, head: &str) -> Result<CommitDelta, Error> {
+    let base_commit = resolve_commit(repo, base)?;
+    let head_commit = resolve_commit(repo, head)?;
+    let common = [
+        "diff",
+        "-z",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        base_commit.as_str(),
+        head_commit.as_str(),
+        "--",
+    ];
+
+    let name_status = {
+        let mut args = common.to_vec();
+        args.insert(1, "--name-status");
+        git_output(repo, &args)?
+    };
+    let numstat = {
+        let mut args = common.to_vec();
+        args.insert(1, "--numstat");
+        git_output(repo, &args)?
+    };
+
+    let changes = parse_name_status(&name_status)?;
+    let mut counts = parse_numstat(&numstat)?;
+    let mut files = Vec::with_capacity(changes.len());
+    for (change, path, previous_path) in changes {
+        let (added, deleted, counted_previous) =
+            counts
+                .remove(&path)
+                .ok_or_else(|| Error::InvalidDiffOutput {
+                    detail: format!("no line count for `{path}`"),
+                })?;
+        if counted_previous.as_deref() != previous_path.as_deref() {
+            return Err(Error::InvalidDiffOutput {
+                detail: format!("rename paths for `{path}` disagree"),
+            });
+        }
+        files.push(FileDelta {
+            change,
+            path,
+            previous_path,
+            added,
+            deleted,
+        });
+    }
+    if let Some(path) = counts.keys().next() {
+        return Err(Error::InvalidDiffOutput {
+            detail: format!("line count for unclassified path `{path}`"),
+        });
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+
+    Ok(CommitDelta {
+        base: base_commit,
+        head: head_commit,
+        files,
+    })
+}
+
+fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
+    let commit = git_text(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| Error::RevisionNotCommit {
+        rev: rev.to_owned(),
+    })?;
+    Ok(commit.trim().to_owned())
+}
+
+/// One `--name-status` record: how a path changed and the rename it came from.
+type ChangeRecord = (DeltaChange, String, Option<String>);
+
+fn parse_name_status(output: &[u8]) -> Result<Vec<ChangeRecord>, Error> {
+    let tokens = split_tokens(output);
+    let mut changes = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let status = tokens[index];
+        index += 1;
+        if status.is_empty() {
+            continue;
+        }
+        let status = std::str::from_utf8(status)
+            .map_err(|_| invalid_diff("file status is not valid UTF-8"))?;
+        let first = next_token(&tokens, &mut index)?;
+        match status.as_bytes().first().copied() {
+            Some(b'A') => changes.push((DeltaChange::Added, first, None)),
+            Some(b'D') => changes.push((DeltaChange::Deleted, first, None)),
+            Some(b'M') | Some(b'T') => changes.push((DeltaChange::Modified, first, None)),
+            Some(b'R') => {
+                let path = next_token(&tokens, &mut index)?;
+                changes.push((DeltaChange::Renamed, path, Some(first)));
+            }
+            _ => {
+                return Err(invalid_diff(format!("unexpected file status `{status}`")));
+            }
+        }
+    }
+    Ok(changes)
+}
+
+/// One `--numstat` record; a binary file carries no counts.
+type CountRecord = (Option<u64>, Option<u64>, Option<String>);
+
+fn parse_numstat(output: &[u8]) -> Result<BTreeMap<String, CountRecord>, Error> {
+    let tokens = split_tokens(output);
+    let mut counts = BTreeMap::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let record = tokens[index];
+        index += 1;
+        if record.is_empty() {
+            continue;
+        }
+        let record = std::str::from_utf8(record)
+            .map_err(|_| invalid_diff("line count record is not valid UTF-8"))?;
+        let mut fields = record.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(invalid_diff(format!(
+                "malformed line count record `{record}`"
+            )));
+        };
+        let counts_pair = parse_counts(added, deleted)?;
+        let (path, previous_path) = if path.is_empty() {
+            let previous = next_token(&tokens, &mut index)?;
+            let path = next_token(&tokens, &mut index)?;
+            (path, Some(previous))
+        } else {
+            (path.to_owned(), None)
+        };
+        let record = (counts_pair.0, counts_pair.1, previous_path);
+        if counts.insert(path, record).is_some() {
+            return Err(invalid_diff("duplicate line count path"));
+        }
+    }
+    Ok(counts)
+}
+
+fn parse_counts(added: &str, deleted: &str) -> Result<(Option<u64>, Option<u64>), Error> {
+    match (added, deleted) {
+        ("-", "-") => Ok((None, None)),
+        ("-", _) | (_, "-") => Err(invalid_diff("only one side of a binary count is absent")),
+        _ => {
+            let added = added
+                .parse()
+                .map_err(|_| invalid_diff(format!("added line count `{added}` is not a number")))?;
+            let deleted = deleted.parse().map_err(|_| {
+                invalid_diff(format!("deleted line count `{deleted}` is not a number"))
+            })?;
+            Ok((Some(added), Some(deleted)))
+        }
+    }
+}
+
+fn split_tokens(output: &[u8]) -> Vec<&[u8]> {
+    output.split(|byte| *byte == 0).collect()
+}
+
+fn next_token(tokens: &[&[u8]], index: &mut usize) -> Result<String, Error> {
+    let token = tokens
+        .get(*index)
+        .ok_or_else(|| invalid_diff("diff record ends before its path"))?;
+    *index += 1;
+    std::str::from_utf8(token)
+        .map(str::to_owned)
+        .map_err(|_| invalid_diff("diff path is not valid UTF-8"))
+}
+
+fn invalid_diff(detail: impl Into<String>) -> Error {
+    Error::InvalidDiffOutput {
+        detail: detail.into(),
+    }
 }
 
 /// Split one NUL-terminated `git ls-tree -z` entry into metadata and path.

@@ -12,6 +12,18 @@ pub enum Error {
         /// The revision exactly as supplied by the caller.
         rev: String,
     },
+    /// A `git diff` report could not be attributed to its changed files.
+    InvalidDiffOutput {
+        /// What could not be attributed, exactly as observed.
+        detail: String,
+    },
+    /// The configured size maximum leaves no room for the policy's normal band.
+    InvalidSizeMaximum {
+        /// The maximum exactly as supplied by the caller.
+        max: u64,
+        /// The smallest maximum the policy accepts.
+        minimum: u64,
+    },
     /// A `git` invocation exited unsuccessfully.
     Git {
         /// The invocation, without the repository argument.
@@ -69,6 +81,13 @@ impl fmt::Display for Error {
             Self::RevisionNotCommit { rev } => {
                 write!(formatter, "revision `{rev}` does not resolve to a commit")
             }
+            Self::InvalidDiffOutput { detail } => {
+                write!(formatter, "invalid Git diff output: {detail}")
+            }
+            Self::InvalidSizeMaximum { max, minimum } => write!(
+                formatter,
+                "the size maximum must be at least {minimum} changed lines, got {max}"
+            ),
             Self::Git { command, stderr } => write!(formatter, "{command}: {stderr}"),
             Self::Io(error) => write!(formatter, "{error}"),
             Self::InvalidTreeEntry { entry } => {

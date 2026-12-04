@@ -1,6 +1,6 @@
-//! `reviewgraph` command line: committed-tree impact reports, review candidates,
-//! evidence retention, hooks and the daemon that reconciles recorded events for
-//! one repository.
+//! `reviewgraph` command line: committed-tree impact and size reports, review
+//! candidates, evidence retention, hooks and the daemon that reconciles recorded
+//! events for one repository.
 //!
 //! Human-readable output is the default. `--json` emits one stable envelope on
 //! stdout; every failure message also goes to stderr. Request ids are generated
@@ -12,7 +12,10 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
-use reviewgraph_core::{ChangeImpact, ReachGapReason, SymbolChange, read_committed_sources};
+use reviewgraph_core::{
+    ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
+    read_committed_sources, validate_max_changed_lines,
+};
 use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
@@ -57,6 +60,8 @@ struct Cli {
 enum Command {
     /// Report the symbols a candidate changes and the callers those symbols reach.
     Impact(ImpactArgs),
+    /// Classify the committed change of a base..head delta by review size.
+    Size(SizeArgs),
     /// Open and inspect review candidates bound to this repository.
     Candidate(CandidateArgs),
     /// Remove stored revision graphs no candidate references once they age out.
@@ -86,6 +91,33 @@ struct ImpactArgs {
     /// Maximum resolved call-edge distance to follow from each changed symbol.
     #[arg(long, value_name = "N", default_value_t = 3)]
     depth: u32,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SizeArgs {
+    /// Git repository to read; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Base revision to compare against.
+    #[arg(long, value_name = "REV")]
+    base: String,
+
+    /// Candidate head revision.
+    #[arg(long, value_name = "REV", default_value = "HEAD")]
+    head: String,
+
+    /// Largest changed-line count still reviewed automatically.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = reviewgraph_core::DEFAULT_MAX_CHANGED_LINES
+    )]
+    auto_max: u64,
 
     /// Emit one stable JSON envelope on stdout instead of the human report.
     #[arg(long)]
@@ -323,6 +355,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 print_json(&report.data, &report.warnings);
             } else {
                 print_human(&report.data);
+            }
+            Ok(())
+        }
+        Command::Size(args) => {
+            let size = size_report(args)?;
+            if args.json {
+                print_json(&size, &[]);
+            } else {
+                print_size_human(&size);
             }
             Ok(())
         }
@@ -1073,6 +1114,15 @@ fn report(args: &ImpactArgs) -> Result<Report, Failure> {
     })
 }
 
+/// Apply the size policy to the committed delta, never to worktree files.
+fn size_report(args: &SizeArgs) -> Result<SizeData, Failure> {
+    validate_max_changed_lines(args.auto_max)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    let delta = read_commit_delta(&args.repo, &args.base, &args.head).map_err(Failure::runtime)?;
+    let size = CommitSize::classify(&delta, args.auto_max).map_err(Failure::runtime)?;
+    Ok(SizeData::from(size))
+}
+
 fn change_name(change: SymbolChange) -> &'static str {
     match change {
         SymbolChange::Added => "added",
@@ -1116,6 +1166,26 @@ fn print_human(data: &ImpactData) {
     }
     for call in &data.unresolved {
         println!("unresolved {} {}:{}", call.file, call.name, call.line);
+    }
+}
+
+fn print_size_human(data: &SizeData) {
+    println!("base {} head {}", data.base, data.head);
+    println!(
+        "max {} changed {} class {} automatically reviewable {}",
+        data.max_changed_lines, data.changed_lines, data.class, data.automatically_reviewable
+    );
+    for file in &data.files {
+        let path = match &file.previous_path {
+            Some(previous) => format!("{previous} -> {}", file.path),
+            None => file.path.clone(),
+        };
+        match (file.added, file.deleted) {
+            (Some(added), Some(deleted)) => {
+                println!("{} {path} +{added} -{deleted}", file.change)
+            }
+            _ => println!("{} {path} binary", file.change),
+        }
     }
 }
 
@@ -1206,6 +1276,55 @@ struct Envelope<'a, T> {
 struct ErrorPayload {
     kind: &'static str,
     message: String,
+}
+
+#[derive(Serialize)]
+struct SizeData {
+    base: String,
+    head: String,
+    max_changed_lines: u64,
+    changed_lines: u64,
+    class: &'static str,
+    automatically_reviewable: bool,
+    files: Vec<FileSizeReport>,
+}
+
+#[derive(Serialize)]
+struct FileSizeReport {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_path: Option<String>,
+    change: &'static str,
+    added: Option<u64>,
+    deleted: Option<u64>,
+    binary: bool,
+}
+
+impl From<CommitSize> for SizeData {
+    fn from(size: CommitSize) -> Self {
+        Self {
+            base: size.base().to_owned(),
+            head: size.head().to_owned(),
+            max_changed_lines: size.max_changed_lines(),
+            changed_lines: size.changed_lines(),
+            class: size.class().name(),
+            automatically_reviewable: size.class().automatically_reviewable(),
+            files: size.files().iter().map(FileSizeReport::from).collect(),
+        }
+    }
+}
+
+impl From<&FileSize> for FileSizeReport {
+    fn from(file: &FileSize) -> Self {
+        Self {
+            path: file.path().to_owned(),
+            previous_path: file.previous_path().map(str::to_owned),
+            change: file.change().name(),
+            added: file.added(),
+            deleted: file.deleted(),
+            binary: file.is_binary(),
+        }
+    }
 }
 
 #[derive(Serialize)]

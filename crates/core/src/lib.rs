@@ -16,12 +16,20 @@ mod error;
 mod git;
 mod graph;
 mod impact;
+mod size;
 
 pub use code2graph::SymbolKind;
 pub use error::Error;
-pub use git::{CommittedSources, read_committed_sources};
+pub use git::{
+    CommitDelta, CommittedSources, DeltaChange, FileDelta, read_commit_delta,
+    read_committed_sources,
+};
 pub use graph::{
     Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,
     StructuralGraph, UnresolvedCall, is_query_target_kind, is_resolved_tier,
 };
 pub use impact::{ChangeImpact, ChangedSymbol, SymbolChange};
+pub use size::{
+    CommitSize, DEFAULT_MAX_CHANGED_LINES, FileSize, NORMAL_MAX_CHANGED_LINES, SizeClass,
+    validate_max_changed_lines,
+};
