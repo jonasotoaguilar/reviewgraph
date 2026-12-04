@@ -595,6 +595,108 @@ pub struct RoutedPlan {
     pub duplicate: bool,
 }
 
+/// Whether the stored decision is exactly the plan submitted again.
+fn decision_matches(
+    connection: &Connection,
+    repository_id: i64,
+    job_id: &str,
+    plan: &RoutingPlan,
+) -> Result<bool, Error> {
+    let stored: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT id, risk FROM routing_decisions
+              WHERE repository_id = ?1 AND job_id = ?2",
+            params![repository_id, job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((decision_id, risk)) = stored else {
+        return Ok(false);
+    };
+    if risk != plan.risk {
+        return Ok(false);
+    }
+    let mut reviews = connection.prepare(
+        "SELECT position, lens, reason, job_id FROM routing_reviews
+          WHERE decision_id = ?1 ORDER BY position",
+    )?;
+    let rows = reviews
+        .query_map([decision_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() != plan.reviews.len() {
+        return Ok(false);
+    }
+    for ((position, lens, reason), review) in rows.iter().zip(&plan.reviews) {
+        if lens != &review.lens || reason.as_deref() != review.reason.as_deref() {
+            return Ok(false);
+        }
+        if texts_at(
+            connection,
+            "routing_checks",
+            "check_id",
+            decision_id,
+            *position,
+        )? != review.checks
+        {
+            return Ok(false);
+        }
+        if texts_at(
+            connection,
+            "routing_symbols",
+            "symbol_id",
+            decision_id,
+            *position,
+        )? != review.symbols
+        {
+            return Ok(false);
+        }
+    }
+    let mut skipped = connection.prepare(
+        "SELECT lens, reason FROM routing_skipped
+          WHERE decision_id = ?1 ORDER BY position",
+    )?;
+    let rows = skipped
+        .query_map([decision_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() != plan.skipped.len() {
+        return Ok(false);
+    }
+    Ok(rows
+        .iter()
+        .zip(&plan.skipped)
+        .all(|((lens, reason), skip)| {
+            lens == &skip.lens && reason.as_deref() == Some(skip.reason.as_str())
+        }))
+}
+
+/// The stored identifiers of one review part, in the order they were written.
+fn texts_at(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    decision_id: i64,
+    review_position: i64,
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {column} FROM {table}
+          WHERE decision_id = ?1 AND review_position = ?2 ORDER BY position"
+    ))?;
+    let rows = statement
+        .query_map(params![decision_id, review_position], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The store of one repository.
 pub struct Database {
     connection: Connection,
@@ -1404,6 +1506,12 @@ impl Database {
         // One router job has one routing decision: a retry reports the stored
         // decision and its jobs, and enqueues nothing.
         if let Some(routed) = select_routed(&transaction, repository_id, &job)? {
+            // A replay is the same plan, not merely the same binding: a plan that
+            // selects different work must be refused rather than answered with a
+            // decision it never made.
+            if !decision_matches(&transaction, repository_id, &job.id, plan)? {
+                return Err(Error::RouteReplayMismatch { id: id.to_owned() });
+            }
             transaction.commit()?;
             return Ok(routed);
         }

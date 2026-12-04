@@ -767,3 +767,37 @@ fn a_check_can_only_be_judged_by_the_lens_that_owns_it() {
     assert_eq!(refused.status.code(), Some(2), "{}", stdout(&refused));
     assert!(stderr(&refused).contains("belongs to `correctness`"));
 }
+
+#[test]
+fn a_different_plan_for_the_same_job_is_not_a_replay() {
+    let fixture = fixture();
+    let (job, token) = claimed_router_job(&fixture);
+    let first = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("correctness", &["correctness/data_integrity"])],
+            &[],
+        ),
+    );
+    let accepted = submit(&fixture, &job, &token, &first);
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+    let database = database_path(&fixture);
+    let before = fs::read(&database).expect("read the store");
+
+    // Same job, same binding, different work: this is not the plan it routed.
+    let second = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("performance", &["performance/scaling"])],
+            &[],
+        ),
+    );
+    let refused = submit(&fixture, &job, &token, &second);
+    assert_eq!(refused.status.code(), Some(5), "{}", stdout(&refused));
+    assert!(stderr(&refused).contains("already routed a different plan"));
+    assert_eq!(fs::read(&database).expect("read the store"), before);
+}

@@ -425,17 +425,15 @@ fn a_duplicate_submission_changes_nothing_and_returns_the_same_job_ids() {
     assert_eq!(repeat.skipped, first.skipped);
     assert_eq!(repeat.risk, first.risk);
 
-    // A different plan for the same router job cannot replace the decision: one
-    // router job has one routing decision.
+    // A different plan for the same router job is neither applied nor reported
+    // as a replay: it selects work the engine never decided.
     let mut other = two_review_plan(&fixture);
     other.reviews.truncate(1);
     other.risk = "low".to_owned();
-    let conflicting = database
-        .submit_route(&router.id, &token, &other)
-        .expect("a second plan is reported, not applied");
-    assert!(conflicting.duplicate);
-    assert_eq!(conflicting.risk, "high");
-    assert_eq!(conflicting.reviews.len(), 2);
+    assert!(matches!(
+        database.submit_route(&router.id, &token, &other),
+        Err(Error::RouteReplayMismatch { .. })
+    ));
 
     let after = (
         job_rows(database.path()),

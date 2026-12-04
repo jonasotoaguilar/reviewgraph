@@ -60,6 +60,11 @@ pub enum Error {
         id: String,
     },
     /// No job with that identifier is stored for this repository.
+    /// The plan is not the one this job already routed.
+    RouteReplayMismatch {
+        /// The job whose stored decision differs.
+        id: String,
+    },
     /// The lens named by a plan already has a finished review job.
     ReviewAlreadyFinished {
         /// Lens the plan assigned work to.
@@ -182,6 +187,12 @@ impl fmt::Display for Error {
             }
             Self::CandidateAlreadyClosed { id } => {
                 write!(formatter, "candidate `{id}` is already closed")
+            }
+            Self::RouteReplayMismatch { id } => {
+                write!(
+                    formatter,
+                    "job `{id}` already routed a different plan; a replay must repeat it exactly"
+                )
             }
             Self::ReviewAlreadyFinished { lens, state } => {
                 write!(
