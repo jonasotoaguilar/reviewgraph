@@ -19,7 +19,9 @@ mod impact;
 mod size;
 // The worker tool contracts are public: the CLI checks documents against them
 // and the daemon will read the same shapes.
+pub mod catalog;
 pub mod contract;
+pub mod route;
 pub mod worker;
 
 pub use code2graph::SymbolKind;

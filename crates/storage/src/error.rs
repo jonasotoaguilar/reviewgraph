@@ -74,6 +74,36 @@ pub enum Error {
         /// The identifier exactly as supplied by the caller.
         id: String,
     },
+    /// The job a plan claims to route is not a router job.
+    JobNotRoutable {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+        /// The kind the stored job actually has.
+        kind: String,
+    },
+    /// The router job was already recorded failed or incomplete.
+    JobAlreadyFailed {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+    },
+    /// A routing plan named a candidate or commit other than the job's own.
+    RoutePlanMismatch {
+        /// The plan field that disagreed: `candidate_id` or `commit`.
+        field: &'static str,
+        /// The value the plan carried.
+        plan: String,
+        /// The value the job is bound to.
+        job: String,
+    },
+    /// The router job belongs to a generation the candidate has superseded.
+    RouteGenerationSuperseded {
+        /// The identifier exactly as supplied by the caller.
+        id: String,
+        /// Generation the router job was created for.
+        job_generation: i64,
+        /// Generation the candidate holds now.
+        candidate_generation: i64,
+    },
     /// No graph revision is stored for that commit in this repository.
     GraphRevisionNotFound {
         /// The commit exactly as supplied by the caller.
@@ -161,6 +191,26 @@ impl fmt::Display for Error {
                     "job `{id}` already accepted a result and cannot be failed"
                 )
             }
+            Self::JobNotRoutable { id, kind } => write!(
+                formatter,
+                "job `{id}` is a `{kind}` job, not router work that a plan can route"
+            ),
+            Self::JobAlreadyFailed { id } => write!(
+                formatter,
+                "job `{id}` already failed and cannot accept a routing decision"
+            ),
+            Self::RoutePlanMismatch { field, plan, job } => write!(
+                formatter,
+                "routing plan field `{field}` is `{plan}`, but the job is bound to `{job}`"
+            ),
+            Self::RouteGenerationSuperseded {
+                id,
+                job_generation,
+                candidate_generation,
+            } => write!(
+                formatter,
+                "job `{id}` decided for generation {job_generation}, superseded by {candidate_generation}"
+            ),
             Self::GraphRevisionNotFound { commit } => {
                 write!(formatter, "no stored graph revision for commit `{commit}`")
             }

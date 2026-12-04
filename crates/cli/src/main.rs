@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
+use reviewgraph_core::route;
 use reviewgraph_core::worker;
 use reviewgraph_core::{
     ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
@@ -81,6 +82,8 @@ enum Command {
     Daemon(DaemonArgs),
     /// Submit, list, claim, finish and fail durable review jobs.
     Job(JobArgs),
+    /// Record a router's `rg_start` plan as this repository's routing decision.
+    Router(RouterArgs),
     /// Report the private worker roles, their tools and their prohibitions.
     Worker(WorkerArgs),
 }
@@ -422,6 +425,36 @@ struct JobFailArgs {
 }
 
 #[derive(Debug, Args)]
+struct RouterArgs {
+    #[command(subcommand)]
+    action: RouterAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum RouterAction {
+    /// Accept a router's plan and enqueue one review job per selected lens.
+    Submit(RouterSubmitArgs),
+}
+
+#[derive(Debug, Args)]
+struct RouterSubmitArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Router job whose lease the plan is submitted under.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+
+    /// `rg_start` plan document, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    document: String,
+}
+
+#[derive(Debug, Args)]
 struct WorkerArgs {
     #[command(subcommand)]
     action: WorkerAction,
@@ -676,6 +709,17 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_job_fail_human(&report);
+                }
+                Ok(())
+            }
+        },
+        Command::Router(args) => match &args.action {
+            RouterAction::Submit(args) => {
+                let report = submit_route(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_router_submit_human(&report);
                 }
                 Ok(())
             }
@@ -1076,6 +1120,63 @@ fn fail_job(args: &JobFailArgs) -> Result<JobFailReport, Failure> {
     })
 }
 
+/// Accept one router's plan: record the decision and enqueue its review work.
+///
+/// The plan is validated before the store is opened, so a refused plan writes
+/// nothing; a plan for another candidate or commit is refused by the store
+/// before its first row. Nothing here starts a review or calls a model.
+fn submit_route(args: &RouterSubmitArgs) -> Result<RouterSubmitReport, Failure> {
+    let parsed = read_tool_document(route::START_TOOL, &args.document)?;
+    let plan = route::plan(&document_of(&parsed))
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let routed = database
+        .submit_route(&args.job, &args.lease_token, &plan)
+        .map_err(route_failure)?;
+
+    Ok(RouterSubmitReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: JobReport::from(routed.job),
+        risk: routed.risk,
+        duplicate: routed.duplicate,
+        job_ids: routed
+            .reviews
+            .iter()
+            .map(|review| review.job_id.clone())
+            .collect(),
+        reviews: routed
+            .reviews
+            .into_iter()
+            .map(|review| RoutedReviewReport {
+                lens: review.lens,
+                job_id: review.job_id,
+            })
+            .collect(),
+        skipped: routed
+            .skipped
+            .into_iter()
+            .map(|entry| RoutingSkipReport {
+                lens: entry.lens,
+                reason: entry.reason,
+            })
+            .collect(),
+    })
+}
+
+/// Classify a store refusal of a plan: a plan that cannot route this job is
+/// usage, an unknown or already terminal job is runtime.
+fn route_failure(error: StorageError) -> Failure {
+    match error {
+        StorageError::JobNotRoutable { .. }
+        | StorageError::RoutePlanMismatch { .. }
+        | StorageError::RouteGenerationSuperseded { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        other => Failure::runtime(other),
+    }
+}
+
 /// Report the private worker roles, their tools and their prohibitions.
 ///
 /// The roles are the same in every repository, so this answers from the model
@@ -1103,20 +1204,7 @@ fn check_worker_document(args: &WorkerCheckArgs) -> Result<WorkerCheckReport, Fa
     let contract = contract::authorized_contract(role.name(), &args.tool)
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
 
-    let text = read_document(args).map_err(|error| {
-        Failure::invalid_usage(format!(
-            "cannot read the `{}` document from `{}`: {error}",
-            args.tool, args.document
-        ))
-    })?;
-    let parsed: serde_json::Value = serde_json::from_str::<StrictJson>(&text)
-        .map(|strict| strict.0)
-        .map_err(|error| {
-            Failure::invalid_usage(format!(
-                "{}: the document is not valid JSON: {error}",
-                args.tool
-            ))
-        })?;
+    let parsed = read_tool_document(args.tool.as_str(), &args.document)?;
     contract
         .validate(&document_of(&parsed))
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
@@ -1214,13 +1302,29 @@ impl<'de> serde::de::Visitor<'de> for StrictVisitor {
     }
 }
 
-fn read_document(args: &WorkerCheckArgs) -> std::io::Result<String> {
-    if args.document == "-" {
+/// The document a worker tool call carries, read and parsed with repeated keys
+/// refused: two readers must never disagree about what the caller sent.
+fn read_tool_document(tool: &str, path: &str) -> Result<serde_json::Value, Failure> {
+    let text = read_document(path).map_err(|error| {
+        Failure::invalid_usage(format!(
+            "cannot read the `{tool}` document from `{path}`: {error}"
+        ))
+    })?;
+    serde_json::from_str::<StrictJson>(&text)
+        .map(|strict| strict.0)
+        .map_err(|error| {
+            Failure::invalid_usage(format!("{tool}: the document is not valid JSON: {error}"))
+        })
+}
+
+/// The document text, from the named file or from standard input for `-`.
+fn read_document(path: &str) -> std::io::Result<String> {
+    if path == "-" {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text)?;
         return Ok(text);
     }
-    std::fs::read_to_string(&args.document)
+    std::fs::read_to_string(path)
 }
 
 /// The parsed JSON as the contract checks it.
@@ -1437,6 +1541,25 @@ fn print_job_fail_human(report: &JobFailReport) {
         Some(reason) => println!("job {} failed: {reason}", report.job.id),
         None => println!("job {} failed", report.job.id),
     }
+}
+
+fn print_router_submit_human(report: &RouterSubmitReport) {
+    let outcome = if report.duplicate {
+        "already accepted"
+    } else {
+        "accepted"
+    };
+    println!(
+        "router job {} {outcome} risk {}",
+        report.job.id, report.risk
+    );
+    for review in &report.reviews {
+        println!("review {} job {}", review.lens, review.job_id);
+    }
+    for skip in &report.skipped {
+        println!("skipped {} {}", skip.lens, skip.reason);
+    }
+    println!("review jobs {}", report.job_ids.len());
 }
 
 fn print_worker_roles_human(report: &WorkerRolesReport) {
@@ -2217,6 +2340,33 @@ struct JobFailReport {
     database: String,
     job: JobReport,
     duplicate: bool,
+}
+
+/// One accepted plan: the router job, its decision and the work it enqueued.
+#[derive(Serialize)]
+struct RouterSubmitReport {
+    repository: String,
+    database: String,
+    job: JobReport,
+    risk: String,
+    duplicate: bool,
+    job_ids: Vec<String>,
+    reviews: Vec<RoutedReviewReport>,
+    skipped: Vec<RoutingSkipReport>,
+}
+
+/// One lens the plan selected and the review job that carries it.
+#[derive(Serialize)]
+struct RoutedReviewReport {
+    lens: String,
+    job_id: String,
+}
+
+/// One lens the plan set aside, with the justification it recorded.
+#[derive(Serialize)]
+struct RoutingSkipReport {
+    lens: String,
+    reason: String,
 }
 
 /// One job as the CLI reports it: identity, binding, lease and attempts.

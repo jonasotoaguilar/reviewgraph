@@ -150,9 +150,22 @@ fn an_unknown_job_kind_is_refused() {
 
 #[test]
 fn a_job_binds_its_worker_to_one_role() {
+    // One kind per work family, plus one review kind per lens: FR-10 deduplicates
+    // work by candidate, generation and lens, so a lens is part of its job kind.
     assert_eq!(
         JOB_ROLES.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
-        ["route", "review", "map", "hunt", "verify"]
+        [
+            "route",
+            "review",
+            "review.security",
+            "review.correctness",
+            "review.resilience",
+            "review.maintainability",
+            "review.performance",
+            "map",
+            "hunt",
+            "verify",
+        ]
     );
     for (kind, name) in JOB_ROLES {
         assert_eq!(job_role(kind).expect("kind is bound").name(), *name);
