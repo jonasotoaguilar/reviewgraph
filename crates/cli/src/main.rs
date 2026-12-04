@@ -514,6 +514,10 @@ fn start_daemon(args: &DaemonStartArgs) -> Result<DaemonRunReport, Failure> {
         StorageError::DaemonRunning { .. } => Failure::invalid_usage(error.to_string()),
         other => Failure::runtime(other),
     })?;
+    // The wake mark is read before anything that can take time, so a wake that
+    // arrives while a pass is running is still newer than what this loop has
+    // seen and earns its own pass instead of being swallowed.
+    let mut seen = paths.wake_stamp();
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     database.record_daemon_start().map_err(Failure::runtime)?;
     eprintln!(
@@ -540,7 +544,7 @@ fn start_daemon(args: &DaemonStartArgs) -> Result<DaemonRunReport, Failure> {
                 failures += 1;
             }
         }
-        if wait_for_wake_or_stop(&paths, lease.pid(), interval) {
+        if wait_for_wake_or_stop(&paths, lease.pid(), interval, &mut seen) {
             break;
         }
     }
@@ -563,16 +567,20 @@ fn start_daemon(args: &DaemonStartArgs) -> Result<DaemonRunReport, Failure> {
 /// A hook cannot know whether a daemon is listening and must not wait to find
 /// out, so it leaves a mark and this loop turns the mark into a pass. Returning
 /// `true` means stop; a wake returns `false` early so the next pass runs now.
-fn wait_for_wake_or_stop(paths: &daemon::DaemonPaths, pid: u32, interval: Duration) -> bool {
+fn wait_for_wake_or_stop(
+    paths: &daemon::DaemonPaths,
+    pid: u32,
+    interval: Duration,
+    seen: &mut Option<std::time::SystemTime>,
+) -> bool {
     let deadline = Instant::now() + interval;
-    let mut seen = paths.wake_stamp();
     loop {
         if paths.stop_requested(pid) {
             return true;
         }
         let stamp = paths.wake_stamp();
-        if stamp != seen {
-            seen = stamp;
+        if stamp != *seen {
+            *seen = stamp;
             return false;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());

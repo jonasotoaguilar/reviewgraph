@@ -695,3 +695,53 @@ fn a_hook_wakes_a_pass_before_the_interval_elapses() {
     assert_eq!(observed, expected, "a hook did not wake reconciliation");
     assert_eq!(envelope(&output)["data"]["passes"], 2);
 }
+
+#[test]
+fn a_wake_that_arrives_during_a_pass_is_not_swallowed() {
+    let (dir, base) = repository();
+    let repo = dir.path();
+    run(repo, &["sync", "--json"]);
+
+    // Holding the store's write reservation makes the startup pass wait, so a
+    // wake written in that window is deterministic rather than a race.
+    let holder = rusqlite::Connection::open(database(repo)).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let child = start(repo, 3600);
+    wait_for("the daemon to take its lease", || {
+        let file = std::fs::OpenOptions::new().write(true).open(lease(repo));
+        let held = file.is_ok_and(|file| file.try_lock().is_err());
+        held.then_some(())
+    });
+
+    git(
+        repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "missed during pass",
+        ],
+    );
+    let missed = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let wake = common_dir(repo).join("reviewgraph").join("daemon.wake");
+    fs::write(&wake, b"wake\n").unwrap();
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    let mut expected = vec![base, missed];
+    expected.sort();
+    let observed = wait_for("the pass woken during another pass", || {
+        let observed = event_references(repo);
+        (observed.len() >= expected.len()).then_some(observed)
+    });
+
+    let stopped = stop(repo);
+    assert_eq!(stopped["data"]["stopped"], true);
+    assert_eq!(
+        wait_exit(child, "the daemon to exit").status.code(),
+        Some(0)
+    );
+    assert_eq!(observed, expected, "a wake during a pass was lost");
+}
