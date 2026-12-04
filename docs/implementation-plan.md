@@ -26,6 +26,8 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Daemon: reconcile on start, on hooks and on an interval | Implemented and verified | schema version seven, `daemon start|stop|status` |
 | Commit sizing policy | Implemented and verified | `size`, thresholds 400/800 |
 | Durable job queue with leases | Implemented and verified | `job submit/list/claim/finish/fail`, schema version nine |
+| Worker role and capability model | Implemented and verified | `worker roles`, native allowlists |
+| Worker tool contracts | Implemented and verified | `worker check`, rg_start/submit/analysis/related/verify_submit |
 
 ## Workstreams and dependencies
 
