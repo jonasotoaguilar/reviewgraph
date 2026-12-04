@@ -159,6 +159,9 @@ pub fn prepare(request: &Request<'_>) -> Result<Launch, PrepareError> {
 
     let job = validate_job(request.job)?;
     let lease_token = validate_lease_token(request.lease_token)?;
+    // The role must be the one the job binds, and the caller must actually hold
+    // the job: otherwise this is a process started for work nobody owns.
+    verify_claim(request.repo, &job, &lease_token, role.name())?;
     let model = validate_model(request.model)?;
     let binary = validate_binary(request.binary)?;
     if request.timeout_seconds == 0 {
@@ -235,6 +238,33 @@ pub fn prepare(request: &Request<'_>) -> Result<Launch, PrepareError> {
         tools,
         submission_tools,
     })
+}
+
+/// Refuse to run a job whose lease is not held, or whose role is not its own.
+fn verify_claim(repo: &Path, job: &str, lease_token: &str, role: &str) -> Result<(), PrepareError> {
+    let path = reviewgraph_storage::database_path(repo)
+        .map_err(|error| PrepareError::Runtime(error.to_string()))?;
+    if !path.exists() {
+        return Err(PrepareError::Runtime(format!(
+            "no store for `{}`, so the job cannot be held",
+            repo.display()
+        )));
+    }
+    let database =
+        Database::open(repo).map_err(|error| PrepareError::Runtime(error.to_string()))?;
+    let leased = database
+        .leased_job(job, lease_token)
+        .map_err(|error| PrepareError::Runtime(error.to_string()))?;
+    let expected = reviewgraph_core::worker::job_role(&leased.kind)
+        .map_err(|error| PrepareError::Usage(error.to_string()))?;
+    if expected.name() != role {
+        return Err(PrepareError::Usage(format!(
+            "job `{job}` is `{}` work for role `{}`, not for `{role}`",
+            leased.kind,
+            expected.name()
+        )));
+    }
+    Ok(())
 }
 
 /// Start the worker, stop it at its deadline or on a cancellation request, and
@@ -460,25 +490,28 @@ fn report(
         .as_ref()
         .and_then(std::os::unix::process::ExitStatusExt::signal);
     let durable_accepted = durable.as_ref().is_some_and(|result| result.accepted);
-    let submitted = observed.submitted || durable_accepted;
+    // Only the store decides that a submission happened. A tool result saying
+    // `accepted` is the transport answering, not the engine recording, and
+    // treating it as success would approve work that was never submitted.
+    let submitted = durable_accepted;
     let failed = observed.spawn_error.is_some()
         || observed.malformed > 0
         || exit_code != Some(0)
         || durable.as_ref().is_some_and(|result| !result.accepted);
+    // Cancellation and timeout describe this run, so they win over anything the
+    // store already held for the job from an earlier attempt.
     let outcome = if observed.timed_out {
         "timed_out"
-    } else if submitted {
-        "submitted"
     } else if observed.cancelled_request || observed.aborted {
         "cancelled"
+    } else if submitted {
+        "submitted"
     } else if failed {
         "failed"
     } else {
         "completed_without_submission"
     };
-    let submission_source = if observed.submitted {
-        Some("tool_result")
-    } else if durable_accepted {
+    let submission_source = if durable_accepted {
         Some("job_result")
     } else {
         None
@@ -679,6 +712,16 @@ fn cancel_requested(launch: &Launch) -> bool {
 fn terminate_tree(pid: u32) {
     #[cfg(unix)]
     {
+        // A child that calls setsid leaves the group, so the group signal alone
+        // would leave it running. Every descendant is killed first, then the
+        // group, so nothing survives the timeout.
+        for child in descendants(pid) {
+            // SAFETY: kill takes a plain process id and has no memory-safety
+            // preconditions; a vanished process reports ESRCH, which is fine.
+            unsafe {
+                libc::kill(child as libc::pid_t, libc::SIGKILL);
+            }
+        }
         let group = pid as libc::pid_t;
         // SAFETY: killpg and kill take plain process identifiers and have no
         // memory-safety preconditions. Both are best-effort: an already exited
@@ -693,6 +736,43 @@ fn terminate_tree(pid: u32) {
     {
         let _ = pid;
     }
+}
+
+/// Every process that descends from `root`, deepest last, from `/proc`.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut children: Vec<(u32, u32)> = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // The parent follows the command name, which may hold spaces and
+        // brackets, so the last `)` is what separates the numeric fields.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let _state = fields.next();
+        if let Some(ppid) = fields.next().and_then(|text| text.parse::<u32>().ok()) {
+            children.push((pid, ppid));
+        }
+    }
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid) in &children {
+            if *ppid == parent && !found.contains(pid) {
+                found.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    found
 }
 
 fn push_stderr(buffer: &mut String, text: &str) {

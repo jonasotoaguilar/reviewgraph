@@ -73,6 +73,8 @@ exit 0
 "#;
 
 struct Fixture {
+    /// One claimed job per role, so a run always holds the work it executes.
+    jobs: Vec<(&'static str, String, String)>,
     dir: tempfile::TempDir,
     bin_dir: PathBuf,
     stub: PathBuf,
@@ -84,9 +86,10 @@ struct Fixture {
 }
 
 fn commit(repo: &Path, message: &str) -> String {
+    // Each commit must change something, so the content names the commit.
     fs::write(
         repo.join("lib.ts"),
-        "export function value() { return 1; }\n",
+        format!("export function {message}() {{ return 1; }}\n"),
     )
     .expect("write fixture file");
     git(repo, &["add", "-A"]);
@@ -134,7 +137,77 @@ fn fixture() -> Fixture {
     fs::write(&prompt, "You are the independent verifier.\n").expect("write the prompt");
     let extension = dir.path().join("worker.ts");
     fs::write(&extension, "export default function () {}\n").expect("write the extension");
+
+    // A worker can only run work the caller holds, so the fixture leases one job
+    // per role, in the kind that role is bound to.
+    let base = commit(dir.path(), "base");
+    git(dir.path(), &["branch", "feature"]);
+    git(dir.path(), &["switch", "-q", "-c", "candidate"]);
+    let head = commit(dir.path(), "work");
+    run_cli(
+        dir.path(),
+        &[
+            "candidate",
+            "open",
+            "--branch",
+            "candidate",
+            "--base",
+            &base,
+        ],
+    );
+    let candidate =
+        String::from_utf8(run_cli(dir.path(), &["candidate", "status", "--json"]).stdout)
+            .map(|text| text.trim().to_owned())
+            .expect("stdout is UTF-8");
+    let candidate =
+        serde_json::from_str::<Value>(&candidate).expect("a JSON envelope")["data"]["candidates"]
+            [0]["id"]
+            .as_str()
+            .expect("candidate id")
+            .to_owned();
+    let mut jobs = Vec::new();
+    for (role, kind) in [
+        ("rg-router", "route"),
+        ("lens-reviewer", "review.security"),
+        ("rg-map", "map"),
+        ("rg-hunt", "hunt"),
+        ("rg-verify", "verify"),
+    ] {
+        run_cli(
+            dir.path(),
+            &[
+                "job",
+                "submit",
+                "--candidate",
+                &candidate,
+                "--commit",
+                &head,
+                "--kind",
+                kind,
+            ],
+        );
+        let claimed = String::from_utf8(
+            run_cli(
+                dir.path(),
+                &["job", "claim", "--lease-seconds", "600", "--json"],
+            )
+            .stdout,
+        )
+        .expect("stdout is UTF-8");
+        let claimed = serde_json::from_str::<Value>(&claimed).expect("a JSON envelope");
+        let job = claimed["data"]["job"]["id"]
+            .as_str()
+            .expect("job id")
+            .to_owned();
+        let token = claimed["data"]["lease_token"]
+            .as_str()
+            .expect("lease token")
+            .to_owned();
+        jobs.push((role, job, token));
+    }
+
     Fixture {
+        jobs,
         args_file: dir.path().join("args.txt"),
         child_pid_file: dir.path().join("child.pid"),
         cancel_file: dir.path().join("cancel"),
@@ -144,6 +217,21 @@ fn fixture() -> Fixture {
         prompt,
         extension,
     }
+}
+
+fn run_cli(repo: &Path, args: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("reviewgraph binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "reviewgraph {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
 }
 
 fn command(fixture: &Fixture, scenario: &str) -> Command {
@@ -165,15 +253,20 @@ fn command(fixture: &Fixture, scenario: &str) -> Command {
 }
 
 fn base_args(fixture: &Fixture, role: &str) -> Vec<String> {
+    let (_, job, token) = fixture
+        .jobs
+        .iter()
+        .find(|(name, _, _)| *name == role)
+        .expect("the fixture leases one job per role");
     vec![
         "worker".to_owned(),
         "run".to_owned(),
         "--role".to_owned(),
         role.to_owned(),
         "--job".to_owned(),
-        "job-1".to_owned(),
+        job.clone(),
         "--lease-token".to_owned(),
-        "lease-secret".to_owned(),
+        token.clone(),
         "--prompt".to_owned(),
         fixture.prompt.display().to_string(),
         "--model".to_owned(),
@@ -326,24 +419,19 @@ fn every_role_carries_exactly_its_tools_and_no_developer_tool() {
 }
 
 #[test]
-fn an_acknowledgement_followed_by_a_submission_is_submitted() {
+fn an_acknowledgement_followed_by_a_tool_result_is_not_a_submission() {
     let fixture = fixture();
     let output = run(&fixture, "submitted", "rg-verify");
 
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(stderr(&output), "");
+    // The tool result says `accepted`, but nothing durable was recorded, so the
+    // run approved nothing and must not exit successfully.
+    assert_eq!(output.status.code(), Some(5), "{}", stdout(&output));
     let envelope = envelope(&output);
-    assert_eq!(envelope["ok"], true);
     let data = &envelope["data"];
-    assert_eq!(data["outcome"], "submitted");
+    assert_eq!(data["outcome"], "completed_without_submission");
     assert_eq!(data["acknowledged"], true);
-    assert_eq!(data["submitted"], true);
-    assert_eq!(data["submission_tool"], "rg_verify_submit");
-    assert_eq!(data["submission_source"], "tool_result");
+    assert_eq!(data["submitted"], false);
     assert_eq!(data["durable_submission"], false);
-    assert_eq!(data["exit_code"], 0);
-    assert_eq!(data["timed_out"], false);
-    assert_eq!(data["cancelled"], false);
     assert_eq!(
         data["tool_executions"],
         serde_json::json!(["rg_verify_submit"])
@@ -370,54 +458,15 @@ fn an_acknowledgement_and_a_zero_exit_without_a_submission_are_incomplete() {
 #[test]
 fn a_durable_job_result_is_a_submission_without_a_tool_result() {
     let fixture = fixture();
-    let repo = fixture.dir.path();
-    let base = commit(repo, "base");
-    let opened = Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
-        .current_dir(repo)
-        .args(["candidate", "open", "--base", &base, "--json"])
-        .output()
-        .expect("reviewgraph binary runs");
-    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
-    let opened = envelope(&opened);
-    let candidate = opened["data"]["candidate"]["id"]
-        .as_str()
-        .expect("candidate id")
-        .to_owned();
-    let head = opened["data"]["candidate"]["head_commit"]
-        .as_str()
-        .expect("head commit")
-        .to_owned();
-    let submitted = Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
-        .current_dir(repo)
-        .args([
-            "job",
-            "submit",
-            "--candidate",
-            &candidate,
-            "--commit",
-            &head,
-            "--kind",
-            "verify",
-            "--json",
-        ])
-        .output()
-        .expect("reviewgraph binary runs");
-    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
-    let job = envelope(&submitted)["data"]["job"]["id"]
-        .as_str()
-        .expect("job id")
-        .to_owned();
-    let claimed = Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
-        .current_dir(repo)
-        .args(["job", "claim", "--json"])
-        .output()
-        .expect("reviewgraph binary runs");
-    assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
-    let token = envelope(&claimed)["data"]["lease_token"]
-        .as_str()
-        .expect("lease token")
-        .to_owned();
+    let (_, job, token) = fixture
+        .jobs
+        .iter()
+        .find(|(name, _, _)| *name == "rg-verify")
+        .expect("the fixture leases a verifier job")
+        .clone();
 
+    // A durable row is the only thing that makes a run a submission, and the
+    // worker writes it through its allowlisted tool, not through stdout.
     let output = command(&fixture, "durable")
         .env("STUB_FINISH", env!("CARGO_BIN_EXE_reviewgraph"))
         .env("STUB_JOB", &job)
@@ -553,7 +602,24 @@ fn a_cancellation_request_stops_the_run_as_cancelled() {
 #[test]
 fn an_unknown_role_is_refused_before_any_process_starts() {
     let fixture = fixture();
-    let output = run(&fixture, "no-submission", "general-worker");
+    let output = command(&fixture, "no-submission")
+        .args([
+            "worker",
+            "run",
+            "--role",
+            "general-worker",
+            "--job",
+            "job-1",
+            "--lease-token",
+            "lease-secret",
+            "--prompt",
+            fixture.prompt.to_str().expect("prompt path is UTF-8"),
+            "--model",
+            "stub/model",
+            "--json",
+        ])
+        .output()
+        .expect("reviewgraph binary runs");
 
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     let envelope = envelope(&output);
@@ -575,13 +641,22 @@ fn an_unknown_role_is_refused_before_any_process_starts() {
 #[test]
 fn the_binary_path_can_be_substituted() {
     let fixture = fixture();
+    let (_, job, token) = fixture
+        .jobs
+        .iter()
+        .find(|(name, _, _)| *name == "rg-verify")
+        .expect("the fixture leases a verifier job")
+        .clone();
     let mut arguments = base_args(&fixture, "rg-verify");
     arguments.extend(["--binary".to_owned(), fixture.stub.display().to_string()]);
     let output = Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
         .current_dir(fixture.dir.path())
-        .env("STUB_SCENARIO", "submitted")
+        .env("STUB_SCENARIO", "durable")
         .env("STUB_ARGS", &fixture.args_file)
         .env("STUB_CHILD_PID", &fixture.child_pid_file)
+        .env("STUB_FINISH", env!("CARGO_BIN_EXE_reviewgraph"))
+        .env("STUB_JOB", &job)
+        .env("STUB_TOKEN", &token)
         // The default `pi` must not be reachable: only --binary may be used.
         .env("PATH", "/usr/bin:/bin")
         .args(&arguments)
@@ -594,5 +669,125 @@ fn the_binary_path_can_be_substituted() {
     assert_eq!(
         envelope["data"]["binary"],
         fixture.stub.display().to_string()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_that_leaves_the_process_group_is_killed_too() {
+    let fixture = fixture();
+    fs::write(
+        &fixture.stub,
+        "#!/bin/sh\nsetsid sleep 5 </dev/null >/dev/null 2>&1 &\n\
+         printf '%s\\n' \"$!\" > \"$STUB_CHILD_PID\"\nwait\n",
+    )
+    .expect("write the detached stub");
+    let mut arguments = base_args(&fixture, "rg-verify");
+    let index = arguments
+        .iter()
+        .position(|argument| argument == "--timeout")
+        .expect("the base arguments carry a timeout");
+    arguments[index + 1] = "1".to_owned();
+
+    let output = command(&fixture, "detached")
+        .args(&arguments)
+        .output()
+        .expect("reviewgraph binary runs");
+    assert_eq!(output.status.code(), Some(5), "{}", stdout(&output));
+    assert_eq!(envelope(&output)["data"]["outcome"], "timed_out");
+
+    let pid = fs::read_to_string(&fixture.child_pid_file).expect("the stub wrote its child pid");
+    match fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+        Ok(stat) => {
+            let state = stat
+                .rsplit_once(')')
+                .expect("the stat line carries the command")
+                .1
+                .split_whitespace()
+                .next();
+            assert!(
+                matches!(state, Some("Z") | Some("X") | None),
+                "child {pid} is still running after the timeout"
+            );
+        }
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+}
+
+#[test]
+fn a_run_for_a_role_the_job_does_not_bind_is_refused() {
+    let fixture = fixture();
+    let (_, job, token) = fixture
+        .jobs
+        .iter()
+        .find(|(name, _, _)| *name == "rg-verify")
+        .expect("the fixture leases a verifier job")
+        .clone();
+    let output = command(&fixture, "no-submission")
+        .args([
+            "worker",
+            "run",
+            "--role",
+            "rg-router",
+            "--job",
+            &job,
+            "--lease-token",
+            &token,
+            "--prompt",
+            fixture.prompt.to_str().expect("prompt path is UTF-8"),
+            "--model",
+            "stub/model",
+            "--json",
+        ])
+        .output()
+        .expect("reviewgraph binary runs");
+
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    let envelope = envelope(&output);
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .expect("an error message")
+            .contains("not for `rg-router`"),
+        "{envelope}"
+    );
+    assert!(
+        !fixture.args_file.exists(),
+        "the stub ran for a role the job does not bind"
+    );
+}
+
+#[test]
+fn a_run_without_a_held_lease_is_refused_before_the_process_starts() {
+    let fixture = fixture();
+    let (_, job, _) = fixture
+        .jobs
+        .iter()
+        .find(|(name, _, _)| *name == "rg-verify")
+        .expect("the fixture leases a verifier job")
+        .clone();
+    let output = command(&fixture, "no-submission")
+        .args([
+            "worker",
+            "run",
+            "--role",
+            "rg-verify",
+            "--job",
+            &job,
+            "--lease-token",
+            "not-the-token",
+            "--prompt",
+            fixture.prompt.to_str().expect("prompt path is UTF-8"),
+            "--model",
+            "stub/model",
+            "--json",
+        ])
+        .output()
+        .expect("reviewgraph binary runs");
+
+    assert_eq!(output.status.code(), Some(5), "{}", stdout(&output));
+    assert!(
+        !fixture.args_file.exists(),
+        "the stub ran without a held lease"
     );
 }

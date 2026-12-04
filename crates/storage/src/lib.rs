@@ -1380,6 +1380,41 @@ impl Database {
     /// This is a read: it neither claims the job nor changes its result. A
     /// caller uses it to tell a durable submission from a process that merely
     /// exited zero.
+    /// The job a lease token claims, or the reason it cannot run.
+    ///
+    /// A launcher must not start a process for work the caller does not hold:
+    /// the token, the claimed state and the absence of a result are checked
+    /// before anything is spawned.
+    pub fn leased_job(&self, id: &str, token: &str) -> Result<Job, Error> {
+        let job = select_job(&self.connection, self.repository.id, id)?
+            .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })?;
+        let holder: Option<Option<String>> = self
+            .connection
+            .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if holder.flatten().as_deref() != Some(token) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
+        let live: Option<bool> = self
+            .connection
+            .query_row(
+                "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
+                   FROM jobs WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if live != Some(true) {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
+        if job.state == "finished" || job.state == "failed" {
+            return Err(Error::JobAlreadyFinished { id: id.to_owned() });
+        }
+        Ok(job)
+    }
+
     pub fn job_result(&self, id: &str) -> Result<Option<JobResult>, Error> {
         Ok(self
             .connection
