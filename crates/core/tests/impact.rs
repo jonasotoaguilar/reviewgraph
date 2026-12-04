@@ -520,7 +520,7 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
     fs::remove_file(repo.join("src/removed-caller.ts")).unwrap();
     let head = commit(repo, "candidate");
 
-    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head))
+    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head), 3)
         .expect("compare committed candidates");
     assert_eq!(
         impact,
@@ -815,7 +815,7 @@ fn reports_bounded_reach_and_gaps_for_each_changed_symbol() {
     );
     let head = commit(repo, "candidate");
 
-    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head))
+    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head), 3)
         .expect("compare committed candidates");
     assert_eq!(
         impact,

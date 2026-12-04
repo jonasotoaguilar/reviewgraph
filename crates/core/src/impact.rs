@@ -12,12 +12,6 @@ use code2graph::{Symbol, SymbolKind};
 
 use crate::{Caller, CommittedSources, Error, Reach, StructuralGraph, UnresolvedCall};
 
-/// How many resolved call edges the report follows from each changed symbol.
-///
-/// The report is a fixed artifact, so its reach is bounded here. A caller that
-/// needs another bound asks [`StructuralGraph::reach`] directly.
-const REPORT_DEPTH: u32 = 3;
-
 /// How one symbol definition differs between the base and the candidate head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolChange {
@@ -76,7 +70,18 @@ impl ChangeImpact {
     /// Both graphs are built once from the supplied committed sources. Files that
     /// exist in only one commit contribute added or removed symbols; a path rename
     /// is therefore a removal plus an addition, never a matched rename.
-    pub fn between(base: &CommittedSources, candidate: &CommittedSources) -> Result<Self, Error> {
+    ///
+    /// `depth` bounds the reach followed from each changed symbol, so the caller
+    /// chooses the bound instead of inheriting a constant, and no second graph is
+    /// built to answer a different depth.
+    pub fn between(
+        base: &CommittedSources,
+        candidate: &CommittedSources,
+        depth: u32,
+    ) -> Result<Self, Error> {
+        if depth < 1 {
+            return Err(Error::InvalidDepth { depth });
+        }
         let base_graph = StructuralGraph::from_sources(base)?;
         let head_graph = StructuralGraph::from_sources(candidate)?;
 
@@ -99,6 +104,7 @@ impl ChangeImpact {
                         &head_graph,
                         after,
                         SymbolChange::Modified,
+                        depth,
                     )?);
                 }
             }
@@ -108,6 +114,7 @@ impl ChangeImpact {
                     &head_graph,
                     symbol,
                     SymbolChange::Removed,
+                    depth,
                 )?);
             }
             for symbol in &head_symbols[paired..] {
@@ -116,6 +123,7 @@ impl ChangeImpact {
                     &head_graph,
                     symbol,
                     SymbolChange::Added,
+                    depth,
                 )?);
             }
         }
@@ -193,6 +201,7 @@ fn changed_symbol(
     head_graph: &StructuralGraph,
     symbol: &Symbol,
     change: SymbolChange,
+    depth: u32,
 ) -> Result<ChangedSymbol, Error> {
     let base_callers = match change {
         SymbolChange::Added => Vec::new(),
@@ -220,7 +229,7 @@ fn changed_symbol(
             gaps: Vec::new(),
         },
         SymbolChange::Added | SymbolChange::Modified => {
-            head_graph.reach(&symbol.file, &symbol.name, REPORT_DEPTH)?
+            head_graph.reach(&symbol.file, &symbol.name, depth)?
         }
     };
 
