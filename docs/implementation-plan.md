@@ -19,6 +19,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Extractor accuracy | Measured: 52 % recall, 68.9 % precision on a 340-file corpus | `odd/tasks/resolver-recall-measurement.md` |
 | Pi headless worker boundary | Verified on Pi 1.8.0 with a synthetic provider | `spikes/pi-headless` |
 | Repository database, migration, candidate identity and close | Implemented and verified | `crates/storage`, `candidate open`/`status`/`close` |
+| Structural graph persisted per revision | Implemented and verified | `store_graph`, `direct_callers`, `graph_counts` |
 | Daemon, hooks, jobs, findings, coverage | Not started | — |
 
 ## Workstreams and dependencies
@@ -49,7 +50,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 3. Done: `candidate open` and `candidate status` with the existing envelope and exit codes.
 4. Done: `candidate close` with a recorded reason, which needed schema version two.
 5. Pending: retention and garbage collection for unreferenced evidence.
-6. Pending: persist the structural graph per revision, reusing the index in `crates/core`.
+6. Done: persist the structural graph per revision in schema version three, with stored answers proven equal to in-memory answers.
 
 **Tests.** A candidate survives a daemon restart with its base pin unchanged; advancing the base leaves an existing candidate's answers identical; two candidates of the same repository never share graph rows; a migration on an empty database reaches the current version.
 
