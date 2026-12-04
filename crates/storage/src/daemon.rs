@@ -25,8 +25,11 @@ const LEASE_FILE: &str = "daemon.lock";
 
 /// Whether a process id names a running process.
 ///
-/// Where the platform exposes no cheap answer the pid is trusted, because a
-/// wrong "dead" verdict would hide a live daemon.
+/// Two limits are known and accepted. A pid says a process exists, not that it
+/// holds this lease, so a reused pid can make a stale record look current
+/// during the brief publication window. And where the platform exposes no
+/// cheap answer the pid is trusted outright, because a wrong "dead" verdict
+/// would hide a live daemon, which is worse than a stale one.
 fn is_alive(pid: u32) -> bool {
     let processes = Path::new("/proc");
     if !processes.is_dir() {

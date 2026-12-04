@@ -237,15 +237,18 @@ fn event_references_at(database: &Path) -> Vec<String> {
         return Vec::new();
     }
     let connection = open_store(database);
-    let mut statement = connection
-        .prepare("SELECT reference FROM events WHERE kind = 'post-commit'")
-        .expect("read the event table");
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .expect("query events");
-    let mut references = rows
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .expect("collect events");
+    let Ok(mut statement) =
+        connection.prepare("SELECT reference FROM events WHERE kind = 'post-commit'")
+    else {
+        // The store is created and migrated by whichever process opens it first,
+        // so a reader can briefly see the file without its tables. That is "not
+        // yet", not a failure.
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    let mut references = rows.filter_map(Result::ok).collect::<Vec<String>>();
     references.sort();
     references
 }
