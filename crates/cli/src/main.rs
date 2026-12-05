@@ -3093,6 +3093,8 @@ struct TransitionReport {
     evidence_ids: Vec<String>,
     reason: Option<String>,
     rejection_reason: Option<String>,
+    /// What a refused `create` duplicated: a shown finding's stored id, or, for a
+    /// finding this claim was never shown, only the key the proposal wrote.
     duplicate_of: Option<String>,
     fingerprint_seen: Option<String>,
     fingerprint_current: Option<String>,

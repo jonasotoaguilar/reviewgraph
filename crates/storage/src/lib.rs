@@ -59,13 +59,13 @@ use reviewgraph_core::reconcile::{
     FINDING_OTHER_CANDIDATE_REASON, FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON,
     MISSING_EVIDENCE_REASON, MISSING_REASON_REASON, NO_BASELINE_REASON,
     OBSOLESCENCE_NOT_EVIDENT_REASON, Operation, OperationKind, RELATED_TOOL,
-    RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL, SYMBOL_NOT_FOUND_REASON, commit_path,
-    commit_reference, duplicate_of, finding_fingerprint, missing_symbols, plain_path, scope_file,
-    source_hash, symbol_sources,
+    RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL, SYMBOL_NOT_FOUND_REASON,
+    commit_path_shape, commit_reference, duplicate_of, finding_fingerprint, missing_symbols,
+    plain_path, scope_file, source_hash, symbol_sources,
 };
 use reviewgraph_core::route::{RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
-use reviewgraph_core::{commit_has_path, commit_objects, is_ancestor};
+use reviewgraph_core::{commit_entry, commit_objects, is_ancestor};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -914,10 +914,12 @@ pub struct Transition {
     pub to_state: Option<String>,
     /// True when the proposal was applied to the finding.
     pub applied: bool,
-    /// Why it was not applied: a stable reason, or `duplicate_of:<id>` naming the
-    /// finding a refused `create` duplicated.
+    /// Why it was not applied: a stable reason, or `duplicate_of:<…>` naming what a
+    /// refused `create` duplicated.
     pub rejection_reason: Option<String>,
-    /// The finding a refused `create` duplicated, when there was one.
+    /// What a refused `create` duplicated, when there was one: the stored finding's
+    /// id when this claim was shown that finding, and otherwise only the
+    /// deduplication key the proposal wrote, which is all the reviewer ever held.
     pub duplicate_of: Option<String>,
     /// The evidence the proposal carried, as canonical JSON text.
     pub evidence: String,
@@ -3258,30 +3260,44 @@ fn evidence_refusal(
     scopes: &[String],
 ) -> Result<Option<&'static str>, Error> {
     for evidence_id in evidence {
-        if commit_reference(evidence_id) {
-            // An object prefix, never a revision: a branch or tag whose name is
-            // hex digits is not an object id, and a prefix that also matches
-            // another object only binds when the one commit it names is this pin.
-            let commits = commit_objects(repo, evidence_id).map_err(Error::CommittedTree)?;
-            if commits.len() != 1 || commits[0] != commit {
-                return Ok(Some(EVIDENCE_NOT_AT_COMMIT_REASON));
+        // A bare hex id is a commit citation, and `<hex>:<rest>` is a commit-path
+        // citation whatever the rest is: neither may fall through to opaque text,
+        // because that is how an id naming the wrong commit used to be accepted.
+        let (sha, path) = match commit_path_shape(evidence_id) {
+            Some((sha, path)) => (sha, Some(path)),
+            None if commit_reference(evidence_id) => (evidence_id.as_str(), None),
+            None => {
+                if reason_missing(reason) {
+                    return Ok(Some(MISSING_REASON_REASON));
+                }
+                continue;
             }
-        } else if let Some(path) = commit_path(evidence_id, commit) {
-            // The form says "this code, at this commit", so the pinned tree has to
-            // carry the path — a plain repository-relative one, not an escape.
-            if !plain_path(path)
-                || !commit_has_path(repo, commit, path).map_err(Error::CommittedTree)?
-            {
-                return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
-            }
-            // A citation is about the finding it is attached to, so the file it
-            // names is one of the finding's own scopes — not merely a file the pin
-            // happens to have.
-            if !scopes.iter().any(|scope| scope_file(scope) == Some(path)) {
-                return Ok(Some(EVIDENCE_NOT_IN_SCOPE_REASON));
-            }
-        } else if reason_missing(reason) {
-            return Ok(Some(MISSING_REASON_REASON));
+        };
+        // An object prefix, never a revision: a branch or tag whose name is hex
+        // digits is not an object id, and a prefix that also matches another object
+        // only binds when the one commit it names is this pin.
+        let commits = commit_objects(repo, sha).map_err(Error::CommittedTree)?;
+        if commits.len() != 1 || commits[0] != commit {
+            return Ok(Some(EVIDENCE_NOT_AT_COMMIT_REASON));
+        }
+        let Some(path) = path else {
+            continue;
+        };
+        // The form says "this code, at this commit", so the rest has to be a plain
+        // repository-relative path naming a regular file the pin's tree carries.
+        // An empty path, a directory, a gitlink and a symlink name no such file; a
+        // symlink is a link target and is never followed to pretend it is one.
+        if !plain_path(path) {
+            return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
+        }
+        let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
+        if !entry.is_some_and(|entry| entry.path == path && entry.is_regular_file()) {
+            return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
+        }
+        // A citation is about the finding it is attached to, so the file it names is
+        // one of the finding's own scopes — not merely a file the pin happens to have.
+        if !scopes.iter().any(|scope| scope_file(scope) == Some(path)) {
+            return Ok(Some(EVIDENCE_NOT_IN_SCOPE_REASON));
         }
     }
     Ok(None)
@@ -3385,8 +3401,9 @@ fn apply_operation(
         }
         // A key this claim was shown names a finding it already knows, of this
         // candidate or another, so creating it again is the same finding said twice.
-        // A finding this claim was not shown cannot be deduplicated against: the
-        // reviewer never saw it, and refusing would disclose that it exists.
+        // Because the reviewer was shown it, the refusal may name its id: that id is
+        // what the reviewer already holds, and the finalization needs it to cite a
+        // finding recorded in another candidate.
         if let Some(existing) = shown_duplicate(connection, shown, &proposed.deduplication_key)? {
             return record(
                 None,
@@ -3399,19 +3416,26 @@ fn apply_operation(
         }
         // This candidate's own finding is the same finding said twice even when its
         // scope kept it out of this claim's read, and the key is unique per
-        // candidate, so the store reports it instead of writing a second.
-        if let Some(existing) = finding_by_key(
+        // candidate, so the store reports it instead of writing a second. The reviewer
+        // was not shown it, so the refusal names only the key the proposal wrote: an
+        // id, a state, a fingerprint or a symbol it never read would be a leak.
+        if finding_by_key(
             connection,
             repository_id,
             &job.candidate_id,
             &proposed.deduplication_key,
-        )? {
+        )?
+        .is_some()
+        {
             return record(
                 None,
                 None,
                 Some("open".to_owned()),
                 false,
-                Some(format!("{DUPLICATE_OF_PREFIX}{}", existing.id)),
+                Some(format!(
+                    "{DUPLICATE_OF_PREFIX}{}",
+                    proposed.deduplication_key
+                )),
                 None,
             );
         }

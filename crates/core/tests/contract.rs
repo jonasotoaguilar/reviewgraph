@@ -714,8 +714,8 @@ fn evidence_is_classified_by_its_form() {
     );
     assert_eq!(
         commit_path(&format!("{commit}:"), &commit),
-        None,
-        "a commit path names a path"
+        Some(""),
+        "an empty path is still a path citation, refused later as naming no file"
     );
     assert_eq!(
         commit_path(&format!("{}:src/api.ts", "b".repeat(40)), &commit),

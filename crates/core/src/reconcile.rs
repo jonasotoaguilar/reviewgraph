@@ -47,6 +47,11 @@
 //!   correct: a file that exists at the pin says where the reviewer looked, not
 //!   that what it describes is right. An opaque identifier proves nothing about
 //!   the commit at all.
+//! - The engine's necessary condition is about committed *code*, so a change inside
+//!   the symbol's span is enough for it: a comment-only or whitespace-only edit moves
+//!   the source hash exactly as a real fix does, even though nothing about the
+//!   behavior changed. Telling the two apart is the sufficiency judgment of FR-23's
+//!   independent challenge (W7), not something this engine measures or claims.
 //! - Cross-candidate promotion and reconciliation is W10, so this slice draws the
 //!   boundary deliberately and no further: a finding of another candidate of the
 //!   same repository is shown in the related read as read-only context, an
@@ -61,6 +66,11 @@
 //!   another candidate's finding owns no row of its own for it; the refused
 //!   create's transition keeps `duplicate_of` pointing at the foreign id, so the
 //!   T5 finalization can report it as already recorded in another candidate.
+//! - A `duplicate_of` refusal names only what the proposal wrote when the finding was
+//!   not shown: that candidate's own finding still cannot be duplicated, so the
+//!   create is refused, but with `duplicate_of:<deduplication key>` instead of its id.
+//!   A stored id, state, fingerprint or symbol of a finding this claim never read is
+//!   exactly the disclosure the unshown refusals exist to prevent.
 //! - A state change is decided by the finding's own committed code, never by the
 //!   evidence a reviewer attaches: `resolve` needs a primary symbol whose
 //!   committed span at the pinned commit differs from the hash it was seen with,
@@ -138,7 +148,12 @@ pub const OBSOLESCENCE_NOT_EVIDENT_REASON: &str = "obsolescence_not_evident";
 /// holds. It stays in the history and is never applied.
 pub const STALE_REASON: &str = "stale";
 
-/// The prefix a refused `create` records with the finding it duplicated.
+/// The prefix a refused `create` records with what it duplicated.
+///
+/// The payload is the stored finding's id when this claim was shown that finding — the
+/// reviewer already holds it, and the finalization needs it — and otherwise only the
+/// deduplication key the proposal wrote, because a finding the claim never read must
+/// not be disclosed by the refusal.
 pub const DUPLICATE_OF_PREFIX: &str = "duplicate_of:";
 
 /// The recorded reason an operation is refused for carrying no evidence.
@@ -476,7 +491,10 @@ pub fn scope_file(scope: &str) -> Option<&str> {
         .filter(|file| !file.is_empty())
 }
 
-/// The finding a `duplicate_of` refusal names, when the reason carries one.
+/// What a `duplicate_of` refusal names, when the reason carries one.
+///
+/// Either a shown finding's stored id or, for a finding this claim never read, the
+/// deduplication key the proposal wrote.
 pub fn duplicate_of(reason: &str) -> Option<&str> {
     reason.strip_prefix(DUPLICATE_OF_PREFIX)
 }
@@ -495,11 +513,13 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
 /// - **any other identifier**: an opaque engine identifier. It is accepted only
 ///   beside a non-empty reason, because nothing about it binds it to a commit.
 ///
-/// What this proves: the evidence names the pinned commit, and a cited path exists
-/// in that commit's tree — so the reviewer looked at code that is really there at
-/// the pin. It does not prove that the fix is right: a file existing at the pin
-/// says where the reviewer looked, not that what the reviewer says about it holds,
-/// and an opaque identifier proves nothing about the commit at all.
+/// What this proves: the evidence names the pinned commit, and a cited path is a
+/// regular file the pin's tree carries — so the reviewer looked at code that is
+/// really there at the pin. A directory, a gitlink and a symlink are not that file:
+/// a symlink is a link target, and this slice never follows one to claim otherwise.
+/// What it does not prove: that the fix is right. A file existing at the pin says
+/// where the reviewer looked, not that what the reviewer says about it holds, and an
+/// opaque identifier proves nothing about the commit at all.
 pub fn commit_reference(evidence_id: &str) -> bool {
     (7..=64).contains(&evidence_id.len())
         && evidence_id.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -513,12 +533,23 @@ pub fn commit_reference(evidence_id: &str) -> bool {
 /// pin does not have cites nothing.
 pub fn commit_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
     // The sha half is hex, so its case is not significant: an uppercase spelling
-    // names the same commit a bare uppercase id already does.
-    let (sha, path) = evidence_id.split_once(':')?;
-    if !sha.eq_ignore_ascii_case(commit) || path.trim().is_empty() {
-        return None;
-    }
-    Some(path)
+    // names the same commit a bare uppercase id already does. The rest is returned
+    // as it was written, empty included: an empty path is a citation that names no
+    // file, which the caller refuses as such instead of reading it as opaque text.
+    let (sha, path) = commit_path_shape(evidence_id)?;
+    sha.eq_ignore_ascii_case(commit).then_some(path)
+}
+
+/// The two halves of the `<hex>:<rest>` shape, whatever `rest` is.
+///
+/// A commit id of 7 to 64 hex digits followed by a colon is **always** a commit-path
+/// citation and never opaque engine text. Treating a mistyped or stale id as opaque
+/// would let `evidence:…` fall through to "any identifier beside a reason", so the
+/// shape decides first and the sha half is then resolved like any other reference —
+/// as an object prefix that must name exactly the job's pinned commit.
+pub fn commit_path_shape(evidence_id: &str) -> Option<(&str, &str)> {
+    let (sha, rest) = evidence_id.split_once(':')?;
+    commit_reference(sha).then_some((sha, rest))
 }
 
 /// Whether `path` is a plain repository-relative path.

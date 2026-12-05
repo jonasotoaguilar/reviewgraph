@@ -1306,3 +1306,103 @@ fn an_evidence_id_that_could_reach_a_command_line_is_invalid_usage() {
         "applied"
     );
 }
+
+#[test]
+fn an_unshown_duplicate_is_refused_without_revealing_the_finding() {
+    let fixture = fixture();
+    findings(
+        &fixture,
+        &[
+            ("changed-target", "src/api.ts", "target"),
+            // Scoped to a file this claim's change never reaches, so the reviewer is
+            // not shown it.
+            ("hidden-own", "src/loose.ts", "loose"),
+        ],
+    );
+    // A state the create's own proposal never mentions, so its appearance in an
+    // output could only come from stored state.
+    {
+        let database = database_path(&fixture);
+        let connection = rusqlite::Connection::open(&database).expect("open the store");
+        connection
+            .execute(
+                "UPDATE findings SET state = 'obsolete' WHERE deduplication_key = 'hidden-own'",
+                [],
+            )
+            .expect("store a distinct state");
+    }
+    read_history(&fixture, &fixture.job, &fixture.token);
+    let database = database_path(&fixture);
+    let hidden = {
+        let connection = rusqlite::Connection::open(&database).expect("open the store");
+        connection
+            .query_row(
+                "SELECT id FROM findings WHERE deduplication_key = 'hidden-own'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read the finding id")
+    };
+    let document = json!({
+        "verdict": "passed",
+        "operations": [create("hidden-own", "src/loose.ts", "loose", &[&fixture.commit])],
+    });
+
+    let output = reconcile(&fixture, &fixture.token, &document);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = envelope(&output);
+    let refusal = &body["data"]["operations"][0];
+    assert_eq!(refusal["outcome"], "refused");
+    assert_eq!(refusal["rejection_reason"], "duplicate_of:hidden-own");
+    assert_eq!(refusal["duplicate_of"], "hidden-own");
+    assert!(refusal["finding_id"].is_null());
+    assert!(refusal["from_state"].is_null());
+    for leaked in [
+        &hidden,
+        &"fingerprint-hidden-own".to_owned(),
+        &"obsolete".to_owned(),
+        &symbol_id("src/loose.ts", "loose"),
+    ] {
+        assert!(
+            !stdout(&output).contains(leaked),
+            "`{leaked}` is stored state the claim was not shown: {}",
+            stdout(&output)
+        );
+    }
+    // Nothing was created for the key.
+    assert_eq!(count(&database, "findings"), 2);
+
+    // The human report says the same and reveals no more than the JSON one.
+    let path = fixture.path().join("submission.json");
+    fs::write(&path, document.to_string()).expect("write the submission");
+    let human = run(
+        fixture.path(),
+        &[
+            "job",
+            "reconcile",
+            "--job",
+            &fixture.job,
+            "--lease-token",
+            &fixture.token,
+            "--file",
+            path.to_str().expect("path is UTF-8"),
+        ],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    for leaked in [
+        &hidden,
+        &"fingerprint-hidden-own".to_owned(),
+        &"obsolete".to_owned(),
+    ] {
+        assert!(
+            !stdout(&human).contains(leaked),
+            "the human report reveals no stored state either: {}",
+            stdout(&human)
+        );
+    }
+    assert!(
+        stdout(&human).contains("duplicate_of:hidden-own"),
+        "{}",
+        stdout(&human)
+    );
+}

@@ -3375,6 +3375,13 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
         "src/loose.ts",
         "loose",
     );
+    {
+        // One create per claim attempt, so the job is allowed enough of them.
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
     let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
     assert!(
         read.findings
@@ -3451,6 +3458,55 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
         keyed, 1,
         "exactly one finding carries the key this claim was shown"
     );
+
+    // This candidate's own finding is still a duplicate when its scope kept it out
+    // of this claim's read, but the refusal may name only the key the proposal wrote:
+    // its id, state, fingerprint and symbols were never read by this claim.
+    let hidden_own = record_finding_at(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.base,
+        "hidden-own",
+        "resolved",
+        "src/loose.ts",
+        "loose",
+    );
+    let token = next_claim(&mut database, &fixture.job);
+    read_history(&mut database, &fixture, &fixture.job, &token);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![create_operation(
+                "hidden-own",
+                "src/loose.ts",
+                "loose",
+                &[&fixture.head],
+            )]),
+        )
+        .expect("the refusal is data");
+    let refusal = &reconciliation.transitions[0];
+    assert_eq!(
+        refusal.rejection_reason.as_deref(),
+        Some(format!("{DUPLICATE_OF_PREFIX}hidden-own").as_str()),
+        "an unshown duplicate is named by the key the proposal wrote"
+    );
+    assert_eq!(refusal.duplicate_of.as_deref(), Some("hidden-own"));
+    assert_eq!(refusal.finding_id, None);
+    assert_eq!(refusal.from_state, None);
+    let rendered = format!("{refusal:?}");
+    for leaked in [
+        hidden_own.id.as_str(),
+        hidden_own.evidence_fingerprint.as_str(),
+        hidden_own.state.as_str(),
+        symbol_id("src/loose.ts", "loose").as_str(),
+    ] {
+        assert!(
+            !rendered.contains(leaked),
+            "`{leaked}` is stored state this claim was not shown: {rendered}"
+        );
+    }
 
     // A foreign key this claim was never shown cannot be deduplicated against, so
     // the create makes this candidate's own finding with that key.
@@ -3571,12 +3627,12 @@ fn resolve_refuses_citations_that_are_not_the_findings_code() {
         (pin.clone(), CODE_UNCHANGED_REASON),
         // An existing file the finding is not about.
         (format!("{pin}:src/loose.ts"), EVIDENCE_NOT_IN_SCOPE_REASON),
-        // A directory.
-        (format!("{pin}:src"), EVIDENCE_NOT_IN_SCOPE_REASON),
+        // A directory: the entry is a tree, not the file a citation names.
+        (format!("{pin}:src"), EVIDENCE_PATH_NOT_FOUND_REASON),
         // A gitlink: the pin's tree has the entry, the commit has no file there.
         (format!("{pin}:vendor/sub"), EVIDENCE_PATH_NOT_FOUND_REASON),
-        // A dangling symlink.
-        (format!("{pin}:dangling.ts"), EVIDENCE_NOT_IN_SCOPE_REASON),
+        // A dangling symlink is a link target, never the file it names.
+        (format!("{pin}:dangling.ts"), EVIDENCE_PATH_NOT_FOUND_REASON),
         // The same citation with the sha in upper case is the same citation.
         (
             format!("{}:src/loose.ts", pin.to_uppercase()),
@@ -4040,4 +4096,176 @@ fn a_migrated_scope_is_conservative_until_it_is_verified_again() {
         Some(CODE_UNCHANGED_REASON),
         "a verified scope is judged against the code it recorded"
     );
+}
+
+/// Commit what is already staged, without restaging the worktree.
+fn commit_staged(repo: &Path, message: &str) -> String {
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+#[test]
+fn an_evidence_citation_always_names_the_pin_and_a_regular_file() {
+    // A pin whose scope paths are a regular file, a directory, a symlink and a gitlink.
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    write(repo, "src/loose.ts", LOOSE);
+    let base = commit(repo, "base");
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    write(repo, "src/api.ts", API_HEAD);
+    write(repo, "src/odd.ts/inner.ts", "export const inner = 1;\n");
+    std::os::unix::fs::symlink("api.ts", repo.join("src/link.ts")).expect("create a symlink");
+    let pin = commit(repo, "pin with a directory and a symlink");
+    git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pin},src/sub"),
+        ],
+    );
+    let pin = commit_staged(repo, "pin with a gitlink");
+    database
+        .submit_job(&candidate.id, &pin, "review.security")
+        .expect("submit the job");
+    let (job, token) = claim_of(&mut database);
+    {
+        // One citation per claim attempt, so the job is allowed enough of them.
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    // Seen at the base, so its code changed at the pin: a citation that is accepted
+    // would let the resolve apply.
+    let target = record_finding_with(
+        &mut database,
+        &candidate.id,
+        &base,
+        "target",
+        "open",
+        &[
+            &symbol_id("src/api.ts", "target"),
+            &symbol_id("src/odd.ts", "ghost"),
+            &symbol_id("src/link.ts", "ghost"),
+            &symbol_id("src/sub", "ghost"),
+        ],
+    );
+    // Seen at the pin itself, so a valid citation still leaves its code unchanged.
+    let unchanged = record_finding_with(
+        &mut database,
+        &candidate.id,
+        &pin,
+        "unchanged",
+        "open",
+        &[&symbol_id("src/api.ts", "target")],
+    );
+
+    let cases = [
+        // The shape names a commit, so a commit that is not the pin is refused even
+        // though it is a real commit of this repository.
+        (
+            "target",
+            format!("{base}:src/api.ts"),
+            EVIDENCE_NOT_AT_COMMIT_REASON,
+        ),
+        (
+            "target",
+            format!("{}:src/api.ts", base.to_uppercase()),
+            EVIDENCE_NOT_AT_COMMIT_REASON,
+        ),
+        // An empty path names no file.
+        ("target", format!("{pin}:"), EVIDENCE_PATH_NOT_FOUND_REASON),
+        // A directory, a symlink and a gitlink are not the file a citation names.
+        (
+            "target",
+            format!("{pin}:src/odd.ts"),
+            EVIDENCE_PATH_NOT_FOUND_REASON,
+        ),
+        (
+            "target",
+            format!("{pin}:src/link.ts"),
+            EVIDENCE_PATH_NOT_FOUND_REASON,
+        ),
+        (
+            "target",
+            format!("{pin}:src/sub"),
+            EVIDENCE_PATH_NOT_FOUND_REASON,
+        ),
+        // A regular file of the finding's scope is a citation, and the code decides.
+        ("target", format!("{pin}:src/api.ts"), ""),
+        (
+            "unchanged",
+            format!("{pin}:src/api.ts"),
+            CODE_UNCHANGED_REASON,
+        ),
+    ];
+    for (index, (key, evidence, expected)) in cases.iter().enumerate() {
+        let token = if index == 0 {
+            token.clone()
+        } else {
+            next_claim(&mut database, &job)
+        };
+        let read = read_history(&mut database, repo, &job, &token);
+        let shown = fingerprint_of(&read, key);
+        let reconciliation = database
+            .reconcile(
+                repo,
+                &job.id,
+                &token,
+                &submission(vec![operation(
+                    "resolve",
+                    key,
+                    &shown,
+                    &[evidence],
+                    Some("the guard is in place now"),
+                )]),
+            )
+            .expect("the refusal is data");
+        let transition = &reconciliation.transitions[0];
+        if expected.is_empty() {
+            assert_eq!(
+                (reconciliation.applied, reconciliation.refused),
+                (1, 0),
+                "`{evidence}` is a citation of this finding: {:#?}",
+                reconciliation.transitions
+            );
+            continue;
+        }
+        assert_eq!(
+            transition.rejection_reason.as_deref(),
+            Some(*expected),
+            "`{evidence}` is refused"
+        );
+        assert!(
+            !transition.applied,
+            "`{evidence}` changes nothing: {transition:#?}"
+        );
+    }
+    assert_eq!(finding_state(database.path(), &target.id).0, "resolved");
+    assert_eq!(finding_state(database.path(), &unchanged.id).0, "open");
 }

@@ -272,21 +272,84 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
     Ok(commit.trim().to_owned())
 }
 
-/// Whether `path` exists in the committed tree of `commit`.
+/// One entry of a commit's tree, exactly as `git ls-tree` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    /// Octal mode Git reports, for example `100644`, `040000`, `120000`, `160000`.
+    pub mode: String,
+    /// Object type: `blob`, `tree` or `commit`.
+    pub kind: String,
+    /// Full object id of the entry.
+    pub oid: String,
+    /// Repository-relative path, exactly as Git reports it.
+    pub path: String,
+}
+
+impl TreeEntry {
+    /// Whether this entry is a regular file Git stores as a blob.
+    ///
+    /// A directory is a tree, a submodule is a commit and a symlink is a blob whose
+    /// *content is a link target*: none of them is the file a citation names, and a
+    /// symlink is never followed to say otherwise.
+    pub fn is_regular_file(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755") && self.kind == "blob"
+    }
+}
+
+/// The entry `path` names in `commit`'s tree, when the commit has one.
 ///
-/// The question is asked of the exact commit (`git cat-file -e <commit>:<path>`),
-/// so a path that only exists in the worktree, or that appeared only after the
-/// pin, does not exist here. Any Git failure counts as "not there": the commit is
-/// the job's own pin and was already resolved, so the expected refusal is a path
-/// the commit does not carry.
-pub fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, Error> {
+/// One `git ls-tree` read of the exact commit answers the whole question — the mode,
+/// the object type and the path Git matched — so a citation can tell a regular file
+/// from a directory, a gitlink or a symlink without ever reading a link target. The
+/// path is a literal path, never a pathspec expression, and an entry Git reports under
+/// another path is not a match for this one.
+pub fn commit_entry(repo: &Path, commit: &str, path: &str) -> Result<Option<TreeEntry>, Error> {
+    if path.is_empty() {
+        return Ok(None);
+    }
     let output = Command::new("git")
         .arg("--no-replace-objects")
+        .arg("--literal-pathspecs")
         .arg("-C")
         .arg(repo)
-        .args(["cat-file", "-e", &format!("{commit}:{path}")])
+        .args([
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            commit,
+            "--",
+        ])
+        .arg(path)
         .output()?;
-    Ok(output.status.success())
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let listing = String::from_utf8(output.stdout).map_err(|_| Error::Git {
+        command: format!("git ls-tree --full-tree {commit}"),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })?;
+    for record in listing.split('\0').filter(|record| !record.is_empty()) {
+        let (metadata, entry_path) = match record.split_once('\t') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let mut fields = metadata.split(' ');
+        let (Some(mode), Some(kind), Some(oid), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if entry_path == path {
+            return Ok(Some(TreeEntry {
+                mode: mode.to_owned(),
+                kind: kind.to_owned(),
+                oid: oid.to_owned(),
+                path: entry_path.to_owned(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The full object ids of the commits one hex object prefix names.

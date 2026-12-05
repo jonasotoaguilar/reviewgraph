@@ -11,9 +11,10 @@ use std::path::Path;
 use std::process::Command;
 
 use reviewgraph_core::reconcile::{
-    commit_path, missing_symbols, plain_path, source_hash, symbol_id, symbol_sources,
+    commit_path, commit_path_shape, missing_symbols, plain_path, source_hash, symbol_id,
+    symbol_sources,
 };
-use reviewgraph_core::{commit_has_path, commit_objects, is_ancestor};
+use reviewgraph_core::{commit_entry, commit_objects, is_ancestor};
 
 fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -85,8 +86,35 @@ fn a_path_evidence_names_a_plain_repository_relative_path() {
         Some("src/api.ts")
     );
     assert_eq!(commit_path(pin, pin), None);
-    assert_eq!(commit_path(&format!("{pin}:"), pin), None);
+    assert_eq!(
+        commit_path(&format!("{pin}:"), pin),
+        Some(""),
+        "an empty path is still a path citation, refused later as naming no file"
+    );
     assert_eq!(commit_path("0123456:src/api.ts", pin), None);
+
+    // `<hex>:<rest>` is a commit-path shape whatever the rest is, so a mistyped or
+    // stale commit id can never fall through to opaque engine text.
+    assert_eq!(
+        commit_path_shape(&format!("{pin}:src/api.ts")),
+        Some((pin, "src/api.ts"))
+    );
+    assert_eq!(commit_path_shape(&format!("{pin}:")), Some((pin, "")));
+    assert_eq!(
+        commit_path_shape(&format!("{}:", "b".repeat(40))),
+        Some(("b".repeat(40).as_str(), ""))
+    );
+    assert_eq!(
+        commit_path_shape("0123456:src/api.ts"),
+        Some(("0123456", "src/api.ts"))
+    );
+    assert_eq!(commit_path_shape("evidence-1"), None);
+    assert_eq!(
+        commit_path_shape("abc123:src/api.ts"),
+        None,
+        "six digits is no commit"
+    );
+    assert_eq!(commit_path_shape("src/api.ts"), None);
     // Another commit's full id is not this pin, so its path binds nothing here.
     let other = "89abcdef0123456789abcdef0123456789abcdef";
     assert_eq!(commit_path(&format!("{other}:src/api.ts"), pin), None);
@@ -117,9 +145,24 @@ fn a_path_evidence_must_exist_at_the_pinned_commit() {
     write(repo, "src/added-later.ts", "export const later = 1;\n");
     let _later = commit(repo, "later");
 
-    assert!(commit_has_path(repo, &pin, "src/api.ts").expect("read the pinned tree"));
-    assert!(!commit_has_path(repo, &pin, "src/added-later.ts").expect("read the pinned tree"));
-    assert!(!commit_has_path(repo, &pin, "missing/nonexistent.ts").expect("read the pinned tree"));
+    let api = commit_entry(repo, &pin, "src/api.ts")
+        .expect("read the pinned tree")
+        .expect("the pin carries the path");
+    assert_eq!(api.mode, "100644");
+    assert!(api.is_regular_file());
+    assert_eq!(api.path, "src/api.ts");
+    assert_eq!(
+        commit_entry(repo, &pin, "src/added-later.ts").expect("read the pinned tree"),
+        None
+    );
+    assert_eq!(
+        commit_entry(repo, &pin, "missing/nonexistent.ts").expect("read the pinned tree"),
+        None
+    );
+    assert_eq!(
+        commit_entry(repo, &pin, "").expect("no path is no entry"),
+        None
+    );
     // The worktree has the file, but the pin is what evidence cites.
     assert!(repo.join("src/added-later.ts").exists());
 }
@@ -311,4 +354,90 @@ fn an_ancestor_check_answers_by_reachability() {
         !is_ancestor(repo, &sibling, &pin).expect("sibling does not reach the pin"),
         "a commit off the pin's history never reaches it"
     );
+}
+
+#[test]
+fn only_a_regular_file_is_a_citable_entry() {
+    // A cited path has to be a regular file at the pin: a directory is a tree, a
+    // submodule is a commit and a symlink is a link target, and none of them is the
+    // file a citation names.
+    let (dir, _) = spanning_repository();
+    let repo = dir.path();
+    write(repo, "src/odd.ts/inner.ts", "export const inner = 1;\n");
+    std::os::unix::fs::symlink("api.ts", repo.join("src/link.ts")).expect("create a symlink");
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "entries",
+        ],
+    );
+    let pin = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git is available");
+    let pin = String::from_utf8(pin.stdout)
+        .expect("sha is UTF-8")
+        .trim()
+        .to_owned();
+    git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pin},src/sub"),
+        ],
+    );
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "gitlink",
+        ],
+    );
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git is available");
+    let head = String::from_utf8(head.stdout)
+        .expect("sha is UTF-8")
+        .trim()
+        .to_owned();
+
+    let modes = [
+        ("src/api.ts", Some(("100644", true))),
+        ("src/odd.ts", Some(("040000", false))),
+        ("src/link.ts", Some(("120000", false))),
+        ("src/sub", Some(("160000", false))),
+        ("src", Some(("040000", false))),
+        ("src/ghost.ts", None),
+    ];
+    for (path, expected) in modes {
+        let entry = commit_entry(repo, &head, path).expect("read the pinned tree");
+        match expected {
+            Some((mode, regular)) => {
+                let entry = entry.unwrap_or_else(|| panic!("`{path}` is in the tree"));
+                assert_eq!(entry.mode, mode, "`{path}` has the mode Git reports");
+                assert_eq!(entry.is_regular_file(), regular, "`{path}`");
+                assert_eq!(entry.path, path);
+            }
+            None => assert_eq!(entry, None, "`{path}` is not in the tree"),
+        }
+    }
 }
