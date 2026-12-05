@@ -28,6 +28,12 @@ W5 of the implementation plan: a reviewer judges a change on its own evidence be
 
 ## Named limits
 
+- The engine proves a necessary condition only: the scope's committed bytes changed, disappeared, or came back. A comment-only or whitespace change satisfies it, and a change from `-1` to `-2` satisfies it. Whether the change is a fix is the independent challenge of FR-23, W7.
+- `obsolete` rests on the scope symbols disappearing and on their text not reappearing elsewhere. A rename with the same body is caught; a rename plus an edit is not.
+- A citation proves that an exact, in-scope regular-file entry exists in the pinned tree and, for `obsolete`, that the path was a regular file at the scope's seen commit. It does not prove the reviewer read it or that the defect is fixed.
+- `create` deduplicates against what the claim was shown, of this candidate or another. A candidate whose only match is another candidate's finding owns no row for it until W10 promotes or reconciles across candidates; the refused create keeps `duplicate_of` so finalization can cite it.
+- A refusal or stale report never carries state of a finding the claim was not shown. A stale report does carry the current fingerprint of one it was shown, because the reviewer already held that finding and needs to know its view is out of date.
+
 - Findings are read live at each `rg_related` call, so a finding recorded after the analysis appears on the next query. The graph scope is pinned; the finding set is not.
 - Indirect dependency traversal stops at depth 2. A relevant flow longer than that is not selected.
 - `job submit` accepts a commit that is not on the candidate branch. FR-10 judges a candidate at its pinned head; this predates the slice and is open.
