@@ -236,12 +236,13 @@ pub fn effective_declarations<'a>(
 /// did not show.
 ///
 /// **Read from the definitions the extractor parses, so still declarable**:
-/// `symbol_renamed` (a definition moved to another path with its name intact) and
-/// `signature_changed` (on such a move). A rename across names is never inferred
-/// from the text, and neither is a rename in a language this build does not parse:
-/// what the engine cannot prove, the router must declare. The reviewer prompt
-/// already carries the evidence rules for judging such a claim; one the engine also
-/// read is redundant and changes nothing.
+/// `symbol_renamed` (a definition moved to another path with its name intact; a move
+/// that also changed the text leaves the addition beside it, since a move and an
+/// addition answer different questions) and `signature_changed` (on such a move). A
+/// rename across names is never inferred from the text, and neither is a rename in a
+/// language this build does not parse: what the engine cannot prove, the router must
+/// declare. The reviewer prompt already carries the evidence rules for judging such a
+/// claim; one the engine also read is redundant and changes nothing.
 ///
 /// **Declared-only**, because no committed text answers it: `identity_boundary`,
 /// `untrusted_input_path`, `dangerous_sink`, `sensitive_asset`,
@@ -266,11 +267,14 @@ pub fn derive(
         }
     }
     let impact = ChangeImpact::between(base, head, depth)?;
-    // What moved is the pairing, not the raw rows: a rename or a move is one
-    // definition under another name or path, so its head row is not an addition.
+    // A move is reported as the pairing, not as the raw rows, and it suppresses the
+    // addition only when the two definition texts are byte-identical: a same-name
+    // definition that arrived with different code is a move and an addition at once,
+    // because the two observations answer different questions.
     let moved_to: BTreeSet<(&str, &str)> = impact
         .moved
         .iter()
+        .filter(|moved| moved.identical)
         .map(|moved| (moved.to_file.as_str(), moved.to_name.as_str()))
         .collect();
     for moved in &impact.moved {

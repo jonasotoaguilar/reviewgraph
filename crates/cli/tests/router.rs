@@ -1332,3 +1332,67 @@ fn a_rename_in_a_language_the_engine_does_not_parse_is_the_router_to_declare() {
         [("route", "finished"), ("review.maintainability", "queued")]
     );
 }
+
+/// A repository whose candidate moved a definition to another file and rewrote it.
+fn fixture_with_a_rewritten_move() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "billing.ts",
+        "export function normalize() { return \"USD\"; }\n",
+    );
+    let base = commit(repo, "base");
+    fs::remove_file(repo.join("billing.ts")).expect("remove the old file");
+    write(
+        repo,
+        "server.ts",
+        "export function normalize() { return 200; }\n",
+    );
+    let head = commit(repo, "replace normalize");
+
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let opened = envelope(&opened);
+    Fixture {
+        dir,
+        candidate: opened["data"]["candidate"]["id"]
+            .as_str()
+            .expect("candidate id")
+            .to_owned(),
+        commit: head,
+    }
+}
+
+#[test]
+fn a_move_whose_code_changed_still_routes_the_lens_that_reads_additions() {
+    let fixture = fixture_with_a_rewritten_move();
+    let (job, token) = claimed_router_job(&fixture);
+    let reviews = [("maintainability", &["maintainability/dead_code"][..])];
+    let document = plan_file(
+        &fixture,
+        &plan(&fixture.candidate, &fixture.commit, &reviews, &[], &[]),
+    );
+
+    let accepted = submit(&fixture, &job, &token, &document);
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+    let body = envelope(&accepted);
+    let observations: Vec<&str> = body["data"]["observations"]
+        .as_array()
+        .expect("observations are an array")
+        .iter()
+        .map(|entry| entry["observation"].as_str().expect("observation name"))
+        .collect();
+    assert!(
+        observations.contains(&"symbol_renamed") && observations.contains(&"symbol_added"),
+        "the move and the addition are both recorded: {body}"
+    );
+    assert_eq!(
+        job_rows(&database_path(&fixture))
+            .iter()
+            .map(|(kind, state, _)| (kind.as_str(), state.as_str()))
+            .collect::<Vec<_>>(),
+        [("route", "finished"), ("review.maintainability", "queued")]
+    );
+}

@@ -808,14 +808,23 @@ fn a_same_name_move_pairs_even_when_its_body_changed() {
     );
     let head = commit(repo, "move and edit target");
 
-    // The name and the kind are the evidence: nothing else is compared.
+    // The name reports the move; the changed text reports the addition, because the
+    // two observations answer different questions.
     let evidence = derived(repo, &base, &head);
     assert!(
         evidence.observed(Observation::SymbolRenamed),
         "{:?}",
         evidence.observations().collect::<Vec<_>>()
     );
-    assert!(!evidence.observed(Observation::SymbolAdded));
+    assert!(
+        evidence.observed(Observation::SymbolAdded),
+        "a move whose text changed is an addition too: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(
+        route::select(&evidence).selects("maintainability/dead_code"),
+        "dead_code stays applicable"
+    );
 }
 
 #[test]
@@ -847,7 +856,10 @@ fn a_same_name_move_that_widens_the_signature_says_so() {
         evidence.observed(Observation::SignatureChanged),
         "the signature of the moved definition changed"
     );
-    assert!(!evidence.observed(Observation::SymbolAdded));
+    assert!(
+        evidence.observed(Observation::SymbolAdded),
+        "the widened definition is not the one that left"
+    );
 }
 
 #[test]
@@ -1225,4 +1237,41 @@ fn a_body_that_needs_a_lexer_to_compare_is_never_paired() {
             "dead_code follows the addition for `{added}`"
         );
     }
+}
+
+#[test]
+fn a_move_to_a_definition_that_says_something_else_is_an_addition_too() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "billing.ts",
+        "export function normalize() { return \"USD\"; }\n",
+    );
+    let base = commit(repo, "base");
+    // The same name and kind arrive somewhere else with entirely different code.
+    std::fs::remove_file(repo.join("billing.ts")).expect("remove the old file");
+    write(
+        repo,
+        "server.ts",
+        "export function normalize() { return 200; }\n",
+    );
+    let head = commit(repo, "replace normalize");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolRenamed),
+        "the move is still reported as one: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(
+        evidence.observed(Observation::SymbolAdded),
+        "different code is an addition beside the move: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(
+        route::select(&evidence).selects("maintainability/dead_code"),
+        "dead_code is applicable to the addition"
+    );
 }

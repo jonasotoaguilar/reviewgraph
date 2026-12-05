@@ -66,6 +66,13 @@ pub struct ChangedSymbol {
 /// over inference. A rename the engine cannot prove must be declared by the router
 /// as `symbol_renamed`, and the reviewer prompt already carries the evidence rules
 /// for judging one.
+///
+/// A pair says the definition moved; it says the departure and the arrival are the
+/// same code only when their texts are byte-identical, which the `identical` field
+/// reports. The two are different questions and the observations that answer them are
+/// not alternatives: a same-name definition that arrives with different code is a
+/// move and an addition at once, so a naming review can see the move while the
+/// addition keeps the checks that read code visible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedDefinition {
     /// Repository-relative path the definition had at the base.
@@ -78,6 +85,16 @@ pub struct MovedDefinition {
     pub to_name: String,
     /// Whether the signature changed while the definition moved.
     pub signature_changed: bool,
+    /// Whether the two definition texts are byte-identical.
+    ///
+    /// Byte equality is the only comparison this crate may make without a lexer: an
+    /// identical sequence of bytes cannot be produced by two unrelated definitions,
+    /// so it is safe evidence that the same code arrived. Anything weaker — ignoring
+    /// whitespace, dropping a comment, comparing a body — needs a lexer to know where
+    /// a string, a comment or a regular expression ends, and every approximation of
+    /// one produced a pairing that hid a review. Different bytes therefore leave the
+    /// addition visible.
+    pub identical: bool,
 }
 
 /// One definition that still exists and whose only caller no longer calls it.
@@ -216,14 +233,6 @@ fn signature(text: &str) -> &str {
     text
 }
 
-/// Whether the signature changed between two definition texts.
-///
-/// This is a report, not a comparison that decides a pairing: what it answers feeds
-/// the `signature_changed` observation, which a router may also declare.
-fn signature_changed(before: &str, after: &str) -> bool {
-    signature(before) != signature(after)
-}
-
 /// Pair the removed and added definitions that are the same symbol under another
 /// path.
 ///
@@ -256,10 +265,8 @@ fn moved_definitions(
         moved.push(moved_definition(
             symbol,
             added[other],
-            signature_changed(
-                definition_text(base, symbol)?,
-                definition_text(candidate, added[other])?,
-            ),
+            definition_text(base, symbol)?,
+            definition_text(candidate, added[other])?,
         ));
     }
 
@@ -280,13 +287,21 @@ fn moved_definitions(
     Ok(moved)
 }
 
-fn moved_definition(removed: &Symbol, added: &Symbol, signature_changed: bool) -> MovedDefinition {
+/// Build one pair from the two committed texts, which answer the reported flags
+/// and nothing else: the pairing itself is already decided by name and kind.
+fn moved_definition(
+    removed: &Symbol,
+    added: &Symbol,
+    before: &str,
+    after: &str,
+) -> MovedDefinition {
     MovedDefinition {
         from_file: removed.file.clone(),
         from_name: removed.name.clone(),
         to_file: added.file.clone(),
         to_name: added.name.clone(),
-        signature_changed,
+        signature_changed: signature(before) != signature(after),
+        identical: before == after,
     }
 }
 

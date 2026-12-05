@@ -936,6 +936,7 @@ fn identical_bodies_swapped_between_files_pair_by_name() {
                 to_file: "src/b.ts".into(),
                 to_name: "alpha".into(),
                 signature_changed: false,
+                identical: true,
             },
             MovedDefinition {
                 from_file: "src/b.ts".into(),
@@ -943,6 +944,7 @@ fn identical_bodies_swapped_between_files_pair_by_name() {
                 to_file: "src/a.ts".into(),
                 to_name: "beta".into(),
                 signature_changed: false,
+                identical: true,
             },
         ],
         "the name pairs the bodies, not the file they sit in"
@@ -990,5 +992,43 @@ fn identical_bodies_on_both_sides_stay_unpaired() {
         impact.moved.is_empty(),
         "different names are never paired, identical bodies or not: {:?}",
         impact.moved
+    );
+}
+
+#[test]
+fn a_pair_reports_whether_the_two_texts_are_byte_identical() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(
+        repo,
+        "src/old.ts",
+        "export function target() { return 1; }\n",
+    );
+    let base = commit(repo, "base");
+
+    git(repo, &["switch", "-qc", "candidate"]);
+    fs::remove_file(repo.join("src/old.ts")).unwrap();
+    // The name and kind survive; not one byte of the definition does.
+    write(
+        repo,
+        "src/new.ts",
+        "export function target() { return 2; }\n",
+    );
+    let head = commit(repo, "move and rewrite");
+
+    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head), 1)
+        .expect("compare committed candidates");
+    assert_eq!(
+        impact.moved,
+        vec![MovedDefinition {
+            from_file: "src/old.ts".into(),
+            from_name: "target".into(),
+            to_file: "src/new.ts".into(),
+            to_name: "target".into(),
+            signature_changed: false,
+            identical: false,
+        }],
+        "the pair is reported and the text difference with it"
     );
 }
