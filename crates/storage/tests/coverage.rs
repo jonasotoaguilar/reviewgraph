@@ -1,0 +1,988 @@
+//! The coverage model of FR-28: one current judgement per (candidate, check),
+//! its recorded dependencies, and the invalidation derived from them.
+//!
+//! Every fixture is a real Git repository in a temporary directory, and every
+//! assertion reads the rows the store actually wrote: a judgement is current at
+//! the head it was made at, and only a dependency that moved makes it stale.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use reviewgraph_core::catalog::{self, Observation, Outcome};
+use reviewgraph_core::route::{DeclaredObservation, ReviewSelection, RoutingPlan};
+use reviewgraph_storage::{
+    Candidate, Claim, CoverageState, Database, Error, Job, OpenCandidate, RecordedCoverage,
+    Staleness, database_path,
+};
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git is available");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+}
+
+fn commit(repo: &Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn write(repo: &Path, path: &str, contents: &str) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+fn count(path: &Path, table: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("count the rows")
+}
+
+/// The coverage history rows, as `(check, outcome, judged_commit, superseded_by)`.
+fn history_rows(path: &Path) -> Vec<(String, Option<String>, String, Option<i64>)> {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .prepare(
+            "SELECT check_id, outcome, judged_commit, superseded_by
+               FROM coverage_history ORDER BY id",
+        )
+        .expect("prepare the history query")
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query the history")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the history")
+}
+
+/// Every recorded dependency, as `(kind, value)` in recorded order.
+fn dependency_rows(path: &Path) -> Vec<(String, String)> {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .prepare("SELECT kind, value FROM coverage_dependencies ORDER BY unit_id, position")
+        .expect("prepare the dependency query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query the dependencies")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the dependencies")
+}
+
+/// The check, its unit's stored outcome and its stored catalog version.
+fn unit_rows(path: &Path) -> Vec<(String, Option<String>, i64)> {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .prepare("SELECT check_id, outcome, catalog_version FROM coverage_units ORDER BY check_id")
+        .expect("prepare the unit query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query the units")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the units")
+}
+
+/// A repository whose candidate is pinned at a change that modified one symbol.
+struct Fixture {
+    dir: tempfile::TempDir,
+    candidate: Candidate,
+    /// The commit the candidate's branch is pinned at.
+    head: String,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    write(repo, "util.ts", "export function utility() { return 0; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 3; }\nexport function helper() { return 2; }\n",
+    );
+    let head = commit(repo, "change value");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+fn record(
+    database: &mut Database,
+    fixture: &Fixture,
+    check: &str,
+    commit: &str,
+    outcome: &str,
+    evidence: &[&str],
+    historical: bool,
+) -> Result<RecordedCoverage, Error> {
+    database.record_coverage(
+        &fixture.candidate.id,
+        check,
+        commit,
+        outcome,
+        evidence,
+        historical,
+    )
+}
+
+fn state_of<'a>(
+    units: &'a [reviewgraph_storage::CoverageUnit],
+    check: &str,
+) -> &'a reviewgraph_storage::CoverageUnit {
+    units
+        .iter()
+        .find(|unit| unit.judgement.check == check)
+        .unwrap_or_else(|| panic!("`{check}` is stored; units: {units:?}"))
+}
+
+/// Submit a router job at `commit` and claim it.
+fn claimed_router_job(database: &mut Database, fixture: &Fixture, commit: &str) -> (Job, String) {
+    let submitted = database
+        .submit_job(&fixture.candidate.id, commit, "route")
+        .expect("submit a router job");
+    match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the router job")
+    {
+        Claim::Claimed { job, token } => {
+            assert_eq!(job.id, submitted.job.id);
+            (job, token)
+        }
+        other => panic!("expected a claimed router job, got {other:?}"),
+    }
+}
+
+/// A plan for one lens and its checks, with the observation that makes them
+/// applicable declared because the engine cannot read it.
+fn plan(
+    fixture: &Fixture,
+    commit: &str,
+    lens: &str,
+    checks: &[&str],
+    observation: Observation,
+) -> RoutingPlan {
+    RoutingPlan {
+        candidate_id: fixture.candidate.id.clone(),
+        commit: commit.to_owned(),
+        risk: "medium".to_owned(),
+        reviews: vec![ReviewSelection {
+            lens: lens.to_owned(),
+            checks: checks.iter().map(|check| (*check).to_owned()).collect(),
+            symbols: Vec::new(),
+            reason: None,
+        }],
+        skipped: Vec::new(),
+        declared: vec![DeclaredObservation {
+            observation,
+            reason: "the change shows it".to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+
+    // A symbol-scoped check records the changed symbols and not the file kind it
+    // does not read.
+    let symbol_scoped = record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record a judgement at the pinned head");
+    assert!(!symbol_scoped.duplicate);
+    assert!(!symbol_scoped.historical);
+    assert_eq!(symbol_scoped.state, CoverageState::Current);
+    assert_eq!(symbol_scoped.judgement.candidate_id, fixture.candidate.id);
+    assert_eq!(
+        symbol_scoped.judgement.check,
+        "correctness/behavior_contract"
+    );
+    assert_eq!(symbol_scoped.judgement.outcome, Some(Outcome::Passed));
+    assert_eq!(symbol_scoped.judgement.judged_commit, fixture.head);
+    assert_eq!(symbol_scoped.judgement.catalog_version, catalog::version());
+    assert_eq!(
+        symbol_scoped.judgement.evidence,
+        ["intended-vs-observed"],
+        "the evidence ids it rests on are recorded as submitted"
+    );
+    assert_eq!(
+        symbol_scoped.judgement.symbols,
+        ["lib.ts#value"],
+        "the symbol the judgement rests on, as the check's dependency reads"
+    );
+    assert_eq!(
+        symbol_scoped.judgement.files,
+        Vec::<String>::new(),
+        "a symbol-scoped check records no file dependency"
+    );
+
+    // A file-scoped check records the changed file and no symbol.
+    let file_scoped = record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "not_applicable",
+        &[],
+        false,
+    )
+    .expect("record a second judgement");
+    assert_eq!(file_scoped.judgement.outcome, Some(Outcome::NotApplicable));
+    assert_eq!(file_scoped.judgement.files, ["lib.ts"]);
+    assert_eq!(file_scoped.judgement.symbols, Vec::<String>::new());
+
+    // Both units are current at the head they were judged at.
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the candidate's coverage");
+    assert_eq!(units.len(), 2, "{units:?}");
+    for unit in &units {
+        assert_eq!(unit.state, CoverageState::Current);
+        assert_eq!(unit.staleness, None);
+    }
+    assert_eq!(unit_rows(database.path()).len(), 2);
+    assert_eq!(
+        dependency_rows(database.path()),
+        vec![
+            ("symbol".to_owned(), "lib.ts#value".to_owned()),
+            ("file".to_owned(), "lib.ts".to_owned()),
+        ]
+    );
+    assert_eq!(count(database.path(), "coverage_evidence"), 1);
+    assert_eq!(count(database.path(), "coverage_history"), 0);
+    let mut reopened = Database::open(repo).expect("reopen the store");
+    assert_eq!(
+        reopened
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage again"),
+        units,
+        "a read derives the state and rewrites nothing"
+    );
+}
+
+#[test]
+fn changing_a_symbol_the_check_declares_makes_it_stale_and_the_router_refuses_it() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record a judgement");
+
+    // A later commit changes the very symbol the judgement depended on.
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 5; }\nexport function helper() { return 2; }\n",
+    );
+    let moved = commit(repo, "change value again");
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the candidate's coverage");
+    let unit = state_of(&units, "correctness/behavior_contract");
+    assert_eq!(unit.state, CoverageState::Stale);
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::Symbol {
+            id: "lib.ts#value".to_owned()
+        }),
+        "the moved dependency is named"
+    );
+    assert!(
+        unit.staleness
+            .as_ref()
+            .expect("stale has a reason")
+            .message()
+            .contains("lib.ts#value"),
+        "{:?}",
+        unit.staleness
+    );
+
+    // The plan for that check is refused, and the refusal is recorded as history.
+    let (router, token) = claimed_router_job(&mut database, &fixture, &moved);
+    let plan = plan(
+        &fixture,
+        &moved,
+        "correctness",
+        &["correctness/behavior_contract"],
+        Observation::BehaviorChange,
+    );
+    let error = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect_err("a stale judgement is not a current verdict");
+    match &error {
+        Error::RouteCoverageStale { check, reason } => {
+            assert_eq!(check, "correctness/behavior_contract");
+            assert!(reason.contains("lib.ts#value"), "{reason}");
+            assert!(reason.contains("correctness/behavior_contract"), "{reason}");
+        }
+        other => panic!("unexpected refusal {other:?}"),
+    }
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+    assert_eq!(
+        count(database.path(), "jobs"),
+        1,
+        "no review work is enqueued for a refused plan"
+    );
+    let refusals = database.route_refusals().expect("list the refusals");
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].job_id, router.id);
+    assert_eq!(refusals[0].check, "correctness/behavior_contract");
+    assert!(refusals[0].reason.contains("lib.ts#value"));
+
+    // Re-judging at the current head makes the same check routable again.
+    let judged = record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &moved,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("re-judge at the current head");
+    assert_eq!(judged.state, CoverageState::Current);
+    let routed = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("the re-judged check routes on the same claim");
+    assert!(!routed.duplicate);
+}
+
+#[test]
+fn a_change_outside_the_judged_surface_keeps_the_unit_current() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record a symbol-scoped judgement");
+    record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "passed",
+        &["assets-and-config"],
+        false,
+    )
+    .expect("record a file-scoped judgement");
+
+    // A file the judgement never touched changes, and it is outside both
+    // dependency sets, so neither unit is invalidated: unrelated coverage keeps
+    // its state (AC-40).
+    write(repo, "util.ts", "export function utility() { return 7; }\n");
+    commit(repo, "unrelated change");
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the candidate's coverage");
+    assert_eq!(units.len(), 2);
+    for unit in &units {
+        assert_eq!(
+            unit.state,
+            CoverageState::Current,
+            "`{}` keeps its state: {:?}",
+            unit.judgement.check,
+            unit.staleness
+        );
+    }
+}
+
+#[test]
+fn a_new_symbol_in_a_judged_file_moves_file_coverage_and_leaves_symbol_coverage() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record a symbol-scoped judgement");
+    record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "passed",
+        &["assets-and-config"],
+        false,
+    )
+    .expect("record a file-scoped judgement");
+
+    // The judged file moves, but the symbol the symbol-scoped check recorded is
+    // untouched; the new definition is uncovered scope, not a stale dependency.
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 3; }\nexport function helper() { return 2; }\nexport function extra() { return 9; }\n",
+    );
+    commit(repo, "add extra");
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the candidate's coverage");
+    let files = state_of(&units, "security/crypto");
+    assert_eq!(files.state, CoverageState::Stale);
+    assert_eq!(
+        files.staleness,
+        Some(Staleness::File {
+            path: "lib.ts".to_owned()
+        })
+    );
+    let symbols = state_of(&units, "correctness/behavior_contract");
+    assert_eq!(symbols.state, CoverageState::Current, "{symbols:?}");
+}
+
+#[test]
+fn a_catalog_version_change_stales_only_the_units_whose_check_version_moved() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record the first unit");
+    record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "passed",
+        &["assets-and-config"],
+        false,
+    )
+    .expect("record the second unit");
+
+    // A store written by an earlier catalog judged `security/crypto` under
+    // version 1 while the installed record is version 2.
+    {
+        let connection =
+            rusqlite::Connection::open(database.path()).expect("open the store directly");
+        connection
+            .execute(
+                "UPDATE coverage_units SET catalog_version = ?1 WHERE check_id = 'security/crypto'",
+                [catalog::version() - 1],
+            )
+            .expect("simulate a judgement recorded by an earlier catalog");
+    }
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the candidate's coverage");
+    let moved = state_of(&units, "security/crypto");
+    assert_eq!(moved.state, CoverageState::Stale);
+    assert_eq!(
+        moved.staleness,
+        Some(Staleness::CatalogVersion {
+            judged: catalog::version() - 1,
+            installed: catalog::version(),
+        })
+    );
+    let kept = state_of(&units, "correctness/behavior_contract");
+    assert_eq!(kept.state, CoverageState::Current, "{kept:?}");
+
+    // A plan naming the stale check is refused, naming the version change.
+    let (router, token) = claimed_router_job(&mut database, &fixture, &fixture.head);
+    let stale_plan = plan(
+        &fixture,
+        &fixture.head,
+        "security",
+        &["security/crypto"],
+        Observation::SensitiveAsset,
+    );
+    let error = database
+        .submit_route(repo, &router.id, &token, &stale_plan)
+        .expect_err("the installed catalog changed under the judgement");
+    let message = error.to_string();
+    assert!(message.contains("security/crypto"), "{message}");
+    assert!(message.contains("catalog version"), "{message}");
+
+    // The unrelated unit is routable on the same claim, so only dependent
+    // coverage was invalidated.
+    let routed = database
+        .submit_route(
+            repo,
+            &router.id,
+            &token,
+            &plan(
+                &fixture,
+                &fixture.head,
+                "correctness",
+                &["correctness/behavior_contract"],
+                Observation::BehaviorChange,
+            ),
+        )
+        .expect("the unrelated unit is still current");
+    assert!(!routed.duplicate);
+    assert_eq!(
+        database.route_refusals().expect("list the refusals").len(),
+        1
+    );
+}
+
+#[test]
+fn an_unreviewed_check_is_routable_and_only_a_stale_judgement_blocks() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+
+    // Nothing was judged for `correctness/edge_cases`, which is what routing is
+    // for: the plan routes.
+    let (router, token) = claimed_router_job(&mut database, &fixture, &fixture.head);
+    let routed = database
+        .submit_route(
+            repo,
+            &router.id,
+            &token,
+            &plan(
+                &fixture,
+                &fixture.head,
+                "correctness",
+                &["correctness/edge_cases"],
+                Observation::BehaviorChange,
+            ),
+        )
+        .expect("an unreviewed check is routable");
+    assert!(!routed.duplicate);
+    assert_eq!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage"),
+        Vec::new(),
+        "routing records no coverage judgement of its own"
+    );
+}
+
+#[test]
+fn not_applicable_and_inconclusive_are_stored_and_reported_as_themselves() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let not_applicable = record(
+        &mut database,
+        &fixture,
+        "resilience/slo_compliance",
+        &fixture.head,
+        "not_applicable",
+        &["slo-definition"],
+        false,
+    )
+    .expect("record not_applicable");
+    let inconclusive = record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "inconclusive",
+        &["test-source"],
+        false,
+    )
+    .expect("record inconclusive");
+
+    assert_eq!(
+        not_applicable.judgement.outcome,
+        Some(Outcome::NotApplicable)
+    );
+    assert_eq!(inconclusive.judgement.outcome, Some(Outcome::Inconclusive));
+    assert!(!Outcome::NotApplicable.is_pass());
+    assert!(!Outcome::Inconclusive.is_pass());
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let stored: Vec<(String, Option<Outcome>)> = units
+        .iter()
+        .map(|unit| (unit.judgement.check.clone(), unit.judgement.outcome))
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            (
+                "correctness/test_determinism".to_owned(),
+                Some(Outcome::Inconclusive)
+            ),
+            (
+                "resilience/slo_compliance".to_owned(),
+                Some(Outcome::NotApplicable)
+            ),
+        ],
+        "both stay visible as themselves, neither as a pass"
+    );
+    assert_eq!(
+        unit_rows(database.path())
+            .into_iter()
+            .map(|(check, outcome, _)| (check, outcome))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "correctness/test_determinism".to_owned(),
+                Some("inconclusive".to_owned())
+            ),
+            (
+                "resilience/slo_compliance".to_owned(),
+                Some("not_applicable".to_owned())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_history_keeps_the_superseded_judgement() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record the first judgement");
+    let unit_id: i64 = {
+        let connection =
+            rusqlite::Connection::open(database.path()).expect("open the store directly");
+        connection
+            .query_row("SELECT id FROM coverage_units", [], |row| row.get(0))
+            .expect("read the unit id")
+    };
+
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 5; }\nexport function helper() { return 2; }\n",
+    );
+    let moved = commit(repo, "change value again");
+    let superseding = record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &moved,
+        "failed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("supersede the judgement at the new head");
+    assert!(!superseding.duplicate);
+    assert_eq!(superseding.state, CoverageState::Current);
+    assert_eq!(superseding.judgement.judged_commit, moved);
+
+    assert_eq!(
+        history_rows(database.path()),
+        vec![(
+            "correctness/behavior_contract".to_owned(),
+            Some("passed".to_owned()),
+            fixture.head.clone(),
+            Some(unit_id)
+        )],
+        "the superseded judgement stays visible"
+    );
+    assert_eq!(count(database.path(), "coverage_units"), 1);
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
+    let superseded_at: Option<String> = connection
+        .query_row("SELECT superseded_at FROM coverage_history", [], |row| {
+            row.get(0)
+        })
+        .expect("read the superseded time");
+    assert!(superseded_at.is_some());
+    let history_dependencies: Vec<(String, String)> = connection
+        .prepare("SELECT kind, value FROM coverage_history_dependencies ORDER BY position")
+        .expect("prepare the history dependency query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query the history dependencies")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the history dependencies");
+    assert_eq!(
+        history_dependencies,
+        vec![("symbol".to_owned(), "lib.ts#value".to_owned())],
+        "the superseded judgement keeps the dependencies it rested on"
+    );
+}
+
+#[test]
+fn a_judgement_at_a_commit_that_is_not_the_pinned_head_needs_the_historical_flag() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 5; }\nexport function helper() { return 2; }\n",
+    );
+    let moved = commit(repo, "change value again");
+
+    let error = record(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        &fixture.head,
+        "passed",
+        &["reachability"],
+        false,
+    )
+    .expect_err("the candidate is pinned at a newer commit");
+    match &error {
+        Error::CoverageCommitNotHead {
+            candidate,
+            commit,
+            head,
+        } => {
+            assert_eq!(candidate, &fixture.candidate.id);
+            assert_eq!(commit, &fixture.head);
+            assert_eq!(head, &moved);
+        }
+        other => panic!("unexpected refusal {other:?}"),
+    }
+    assert!(error.to_string().contains(&moved), "{error}");
+    assert_eq!(count(database.path(), "coverage_units"), 0);
+    assert_eq!(count(database.path(), "coverage_history"), 0);
+
+    let historical = record(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        &fixture.head,
+        "passed",
+        &["reachability"],
+        true,
+    )
+    .expect("a stated historical record is accepted");
+    assert!(historical.historical);
+    assert!(!historical.duplicate);
+    assert_eq!(
+        historical.state,
+        CoverageState::Unreviewed,
+        "a historical record never becomes the current judgement"
+    );
+    assert_eq!(count(database.path(), "coverage_units"), 0);
+    assert_eq!(
+        history_rows(database.path()),
+        vec![(
+            "maintainability/dead_code".to_owned(),
+            Some("passed".to_owned()),
+            fixture.head.clone(),
+            None
+        )]
+    );
+    assert_eq!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage"),
+        Vec::new()
+    );
+}
+
+#[test]
+fn recording_the_same_judgement_twice_is_idempotent_and_a_different_one_supersedes() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let first = record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "passed",
+        &["assets-and-config"],
+        false,
+    )
+    .expect("record the judgement");
+    let repeat = record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "passed",
+        &["assets-and-config"],
+        false,
+    )
+    .expect("a repeat is idempotent");
+    assert!(repeat.duplicate);
+    assert_eq!(repeat.judgement, first.judgement);
+    assert_eq!(count(database.path(), "coverage_units"), 1);
+    assert_eq!(count(database.path(), "coverage_history"), 0);
+    assert_eq!(count(database.path(), "coverage_evidence"), 1);
+
+    // A different judgement at the same head supersedes with history.
+    let different = record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "failed",
+        &["assets-and-config"],
+        false,
+    )
+    .expect("a different judgement supersedes");
+    assert!(!different.duplicate);
+    assert_eq!(different.judgement.outcome, Some(Outcome::Failed));
+    assert_eq!(count(database.path(), "coverage_units"), 1);
+    assert_eq!(count(database.path(), "coverage_history"), 1);
+    assert_eq!(
+        unit_rows(database.path()),
+        vec![(
+            "security/crypto".to_owned(),
+            Some("failed".to_owned()),
+            i64::from(catalog::version())
+        )]
+    );
+    // A repeat of a judgement that is already history is that judgement, so it
+    // adds no second history row.
+    let repeat_history = record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "passed",
+        &["assets-and-config"],
+        true,
+    )
+    .expect("a repeat of the stored history is accepted");
+    assert!(repeat_history.duplicate);
+    assert_eq!(count(database.path(), "coverage_history"), 1);
+
+    // A different historical judgement is kept beside the current one without
+    // becoming it.
+    let historical = record(
+        &mut database,
+        &fixture,
+        "security/crypto",
+        &fixture.head,
+        "inconclusive",
+        &["assets-and-config"],
+        true,
+    )
+    .expect("a different historical record is accepted");
+    assert!(!historical.duplicate);
+    assert!(historical.historical);
+    assert_eq!(count(database.path(), "coverage_history"), 2);
+    assert_eq!(
+        unit_rows(database.path())[0].1,
+        Some("failed".to_owned()),
+        "a historical record never overwrites the current judgement"
+    );
+}
+
+#[test]
+fn an_unknown_outcome_or_check_is_refused_and_nothing_is_written() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+
+    let error = record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "approved",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect_err("`approved` is not an outcome the record defines");
+    match &error {
+        Error::UnknownOutcome { check, outcome } => {
+            assert_eq!(check, "correctness/behavior_contract");
+            assert_eq!(outcome, "approved");
+        }
+        other => panic!("unexpected refusal {other:?}"),
+    }
+    assert!(error.to_string().contains("not_applicable"), "{error}");
+
+    let error = record(
+        &mut database,
+        &fixture,
+        "correctness/not_a_check",
+        &fixture.head,
+        "passed",
+        &[],
+        false,
+    )
+    .expect_err("the catalog defines no such check");
+    assert!(matches!(&error, Error::UnknownCheck { check } if check == "correctness/not_a_check"));
+
+    assert_eq!(count(database.path(), "coverage_units"), 0);
+    assert_eq!(count(database.path(), "coverage_history"), 0);
+
+    // The store is the same store the fixture describes.
+    assert_eq!(database_path(repo).expect("database path"), database.path());
+}

@@ -56,9 +56,25 @@ impl Outcome {
         }
     }
 
+    /// The outcome `name` spells, or `None` when it names none.
+    ///
+    /// The spellings are exact, so `PASSED`, `pass` and `not-applicable` name no
+    /// outcome: a submission is read as the contract spells it or refused.
+    pub fn from_name(name: &str) -> Option<Outcome> {
+        Outcome::ALL
+            .iter()
+            .copied()
+            .find(|outcome| outcome.as_str() == name)
+    }
+
     /// Whether the outcome is a pass. Nothing except `passed` is.
     pub const fn is_pass(self) -> bool {
         matches!(self, Outcome::Passed)
+    }
+
+    /// Every outcome's contract spelling, in declaration order.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Outcome::ALL.iter().map(|outcome| outcome.as_str())
     }
 }
 
@@ -369,6 +385,99 @@ impl AppliesWhen {
     }
 }
 
+/// What part of a change one declared invalidation dependency reads.
+///
+/// The prose of [`CheckRecord::invalidation`] is FR-05's wording for a reader;
+/// invalidation needs the read. [`dependency_kinds`] states it once per declared
+/// dependency, and [`CheckRecord::validate`] refuses a record whose entry states
+/// none, so editing a dependency's prose cannot silently lose the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyKind {
+    /// A symbol identity, `{file}#{name}`, from the symbol diff between the two
+    /// commits.
+    Symbol,
+    /// A repository-relative path from the file diff between the two commits.
+    File,
+}
+
+/// The kinds one declared invalidation dependency reads, or `None` when no record
+/// declares it.
+///
+/// The table below is the whole vocabulary: a record's dependency is one of its
+/// entries, and a coverage judgement records the concrete symbols and files of the
+/// change at the scope the entry states.
+pub fn dependency_kinds(dependency: &str) -> Option<&'static [DependencyKind]> {
+    DEPENDENCY_KINDS
+        .iter()
+        .find(|(name, _)| *name == dependency)
+        .map(|(_, kinds)| *kinds)
+}
+
+const SYMBOLS: &[DependencyKind] = &[DependencyKind::Symbol];
+const FILES: &[DependencyKind] = &[DependencyKind::File];
+
+/// Every declared invalidation dependency and what it reads.
+const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
+    // security identity
+    ("identity symbols", SYMBOLS),
+    ("entrypoints", SYMBOLS),
+    ("policy and guard definitions", SYMBOLS),
+    // security injection
+    ("source and sink symbols", SYMBOLS),
+    ("data transformations", SYMBOLS),
+    ("sanitization and guard definitions", SYMBOLS),
+    // security data
+    ("sensitive assets", FILES),
+    ("configuration and dependency versions", FILES),
+    ("tool and agent boundaries", FILES),
+    // correctness
+    ("behavior symbols and contracts", SYMBOLS),
+    ("state transitions", SYMBOLS),
+    ("callers and assertions", SYMBOLS),
+    // resilience
+    ("failure-path symbols", SYMBOLS),
+    ("cleanup and cancellation paths", SYMBOLS),
+    ("recovery and observability definitions", SYMBOLS),
+    // maintainability
+    ("module graph", SYMBOLS),
+    ("affected callers", SYMBOLS),
+    ("conventions and documentation", FILES),
+    // performance
+    ("hot path symbols", SYMBOLS),
+    ("workload assumptions", SYMBOLS),
+    ("benchmark artifacts", FILES),
+    // correctness/test_implementation_coupling
+    ("test file symbols", SYMBOLS),
+    ("the production symbols asserted on", SYMBOLS),
+    ("their signatures", SYMBOLS),
+    // correctness/test_determinism
+    ("the external inputs they touch", SYMBOLS),
+    ("fixtures and setup", FILES),
+    // maintainability/test_scope_cost
+    ("test symbols", SYMBOLS),
+    ("the flows the E2E exercises", SYMBOLS),
+    ("the narrower suites present", FILES),
+    // maintainability/dead_code
+    ("symbol reachability", SYMBOLS),
+    ("callers", SYMBOLS),
+    ("exports", SYMBOLS),
+    ("configuration references", FILES),
+    // maintainability/naming_contract
+    ("symbol signature", SYMBOLS),
+    ("its callers", SYMBOLS),
+    ("the module's existing conventions", FILES),
+    // resilience/rollback_reversibility
+    ("migration symbols", SYMBOLS),
+    ("schema and format versions", FILES),
+    ("deployment configuration", FILES),
+    // resilience/slo_compliance
+    ("SLO definitions", FILES),
+    ("the measured path", SYMBOLS),
+    ("its instrumentation", FILES),
+    // performance/unmeasured_optimization
+    ("the hot path", SYMBOLS),
+];
+
 /// The versioned record every check in both catalogs shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckRecord {
@@ -452,6 +561,13 @@ pub enum CatalogError {
     DuplicateId {
         /// The duplicated identifier.
         check: &'static str,
+    },
+    /// A declared invalidation dependency states no part of a change it reads.
+    UnclassifiedDependency {
+        /// The check being validated.
+        check: &'static str,
+        /// The dependency no record declares.
+        dependency: &'static str,
     },
 }
 
@@ -592,6 +708,12 @@ impl CheckRecord {
                     check: self.id,
                     field: "invalidation",
                     index,
+                });
+            }
+            if dependency_kinds(dependency).is_none() {
+                return Err(CatalogError::UnclassifiedDependency {
+                    check: self.id,
+                    dependency,
                 });
             }
         }

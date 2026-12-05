@@ -27,7 +27,7 @@ use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, Database, DuplicateElsewhere, Error as StorageError,
     FinalizationEntry, Finding, Job, OpenCandidate, RecordedEvent, ResultOutcome, RetentionPreview,
-    RouteObservation, RouteRefusal, Transition,
+    RouteObservation, RouteRefusal, Staleness, Transition,
 };
 use serde::Serialize;
 
@@ -100,6 +100,8 @@ enum Command {
     Worker(WorkerArgs),
     /// Print the lens manifest and reviewer prompt the check catalog derives.
     Catalog(CatalogArgs),
+    /// Report and record the check coverage one candidate carries.
+    Coverage(CoverageArgs),
 }
 
 #[derive(Debug, Args)]
@@ -641,6 +643,58 @@ struct CatalogRenderArgs {
 }
 
 #[derive(Debug, Args)]
+struct CoverageArgs {
+    #[command(subcommand)]
+    action: Option<CoverageAction>,
+
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Candidate whose coverage is reported; required unless a subcommand is used.
+    #[arg(long, value_name = "ID")]
+    candidate: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum CoverageAction {
+    /// Record one check's judgement of a candidate at a pinned commit.
+    Record(CoverageRecordArgs),
+}
+
+#[derive(Debug, Args)]
+struct CoverageRecordArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Candidate the judgement belongs to.
+    #[arg(long, value_name = "ID")]
+    candidate: String,
+
+    /// Check being judged, e.g. `correctness/behavior_contract`.
+    #[arg(long, value_name = "CHECK")]
+    check: String,
+
+    /// Outcome the check reached: passed, failed, not_applicable or inconclusive.
+    #[arg(long, value_name = "OUTCOME")]
+    outcome: String,
+
+    /// Commit the judgement was made at.
+    #[arg(long, value_name = "SHA")]
+    commit: String,
+
+    /// Evidence id the judgement rests on; repeat for each one.
+    #[arg(long = "evidence", value_name = "ID")]
+    evidence: Vec<String>,
+
+    /// Record a judgement at a commit that is not the candidate's pinned head.
+    ///
+    /// A historical judgement never becomes the current verdict; it is kept so a
+    /// late result stays visible instead of replacing newer coverage.
+    #[arg(long)]
+    historical: bool,
+}
+
+#[derive(Debug, Args)]
 struct WorkerRunArgs {
     /// Git repository whose store holds the isolated agent directory; defaults to the current directory.
     #[arg(long, value_name = "PATH", default_value = ".")]
@@ -1023,6 +1077,31 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&PromptReport::from(&prompt), &[]);
                 } else {
                     print!("{}", prompt.text);
+                }
+                Ok(())
+            }
+        },
+        Command::Coverage(args) => match &args.action {
+            Some(CoverageAction::Record(args)) => {
+                let report = record_coverage(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_coverage_record_human(&report);
+                }
+                Ok(())
+            }
+            None => {
+                let candidate = args.candidate.as_deref().ok_or_else(|| {
+                    Failure::invalid_usage(
+                        "`coverage` needs `--candidate`, or use `coverage record`".to_owned(),
+                    )
+                })?;
+                let report = coverage_report(&args.target, candidate)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_coverage_human(&report);
                 }
                 Ok(())
             }
@@ -1756,7 +1835,76 @@ fn route_failure(error: StorageError) -> Failure {
         StorageError::JobNotRoutable { .. }
         | StorageError::RoutePlanMismatch { .. }
         | StorageError::RouteGenerationSuperseded { .. }
-        | StorageError::RouteNotApplicable(_) => Failure::invalid_usage(error.to_string()),
+        | StorageError::RouteNotApplicable(_)
+        | StorageError::RouteCoverageStale { .. } => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
+    }
+}
+
+/// Report one candidate's coverage units with the state derived for each.
+fn coverage_report(target: &JobTargetArgs, candidate: &str) -> Result<CoverageReport, Failure> {
+    let database = Database::open(&target.repo).map_err(Failure::runtime)?;
+    let units = database
+        .coverage_state(candidate)
+        .map_err(Failure::runtime)?
+        .into_iter()
+        .map(CoverageUnitReport::from)
+        .collect();
+    Ok(CoverageReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        candidate_id: candidate.to_owned(),
+        units,
+    })
+}
+
+/// Record one check's judgement of a candidate.
+///
+/// The store validates the outcome against the check's record, records the
+/// dependencies the check declares and refuses a judgement at a commit that is
+/// not the candidate's pinned head unless the caller states it is historical.
+fn record_coverage(args: &CoverageRecordArgs) -> Result<CoverageRecordReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let evidence: Vec<&str> = args.evidence.iter().map(String::as_str).collect();
+    let recorded = database
+        .record_coverage(
+            &args.candidate,
+            &args.check,
+            &args.commit,
+            &args.outcome,
+            &evidence,
+            args.historical,
+        )
+        .map_err(coverage_failure)?;
+    Ok(CoverageRecordReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        candidate_id: recorded.judgement.candidate_id,
+        check: recorded.judgement.check,
+        outcome: recorded
+            .judgement
+            .outcome
+            .map(reviewgraph_core::catalog::Outcome::as_str),
+        catalog_version: recorded.judgement.catalog_version,
+        judged_commit: recorded.judgement.judged_commit,
+        evidence: recorded.judgement.evidence,
+        symbols: recorded.judgement.symbols,
+        files: recorded.judgement.files,
+        recorded_at: recorded.judgement.recorded_at,
+        state: recorded.state.name(),
+        stale_reason: recorded.staleness.as_ref().map(Staleness::message),
+        duplicate: recorded.duplicate,
+        historical: recorded.historical,
+    })
+}
+
+/// Classify a coverage refusal: a caller mistake is invalid usage, while a store
+/// or Git failure is this build's runtime failure.
+fn coverage_failure(error: StorageError) -> Failure {
+    match error {
+        StorageError::UnknownCheck { .. }
+        | StorageError::UnknownOutcome { .. }
+        | StorageError::CoverageCommitNotHead { .. } => Failure::invalid_usage(error.to_string()),
         other => Failure::runtime(other),
     }
 }
@@ -2284,6 +2432,45 @@ fn print_router_refusals_human(report: &RouteRefusalsReport) {
         );
     }
     println!("refusals {}", report.refusals.len());
+}
+
+fn print_coverage_human(report: &CoverageReport) {
+    println!("repository {}", report.repository);
+    println!("candidate {}", report.candidate_id);
+    for unit in &report.units {
+        println!(
+            "unit {} {} judged {} catalog {} state {}",
+            unit.check,
+            unit.outcome.unwrap_or("unreviewed"),
+            unit.judged_commit,
+            unit.catalog_version,
+            unit.state
+        );
+        if let Some(reason) = &unit.stale_reason {
+            println!("  stale {reason}");
+        }
+    }
+    println!("units {}", report.units.len());
+}
+
+fn print_coverage_record_human(report: &CoverageRecordReport) {
+    let outcome = if report.duplicate {
+        "already recorded"
+    } else if report.historical {
+        "recorded as history"
+    } else {
+        "recorded"
+    };
+    println!(
+        "coverage {} {} {outcome} state {}",
+        report.check,
+        report.outcome.unwrap_or("unreviewed"),
+        report.state
+    );
+    println!("judged {}", report.judged_commit);
+    if let Some(reason) = &report.stale_reason {
+        println!("stale {reason}");
+    }
 }
 
 fn print_router_submit_human(report: &RouterSubmitReport) {
@@ -3455,6 +3642,71 @@ struct ViolationsReport {
     repository: String,
     database: String,
     violations: Vec<ViolationReport>,
+}
+
+/// The coverage units one candidate carries, with the state derived for each.
+#[derive(Serialize)]
+struct CoverageReport {
+    repository: String,
+    database: String,
+    candidate_id: String,
+    units: Vec<CoverageUnitReport>,
+}
+
+/// One current coverage unit: its judgement, dependencies and derived state.
+#[derive(Serialize)]
+struct CoverageUnitReport {
+    check: String,
+    /// The recorded outcome; `None` is an unreviewed unit, never a pass.
+    outcome: Option<&'static str>,
+    judged_commit: String,
+    catalog_version: u32,
+    state: &'static str,
+    stale_reason: Option<String>,
+    evidence: Vec<String>,
+    symbols: Vec<String>,
+    files: Vec<String>,
+    recorded_at: String,
+}
+
+impl From<reviewgraph_storage::CoverageUnit> for CoverageUnitReport {
+    fn from(unit: reviewgraph_storage::CoverageUnit) -> Self {
+        Self {
+            check: unit.judgement.check,
+            outcome: unit
+                .judgement
+                .outcome
+                .map(reviewgraph_core::catalog::Outcome::as_str),
+            judged_commit: unit.judgement.judged_commit,
+            catalog_version: unit.judgement.catalog_version,
+            state: unit.state.name(),
+            stale_reason: unit.staleness.as_ref().map(Staleness::message),
+            evidence: unit.judgement.evidence,
+            symbols: unit.judgement.symbols,
+            files: unit.judgement.files,
+            recorded_at: unit.judgement.recorded_at,
+        }
+    }
+}
+
+/// One recorded judgement, as the store now holds it.
+#[derive(Serialize)]
+struct CoverageRecordReport {
+    repository: String,
+    database: String,
+    candidate_id: String,
+    check: String,
+    outcome: Option<&'static str>,
+    catalog_version: u32,
+    judged_commit: String,
+    evidence: Vec<String>,
+    symbols: Vec<String>,
+    files: Vec<String>,
+    recorded_at: String,
+    state: &'static str,
+    stale_reason: Option<String>,
+    duplicate: bool,
+    historical: bool,
 }
 
 /// One recorded protocol violation: the job, the refused tool and why.

@@ -235,6 +235,38 @@ pub enum Error {
         /// The identifier exactly as supplied by the caller.
         id: String,
     },
+    /// The check named by a coverage judgement is not a built-in check.
+    UnknownCheck {
+        /// The check identifier exactly as supplied by the caller.
+        check: String,
+    },
+    /// A coverage outcome is not one the check's record defines.
+    UnknownOutcome {
+        /// The check whose record was read.
+        check: String,
+        /// The outcome exactly as supplied by the caller.
+        outcome: String,
+    },
+    /// A judgement was submitted for a commit that is not the candidate's head.
+    CoverageCommitNotHead {
+        /// The candidate the judgement names.
+        candidate: String,
+        /// The commit the judgement was submitted for.
+        commit: String,
+        /// The commit the candidate's branch is pinned at now.
+        head: String,
+    },
+    /// A routing plan named a check whose coverage is stale.
+    ///
+    /// The cause carries the stable reason: the check and why its recorded
+    /// judgement no longer describes the pinned head. The refusal is history, so
+    /// the claim can still submit a plan whose checks are current.
+    RouteCoverageStale {
+        /// The check whose coverage is stale.
+        check: String,
+        /// Why it is stale, naming the check and what moved.
+        reason: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -394,6 +426,25 @@ impl fmt::Display for Error {
             Self::FindingNotFound { id } => {
                 write!(formatter, "no finding `{id}` in this repository")
             }
+            Self::UnknownCheck { check } => {
+                write!(formatter, "check `{check}` is not a built-in check")
+            }
+            Self::UnknownOutcome { check, outcome } => write!(
+                formatter,
+                "outcome `{outcome}` is not one the record for `{check}` defines: {}",
+                reviewgraph_core::catalog::Outcome::names()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::CoverageCommitNotHead {
+                candidate,
+                commit,
+                head,
+            } => write!(
+                formatter,
+                "candidate `{candidate}` is pinned at `{head}`, so a judgement at `{commit}` is not current; record it as historical if that is what it is"
+            ),
+            Self::RouteCoverageStale { reason, .. } => write!(formatter, "{reason}"),
         }
     }
 }

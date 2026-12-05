@@ -655,3 +655,52 @@ fn the_engine_reads_only_the_observations_the_committed_diff_answers() {
         );
     }
 }
+
+#[test]
+fn an_outcome_is_read_from_its_contract_spelling_and_nothing_else() {
+    for outcome in Outcome::ALL {
+        assert_eq!(
+            Outcome::from_name(outcome.as_str()),
+            Some(outcome),
+            "`{}` round-trips",
+            outcome.as_str()
+        );
+    }
+    assert_eq!(Outcome::from_name("PASSED"), None, "spellings are exact");
+    assert_eq!(Outcome::from_name("pass"), None);
+    assert_eq!(Outcome::from_name("not-applicable"), None);
+    assert_eq!(Outcome::from_name(""), None);
+}
+
+#[test]
+fn every_invalidation_dependency_states_the_part_of_the_change_it_reads() {
+    // The prose is FR-05's wording for a reader; invalidation needs the read, so
+    // every declared dependency states whether it resolves to symbols, files or
+    // both. A dependency that states neither cannot be recorded against a change.
+    for record in CHECKS {
+        for dependency in record.invalidation {
+            let kinds = catalog::dependency_kinds(dependency);
+            assert!(
+                kinds.is_some_and(|kinds| !kinds.is_empty()),
+                "`{}` dependency `{dependency}` states what it reads",
+                record.id
+            );
+        }
+    }
+    assert_eq!(
+        catalog::dependency_kinds("a dependency no record declares"),
+        None
+    );
+
+    // A record that declares a dependency the catalog cannot resolve is not a
+    // usable definition, so editing the prose cannot silently lose the read.
+    let mut record = *catalog::get("correctness/behavior_contract").expect("the record resolves");
+    record.invalidation = &["a dependency no record declares"];
+    assert_eq!(
+        record.validate(),
+        Err(CatalogError::UnclassifiedDependency {
+            check: "correctness/behavior_contract",
+            dependency: "a dependency no record declares",
+        })
+    );
+}

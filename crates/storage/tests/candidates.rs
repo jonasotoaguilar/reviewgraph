@@ -308,7 +308,7 @@ fn the_migration_runs_twice_and_records_the_schema_version() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
 }
 
 #[test]
@@ -436,7 +436,7 @@ fn schema_reaches_the_current_version_and_reapplies_nothing() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('candidates')")
         .unwrap()
