@@ -1089,3 +1089,57 @@ fn only_a_live_claim_can_record_a_refusal() {
     assert!(matches!(&error, Error::JobLeaseExpired { .. }), "{error:?}");
     assert_eq!(count(database.path(), "routing_decisions"), 0);
 }
+
+#[test]
+fn a_declaration_the_engine_also_read_is_redundant() {
+    // The commit renames a TypeScript definition, so the engine reads the rename
+    // itself; a plan that declares it anyway changes nothing, records nothing extra
+    // and replays as the same decision.
+    let fixture = fixture_with_a_test_change();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    let plan = RoutingPlan {
+        candidate_id: fixture.candidate.id.clone(),
+        commit: fixture.commit.clone(),
+        risk: "medium".to_owned(),
+        reviews: vec![ReviewSelection {
+            lens: "correctness".to_owned(),
+            checks: vec!["correctness/test_implementation_coupling".to_owned()],
+            symbols: Vec::new(),
+            reason: None,
+        }],
+        skipped: Vec::new(),
+        declared: vec![DeclaredObservation {
+            observation: Observation::TestChange,
+            reason: "the engine reads this already".to_owned(),
+        }],
+    };
+
+    let routed = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("the declared observation is ignored, not refused");
+    assert!(
+        routed
+            .observations
+            .iter()
+            .any(|observation| observation.observation == "test_change"
+                && observation.source == ObservationSource::Derived),
+        "{:?}",
+        routed.observations
+    );
+    assert!(
+        routed
+            .observations
+            .iter()
+            .all(|observation| observation.source == ObservationSource::Derived),
+        "a redundant declaration is not recorded as a claim: {:?}",
+        routed.observations
+    );
+
+    let repeat = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("the same plan is still the same decision");
+    assert!(repeat.duplicate);
+    assert_eq!(repeat.observations, routed.observations);
+}

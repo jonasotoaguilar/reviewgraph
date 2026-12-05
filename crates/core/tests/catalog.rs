@@ -616,25 +616,42 @@ fn every_observation_round_trips_through_its_contract_name() {
 
 #[test]
 fn the_engine_reads_only_the_observations_the_committed_diff_answers() {
-    // What the pinned change answers by itself. Everything else is a property of
-    // the change the router has to declare, and a declaration of one of these is
-    // ignored in favour of the engine's own read.
-    let derived: Vec<&str> = Observation::ALL
+    // What the engine always reads from the change itself: a plan cannot claim one
+    // of these, because the change would contradict it.
+    let always: Vec<&str> = Observation::ALL
         .iter()
-        .filter(|observation| observation.derived())
+        .filter(|observation| observation.always_read())
         .map(|observation| observation.name())
         .collect();
     assert_eq!(
-        derived,
+        always,
         [
             "structure_change",
             "test_change",
             "symbol_added",
             "symbol_changed",
-            "symbol_renamed",
             "sole_caller_removed",
             "migration",
             "format_change",
         ]
     );
+
+    // What the engine reads only from the definitions it parses, so a router may
+    // still declare it for a language the extractor does not read.
+    let parsed: Vec<&str> = Observation::ALL
+        .iter()
+        .filter(|observation| observation.parsed())
+        .map(|observation| observation.name())
+        .collect();
+    assert_eq!(parsed, ["symbol_renamed", "signature_changed"]);
+
+    // The two sets are disjoint: an observation is either one the change always
+    // reads, one only the parsed diff reads, or neither.
+    for observation in Observation::ALL {
+        assert!(
+            !(observation.always_read() && observation.parsed()),
+            "`{}` is in exactly one of the two read sets",
+            observation.name()
+        );
+    }
 }

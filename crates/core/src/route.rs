@@ -171,16 +171,20 @@ impl ChangeEvidence {
         self
     }
 
-    /// The evidence with what the router declared, minus what the engine reads
-    /// itself.
+    /// The evidence with what the router declared, minus what the change itself
+    /// reads.
     ///
-    /// A declaration of a derived observation is ignored: the engine read the
-    /// pinned change, so a plan cannot claim a test change that did not happen.
+    /// A declaration of an always-read observation is ignored: the engine read the
+    /// pinned change, so a plan cannot claim a test change that did not happen. A
+    /// declaration of a parsed one is taken, because the engine only parses some
+    /// languages and the change may show nothing; when the engine also read it, the
+    /// fact is already here and the claim changes nothing.
     pub fn declaring(mut self, declared: &[DeclaredObservation]) -> Self {
         for entry in declared {
-            if !entry.observation.derived() {
-                self.observations.insert(entry.observation);
+            if entry.observation.always_read() {
+                continue;
             }
+            self.observations.insert(entry.observation);
         }
         self
     }
@@ -202,25 +206,47 @@ pub fn evidence_for(plan: &RoutingPlan, derived: &ChangeEvidence) -> ChangeEvide
     derived.clone().declaring(&plan.declared)
 }
 
+/// The declarations that decide anything for this change.
+///
+/// A declaration of an always-read observation is dropped, and so is one the engine
+/// already read for this change: the first would let a plan claim a fact the change
+/// contradicts, the second is redundant. What is left is what the store records as
+/// the router's claim and what a replay compares against it.
+pub fn effective_declarations<'a>(
+    plan: &'a RoutingPlan,
+    derived: &'a ChangeEvidence,
+) -> impl Iterator<Item = &'a DeclaredObservation> {
+    plan.declared.iter().filter(move |entry| {
+        !entry.observation.always_read() && !derived.observed(entry.observation)
+    })
+}
+
 /// What the engine can observe about one committed change.
 ///
 /// The facts are the committed diff and nothing else: the changed files and their
 /// kinds, and the symbol-granular diff between the pinned base and head. No
 /// reviewer input reaches this.
 ///
-/// The engine reads `test_change`, `migration`, `format_change`,
-/// `symbol_added`, `symbol_changed`, `symbol_renamed` (including a definition
-/// moved to another file), `sole_caller_removed` and `structure_change`, plus
-/// `signature_changed` for the definitions it can compare — and a router may
-/// still declare a signature change in a language the engine does not parse.
-/// Everything else is **declared-only**, because no committed text answers it:
-/// `identity_boundary`, `untrusted_input_path`, `dangerous_sink`,
-/// `sensitive_asset`, `behavior_change`, `failure_path`, `workload_sensitive`,
+/// What the engine reads splits in two, and the reason is that parsing is
+/// language-bound while reading file kinds and symbol sets is not.
+///
+/// **Always read, never declarable**: `test_change`, `migration`,
+/// `format_change`, `symbol_added`, `symbol_changed`, `sole_caller_removed` and
+/// `structure_change`. The change contradicts a plan that claims one of these it
+/// did not show.
+///
+/// **Read from the definitions the extractor parses, so still declarable**:
+/// `symbol_renamed` (including a definition moved to another file) and
+/// `signature_changed`. A rename in a language this build does not parse leaves no
+/// trace, so the router's declaration stands; one the engine also read is
+/// redundant and changes nothing.
+///
+/// **Declared-only**, because no committed text answers it: `identity_boundary`,
+/// `untrusted_input_path`, `dangerous_sink`, `sensitive_asset`,
+/// `behavior_change`, `failure_path`, `workload_sensitive`,
 /// `internal_shape_coupling`, `uncontrolled_test_input`, `e2e_test`,
 /// `destructive_write`, `deploy_order_sensitive`, `slo_defined`, `hot_path`,
-/// `cache_added`, `batching`, `algorithm_change` and `benchmark_present`. A
-/// declaration of a derived observation is ignored in favour of the read; a
-/// declared-only one is taken as the router's claim.
+/// `cache_added`, `batching`, `algorithm_change` and `benchmark_present`.
 pub fn derive(
     delta: &CommitDelta,
     base: &CommittedSources,

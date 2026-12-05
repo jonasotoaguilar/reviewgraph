@@ -727,14 +727,15 @@ fn a_pure_rename_is_a_rename_and_not_an_add_plus_a_removal() {
     write(
         repo,
         "lib.ts",
-        "export function target() { return 1; }\nexport function caller() { return target(); }\n",
+        "export function target() { const total = value * 2; return total + offset; }\nexport function caller() { return target(); }\n",
     );
     let base = commit(repo, "base");
-    // The definition and the one call site are renamed together.
+    // The definition and the one call site are renamed together, and the body is
+    // substantial enough to be evidence of continuity.
     write(
         repo,
         "lib.ts",
-        "export function amount() { return 1; }\nexport function caller() { return amount(); }\n",
+        "export function amount() { const total = value * 2; return total + offset; }\nexport function caller() { return amount(); }\n",
     );
     let head = commit(repo, "rename target");
 
@@ -832,13 +833,13 @@ fn a_rename_that_changes_the_signature_says_so() {
     write(
         repo,
         "lib.ts",
-        "export function target(a: number) { return a; }\n",
+        "export function target(a: number) { const total = attempts.length; return total + a; }\n",
     );
     let base = commit(repo, "base");
     write(
         repo,
         "lib.ts",
-        "export function amount(a: number, b: number) { return a; }\n",
+        "export function amount(a: number, b: number) { const total = attempts.length; return total + a; }\n",
     );
     let head = commit(repo, "rename and widen");
 
@@ -1015,5 +1016,155 @@ fn an_empty_check_list_routes_no_lens() {
             .map(|review| review.lens.as_str())
             .collect::<Vec<_>>(),
         ["correctness"]
+    );
+}
+
+#[test]
+fn a_trivial_body_shared_with_an_unrelated_symbol_is_not_a_rename() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/admin.ts",
+        "export function adminRetry() { return 0; }\n",
+    );
+    let base = commit(repo, "base");
+    // One symbol is deleted, an unrelated one appears elsewhere, and their trivial
+    // one-line bodies normalise to the same text.
+    std::fs::remove_file(repo.join("src/admin.ts")).expect("remove the old file");
+    write(
+        repo,
+        "src/status.ts",
+        "export function statusPlaceholder() { return 0; }\n",
+    );
+    let head = commit(repo, "replace the retry helper");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        !evidence.observed(Observation::SymbolRenamed),
+        "a trivial body is not evidence of continuity: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(
+        evidence.observed(Observation::SymbolAdded),
+        "the addition is still reported"
+    );
+    assert!(
+        route::select(&evidence).selects("maintainability/dead_code"),
+        "dead_code's applicability follows the addition"
+    );
+}
+
+#[test]
+fn a_real_rename_of_a_non_trivial_body_still_pairs() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/retry.ts",
+        "export function adminRetry() { const total = attempts.length; return total * baseDelay; }\n",
+    );
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "src/retry.ts",
+        "export function statusRetry() { const total = attempts.length; return total * baseDelay; }\n",
+    );
+    let head = commit(repo, "rename the helper");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolRenamed),
+        "{:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(!evidence.observed(Observation::SymbolAdded));
+}
+
+#[test]
+fn the_declarable_set_is_the_parsed_one() {
+    // A rename in a language the engine does not parse is still the router's to
+    // declare, because parsing is language-bound.
+    let renamed = ChangeEvidence::new().declaring(&[declared(
+        Observation::SymbolRenamed,
+        "the Python function was renamed",
+    )]);
+    assert!(renamed.observed(Observation::SymbolRenamed));
+    assert!(
+        route::select(&renamed).selects("maintainability/naming_contract"),
+        "the declaration reaches the check"
+    );
+    let signature = ChangeEvidence::new().declaring(&[declared(
+        Observation::SignatureChanged,
+        "the Python signature changed",
+    )]);
+    assert!(signature.observed(Observation::SignatureChanged));
+
+    // Reading file kinds and symbol sets is not language-bound, so a claim the
+    // change contradicts is never believed.
+    for observation in [
+        Observation::TestChange,
+        Observation::Migration,
+        Observation::FormatChange,
+        Observation::SymbolAdded,
+        Observation::SymbolChanged,
+        Observation::SoleCallerRemoved,
+        Observation::StructureChange,
+    ] {
+        assert!(
+            observation.always_read(),
+            "`{observation:?}` is read from the change itself"
+        );
+        let claimed =
+            ChangeEvidence::new().declaring(&[declared(observation, "the router says so")]);
+        assert!(
+            !claimed.observed(observation),
+            "a declared `{observation:?}` is ignored"
+        );
+    }
+}
+
+#[test]
+fn a_declaration_the_engine_also_read_is_redundant() {
+    let document = Document::Object(vec![
+        ("candidate_id", Document::Text("candidate-uuid")),
+        ("commit", Document::Text("full-git-sha")),
+        ("risk", Document::Text("medium")),
+        (
+            "reviews",
+            Document::Array(vec![review(
+                "maintainability",
+                &["maintainability/naming_contract"],
+            )]),
+        ),
+        ("skipped", Document::Array(Vec::new())),
+        (
+            "declared",
+            Document::Array(vec![Document::Object(vec![
+                ("observation", Document::Text("symbol_renamed")),
+                ("reason", Document::Text("the definition was renamed")),
+            ])]),
+        ),
+    ]);
+    let plan = route::plan(&document).expect("the plan is valid routing work");
+
+    // The engine read the rename, so the claim is redundant: it is not part of the
+    // effective plan, and the check is selected once because the fact is read.
+    let read = ChangeEvidence::new().observing(Observation::SymbolRenamed);
+    assert_eq!(route::effective_declarations(&plan, &read).count(), 0);
+    assert!(
+        route::select(&route::evidence_for(&plan, &read))
+            .selects("maintainability/naming_contract")
+    );
+
+    // With nothing read — a language the extractor does not parse — the claim is
+    // what enables the check.
+    let nothing = ChangeEvidence::new();
+    assert_eq!(route::effective_declarations(&plan, &nothing).count(), 1);
+    assert!(
+        route::select(&route::evidence_for(&plan, &nothing))
+            .selects("maintainability/naming_contract")
     );
 }

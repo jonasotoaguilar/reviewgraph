@@ -50,15 +50,23 @@ pub struct ChangedSymbol {
     pub lost_callers: Vec<Caller>,
 }
 
-/// One definition whose committed span text is the same symbol under another
-/// name, another path, or both.
+/// One definition that the change moved: the same symbol under another name,
+/// another path, or both.
 ///
-/// Detection is text identity: the base text and the head text are equal once
-/// each definition's own name is replaced by a placeholder, so a pure rename or a
-/// move is one symbol that changed place instead of an addition plus a removal.
-/// A body that did not survive is not paired — that really is a removal and an
-/// addition — and a body that survived a changed signature is the same definition
-/// with `signature_changed` set.
+/// A pairing is only made on evidence of continuity, in two passes. The first pass
+/// pairs a removed and an added definition that share a name, a kind and a body,
+/// which is also what makes a swap of identical bodies between files deterministic.
+/// The second pass pairs what is left by an identical body once each definition's
+/// own name is normalised, and only when that body carries at least
+/// [`MIN_PAIRING_TOKENS`] significant tokens — a trivial one-liner is deliberately
+/// reported as an addition and a removal, because two unrelated helpers can share
+/// one.
+///
+/// Where continuity cannot be established the answer is an addition plus a
+/// removal, never a pairing: a body equal to more than one candidate on either
+/// side is ambiguous and stays unpaired, and a rename that also rewrites the body
+/// is reported as an addition and a removal. Over-selecting review is safer than
+/// hiding one behind an inferred move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedDefinition {
     /// Repository-relative path the definition had at the base.
@@ -101,7 +109,7 @@ pub struct ChangeImpact {
     /// A changed symbol can have unresolved callers: those call sites stay visible
     /// here instead of being silently absent from the impact surface.
     pub unresolved: Vec<UnresolvedCall>,
-    /// Definitions that only changed name or path, in removal order.
+    /// Definitions that only changed name or path, sorted by base file and name.
     pub moved: Vec<MovedDefinition>,
     /// Definitions that lost their only caller, sorted by file and name.
     pub orphaned: Vec<OrphanedDefinition>,
@@ -221,60 +229,125 @@ fn body(text: &str) -> &str {
     &text[signature(text).len()..]
 }
 
+/// The smallest body, in significant tokens, that may be paired by its text alone.
+///
+/// A token is significant when it is a run of two or more alphanumeric characters,
+/// so `{ return 0; }` has one while
+/// `{ const total = attempts.length; return total * baseDelay; }` has seven. A
+/// trivial one-liner is deliberately reported as an addition and a removal: two
+/// unrelated helpers can share one, so it is not evidence that the definitions are
+/// the same.
+const MIN_PAIRING_TOKENS: usize = 3;
+
+/// How many significant tokens `body` carries.
+fn significant_tokens(body: &str) -> usize {
+    body.split(|character: char| !character.is_alphanumeric())
+        .filter(|token| token.len() >= 2)
+        .count()
+}
+
+/// Whether the signature changed between two name-normalised definition texts.
+fn signature_changed(before: &str, after: &str) -> bool {
+    signature(before) != signature(after)
+}
+
 /// Pair the removed and added definitions that are the same symbol under another
 /// name or path.
 ///
-/// An identical name-normalised text is the same definition moved or renamed. A
-/// body that survived an altered signature is the same definition too, so a move
-/// that widened a parameter list is still one definition; anything else stays a
-/// removal and an addition.
+/// The name pass comes first: a removed `X` and an added `X` that share a kind and
+/// a body are one definition moved, whichever file they sit in, and taking the
+/// name first resolves a swap of identical bodies deterministically. The body pass
+/// then pairs the rest by an identical, non-trivial body, and only when exactly one
+/// candidate sits on each side: an ambiguous body is not evidence of anything.
 fn moved_definitions(
     base: &CommittedSources,
     candidate: &CommittedSources,
     removed: &[&Symbol],
     added: &[&Symbol],
 ) -> Result<Vec<MovedDefinition>, Error> {
+    let removed_texts: Vec<String> = removed
+        .iter()
+        .map(|symbol| normalised_text(base, symbol))
+        .collect::<Result<_, _>>()?;
     let added_texts: Vec<String> = added
         .iter()
         .map(|symbol| normalised_text(candidate, symbol))
         .collect::<Result<_, _>>()?;
-    let mut used = vec![false; added_texts.len()];
     let mut moved = Vec::new();
-    let mut unmatched: Vec<(&Symbol, String)> = Vec::new();
+    let mut removed_used = vec![false; removed_texts.len()];
+    let mut added_used = vec![false; added_texts.len()];
 
-    for symbol in removed {
-        let text = normalised_text(base, symbol)?;
-        let found = added_texts
+    // First pass: the same name, the same kind and the same body, wherever it moved.
+    for (index, symbol) in removed.iter().enumerate() {
+        let found = added
             .iter()
             .enumerate()
-            .find(|(index, other)| !used[*index] && **other == text)
-            .map(|(index, _)| index);
-        match found {
-            Some(index) => {
-                used[index] = true;
-                moved.push(moved_definition(symbol, added[index], false));
-            }
-            None => unmatched.push((symbol, text)),
+            .position(|(other, candidate_symbol)| {
+                !added_used[other]
+                    && candidate_symbol.name == symbol.name
+                    && candidate_symbol.kind == symbol.kind
+                    && body(&added_texts[other]) == body(&removed_texts[index])
+            });
+        if let Some(other) = found {
+            removed_used[index] = true;
+            added_used[other] = true;
+            moved.push(moved_definition(
+                symbol,
+                added[other],
+                signature_changed(&removed_texts[index], &added_texts[other]),
+            ));
         }
     }
 
-    for (symbol, text) in unmatched {
-        let found = added_texts
-            .iter()
-            .enumerate()
-            .find(|(index, other)| {
-                !used[*index]
-                    && !body(other).is_empty()
-                    && body(other) == body(&text)
-                    && signature(other) != signature(&text)
-            })
-            .map(|(index, _)| index);
-        if let Some(index) = found {
-            used[index] = true;
-            moved.push(moved_definition(symbol, added[index], true));
+    // Second pass: the same non-trivial body under another name, and only when
+    // nothing else could be it.
+    let mut removed_bodies: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, text) in removed_texts.iter().enumerate() {
+        if !removed_used[index] {
+            removed_bodies.entry(body(text)).or_default().push(index);
         }
     }
+    let mut added_bodies: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, text) in added_texts.iter().enumerate() {
+        if !added_used[index] {
+            added_bodies.entry(body(text)).or_default().push(index);
+        }
+    }
+    for (shape, removed_at) in removed_bodies {
+        if significant_tokens(shape) < MIN_PAIRING_TOKENS {
+            continue;
+        }
+        let Some(added_at) = added_bodies.get(shape) else {
+            continue;
+        };
+        if removed_at.len() != 1 || added_at.len() != 1 {
+            continue;
+        }
+        let (removed_index, added_index) = (removed_at[0], added_at[0]);
+        if removed[removed_index].kind != added[added_index].kind {
+            continue;
+        }
+        moved.push(moved_definition(
+            removed[removed_index],
+            added[added_index],
+            signature_changed(&removed_texts[removed_index], &added_texts[added_index]),
+        ));
+    }
 
+    moved.sort_by(|left, right| {
+        (
+            &left.from_file,
+            &left.from_name,
+            &left.to_file,
+            &left.to_name,
+        )
+            .cmp(&(
+                &right.from_file,
+                &right.from_name,
+                &right.to_file,
+                &right.to_name,
+            ))
+    });
     Ok(moved)
 }
 

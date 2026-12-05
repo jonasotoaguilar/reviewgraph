@@ -1142,13 +1142,15 @@ pub struct ProtocolViolation {
 
 /// Whether the stored decision is exactly the plan submitted again.
 ///
-/// A declaration the engine ignored is not part of the effective plan, so a
-/// replay that changes only one is still a duplicate of the decision it repeated.
+/// A declaration that took no effect — an always-read fact, or one the engine
+/// already read for this change — is not part of the effective plan, so a replay
+/// that changes only one is still a duplicate of the decision it repeated.
 fn decision_matches(
     connection: &Connection,
     repository_id: i64,
     job_id: &str,
     plan: &RoutingPlan,
+    derived: &ChangeEvidence,
 ) -> Result<bool, Error> {
     let stored: Option<(i64, String)> = connection
         .query_row(
@@ -1180,7 +1182,7 @@ fn decision_matches(
     if rows.len() != plan.reviews.len() {
         return Ok(false);
     }
-    if stored_declarations(connection, decision_id)? != submitted_declarations(plan) {
+    if stored_declarations(connection, decision_id)? != submitted_declarations(plan, derived) {
         return Ok(false);
     }
     for ((position, lens, reason), review) in rows.iter().zip(&plan.reviews) {
@@ -2568,13 +2570,18 @@ impl Database {
                 job: job.commit.clone(),
             });
         }
+        // What the change makes applicable, read from the pinned commits and
+        // merged with what the plan declared. It is settled before the replay is
+        // answered, because which declarations took effect is part of the plan's
+        // identity.
+        let derived = route_evidence(worktree, &transaction, repository_id, &job)?;
         // One router job has one routing decision: a retry reports the stored
         // decision and its jobs, and enqueues nothing.
         if let Some(routed) = select_routed(&transaction, repository_id, &job)? {
             // A replay is the same plan, not merely the same binding: a plan that
             // selects different work must be refused rather than answered with a
             // decision it never made.
-            if !decision_matches(&transaction, repository_id, &job.id, plan)? {
+            if !decision_matches(&transaction, repository_id, &job.id, plan, &derived)? {
                 return Err(Error::RouteReplayMismatch { id: id.to_owned() });
             }
             transaction.commit()?;
@@ -2611,10 +2618,7 @@ impl Database {
             });
         }
 
-        // What the change makes applicable, read from the pinned commits and
-        // merged with what the plan declared: a plan cannot assign a reviewer a
-        // check the change does not reach.
-        let derived = route_evidence(worktree, &transaction, repository_id, &job)?;
+        // A plan cannot assign a reviewer a check the change does not reach.
         if let Some(unapplicable) =
             route::find_unapplicable(plan, &route::evidence_for(plan, &derived))
         {
@@ -5352,11 +5356,7 @@ fn record_observations(
             reason: None,
         });
     }
-    for entry in plan
-        .declared
-        .iter()
-        .filter(|entry| !entry.observation.derived())
-    {
+    for entry in route::effective_declarations(plan, derived) {
         let position = observations.len() as i64;
         connection.execute(
             "INSERT INTO routing_observations
@@ -5404,11 +5404,9 @@ fn stored_observations(
     Ok(observations)
 }
 
-/// The declarations a plan would record: the ones the engine could not derive.
-fn submitted_declarations(plan: &RoutingPlan) -> Vec<(String, String)> {
-    plan.declared
-        .iter()
-        .filter(|entry| !entry.observation.derived())
+/// The declarations a plan records: the ones the engine did not read for it.
+fn submitted_declarations(plan: &RoutingPlan, derived: &ChangeEvidence) -> Vec<(String, String)> {
+    route::effective_declarations(plan, derived)
         .map(|entry| (entry.observation.name().to_owned(), entry.reason.clone()))
         .collect()
 }

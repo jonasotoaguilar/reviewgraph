@@ -303,15 +303,14 @@ impl Observation {
             .map(|observation| observation.name())
     }
 
-    /// Whether the engine derives this observation from the pinned change, so a
-    /// router's declaration of it is ignored in favour of the read.
+    /// Whether the engine always reads this observation from the change itself, so
+    /// a router's declaration of it is ignored.
     ///
-    /// The committed diff answers these by itself: a changed test file, a
-    /// migration or a format path, a definition added, changed, renamed or moved,
-    /// a definition whose only caller went away, and the callers such a change
-    /// altered. [`crate::route::derive`] states the whole boundary, including the
-    /// observations that stay declared-only.
-    pub const fn derived(self) -> bool {
+    /// Reading file kinds and symbol sets is not language-bound: a commit either
+    /// touches a test, a migration or a format, or it does not, and a symbol set
+    /// either gained, changed or lost a definition. A declaration of these is a
+    /// claim the change contradicts, so selection never believes it.
+    pub const fn always_read(self) -> bool {
         matches!(
             self,
             Observation::TestChange
@@ -319,9 +318,22 @@ impl Observation {
                 | Observation::FormatChange
                 | Observation::SymbolAdded
                 | Observation::SymbolChanged
-                | Observation::SymbolRenamed
                 | Observation::SoleCallerRemoved
                 | Observation::StructureChange
+        )
+    }
+
+    /// Whether the engine derives this observation only from the definitions it
+    /// parses, so a declaration still stands when the engine derived nothing.
+    ///
+    /// Parsing is language-bound: the symbol diff covers the languages the
+    /// extractor reads, and a rename or a signature change in any other language
+    /// leaves no trace. A declaration of these is therefore accepted, and one the
+    /// engine also read changes nothing because selection reads the fact once.
+    pub const fn parsed(self) -> bool {
+        matches!(
+            self,
+            Observation::SymbolRenamed | Observation::SignatureChanged
         )
     }
 }
