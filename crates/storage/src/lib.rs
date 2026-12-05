@@ -29,7 +29,33 @@
 //! for that attempt: the findings whose symbols intersect the change computed
 //! from the committed trees of the job's commit and its candidate base, selected
 //! by the engine instead of by the model. A related query before that point is
-//! refused and that refusal is recorded as a protocol violation.
+//! refused and that refusal is recorded as a protocol violation. The read also
+//! records the snapshot it returned, and reconciliation validates each proposal
+//! against that snapshot and the stored state only: a finding the claim was not
+//! shown is refused, a fingerprint shown for another finding is a protocol
+//! violation, and a proposal the finding has moved past is kept as stale history
+//! instead of overwriting a newer reconciliation. A finding's fingerprint is bound
+//! to its own identifier and revision, so every applied change — a state-only one
+//! included — moves it, and two claims holding the same value cannot both apply.
+//! Every proposal is recorded, applied or not, and a finding no proposal names is
+//! never transitioned.
+//!
+//! Coverage is tracked per check and candidate: one current unit per pair, with the
+//! check's own version (the digest of its definition), judged commit, outcome,
+//! evidence and the dependencies the check's `invalidation` field declares at judging
+//! time. A symbol dependency is the reviewed change's changed definition; a file
+//! dependency is a path kind, so any file of a declared kind that changes
+//! invalidates the unit. The state a read reports is derived, never written: a unit
+//! is stale when the check's definition version moved or a recorded dependency
+//! changed between the judged commit and the candidate's head, and a superseded
+//! judgement is kept in history instead of being overwritten.
+//! The router refuses a plan that names a stale check, because an old verdict is not
+//! a current one.
+//!
+//! Three things this model deliberately does not do. Reading a reviewer's submission
+//! into coverage — validating the evidence a judgement claims — is the T5 outcome
+//! gate. The independent challenge of a resolved finding is W7. Promotion of coverage
+//! across candidates, and its conservative invalidation on merge, is W10.
 
 pub mod daemon;
 mod error;
@@ -42,16 +68,30 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
-use reviewgraph_core::reconcile::{ANALYSIS_MISSING_REASON, RELATED_TOOL};
-use reviewgraph_core::route::{RoutingPlan, SkippedLens};
+use reviewgraph_core::paths::{PathKind, path_kinds};
+use reviewgraph_core::reconcile::{
+    ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
+    CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
+    EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_NOT_VERIFIABLE_REASON,
+    EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON,
+    FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON, MISSING_EVIDENCE_REASON,
+    MISSING_REASON_REASON, NO_BASELINE_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON, Operation,
+    OperationKind, RELATED_TOOL, RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL,
+    SYMBOL_NOT_FOUND_REASON, commit_path_shape, commit_reference, duplicate_of,
+    finding_fingerprint, missing_symbols, plain_path, scope_file, source_hash, symbol_id,
+    symbol_sources,
+};
+use reviewgraph_core::route::{self, ChangeEvidence, RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
+use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -384,6 +424,238 @@ CREATE INDEX protocol_violations_by_job
     ON protocol_violations (job_id);
 ";
 
+/// Schema version twelve: the reconciliation of a reviewer's proposals.
+///
+/// A reconciliation row is one claim attempt's validated payload, with the commit
+/// and generation it was validated against; the unique job and attempt is the rule
+/// that one claim reconciles once, so an identical repeat is a replay and a
+/// different payload is refused. A transition row is one proposal, applied or not,
+/// with the states it moved between, the evidence and reason it carried, the pinned
+/// commit it was validated against and the fingerprint it echoed beside the one the
+/// finding held: a stale proposal is therefore kept as history instead of being
+/// dropped or applied. An evidence row is one identifier attached to a finding, so
+/// `enrich` can refuse evidence that is already attached instead of counting it
+/// twice. A `related_shown` row is one finding the engine sent a claim, with the
+/// fingerprint it carried at that moment: reconciliation validates a proposal
+/// against what the claim was shown instead of recomputing history from live rows.
+/// A finding carries the revision its fingerprint is bound to, so every applied
+/// transition — including a state-only one — moves it. A transition that refuses a
+/// `create` as a duplicate keeps the shown finding's id in
+/// `duplicate_finding_id`, while a refusal against a key the claim was not shown
+/// leaves it NULL: finalization cites only a finding that was really shown instead
+/// of guessing from the reason text. The analysis row gains the
+/// moment its claim successfully read history, which is what gates reconciliation
+/// on the read the ordering requires.
+///
+/// This version is still unmerged and is written in place. A store created by an
+/// earlier schema-12 build advertises version 12 without the columns and tables
+/// this one adds — `findings.revision` and `related_shown` (`6b67c60`),
+/// `finding_symbols.seen_commit` (`6b67c60`), `finding_symbols.origin` with
+/// `finding_symbols.seen_hash` (`b9350e0`) and
+/// `finding_transitions.duplicate_finding_id` (`0adbb51`) — so it is not upgraded
+/// by this build and must be recreated.
+const MIGRATION_12: &str = "
+ALTER TABLE analyses ADD COLUMN related_at TEXT;
+
+ALTER TABLE findings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE reconciliations (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    attempt INTEGER NOT NULL,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (job_id, attempt)
+);
+
+CREATE TABLE finding_transitions (
+    id INTEGER PRIMARY KEY,
+    finding_id TEXT REFERENCES findings (id),
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    claim_attempt INTEGER NOT NULL,
+    operation TEXT NOT NULL,
+    from_state TEXT,
+    to_state TEXT,
+    applied INTEGER NOT NULL CHECK (applied IN (0, 1)),
+    rejection_reason TEXT,
+    duplicate_finding_id TEXT REFERENCES findings (id),
+    evidence TEXT NOT NULL,
+    reason TEXT,
+    commit_sha TEXT NOT NULL,
+    fingerprint_seen TEXT,
+    fingerprint_current TEXT,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX finding_transitions_by_finding
+    ON finding_transitions (finding_id, id);
+
+CREATE INDEX finding_transitions_by_attempt
+    ON finding_transitions (job_id, claim_attempt, id);
+
+CREATE TABLE finding_evidence (
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (finding_id, evidence_id)
+);
+
+ALTER TABLE finding_symbols ADD COLUMN seen_commit TEXT;
+
+ALTER TABLE finding_symbols
+    ADD COLUMN origin TEXT NOT NULL DEFAULT 'primary'
+        CHECK (origin IN ('primary', 'enriched'));
+
+ALTER TABLE finding_symbols ADD COLUMN seen_hash TEXT;
+
+-- The seeing commit is carried over as the finding's own record, but no source
+-- hash is inferred for a row this store never read: a legacy scope stays
+-- `no_baseline` on purpose until a verification writes one, because backfilling
+-- an existence claim is what let a never-defined scope justify a closure.
+UPDATE finding_symbols
+   SET seen_commit = (
+        SELECT first_seen_commit FROM findings
+         WHERE findings.id = finding_symbols.finding_id
+   );
+
+CREATE TABLE related_shown (
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    claim_attempt INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (job_id, claim_attempt, position),
+    UNIQUE (job_id, claim_attempt, finding_id)
+);
+";
+
+/// Schema version thirteen: what a routing decision rests on, and what was
+/// refused.
+///
+/// An observation row is one property of the change a decision relied on, with
+/// the source it came from: `derived` when the engine read it from the pinned
+/// commit, `declared` when the router had to say it because the engine cannot.
+/// The `reason` is the router's justification and is NULL for a derived row, so a
+/// later reader can tell what the router claimed from what the engine observed.
+/// A refusal row is one plan the engine would not route, with the job, candidate,
+/// commit and generation it was written for and the refusal text: a refused plan
+/// therefore stays in history without becoming a decision, and the claim can
+/// still submit a corrected plan.
+const MIGRATION_13: &str = "
+CREATE TABLE routing_observations (
+    decision_id INTEGER NOT NULL REFERENCES routing_decisions (id),
+    position INTEGER NOT NULL,
+    observation TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('derived', 'declared')),
+    reason TEXT,
+    PRIMARY KEY (decision_id, position)
+);
+
+CREATE TABLE routing_refusals (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    candidate_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    check_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX routing_refusals_by_job
+    ON routing_refusals (job_id);
+";
+
+/// Schema version fourteen: the coverage units of FR-28 and their invalidation.
+///
+/// A unit row is one current judgement of one check for one candidate: the check's
+/// own version it was judged under, the commit it was judged at, its outcome and the
+/// evidence it rests on. The version is the digest of that check's definition
+/// (`CheckRecord::version`), not a catalog-wide constant, so editing one check
+/// invalidates only the units that depend on it. The outcome is nullable because a
+/// unit can exist before it is judged; a NULL is `unreviewed`, never a pass. A
+/// dependency row is one symbol identity (`{file}#{name}`) or one path kind (`test`,
+/// `fixture`, `data`, `configuration`, `slo`, ...) the check declares at judging time.
+/// Data and configuration are separate kinds, so a regenerated fixture stales the
+/// judgement that read it and leaves a security judgement that declares configuration
+/// current. A file dependency is a kind, not a path a file reads: what a program
+/// reads needs program analysis, so the unit depends on every file of that kind, and
+/// the derived reason names the kind and the files that moved it. The state a read reports — current,
+/// stale or unreviewed — is derived from those rows and the pinned commits; no read
+/// rewrites a unit.
+///
+/// This version is still unmerged and is written in place: a store created by an
+/// earlier schema-14 build of this slice stores `catalog_version` or file paths where
+/// this build stores `check_version` and path kinds, and must be recreated.
+///
+/// The history tables keep every superseded judgement with the dependencies and
+/// evidence it rested on, so replacing a verdict never erases what was believed
+/// before. A history row with a NULL `superseded_by` is a judgement the caller
+/// recorded as historical: it was never the current verdict.
+const MIGRATION_14: &str = "
+CREATE TABLE coverage_units (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL REFERENCES candidates (id),
+    check_id TEXT NOT NULL,
+    check_version TEXT NOT NULL,
+    judged_commit TEXT NOT NULL,
+    outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
+    recorded_at TEXT NOT NULL,
+    UNIQUE (repository_id, candidate_id, check_id)
+);
+
+CREATE TABLE coverage_dependencies (
+    unit_id INTEGER NOT NULL REFERENCES coverage_units (id),
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('symbol', 'path_kind')),
+    value TEXT NOT NULL,
+    PRIMARY KEY (unit_id, position)
+);
+
+CREATE TABLE coverage_evidence (
+    unit_id INTEGER NOT NULL REFERENCES coverage_units (id),
+    position INTEGER NOT NULL,
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (unit_id, position)
+);
+
+CREATE TABLE coverage_history (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    candidate_id TEXT NOT NULL,
+    check_id TEXT NOT NULL,
+    check_version TEXT NOT NULL,
+    judged_commit TEXT NOT NULL,
+    outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
+    recorded_at TEXT NOT NULL,
+    superseded_by INTEGER,
+    superseded_at TEXT
+);
+
+CREATE INDEX coverage_history_by_unit
+    ON coverage_history (repository_id, candidate_id, check_id);
+
+CREATE TABLE coverage_history_dependencies (
+    history_id INTEGER NOT NULL REFERENCES coverage_history (id),
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('symbol', 'path_kind')),
+    value TEXT NOT NULL,
+    PRIMARY KEY (history_id, position)
+);
+
+CREATE TABLE coverage_history_evidence (
+    history_id INTEGER NOT NULL REFERENCES coverage_history (id),
+    position INTEGER NOT NULL,
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (history_id, position)
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -397,6 +669,9 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_9,
     MIGRATION_10,
     MIGRATION_11,
+    MIGRATION_12,
+    MIGRATION_13,
+    MIGRATION_14,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -675,8 +950,223 @@ pub struct RoutedPlan {
     pub reviews: Vec<RoutedReview>,
     /// One entry per set-aside lens, in plan order.
     pub skipped: Vec<SkippedLens>,
+    /// What the decision rests on: the engine's reads and the router's claims.
+    pub observations: Vec<RouteObservation>,
     /// True when the decision was already stored, so nothing was written.
     pub duplicate: bool,
+}
+
+/// Where one observation of a routing decision came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationSource {
+    /// The engine read it from the pinned commit.
+    Derived,
+    /// The router declared it, because the engine cannot read it.
+    Declared,
+}
+
+impl ObservationSource {
+    /// The stable name reports and rows use.
+    pub fn name(self) -> &'static str {
+        match self {
+            ObservationSource::Derived => "derived",
+            ObservationSource::Declared => "declared",
+        }
+    }
+
+    /// The source `name` spells, or `None` when it names none.
+    fn parse(name: &str) -> Option<ObservationSource> {
+        match name {
+            "derived" => Some(ObservationSource::Derived),
+            "declared" => Some(ObservationSource::Declared),
+            _ => None,
+        }
+    }
+}
+
+/// One property of the change a routing decision rests on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteObservation {
+    /// The observation, in the catalog's spelling.
+    pub observation: String,
+    /// Whether the engine read it or the router declared it.
+    pub source: ObservationSource,
+    /// The router's justification, absent when the engine read the observation.
+    pub reason: Option<String>,
+}
+
+/// One plan the engine refused to route, kept as history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRefusal {
+    /// The router job whose plan was refused.
+    pub job_id: String,
+    /// Candidate the plan claimed to route.
+    pub candidate_id: String,
+    /// Commit the plan claimed to route.
+    pub commit: String,
+    /// Candidate generation the refusal was recorded for.
+    pub generation: i64,
+    /// The check the plan named that the change does not make applicable.
+    pub check: String,
+    /// Why the plan was not routed.
+    pub reason: String,
+    /// When the store recorded the refusal.
+    pub recorded_at: String,
+}
+
+/// What a coverage unit's recorded judgement currently means for the candidate.
+///
+/// The state is derived on every read from the stored row, the check's catalog
+/// version and the commits between the judgement and the pinned head, so no read
+/// rewrites a unit and a superseded verdict is history rather than an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageState {
+    /// Nothing was judged for this unit yet, so routing may ask for it.
+    Unreviewed,
+    /// The judgement was made at the current head from current dependencies.
+    Current,
+    /// A dependency or the check's definition version moved after the judgement.
+    Stale,
+}
+
+impl CoverageState {
+    /// The stable name reports and rows use.
+    pub fn name(self) -> &'static str {
+        match self {
+            CoverageState::Unreviewed => "unreviewed",
+            CoverageState::Current => "current",
+            CoverageState::Stale => "stale",
+        }
+    }
+}
+
+/// Why a recorded judgement no longer describes the pinned head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Staleness {
+    /// The check's definition changed since the judgement.
+    CheckVersion {
+        /// The digest recorded with the judgement.
+        judged: String,
+        /// The digest the installed check carries now.
+        installed: String,
+    },
+    /// The check the judgement was made under is no longer installed.
+    Retired {
+        /// The digest recorded with the judgement.
+        judged: String,
+    },
+    /// A symbol identity the judgement depended on changed after it was judged.
+    Symbol {
+        /// The `{file}#{name}` identity that changed.
+        id: String,
+    },
+    /// A file of a path kind the judgement depends on changed after it was judged.
+    ///
+    /// The kind is reported whole: a changed fixture stales every test check that
+    /// declares fixtures, and the reason names the kind and each file that moved so a
+    /// reader sees that cost instead of a single hidden path.
+    PathKind {
+        /// The path kind that moved.
+        kind: PathKind,
+        /// Every changed file of that kind, sorted.
+        files: Vec<String>,
+    },
+}
+
+impl Staleness {
+    /// The stable reason this staleness reports, naming what moved.
+    pub fn message(&self) -> String {
+        match self {
+            Staleness::CheckVersion { judged, installed } => format!(
+                "the check's definition changed: version {installed} is installed, {judged} was judged"
+            ),
+            Staleness::Retired { judged } => format!(
+                "the check is no longer installed; the judgement was made under version {judged}"
+            ),
+            Staleness::Symbol { id } => format!("`{id}` changed after the judgement"),
+            Staleness::PathKind { kind, files } => format!(
+                "files of kind `{}` changed after the judgement: {}",
+                kind.name(),
+                files.join(", ")
+            ),
+        }
+    }
+}
+
+/// How narrow a kind is, so a stale reason names the scope that moved rather than the
+/// broadest one that also covers it. `configuration` is last because it covers whole
+/// families of files and therefore says the least about a specific change; `data` is
+/// just above it for the same reason.
+fn specificity(kind: PathKind) -> u8 {
+    match kind {
+        PathKind::Slo => 10,
+        PathKind::Migration => 9,
+        PathKind::Fixture => 8,
+        PathKind::Environment => 7,
+        PathKind::Benchmark => 6,
+        PathKind::Test => 5,
+        PathKind::Format => 4,
+        PathKind::Documentation => 3,
+        PathKind::Data => 2,
+        PathKind::Configuration => 1,
+    }
+}
+
+/// One judgement recorded for a coverage unit.
+///
+/// The outcome is `None` for a unit that exists but was never judged; that is
+/// `unreviewed`, and it is never a pass. `symbols` and `path_kinds` are the concrete
+/// dependencies of the reviewed change at the scope the check's `invalidation` field
+/// declares at judging time. A symbol dependency is the changed definition; a file
+/// dependency is a path kind, so `not_applicable` and `inconclusive` rest on the same
+/// evidence a `passed` would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageJudgement {
+    /// Candidate the judgement belongs to.
+    pub candidate_id: String,
+    /// The check whose unit this is.
+    pub check: String,
+    /// The check's own version (the digest of its definition) when it was judged.
+    pub check_version: String,
+    /// The commit the unit was judged at.
+    pub judged_commit: String,
+    /// The recorded outcome; `None` is an unreviewed unit.
+    pub outcome: Option<Outcome>,
+    /// The evidence ids the judgement rests on, in recorded order.
+    pub evidence: Vec<String>,
+    /// The `{file}#{name}` symbols the judgement depends on, in recorded order.
+    pub symbols: Vec<String>,
+    /// The path kinds the judgement depends on, as stable names in sorted order.
+    pub path_kinds: Vec<String>,
+    /// When the store recorded the judgement.
+    pub recorded_at: String,
+}
+
+/// One current coverage unit and the state its row has now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageUnit {
+    /// The recorded judgement.
+    pub judgement: CoverageJudgement,
+    /// The state derived for the candidate's pinned head.
+    pub state: CoverageState,
+    /// Why the judgement is stale, absent when it is current or unreviewed.
+    pub staleness: Option<Staleness>,
+}
+
+/// The result of recording one judgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCoverage {
+    /// The current judgement of that unit after the write, or the historical one
+    /// when no current judgement exists.
+    pub judgement: CoverageJudgement,
+    /// The unit's state after the write.
+    pub state: CoverageState,
+    /// Why the unit's current judgement is stale, absent when it is not.
+    pub staleness: Option<Staleness>,
+    /// True when the identical judgement was already stored, so nothing was written.
+    pub duplicate: bool,
+    /// True when the caller stated the judgement is historical, so it never became current.
+    pub historical: bool,
 }
 
 /// The analysis one claim attempt recorded, as the store persisted it.
@@ -699,7 +1189,7 @@ pub struct RecordedAnalysis {
 /// The states a finding may hold in its reconciliation lifecycle.
 pub const FINDING_STATES: &[&str] = &["open", "resolved", "obsolete", "needs_revalidation"];
 
-/// One finding as the store persists it.
+/// One stored finding as the store persists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     /// Stable identifier minted when the finding was first recorded.
@@ -713,7 +1203,17 @@ pub struct Finding {
     /// Commit the finding was first seen at.
     pub first_seen_commit: String,
     /// Fingerprint of the evidence the finding was last recorded with.
+    ///
+    /// This is the fingerprint a reconciliation operation echoes: a proposal that
+    /// carries any other value describes state the finding has already moved past.
+    /// It is recomputed from this finding's id, revision, state and evidence, so a
+    /// value computed for another finding names nothing here.
     pub evidence_fingerprint: String,
+    /// How many transitions have been applied to this finding.
+    ///
+    /// Every applied transition grows it, including one that changes only the
+    /// state, so two proposals that echo the same fingerprint cannot both apply.
+    pub revision: i64,
     /// Short human title of the finding.
     pub title: String,
     /// Full detail of the finding.
@@ -745,6 +1245,12 @@ pub struct NewFinding<'a> {
     /// Full detail of the finding.
     pub detail: &'a str,
     /// The symbol scopes the finding concerns, as `{file}#{name}` identifiers.
+    ///
+    /// Each row records `first_seen_commit` as the commit the scope was seen at and,
+    /// when this store can read that commit's span for it, the source hash of what it
+    /// read. The scope is the finding's own code (`primary`), so a state change is
+    /// judged against it; a commit or span that cannot be read leaves the hash unset,
+    /// which makes the scope `no_baseline` rather than any kind of claim.
     pub symbols: &'a [&'a str],
 }
 
@@ -754,6 +1260,79 @@ pub const RECONCILIATION_APPLIED: &str = "applied";
 /// A related selection that returned nothing, so reconciliation is skipped.
 pub const RECONCILIATION_SKIPPED: &str = "skipped";
 
+/// One proposal as the store validated it, applied or not.
+///
+/// Every proposal leaves one of these, so a refusal is data the caller reads
+/// rather than an error, and a stale proposal stays in the history next to the
+/// reconciliation it could not overwrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    /// Row identifier, which is also the order the proposals were submitted in.
+    pub id: i64,
+    /// The reviewer job whose claim recorded the proposal.
+    pub job_id: String,
+    /// The finding the proposal concerned; `None` for a refused `create`.
+    pub finding_id: Option<String>,
+    /// The operation exactly as the reviewer proposed it.
+    pub operation: String,
+    /// The claim attempt that proposed it.
+    pub attempt: i64,
+    /// State the finding held when the proposal was validated.
+    pub from_state: Option<String>,
+    /// State the finding holds after the proposal; the proposed one when refused.
+    pub to_state: Option<String>,
+    /// True when the proposal was applied to the finding.
+    pub applied: bool,
+    /// Why it was not applied: a stable reason, or `duplicate_of:<…>` naming what a
+    /// refused `create` duplicated.
+    pub rejection_reason: Option<String>,
+    /// What a refused `create` duplicated, when there was one: the stored finding's
+    /// id when this claim was shown that finding, and otherwise only the
+    /// deduplication key the proposal wrote, which is all the reviewer ever held.
+    pub duplicate_of: Option<String>,
+    /// The stored finding a refused `create` duplicated, but only when the claim was
+    /// shown it. A refusal against a local key leaves this unset, so a key that
+    /// happens to look like a finding id is never mistaken for one.
+    pub duplicate_finding_id: Option<String>,
+    /// The evidence the proposal carried, as canonical JSON text.
+    pub evidence: String,
+    /// The reviewer's reason, when it gave one.
+    pub reason: Option<String>,
+    /// The pinned commit the proposal was validated against.
+    pub commit: String,
+    /// The fingerprint the reviewer echoed, when it echoed one.
+    pub fingerprint_seen: Option<String>,
+    /// The fingerprint the finding held when the proposal was validated.
+    pub fingerprint_current: Option<String>,
+    /// When the store recorded the transition, in the form the store dates rows.
+    pub recorded_at: String,
+}
+
+/// One claim attempt's whole reconciliation: applied and refused proposals alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciliation {
+    /// The job whose claim reconciled.
+    pub job_id: String,
+    /// The pinned commit every proposal was validated against.
+    pub commit: String,
+    /// The claim attempt that reconciled.
+    pub attempt: i64,
+    /// The candidate generation the job was created for.
+    pub generation: i64,
+    /// When the store recorded it, in the form the store dates rows.
+    pub recorded_at: String,
+    /// True when the identical payload was already reconciled, so nothing was written.
+    pub duplicate: bool,
+    /// One transition per proposal, in submission order.
+    pub transitions: Vec<Transition>,
+    /// How many proposals were applied.
+    pub applied: u64,
+    /// How many were refused with a reason other than staleness.
+    pub refused: u64,
+    /// How many were refused because the finding or the candidate moved on.
+    pub stale: u64,
+}
+
 /// The findings whose scope intersects one job's commit, as `rg_related` answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelatedFindings {
@@ -761,6 +1340,53 @@ pub struct RelatedFindings {
     pub reconciliation: &'static str,
     /// The intersecting findings, oldest first.
     pub findings: Vec<Finding>,
+}
+
+/// The finalization report one candidate's close carries.
+///
+/// The report states what the engine recorded, not that a finding was challenged:
+/// publication and the independent challenge of resolved findings (FR-23) belong to
+/// W7. This store has no human-action closure seam; every applied transition is
+/// written by a reviewer claim's reconciliation. A finding whose latest applied
+/// closure has no reconciliation row behind it is therefore omitted from both
+/// sections, and a seam added later must give it its own section here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateFinalization {
+    /// Findings in `open` or `needs_revalidation`, ordered by deduplication key.
+    pub pending: Vec<FinalizationEntry>,
+    /// Findings whose latest applied transition was an automatic `resolve` or
+    /// `obsolete`, ordered by deduplication key.
+    pub resolved: Vec<FinalizationEntry>,
+    /// Creates refused because another candidate already records the finding, in
+    /// deduplication-key order.
+    pub duplicates: Vec<DuplicateElsewhere>,
+}
+
+/// One finding of a finalization report, with the latest applied transition that
+/// decided its section when it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizationEntry {
+    /// The finding exactly as the store holds it, including its symbols.
+    pub finding: Finding,
+    /// The finding's latest applied transition; `None` before anything was applied.
+    pub transition: Option<Transition>,
+}
+
+/// A refused `create` that duplicates a finding of another candidate.
+///
+/// The refused transition names the other finding by id because the claim was
+/// shown it. A refusal that names only a deduplication key is this candidate's own
+/// finding, so it is not another candidate's record and is not reported here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateElsewhere {
+    /// The refused `create` transition, with its evidence, reason and attempt.
+    pub transition: Transition,
+    /// The candidate that already records the finding.
+    pub candidate_id: String,
+    /// The other candidate's finding the proposal duplicated.
+    pub finding_id: String,
+    /// That finding's deduplication key.
+    pub deduplication_key: String,
 }
 
 /// One recorded refusal of a reviewer protocol rule.
@@ -777,11 +1403,16 @@ pub struct ProtocolViolation {
 }
 
 /// Whether the stored decision is exactly the plan submitted again.
+///
+/// A declaration that took no effect — an always-read fact, or one the engine
+/// already read for this change — is not part of the effective plan, so a replay
+/// that changes only one is still a duplicate of the decision it repeated.
 fn decision_matches(
     connection: &Connection,
     repository_id: i64,
     job_id: &str,
     plan: &RoutingPlan,
+    derived: &ChangeEvidence,
 ) -> Result<bool, Error> {
     let stored: Option<(i64, String)> = connection
         .query_row(
@@ -811,6 +1442,9 @@ fn decision_matches(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.len() != plan.reviews.len() {
+        return Ok(false);
+    }
+    if stored_declarations(connection, decision_id)? != submitted_declarations(plan, derived) {
         return Ok(false);
     }
     for ((position, lens, reason), review) in rows.iter().zip(&plan.reviews) {
@@ -1092,6 +1726,40 @@ impl Database {
             })?
             .id;
         self.close_candidate(&id, reason)
+    }
+
+    /// The newest candidate bound to `branch`, closed or not.
+    ///
+    /// `branch` follows [`Self::close_active_candidate`]'s rules: a full ref name,
+    /// a short branch name, or the current branch of `worktree` when `None`. A
+    /// repeated close reads this record instead of failing on a candidate it already
+    /// closed, so the same finalization report can be printed again without writing
+    /// anything.
+    pub fn newest_candidate_on_branch(
+        &self,
+        worktree: &Path,
+        branch: Option<&str>,
+    ) -> Result<Option<Candidate>, Error> {
+        let branch_ref = match branch {
+            Some(branch) => full_branch_ref(branch),
+            None => match git::current_branch(worktree)? {
+                Some(branch) => full_branch_ref(&branch),
+                None => return Ok(None),
+            },
+        };
+        let statement = format!(
+            "{CANDIDATE_SELECT}
+             WHERE c.repository_id = ?1 AND c.branch_ref = ?2
+             ORDER BY c.rowid DESC LIMIT 1"
+        );
+        Ok(self
+            .connection
+            .query_row(
+                &statement,
+                params![self.repository.id, branch_ref],
+                candidate_row,
+            )
+            .optional()?)
     }
 
     /// Close the candidate with `id`, recording why.
@@ -1688,8 +2356,272 @@ impl Database {
             return Err(Error::AnalysisNotRecorded { id: id.to_owned() });
         }
         let related = select_related(&transaction, repository_id, &job, repo)?;
+        // What this read returned is recorded with it, so reconciliation validates
+        // a proposal against the history the reviewer was actually sent. The
+        // snapshot is replaced by each read, so reading again records the latest
+        // value per finding instead of accumulating a history of reads.
+        transaction.execute(
+            "DELETE FROM related_shown WHERE job_id = ?1 AND claim_attempt = ?2",
+            params![id, job.attempts],
+        )?;
+        for (position, finding) in related.findings.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO related_shown
+                    (job_id, claim_attempt, position, finding_id, fingerprint)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    job.attempts,
+                    position as i64,
+                    finding.id,
+                    finding.evidence_fingerprint
+                ],
+            )?;
+        }
+        // A successful read is what unlocks reconciliation for this attempt, and
+        // it is recorded on the claim's own analysis row so a replacement claimant
+        // does not inherit it. A repeated read keeps the first moment instead of
+        // rewriting it, so reading twice says no more than reading once.
+        transaction.execute(
+            "UPDATE analyses SET related_at = COALESCE(related_at, datetime('now'))
+              WHERE job_id = ?1 AND attempt = ?2",
+            params![id, job.attempts],
+        )?;
         transaction.commit()?;
         Ok(related)
+    }
+
+    /// The finalization report of one candidate: what remains pending and what a
+    /// reconciliation closed automatically, each with the transition behind it.
+    ///
+    /// Pending means the finding is `open` or `needs_revalidation`. Automatically
+    /// resolved means its latest applied transition was `resolve` or `obsolete` and
+    /// that transition belongs to a reviewer claim's recorded reconciliation. A
+    /// refused `create` that names another candidate's finding is reported beside
+    /// them, because that candidate owns no row here and the orchestrator still has
+    /// to know the problem is tracked elsewhere.
+    ///
+    /// The report states what the engine recorded, not that a finding was
+    /// challenged: publication and the independent challenge of resolved findings
+    /// (FR-23) belong to W7. There is no human-action closure seam in this store, so
+    /// a finding closed by anything other than a reconciliation is omitted from both
+    /// sections; a later seam must give it its own section rather than counting it
+    /// as automatic.
+    pub fn finalization(&self, candidate: &str) -> Result<CandidateFinalization, Error> {
+        let repository_id = self.repository.id;
+        candidate_generation(&self.connection, repository_id, candidate)?;
+        let mut pending = Vec::new();
+        let mut resolved = Vec::new();
+        for finding in candidate_findings(&self.connection, repository_id, candidate)? {
+            let transition = latest_applied_transition(&self.connection, &finding.id)?;
+            let automatic = match &transition {
+                Some(transition) => reconciliation_recorded(
+                    &self.connection,
+                    &transition.job_id,
+                    transition.attempt,
+                )?,
+                None => false,
+            };
+            let closed = transition.as_ref().is_some_and(|transition| {
+                matches!(transition.operation.as_str(), "resolve" | "obsolete")
+            });
+            if closed && automatic {
+                resolved.push(FinalizationEntry {
+                    finding,
+                    transition,
+                });
+            } else if matches!(finding.state.as_str(), "open" | "needs_revalidation") {
+                pending.push(FinalizationEntry {
+                    finding,
+                    transition,
+                });
+            }
+        }
+        pending.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        resolved.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        Ok(CandidateFinalization {
+            pending,
+            resolved,
+            duplicates: candidate_duplicates(&self.connection, repository_id, candidate)?,
+        })
+    }
+
+    /// Validate a reviewer's proposals and apply the ones that hold.
+    ///
+    /// A proposal is a request, not a mutation: the daemon validates each one
+    /// against the job's pinned commit and the finding's evidence fingerprint,
+    /// applies the ones that hold and records the rest with the reason they did
+    /// not, all in one immediate transaction. One refused proposal never drops the
+    /// others, and a proposal the finding has moved past is kept as stale history
+    /// instead of overwriting a newer reconciliation. A finding no proposal names
+    /// is not transitioned: absence from a submission is never a resolution.
+    ///
+    /// Reconciliation is gated on the claim that proposes it: the attempt must
+    /// have recorded its own analysis and successfully read the related history,
+    /// and may only operate on a finding that read returned. Naming any other
+    /// finding — including one recorded after the read — is refused and recorded
+    /// as a protocol violation. The snapshot recorded by the read is what decides
+    /// this: history is never recomputed from live rows, so the claim cannot
+    /// operate on a finding the reviewer never saw. A proposal echoes the
+    /// fingerprint the read showed it; a value shown for another finding is a
+    /// violation, and a value that no longer matches the stored state is stale.
+    ///
+    /// A top-level `job_id` or `commit` the payload repeats must equal the claim's
+    /// own, and no submission may name one finding twice: both are refused before
+    /// anything is written, because a submission that disagrees with its claim is
+    /// not a reconciliation of it.
+    ///
+    /// Closing a candidate freezes its findings for reporting. A job of a closed
+    /// candidate may still be claimed, but reconciliation refuses every proposal with
+    /// [`CANDIDATE_CLOSED_REASON`] and records one refused transition per proposal;
+    /// no finding, evidence, reconciliation or analysis row is written. The refusal
+    /// happens here, at reconcile time, not at claim time, so a queued job never
+    /// fails merely because its candidate closed while it waited.
+    ///
+    /// Named limits of this slice, recorded rather than built here:
+    ///
+    /// - The `passed` check outcome a `resolve` should unlock belongs to the
+    ///   coverage slice (W6); this store changes the finding's state and nothing
+    ///   else.
+    /// - FR-23's independent challenge before a created finding or a resolution is
+    ///   published belongs to W7, so a created finding is stored `open` and is not
+    ///   marked challenged.
+    /// - The evidence grammar proves that evidence names the pinned commit and, for
+    ///   `obsolete`, that a symbol is gone from it. It does not prove that a fix is
+    ///   correct, and an opaque evidence identifier proves nothing at all.
+    /// - The `findings` array a submission also carries is left to the finding
+    ///   slice; a `create` operation is the only new finding this store writes
+    ///   from a reconciliation, and it is written `open`.
+    pub fn reconcile(
+        &mut self,
+        repo: &Path,
+        id: &str,
+        token: &str,
+        payload: &Document<'_>,
+    ) -> Result<Reconciliation, Error> {
+        // The payload is refused before the store is touched, so an invalid
+        // document leaves no row and no transaction behind.
+        let (text, operations) = reviewgraph_core::reconcile::reconciliation_payload(payload)
+            .map_err(Error::ReconcilePayload)?;
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = reviewer_job(&transaction, repository_id, id, token)?;
+        pinned_commit(&job)?;
+        let attempt = job.attempts;
+        if candidate_closed(&transaction, repository_id, &job.candidate_id)? {
+            let reconciliation = refuse_closed_candidate(&transaction, &job, attempt, &operations)?;
+            transaction.commit()?;
+            return Ok(reconciliation);
+        }
+        if stored_analysis_payload(&transaction, id, attempt)?.is_none() {
+            return Err(Error::AnalysisNotRecorded { id: id.to_owned() });
+        }
+        if !history_read(&transaction, id, attempt)? {
+            return Err(Error::RelatedNotRead { id: id.to_owned() });
+        }
+        if let Some((field, value)) = submission_mismatch(payload, &job) {
+            return Err(Error::ReconcileMismatch {
+                field,
+                payload: value,
+                job: if field == "job_id" {
+                    job.id.clone()
+                } else {
+                    job.commit.clone()
+                },
+            });
+        }
+        if let Some(identifier) =
+            duplicate_operation(&transaction, repository_id, &job.candidate_id, &operations)?
+        {
+            return Err(Error::DuplicateReconcileOperation { identifier });
+        }
+        match stored_reconciliation_payload(&transaction, id, attempt)? {
+            // One reconciliation per claim attempt. The same payload again is a
+            // replay that writes nothing and reports the stored outcome; a
+            // different one is work this claim never did.
+            Some(stored) if stored == text => {
+                let mut reconciliation =
+                    select_reconciliation(&transaction, repository_id, id, attempt)?;
+                reconciliation.duplicate = true;
+                transaction.commit()?;
+                return Ok(reconciliation);
+            }
+            Some(_) => return Err(Error::ReconcileReplayMismatch { id: id.to_owned() }),
+            None => {}
+        }
+
+        // The snapshot recorded by this attempt's read is what every proposal is
+        // validated against. Nothing is recomputed here: a finding the reviewer
+        // was not sent is not a target, however recently it was recorded.
+        let shown = shown_snapshot(&transaction, id, attempt)?;
+        let current_generation =
+            candidate_generation(&transaction, repository_id, &job.candidate_id)?;
+        transaction.execute(
+            "INSERT INTO reconciliations
+                (job_id, attempt, repository_id, candidate_id, commit_sha,
+                 generation, payload, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
+            params![
+                id,
+                attempt,
+                repository_id,
+                job.candidate_id,
+                job.commit,
+                job.generation,
+                text
+            ],
+        )?;
+        let context = ProposalContext {
+            repo,
+            repository_id,
+            job: &job,
+            attempt,
+            current_generation,
+            shown: &shown,
+        };
+        for operation in &operations {
+            apply_operation(&transaction, &context, operation)?;
+        }
+        let reconciliation = select_reconciliation(&transaction, repository_id, id, attempt)?;
+        transaction.commit()?;
+        Ok(reconciliation)
+    }
+
+    /// The reconciliation history of one finding, oldest first.
+    ///
+    /// Every proposal that named the finding is listed, applied or not, with its
+    /// evidence and reason, so a refusal and a stale result are as visible as the
+    /// transition that took effect. `finding` is the finding's identifier or its
+    /// deduplication key; an identifier that names no finding lists nothing.
+    pub fn transitions(&self, finding: &str) -> Result<Vec<Transition>, Error> {
+        let id = match finding_identifier(&self.connection, self.repository.id, None, finding)? {
+            Some(id) => id,
+            None => return Ok(Vec::new()),
+        };
+        select_finding_transitions(&self.connection, &id)
+    }
+
+    /// The reconciliation history of the finding one deduplication key names.
+    pub fn key_transitions(&self, key: &str) -> Result<Vec<Transition>, Error> {
+        let id = match finding_by_deduplication_key(&self.connection, self.repository.id, key)? {
+            Some(finding) => finding.id,
+            None => return Ok(Vec::new()),
+        };
+        select_finding_transitions(&self.connection, &id)
+    }
+
+    /// Every transition one job recorded, oldest first.
+    ///
+    /// A job's history is the only place a refused `create` appears: it names no
+    /// finding, so no finding's own history can list it.
+    pub fn job_transitions(&self, job: &str) -> Result<Vec<Transition>, Error> {
+        let mut statement = self.connection.prepare(&format!(
+            "{TRANSITION_SELECT} WHERE job_id = ?1 ORDER BY id"
+        ))?;
+        let rows = statement.query_map([job], transition_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Create one finding row with the symbols its scope covers.
@@ -1713,34 +2645,18 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         candidate_generation(&transaction, repository_id, finding.candidate)?;
-        let id = mint_uuid(&transaction)?;
-        transaction.execute(
-            "INSERT INTO findings
-                (id, repository_id, candidate_id, deduplication_key, state,
-                 first_seen_commit, evidence_fingerprint, title, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                repository_id,
-                finding.candidate,
-                finding.deduplication_key,
-                finding.state,
-                finding.first_seen_commit,
-                finding.evidence_fingerprint,
-                finding.title,
-                finding.detail,
-            ],
-        )?;
-        for (position, symbol) in finding.symbols.iter().enumerate() {
-            transaction.execute(
-                "INSERT INTO finding_symbols (finding_id, position, symbol_id)
-                 VALUES (?1, ?2, ?3)",
-                params![id, position as i64, symbol],
-            )?;
-        }
-        let recorded = select_finding(&transaction, &id)?;
+        // The seam records the scopes it was given against the commit it states,
+        // reading the committed spans it can and leaving the hash NULL otherwise:
+        // no baseline is inferred from a commit the store cannot read.
+        let symbols = seen_symbols(
+            self.repository.common_dir(),
+            finding.first_seen_commit,
+            finding.symbols,
+            SYMBOL_PRIMARY,
+        );
+        let recorded = insert_finding(&transaction, repository_id, finding, &symbols)?;
         transaction.commit()?;
-        recorded.ok_or_else(|| Error::FindingNotFound { id })
+        Ok(recorded)
     }
 
     /// Every protocol violation recorded for this repository's jobs, oldest first.
@@ -1770,7 +2686,10 @@ impl Database {
     /// A job is due when it has never been claimed or when its lease has ended.
     /// The whole choice and update is one immediate transaction, so two claimants
     /// never receive the same job. A due job that reached its attempt limit is
-    /// reported as exhausted instead of being handed out again.
+    /// reported as exhausted instead of being handed out again. A job whose candidate
+    /// is already closed is still handed out: the closure is judged at reconcile
+    /// time, not here, so a queued job never fails merely because its candidate
+    /// closed while it waited.
     pub fn claim_job(&mut self, lease: Duration) -> Result<Claim, Error> {
         let repository_id = self.repository.id;
         let transaction = self
@@ -1863,8 +2782,15 @@ impl Database {
     /// instead of being written twice. A plan that names another candidate or
     /// commit, a job that is not router work, and a router that decided for a
     /// superseded generation are refused before the first row is written.
+    ///
+    /// What the plan may route is read from `worktree`'s pinned commits — the
+    /// candidate's base and the job's own commit — and merged with what the plan
+    /// declared. A check the change does not make applicable is refused, and the
+    /// refusal is recorded as history: the claim keeps its lease and can submit a
+    /// corrected plan, and the refused plan never becomes a decision.
     pub fn submit_route(
         &mut self,
+        worktree: &Path,
         id: &str,
         token: &str,
         plan: &RoutingPlan,
@@ -1906,13 +2832,18 @@ impl Database {
                 job: job.commit.clone(),
             });
         }
+        // What the change makes applicable, read from the pinned commits and
+        // merged with what the plan declared. It is settled before the replay is
+        // answered, because which declarations took effect is part of the plan's
+        // identity.
+        let derived = route_evidence(worktree, &transaction, repository_id, &job)?;
         // One router job has one routing decision: a retry reports the stored
         // decision and its jobs, and enqueues nothing.
         if let Some(routed) = select_routed(&transaction, repository_id, &job)? {
             // A replay is the same plan, not merely the same binding: a plan that
             // selects different work must be refused rather than answered with a
             // decision it never made.
-            if !decision_matches(&transaction, repository_id, &job.id, plan)? {
+            if !decision_matches(&transaction, repository_id, &job.id, plan, &derived)? {
                 return Err(Error::RouteReplayMismatch { id: id.to_owned() });
             }
             transaction.commit()?;
@@ -1926,6 +2857,18 @@ impl Database {
             "failed" => return Err(Error::JobAlreadyFailed { id: id.to_owned() }),
             _ => {}
         }
+        // A claim that lost its lease can neither decide nor record anything, so
+        // liveness is settled before the evidence is read or a row is written: an
+        // expired or foreign claim leaves the store exactly as it found it.
+        let live: bool = transaction.query_row(
+            "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
+               FROM jobs WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !live {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
+        }
         let generation = candidate_generation(&transaction, repository_id, &job.candidate_id)?;
         // A decision for a superseded generation cannot be applied to the
         // current one: the work would review a commit the router never saw.
@@ -1934,6 +2877,42 @@ impl Database {
                 id: id.to_owned(),
                 job_generation: job.generation,
                 candidate_generation: generation,
+            });
+        }
+
+        // A plan cannot assign a reviewer a check the change does not reach.
+        if let Some(unapplicable) =
+            route::find_unapplicable(plan, &route::evidence_for(plan, &derived))
+        {
+            record_route_refusal(
+                &transaction,
+                repository_id,
+                &job,
+                generation,
+                unapplicable.check,
+                &unapplicable.message(),
+            )?;
+            transaction.commit()?;
+            return Err(Error::RouteNotApplicable(unapplicable));
+        }
+
+        // A judgement recorded before a dependency moved is not a current verdict,
+        // so a plan that names its check would count it as one. A check with no
+        // judgement is unreviewed and routable: only a stale judgement blocks.
+        if let Some(stale) = stale_coverage(&transaction, worktree, repository_id, &job, plan)? {
+            let reason = stale.message();
+            record_route_refusal(
+                &transaction,
+                repository_id,
+                &job,
+                generation,
+                &stale.check,
+                &reason,
+            )?;
+            transaction.commit()?;
+            return Err(Error::RouteCoverageStale {
+                check: stale.check,
+                reason,
             });
         }
 
@@ -1951,6 +2930,7 @@ impl Database {
             ],
         )?;
         let decision_id = transaction.last_insert_rowid();
+        let observations = record_observations(&transaction, decision_id, &derived, plan)?;
         let mut reviews = Vec::with_capacity(plan.reviews.len());
         for (position, review) in plan.reviews.iter().enumerate() {
             let position = position as i64;
@@ -2025,8 +3005,243 @@ impl Database {
             risk: plan.risk.clone(),
             reviews,
             skipped,
+            observations,
             duplicate: false,
         })
+    }
+
+    /// The routing refusals this repository recorded, oldest first.
+    ///
+    /// A refusal is history, not a decision: the claim that submitted it can
+    /// still submit a corrected plan, and the refused plan never becomes work.
+    pub fn route_refusals(&self) -> Result<Vec<RouteRefusal>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT job_id, candidate_id, commit_sha, generation, check_id, reason, recorded_at
+               FROM routing_refusals WHERE repository_id = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map([self.repository.id], |row| {
+            Ok(RouteRefusal {
+                job_id: row.get(0)?,
+                candidate_id: row.get(1)?,
+                commit: row.get(2)?,
+                generation: row.get(3)?,
+                check: row.get(4)?,
+                reason: row.get(5)?,
+                recorded_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Report every current coverage unit of `candidate` with the state its row has
+    /// now.
+    ///
+    /// The state is derived on the read: a unit is `stale` when the check's catalog
+    /// version moved, or when a symbol identity or file it depends on changed
+    /// between the commit it was judged at and the candidate's pinned head. Nothing
+    /// is updated by a read, so a superseded verdict stays in the history tables
+    /// instead of being rewritten by whoever looked.
+    ///
+    /// A check with no current unit is `unreviewed` and is not returned here: that
+    /// is exactly what routing asks a reviewer to judge.
+    pub fn coverage_state(&self, candidate: &str) -> Result<Vec<CoverageUnit>, Error> {
+        let stored = self
+            .candidate(candidate)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate.to_owned(),
+            })?;
+        let head = self.pinned_head(&stored)?;
+        let judgements =
+            select_coverage_judgements(&self.connection, self.repository.id, candidate)?;
+        let mut surfaces: BTreeMap<String, ChangeSurface> = BTreeMap::new();
+        let mut units = Vec::with_capacity(judgements.len());
+        for (_, judgement) in judgements {
+            let staleness = coverage_staleness(
+                self.repository.common_dir(),
+                &judgement,
+                &head,
+                &mut surfaces,
+            )?;
+            let state = if judgement.outcome.is_none() {
+                CoverageState::Unreviewed
+            } else if staleness.is_some() {
+                CoverageState::Stale
+            } else {
+                CoverageState::Current
+            };
+            units.push(CoverageUnit {
+                judgement,
+                state,
+                staleness,
+            });
+        }
+        Ok(units)
+    }
+
+    /// Record one judgement of `check` for `candidate`, or supersede the previous
+    /// one at the same unit.
+    ///
+    /// The outcome must be one the check's record defines: `not_applicable` and
+    /// `inconclusive` are stored as themselves and are never a pass. The evidence
+    /// ids are recorded as submitted; reading a reviewer's submission into coverage
+    /// is the T5 evidence gate, not this method's job.
+    ///
+    /// The dependencies recorded are what the judgement rested on, at the scope the
+    /// check's `invalidation` field declares: the symbols and files the change shows
+    /// between the candidate's base and `commit`. A commit other than the candidate's
+    /// pinned head is refused unless `historical` states that the judgement is
+    /// history; a historical record never becomes the current verdict.
+    ///
+    /// The same judgement recorded twice writes nothing. A different one at the same
+    /// unit supersedes it, with the previous judgement, its dependencies and its
+    /// evidence kept in the history tables.
+    pub fn record_coverage(
+        &mut self,
+        candidate: &str,
+        check: &str,
+        commit: &str,
+        outcome: &str,
+        evidence: &[&str],
+        historical: bool,
+    ) -> Result<RecordedCoverage, Error> {
+        let record = catalog::get(check).ok_or_else(|| Error::UnknownCheck {
+            check: check.to_owned(),
+        })?;
+        let outcome = Outcome::from_name(outcome).ok_or_else(|| Error::UnknownOutcome {
+            check: check.to_owned(),
+            outcome: outcome.to_owned(),
+        })?;
+        let stored = self
+            .candidate(candidate)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate.to_owned(),
+            })?;
+        let head = self.pinned_head(&stored)?;
+        // A judgement is a statement about the pinned head; anything older is
+        // history, and the caller has to say so instead of silently counting an
+        // old verdict as current.
+        if !historical && commit != head {
+            return Err(Error::CoverageCommitNotHead {
+                candidate: candidate.to_owned(),
+                commit: commit.to_owned(),
+                head,
+            });
+        }
+        let surface = change_surface(self.repository.common_dir(), &stored.base_commit, commit)?;
+        let (symbols, path_kinds) = declared_dependencies(record, &surface);
+        let mut judgement = CoverageJudgement {
+            candidate_id: candidate.to_owned(),
+            check: check.to_owned(),
+            check_version: record.version(),
+            judged_commit: commit.to_owned(),
+            outcome: Some(outcome),
+            evidence: evidence.iter().map(|id| (*id).to_owned()).collect(),
+            symbols,
+            path_kinds,
+            recorded_at: String::new(),
+        };
+
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = select_coverage_judgement(&transaction, repository_id, candidate, check)?;
+        let mut duplicate_of: Option<CoverageJudgement> = None;
+        if let Some((_, stored_judgement)) = &existing {
+            if same_judgement(stored_judgement, &judgement) {
+                duplicate_of = Some(stored_judgement.clone());
+            }
+        }
+        if duplicate_of.is_none() && historical {
+            // A repeated historical submission is the same judgement, so it does
+            // not grow the history either, whichever judgement superseded it.
+            duplicate_of = matching_coverage_history(
+                &transaction,
+                repository_id,
+                candidate,
+                check,
+                &judgement,
+            )?;
+        }
+        if let Some(stored) = duplicate_of {
+            transaction.commit()?;
+            return self.stored_coverage(candidate, check, stored, true, historical);
+        }
+        judgement.recorded_at =
+            transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+        if historical {
+            insert_coverage_history(&transaction, repository_id, None, &judgement)?;
+        } else if let Some((unit_id, previous)) = existing {
+            insert_coverage_history(&transaction, repository_id, Some(unit_id), &previous)?;
+            transaction.execute(
+                "UPDATE coverage_units
+                    SET check_version = ?1, judged_commit = ?2, outcome = ?3,
+                        recorded_at = ?4
+                  WHERE id = ?5",
+                params![
+                    judgement.check_version,
+                    judgement.judged_commit,
+                    judgement.outcome.map(Outcome::as_str),
+                    judgement.recorded_at,
+                    unit_id
+                ],
+            )?;
+            replace_coverage_children(&transaction, unit_id, &judgement)?;
+        } else {
+            transaction.execute(
+                "INSERT INTO coverage_units
+                    (repository_id, candidate_id, check_id, check_version, judged_commit,
+                     outcome, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    repository_id,
+                    judgement.candidate_id,
+                    judgement.check,
+                    judgement.check_version,
+                    judgement.judged_commit,
+                    judgement.outcome.map(Outcome::as_str),
+                    judgement.recorded_at
+                ],
+            )?;
+            let unit_id = transaction.last_insert_rowid();
+            replace_coverage_children(&transaction, unit_id, &judgement)?;
+        }
+        transaction.commit()?;
+        self.stored_coverage(candidate, check, judgement, false, historical)
+    }
+
+    /// What the store now holds for one unit after [`Self::record_coverage`] wrote
+    /// it: the current judgement with its derived state, or the historical one the
+    /// caller just recorded when nothing current exists.
+    fn stored_coverage(
+        &self,
+        candidate: &str,
+        check: &str,
+        submitted: CoverageJudgement,
+        duplicate: bool,
+        historical: bool,
+    ) -> Result<RecordedCoverage, Error> {
+        let current = self
+            .coverage_state(candidate)?
+            .into_iter()
+            .find(|unit| unit.judgement.check == check);
+        let (judgement, state, staleness) = match current {
+            Some(unit) => (unit.judgement, unit.state, unit.staleness),
+            None => (submitted, CoverageState::Unreviewed, None),
+        };
+        Ok(RecordedCoverage {
+            judgement,
+            state,
+            staleness,
+            duplicate,
+            historical,
+        })
+    }
+
+    /// The commit the candidate's branch is pinned at now, resolved to an immutable
+    /// id.
+    fn pinned_head(&self, candidate: &Candidate) -> Result<String, Error> {
+        pinned_head(self.repository.common_dir(), candidate)
     }
 
     /// Mark a job failed, releasing its lease and recording why.
@@ -2387,12 +3602,1351 @@ fn select_analysis(
         })
 }
 
+/// Insert one finding row and its symbol scopes, returning the stored row.
+///
+/// This is the one insert path for a finding: the finding slice's own entry point
+/// and the `create` operation of a reconciliation both write it, so the row's
+/// shape, its scope positions and its deduplication key cannot drift apart.
+fn insert_finding(
+    connection: &Connection,
+    repository_id: i64,
+    finding: &NewFinding<'_>,
+    symbols: &[SymbolRow],
+) -> Result<Finding, Error> {
+    let id = mint_uuid(connection)?;
+    connection.execute(
+        "INSERT INTO findings
+            (id, repository_id, candidate_id, deduplication_key, state,
+             first_seen_commit, evidence_fingerprint, title, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            id,
+            repository_id,
+            finding.candidate,
+            finding.deduplication_key,
+            finding.state,
+            finding.first_seen_commit,
+            finding.evidence_fingerprint,
+            finding.title,
+            finding.detail,
+        ],
+    )?;
+    for (position, row) in symbols.iter().enumerate() {
+        connection.execute(
+            "INSERT INTO finding_symbols
+                (finding_id, position, symbol_id, seen_commit, origin, seen_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                position as i64,
+                row.symbol,
+                row.seen_commit,
+                row.origin,
+                row.seen_hash
+            ],
+        )?;
+    }
+    select_finding(connection, &id)?.ok_or_else(|| Error::FindingNotFound { id })
+}
+
+/// Whether this claim attempt successfully read its related history.
+///
+/// The moment is recorded on the claim's own analysis row, so the gate belongs to
+/// the attempt that read, not to the job: a replacement claimant must read for
+/// itself before it may reconcile.
+fn history_read(connection: &Connection, job_id: &str, attempt: i64) -> Result<bool, Error> {
+    let related_at: Option<Option<String>> = connection
+        .query_row(
+            "SELECT related_at FROM analyses WHERE job_id = ?1 AND attempt = ?2",
+            params![job_id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(matches!(related_at, Some(Some(_))))
+}
+
+/// The canonical payload stored for one claim attempt's reconciliation.
+fn stored_reconciliation_payload(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+) -> Result<Option<String>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT payload FROM reconciliations WHERE job_id = ?1 AND attempt = ?2",
+            params![job_id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// One claim attempt's reconciliation, with every transition it recorded.
+fn select_reconciliation(
+    connection: &Connection,
+    repository_id: i64,
+    job_id: &str,
+    attempt: i64,
+) -> Result<Reconciliation, Error> {
+    let (commit, generation, recorded_at) = connection.query_row(
+        "SELECT commit_sha, generation, recorded_at FROM reconciliations
+          WHERE repository_id = ?1 AND job_id = ?2 AND attempt = ?3",
+        params![repository_id, job_id, attempt],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let transitions = select_attempt_transitions(connection, job_id, attempt)?;
+    let applied = transitions
+        .iter()
+        .filter(|transition| transition.applied)
+        .count() as u64;
+    let stale = transitions
+        .iter()
+        .filter(|transition| {
+            !transition.applied && transition.rejection_reason.as_deref() == Some(STALE_REASON)
+        })
+        .count() as u64;
+    Ok(Reconciliation {
+        job_id: job_id.to_owned(),
+        commit,
+        attempt,
+        generation,
+        recorded_at,
+        duplicate: false,
+        refused: transitions.len() as u64 - applied - stale,
+        applied,
+        stale,
+        transitions,
+    })
+}
+
+/// The finding `identifier` names, by its own id or by its deduplication key.
+///
+/// `candidate` narrows a deduplication key to one candidate, because that key is
+/// per candidate: a key two candidates both use names the given candidate's own
+/// finding. An explicit identifier always answers as itself, so a claim that names
+/// another candidate's finding by id still finds it and can be refused for it.
+fn finding_identifier(
+    connection: &Connection,
+    repository_id: i64,
+    candidate: Option<&str>,
+    identifier: &str,
+) -> Result<Option<String>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT id FROM findings
+              WHERE repository_id = ?1 AND (id = ?2 OR deduplication_key = ?2)
+                AND (?3 IS NULL OR candidate_id = ?3 OR id = ?2)
+              ORDER BY id = ?2 DESC, rowid
+              LIMIT 1",
+            params![repository_id, identifier, candidate],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The operations of one claim attempt, in submission order.
+fn select_attempt_transitions(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+) -> Result<Vec<Transition>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "{TRANSITION_SELECT} WHERE job_id = ?1 AND claim_attempt = ?2 ORDER BY id"
+    ))?;
+    let rows = statement.query_map(params![job_id, attempt], transition_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The reconciliation history of one finding, oldest first.
+fn select_finding_transitions(
+    connection: &Connection,
+    finding_id: &str,
+) -> Result<Vec<Transition>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "{TRANSITION_SELECT} WHERE finding_id = ?1 ORDER BY id"
+    ))?;
+    let rows = statement.query_map([finding_id], transition_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The columns every transition read selects, in [`transition_row`]'s order.
+const TRANSITION_SELECT: &str = "SELECT id, job_id, finding_id, operation, claim_attempt,
+        from_state, to_state, applied, rejection_reason, duplicate_finding_id, evidence,
+        reason, commit_sha, fingerprint_seen, fingerprint_current, recorded_at
+   FROM finding_transitions";
+
+/// One transition row as the store reports it.
+fn transition_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Transition> {
+    let rejection_reason: Option<String> = row.get(8)?;
+    Ok(Transition {
+        id: row.get(0)?,
+        job_id: row.get(1)?,
+        finding_id: row.get(2)?,
+        operation: row.get(3)?,
+        attempt: row.get(4)?,
+        from_state: row.get(5)?,
+        to_state: row.get(6)?,
+        applied: row.get(7)?,
+        duplicate_of: rejection_reason
+            .as_deref()
+            .and_then(duplicate_of)
+            .map(str::to_owned),
+        rejection_reason,
+        duplicate_finding_id: row.get(9)?,
+        evidence: row.get(10)?,
+        reason: row.get(11)?,
+        commit: row.get(12)?,
+        fingerprint_seen: row.get(13)?,
+        fingerprint_current: row.get(14)?,
+        recorded_at: row.get(15)?,
+    })
+}
+
+/// One transition about to be recorded, with every column it writes.
+struct NewTransition {
+    finding_id: Option<String>,
+    job_id: String,
+    attempt: i64,
+    operation: String,
+    from_state: Option<String>,
+    to_state: Option<String>,
+    applied: bool,
+    rejection_reason: Option<String>,
+    evidence: String,
+    reason: Option<String>,
+    commit: String,
+    fingerprint_seen: Option<String>,
+    fingerprint_current: Option<String>,
+}
+
+/// Record one transition, applied or not.
+///
+/// Every proposal takes this path, so a refusal and a stale result are as durable
+/// as the change that took effect and no proposal is ever silently dropped.
+fn record_transition(connection: &Connection, transition: &NewTransition) -> Result<(), Error> {
+    connection.execute(
+        "INSERT INTO finding_transitions
+            (finding_id, job_id, claim_attempt, operation, from_state, to_state,
+             applied, rejection_reason, evidence, reason, commit_sha,
+             fingerprint_seen, fingerprint_current, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'))",
+        params![
+            transition.finding_id,
+            transition.job_id,
+            transition.attempt,
+            transition.operation,
+            transition.from_state,
+            transition.to_state,
+            transition.applied,
+            transition.rejection_reason,
+            transition.evidence,
+            transition.reason,
+            transition.commit,
+            transition.fingerprint_seen,
+            transition.fingerprint_current,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Mark the transition just recorded as refusing a `create` against a finding the
+/// claim was shown.
+///
+/// The id is the provenance finalization reads. A refusal against a key the claim
+/// was not shown leaves the column NULL and never reaches this function, so the
+/// key text can never be mistaken for a foreign finding id.
+fn mark_duplicate_finding(connection: &Connection, finding_id: &str) -> Result<(), Error> {
+    connection.execute(
+        "UPDATE finding_transitions SET duplicate_finding_id = ?1 WHERE id = ?2",
+        params![finding_id, connection.last_insert_rowid()],
+    )?;
+    Ok(())
+}
+
+/// The evidence attached to one finding, in attachment order.
+fn attached_evidence(connection: &Connection, finding_id: &str) -> Result<Vec<String>, Error> {
+    let mut statement = connection
+        .prepare("SELECT evidence_id FROM finding_evidence WHERE finding_id = ?1 ORDER BY rowid")?;
+    let rows = statement.query_map([finding_id], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Attach evidence to one finding, keeping the identifiers already there.
+fn attach_evidence(
+    connection: &Connection,
+    finding_id: &str,
+    evidence: &[String],
+) -> Result<(), Error> {
+    for evidence_id in evidence {
+        connection.execute(
+            "INSERT INTO finding_evidence (finding_id, evidence_id) VALUES (?1, ?2)
+             ON CONFLICT (finding_id, evidence_id) DO NOTHING",
+            params![finding_id, evidence_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// The evidence of one proposal as canonical JSON text, the form the transition
+/// row keeps it in.
+fn evidence_json(evidence: &[String]) -> String {
+    Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()).canonical_json()
+}
+
+/// One scope row a finding records: what it is, where it was seen, and how.
+///
+/// `origin` separates the finding's own code from what an enrichment added, because
+/// only the finding's own code decides a state change. `seen_hash` is the git object
+/// hash of the scope's committed span at `seen_commit`, so two readings of the same
+/// symbol compare as code rather than as a commit.
+struct SymbolRow {
+    symbol: String,
+    seen_commit: String,
+    seen_hash: Option<String>,
+    origin: &'static str,
+}
+
+/// The two origins a scope row can have.
+const SYMBOL_PRIMARY: &str = "primary";
+const SYMBOL_ENRICHED: &str = "enriched";
+
+/// One scope row as the store read it back.
+struct SymbolScope {
+    symbol: String,
+    seen_commit: String,
+    seen_hash: Option<String>,
+    origin: String,
+}
+
+/// The finding `identifier` names, preferring the given candidate's own.
+///
+/// A deduplication key belongs to one candidate, so this candidate's finding
+/// answers first. Only when this candidate has no finding under that key does
+/// another candidate's answer, which the caller refuses as another candidate's
+/// instead of reporting the finding as unknown.
+fn find_finding(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    identifier: &str,
+) -> Result<Option<Finding>, Error> {
+    let found = match finding_identifier(connection, repository_id, Some(candidate_id), identifier)?
+    {
+        Some(id) => Some(id),
+        None => finding_identifier(connection, repository_id, None, identifier)?,
+    };
+    match found {
+        Some(id) => select_finding(connection, &id),
+        None => Ok(None),
+    }
+}
+
+/// The finding this claim was shown whose deduplication key is `key`.
+///
+/// The snapshot is what the reviewer read, so it is also what a `create` may
+/// deduplicate against: a key in it names the finding the reviewer already saw.
+fn shown_duplicate(
+    connection: &Connection,
+    shown: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<Finding>, Error> {
+    for id in shown.keys() {
+        let Some(finding) = select_finding(connection, id)? else {
+            continue;
+        };
+        if finding.deduplication_key == key {
+            return Ok(Some(finding));
+        }
+    }
+    Ok(None)
+}
+
+/// The finding of one candidate that a deduplication key names.
+fn finding_by_key(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    deduplication_key: &str,
+) -> Result<Option<Finding>, Error> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT id FROM findings
+              WHERE repository_id = ?1 AND candidate_id = ?2 AND deduplication_key = ?3",
+            params![repository_id, candidate_id, deduplication_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => select_finding(connection, &id),
+        None => Ok(None),
+    }
+}
+
+/// Whether a reviewer stated no reason at all.
+fn reason_missing(reason: Option<&str>) -> bool {
+    reason.is_none_or(|text| text.trim().is_empty())
+}
+
+/// The snapshot one claim attempt was shown, as finding id to fingerprint.
+///
+/// The rows are written by the related read itself, so this is what the reviewer
+/// was sent rather than what the store would select now.
+fn shown_snapshot(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+) -> Result<BTreeMap<String, String>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT finding_id, fingerprint FROM related_shown
+          WHERE job_id = ?1 AND claim_attempt = ?2 ORDER BY position",
+    )?;
+    let rows = statement.query_map(params![job_id, attempt], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
+}
+
+/// Record one refused reviewer call as a protocol violation.
+fn record_violation(
+    connection: &Connection,
+    repository_id: i64,
+    job_id: &str,
+    reason: &str,
+) -> Result<(), Error> {
+    connection.execute(
+        "INSERT INTO protocol_violations
+            (repository_id, job_id, tool, reason, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+        params![repository_id, job_id, SUBMIT_TOOL, reason],
+    )?;
+    Ok(())
+}
+
+/// The top-level field of `payload` that disagrees with the claim, if one does.
+///
+/// FR-20 has the daemon derive the job and commit, so a caller that repeats them
+/// must repeat them exactly; a disagreement means the submission is about some
+/// other job, which is refused instead of being applied to this one.
+fn submission_mismatch(payload: &Document<'_>, job: &Job) -> Option<(&'static str, String)> {
+    let Document::Object(fields) = payload else {
+        return None;
+    };
+    for (name, expected) in [("job_id", job.id.as_str()), ("commit", job.commit.as_str())] {
+        let value = fields
+            .iter()
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value);
+        if let Some(Document::Text(value)) = value
+            && *value != expected
+        {
+            return Some((name, (*value).to_owned()));
+        }
+    }
+    None
+}
+
+/// The identifier one submission names twice, if it names one twice.
+///
+/// The contract already refuses two operations that spell one identifier the same
+/// way; this resolves the targets so a `finding` written once as the key and once
+/// as the identifier is refused as the same finding. A target that names nothing is
+/// left to its own per-operation refusal.
+fn duplicate_operation(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    operations: &[Operation],
+) -> Result<Option<String>, Error> {
+    let mut seen: Vec<String> = Vec::new();
+    for operation in operations {
+        let identifier = match operation.kind {
+            // The contract already refuses two creates for one deduplication key,
+            // which is the only way two create targets can be the same.
+            OperationKind::Create => continue,
+            _ => match find_finding(
+                connection,
+                repository_id,
+                candidate_id,
+                operation.finding.as_deref().unwrap_or_default(),
+            )? {
+                Some(finding) => finding.id,
+                None => continue,
+            },
+        };
+        if seen.contains(&identifier) {
+            return Ok(Some(identifier));
+        }
+        seen.push(identifier);
+    }
+    Ok(None)
+}
+
+/// The refusal one proposal's evidence earns, if any.
+///
+/// FR-27's evidence grammar is stated once in
+/// [`reviewgraph_core::reconcile::commit_reference`]: a commit reference is
+/// resolved through Git and must be the job's pinned commit, `<pinned>:<path>`
+/// names a path at that commit, and anything else is an opaque identifier that is
+/// accepted only beside a non-empty reason. `resolve` and `reopen` additionally
+/// need at least one identifier that binds to the pinned commit, because a
+/// correction or a return has to be read at the commit it is claimed at.
+/// Why one evidence list cannot stand as a citation of this claim, if it cannot.
+///
+/// Evidence never decides a state change: it is required, stored and reported, and
+/// the finding's own code decides. What is still checked is that a citation points
+/// somewhere real — at the pinned commit, and inside the finding it is cited for.
+/// An opaque identifier is accepted only beside a reason, because nothing about it
+/// can be checked at all, and it never counts as the citation a closure needs.
+fn evidence_check(
+    repo: &Path,
+    evidence: &[String],
+    reason: Option<&str>,
+    commit: &str,
+    scopes: &[SymbolScope],
+    kind: OperationKind,
+) -> Result<EvidenceCheck, Error> {
+    let mut check = EvidenceCheck::default();
+    for evidence_id in evidence {
+        // The shape decides first and exhaustively: an id with a colon is a
+        // commit-path citation, an id that is only hex digits is a commit citation,
+        // and anything else is opaque engine text. None of the first two may fall
+        // back to "an identifier beside a reason", which is how a citation that
+        // names nothing used to be accepted.
+        let (sha, path) = match commit_path_shape(evidence_id) {
+            Some((sha, path)) => (sha, Some(path)),
+            None if commit_reference(evidence_id) => (evidence_id.as_str(), None),
+            None => {
+                if reason_missing(reason) {
+                    check.refusal.get_or_insert(MISSING_REASON_REASON);
+                }
+                continue;
+            }
+        };
+        if !bound_to_pin(repo, sha, commit)? {
+            check.refusal.get_or_insert(EVIDENCE_NOT_AT_COMMIT_REASON);
+            continue;
+        }
+        let Some(path) = path else {
+            continue;
+        };
+        // The form says "this code, at this commit", so the rest has to be a plain
+        // repository-relative path naming a regular file the pin's tree carries.
+        // An empty path, a directory, a gitlink and a symlink name no such file; a
+        // symlink is a link target and is never followed to pretend it is one.
+        if !plain_path(path) {
+            check.refusal.get_or_insert(EVIDENCE_PATH_NOT_FOUND_REASON);
+            continue;
+        }
+        let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
+        let scope = scopes
+            .iter()
+            .find(|scope| scope_file(&scope.symbol) == Some(path));
+        if entry.is_some_and(|entry| entry.path == path && entry.is_regular_file()) {
+            // A citation is about the finding it is attached to, so the file it names
+            // is one of the finding's own scopes — not merely a file the pin has.
+            match scope {
+                Some(_) => check.cited = true,
+                None => {
+                    check.refusal.get_or_insert(EVIDENCE_NOT_IN_SCOPE_REASON);
+                }
+            }
+            continue;
+        }
+        // An absence at the pin is the claim an `obsolete` makes, so it may cite the
+        // file that held its scope before it disappeared: the path has to be one of
+        // the finding's own scopes and a regular file at the commit that scope was
+        // seen at, and the pin has to carry nothing there at all.
+        if let Some(scope) = scope.filter(|_| kind == OperationKind::Obsolete) {
+            let seen =
+                commit_entry(repo, &scope.seen_commit, path).map_err(Error::CommittedTree)?;
+            if seen.is_some_and(|seen| seen.path == path && seen.is_regular_file()) {
+                check.cited = true;
+                continue;
+            }
+        }
+        check.refusal.get_or_insert(EVIDENCE_PATH_NOT_FOUND_REASON);
+    }
+    Ok(check)
+}
+
+/// Whether one hex evidence id names exactly the pinned commit, unambiguously.
+///
+/// A full-length id is compared with the pin directly, in either case. An
+/// abbreviation is resolved as an object prefix and must name exactly one object,
+/// and that object must be the pin: a prefix that also matches a blob, a tree or
+/// another commit is ambiguous in the repository and names no single object, however
+/// many of its matches happen to be commits.
+fn bound_to_pin(repo: &Path, sha: &str, commit: &str) -> Result<bool, Error> {
+    if commit_reference(sha) && sha.len() >= commit.len() && sha.eq_ignore_ascii_case(commit) {
+        return Ok(true);
+    }
+    let named = objects(repo, sha).map_err(Error::CommittedTree)?;
+    Ok(named.len() == 1 && named[0] == commit)
+}
+
+/// What one evidence list says about a claim.
+#[derive(Debug, Default)]
+struct EvidenceCheck {
+    /// The first refusal an evidence id earned, in submission order.
+    refusal: Option<&'static str>,
+    /// Whether one id is a commit-path citation of this finding at the pinned commit.
+    cited: bool,
+}
+
+/// The separator an `enrich` puts between the detail a finding already has and
+/// the detail it adds.
+const DETAIL_SEPARATOR: &str = "\n\n";
+
+/// Refuse every proposal of a closed candidate, recording each as a transition.
+///
+/// The finding set is deliberately untouched: a closed candidate's finalization
+/// reads the same state on every close. Only the refusal rows are written, so the
+/// job's own history still shows what the claim proposed and why it could not land.
+fn refuse_closed_candidate(
+    connection: &Connection,
+    job: &Job,
+    attempt: i64,
+    operations: &[Operation],
+) -> Result<Reconciliation, Error> {
+    let mut transitions = Vec::new();
+    for operation in operations {
+        record_transition(
+            connection,
+            &NewTransition {
+                finding_id: None,
+                job_id: job.id.clone(),
+                attempt,
+                operation: operation.kind.name().to_owned(),
+                from_state: None,
+                to_state: None,
+                applied: false,
+                rejection_reason: Some(CANDIDATE_CLOSED_REASON.to_owned()),
+                evidence: evidence_json(&operation.evidence_ids),
+                reason: operation.reason.clone(),
+                commit: job.commit.clone(),
+                fingerprint_seen: operation.fingerprint.clone(),
+                fingerprint_current: None,
+            },
+        )?;
+        if let Some(transition) = select_transition(connection, connection.last_insert_rowid())? {
+            transitions.push(transition);
+        }
+    }
+    let recorded_at = match transitions.first() {
+        Some(transition) => transition.recorded_at.clone(),
+        None => connection.query_row("SELECT datetime('now')", [], |row| row.get(0))?,
+    };
+    Ok(Reconciliation {
+        job_id: job.id.clone(),
+        commit: job.commit.clone(),
+        attempt,
+        generation: job.generation,
+        recorded_at,
+        duplicate: false,
+        refused: operations.len() as u64,
+        applied: 0,
+        stale: 0,
+        transitions,
+    })
+}
+
+/// The claim one proposal is validated for.
+struct ProposalContext<'a> {
+    /// Repository the pinned commit is read from.
+    repo: &'a Path,
+    /// Repository row the store writes under.
+    repository_id: i64,
+    /// The job the claim holds.
+    job: &'a Job,
+    /// The claim attempt that proposes.
+    attempt: i64,
+    /// The candidate generation that is current now.
+    current_generation: i64,
+    /// The snapshot this attempt was shown, finding id to fingerprint.
+    shown: &'a BTreeMap<String, String>,
+}
+
+/// Validate and apply one proposal, recording the transition either way.
+///
+/// Every refusal returns `Ok`: a proposal that does not hold is data the caller
+/// reads, not a failure of the submission. Only a database failure is an error,
+/// and that aborts the whole transaction so no partial reconciliation remains.
+fn apply_operation(
+    connection: &Connection,
+    context: &ProposalContext<'_>,
+    operation: &Operation,
+) -> Result<(), Error> {
+    let repo = context.repo;
+    let repository_id = context.repository_id;
+    let job = context.job;
+    let attempt = context.attempt;
+    let shown = context.shown;
+    let evidence = evidence_json(&operation.evidence_ids);
+    let stale = job.generation < context.current_generation;
+    let record = |finding_id: Option<String>,
+                  from_state: Option<String>,
+                  to_state: Option<String>,
+                  applied: bool,
+                  rejection_reason: Option<String>,
+                  fingerprint_current: Option<String>| {
+        record_transition(
+            connection,
+            &NewTransition {
+                finding_id,
+                job_id: job.id.clone(),
+                attempt,
+                operation: operation.kind.name().to_owned(),
+                from_state,
+                to_state,
+                applied,
+                rejection_reason,
+                evidence: evidence.clone(),
+                reason: operation.reason.clone(),
+                commit: job.commit.clone(),
+                fingerprint_seen: operation.fingerprint.clone(),
+                fingerprint_current,
+            },
+        )
+    };
+    // One refusal of an existing finding: it keeps its state, keeps its
+    // fingerprint, and records the state it was proposed for beside the reason.
+    let refuse = |finding: &Finding, rejection: &str| {
+        record(
+            Some(finding.id.clone()),
+            Some(finding.state.clone()),
+            Some(
+                operation_state(operation.kind)
+                    .unwrap_or(finding.state.as_str())
+                    .to_owned(),
+            ),
+            false,
+            Some(rejection.to_owned()),
+            Some(finding.evidence_fingerprint.clone()),
+        )
+    };
+
+    if operation.kind == OperationKind::Create {
+        // The contract refuses a `create` that does not state the finding it
+        // proposes, so a validated operation always carries it.
+        let proposed = operation
+            .create
+            .clone()
+            .expect("a validated `create` states the finding it proposes");
+        if stale {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(STALE_REASON.to_owned()),
+                None,
+            );
+        }
+        // A key this claim was shown names a finding it already knows, of this
+        // candidate or another, so creating it again is the same finding said twice.
+        // Because the reviewer was shown it, the refusal may name its id: that id is
+        // what the reviewer already holds, and the finalization needs it to cite a
+        // finding recorded in another candidate.
+        if let Some(existing) = shown_duplicate(connection, shown, &proposed.deduplication_key)? {
+            record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(format!("{DUPLICATE_OF_PREFIX}{}", existing.id)),
+                None,
+            )?;
+            // The refusal names the finding this claim was shown, so the store also
+            // records that finding as the duplicate's provenance. A refusal against a
+            // key below never sets it, even when the key text looks like an id.
+            mark_duplicate_finding(connection, &existing.id)?;
+            return Ok(());
+        }
+        // This candidate's own finding is the same finding said twice even when its
+        // scope kept it out of this claim's read, and the key is unique per
+        // candidate, so the store reports it instead of writing a second. The reviewer
+        // was not shown it, so the refusal names only the key the proposal wrote: an
+        // id, a state, a fingerprint or a symbol it never read would be a leak.
+        if finding_by_key(
+            connection,
+            repository_id,
+            &job.candidate_id,
+            &proposed.deduplication_key,
+        )?
+        .is_some()
+        {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(format!(
+                    "{DUPLICATE_OF_PREFIX}{}",
+                    proposed.deduplication_key
+                )),
+                None,
+            );
+        }
+        if operation.evidence_ids.is_empty() {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(MISSING_EVIDENCE_REASON.to_owned()),
+                None,
+            );
+        }
+        let scope = proposed.scope.clone();
+        // A create proposes a finding rather than closing one, so it needs no
+        // citation; a malformed citation is still malformed for every operation.
+        let created = SymbolScope {
+            symbol: scope.clone(),
+            seen_commit: job.commit.clone(),
+            seen_hash: None,
+            origin: SYMBOL_PRIMARY.to_owned(),
+        };
+        let checked = evidence_check(
+            repo,
+            &operation.evidence_ids,
+            operation.reason.as_deref(),
+            &job.commit,
+            std::slice::from_ref(&created),
+            OperationKind::Create,
+        )?;
+        if let Some(rejection) = checked.refusal {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(rejection.to_owned()),
+                None,
+            );
+        }
+        // A create names the symbol its finding lives in, so the pinned commit has
+        // to define it: a finding scoped to a symbol that never existed describes
+        // code nobody could have read.
+        if !missing_symbols(repo, &job.commit, std::slice::from_ref(&scope))
+            .map_err(Error::CommittedTree)?
+            .is_empty()
+        {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(SYMBOL_NOT_FOUND_REASON.to_owned()),
+                None,
+            );
+        }
+        let symbols = seen_symbols(repo, &job.commit, &[scope.as_str()], SYMBOL_PRIMARY);
+        let created = insert_finding(
+            connection,
+            repository_id,
+            &NewFinding {
+                candidate: &job.candidate_id,
+                deduplication_key: &proposed.deduplication_key,
+                state: "open",
+                first_seen_commit: &job.commit,
+                evidence_fingerprint: &evidence_fingerprint_placeholder(),
+                title: &proposed.title,
+                detail: &proposed.detail,
+                symbols: &[scope.as_str()],
+            },
+            &symbols,
+        )?;
+        attach_evidence(connection, &created.id, &operation.evidence_ids)?;
+        // The value is the store's own state, never a formula a reviewer could
+        // evaluate: it hashes the identifier the store minted.
+        let chain = attached_evidence(connection, &created.id)?;
+        let fingerprint = finding_fingerprint(&created.id, created.revision, "open", &chain);
+        connection.execute(
+            "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
+            params![fingerprint, created.id],
+        )?;
+        return record(
+            Some(created.id),
+            None,
+            Some("open".to_owned()),
+            true,
+            None,
+            Some(fingerprint),
+        );
+    }
+
+    // Every other operation names a finding of this repository, and only one the
+    // related read of this claim sent: history the engine did not send is not a
+    // target, and naming it is the protocol breach FR-27 records.
+    let identifier = operation.finding.as_deref().unwrap_or_default();
+    // A refusal for history the claim was not shown names only what the proposal
+    // itself said: the identifier the reviewer wrote. The store's own state about
+    // that finding — its identifier, its state, its fingerprint — is what the claim
+    // was never given, so handing it back in the refusal would be the leak the
+    // refusal exists to avoid.
+    let unshown_refusal = |reason: &str| {
+        record(
+            None,
+            None,
+            None,
+            false,
+            Some(format!("{reason}:{identifier}")),
+            None,
+        )
+    };
+    let Some(finding) = find_finding(connection, repository_id, &job.candidate_id, identifier)?
+    else {
+        // An identifier that names no finding is answered exactly as one this claim
+        // was not shown: the two refusals are one string, so a reviewer cannot use
+        // a proposal to learn whether a finding exists.
+        record_violation(connection, repository_id, &job.id, FINDING_NOT_SHOWN_REASON)?;
+        return unshown_refusal(FINDING_NOT_SHOWN_REASON);
+    };
+    let Some(shown_fingerprint) = shown.get(&finding.id) else {
+        record_violation(connection, repository_id, &job.id, FINDING_NOT_SHOWN_REASON)?;
+        return unshown_refusal(FINDING_NOT_SHOWN_REASON);
+    };
+    // The proposal describes the finding the claim was shown. A value shown for
+    // another finding, or invented, is a breach; a value that no longer matches it
+    // is a delayed result kept as history. Both come before any judgement of which
+    // candidate the finding belongs to, so a refusal never reports newer state than
+    // the claim was given.
+    let seen = operation.fingerprint.as_deref().unwrap_or_default();
+    if seen != shown_fingerprint {
+        record_violation(
+            connection,
+            repository_id,
+            &job.id,
+            FINGERPRINT_NOT_SHOWN_REASON,
+        )?;
+        return unshown_refusal(FINGERPRINT_NOT_SHOWN_REASON);
+    }
+    if stale || finding.evidence_fingerprint != *shown_fingerprint {
+        return record(
+            Some(finding.id.clone()),
+            Some(finding.state.clone()),
+            Some(
+                operation_state(operation.kind)
+                    .unwrap_or(finding.state.as_str())
+                    .to_owned(),
+            ),
+            false,
+            Some(STALE_REASON.to_owned()),
+            // The fingerprint the finding holds now, beside the one the proposal
+            // echoed: their difference is what the history reports as staleness.
+            Some(finding.evidence_fingerprint.clone()),
+        );
+    }
+    // Only now, with the finding proven to be the one this claim was shown and the
+    // fingerprint still the one it proposed, does another candidate's ownership
+    // decide the outcome. The finding is read-only context: bringing one candidate's
+    // finding into this one is W10's promotion, not this claim's reconciliation.
+    if finding.candidate_id != job.candidate_id {
+        return refuse(&finding, FINDING_OTHER_CANDIDATE_REASON);
+    }
+
+    let attached = attached_evidence(connection, &finding.id)?;
+    let new_evidence: Vec<String> = operation
+        .evidence_ids
+        .iter()
+        .filter(|id| !attached.contains(id))
+        .cloned()
+        .collect();
+    let rejection = match operation.kind {
+        // `retain` states that the condition is still present in the current code.
+        // That is the reviewer's reading of the change, which this store cannot
+        // re-derive from the row it holds, so it is applied as stated.
+        OperationKind::Retain => None,
+        OperationKind::Enrich if operation.evidence_ids.is_empty() => Some(MISSING_EVIDENCE_REASON),
+        OperationKind::Enrich if new_evidence.len() != operation.evidence_ids.len() => {
+            Some(EVIDENCE_ALREADY_ATTACHED_REASON)
+        }
+        OperationKind::Enrich => None,
+        OperationKind::Resolve | OperationKind::Obsolete if operation.evidence_ids.is_empty() => {
+            Some(MISSING_EVIDENCE_REASON)
+        }
+        OperationKind::Resolve | OperationKind::Obsolete
+            if reason_missing(operation.reason.as_deref()) =>
+        {
+            Some(MISSING_REASON_REASON)
+        }
+        OperationKind::Resolve | OperationKind::Obsolete => None,
+        OperationKind::Reopen if !matches!(finding.state.as_str(), "resolved" | "obsolete") => {
+            Some(INVALID_STATE_REASON)
+        }
+        OperationKind::Reopen if operation.evidence_ids.is_empty() => Some(MISSING_EVIDENCE_REASON),
+        OperationKind::Reopen => None,
+        OperationKind::Inconclusive if reason_missing(operation.reason.as_deref()) => {
+            Some(MISSING_REASON_REASON)
+        }
+        OperationKind::Inconclusive => None,
+        OperationKind::Create => None,
+    };
+    if let Some(rejection) = rejection {
+        return refuse(&finding, rejection);
+    }
+    let evidence = evidence_check(
+        repo,
+        &operation.evidence_ids,
+        operation.reason.as_deref(),
+        &job.commit,
+        &symbol_scopes(connection, &finding.id)?,
+        operation.kind,
+    )?;
+    if let Some(rejection) = evidence.refusal {
+        return refuse(&finding, rejection);
+    }
+    // Closing a finding needs evidence the engine can check: `resolve` and `obsolete`
+    // are closures, so an opaque identifier — however well reasoned — may accompany a
+    // citation but never stand as the only one.
+    if matches!(
+        operation.kind,
+        OperationKind::Resolve | OperationKind::Obsolete
+    ) && !evidence.cited
+    {
+        return refuse(&finding, EVIDENCE_NOT_VERIFIABLE_REASON);
+    }
+    // What an enrichment adds is a scope the pinned commit defines. Otherwise the
+    // finding would carry a symbol that never existed, and a later claim could
+    // report it as disappeared.
+    if operation.kind == OperationKind::Enrich && !operation.enrichment.symbols.is_empty() {
+        let absent = missing_symbols(repo, &job.commit, &operation.enrichment.symbols)
+            .map_err(Error::CommittedTree)?;
+        if !absent.is_empty() {
+            return refuse(&finding, SYMBOL_NOT_FOUND_REASON);
+        }
+    }
+    // A state change is decided by the finding's own committed code, never by the
+    // evidence a reviewer attaches. What this shows is a necessary condition;
+    // whether the change is the right one is FR-23's independent challenge (W7).
+    if let Some(rejection) = code_refusal(connection, repo, &job.commit, &finding, operation.kind)?
+    {
+        return refuse(&finding, rejection);
+    }
+
+    attach_evidence(connection, &finding.id, &new_evidence)?;
+    let to_state = operation_state(operation.kind)
+        .unwrap_or(finding.state.as_str())
+        .to_owned();
+    let mut detail = finding.detail.clone();
+    if operation.kind == OperationKind::Enrich {
+        for addition in [
+            operation.enrichment.detail.as_deref(),
+            operation.enrichment.impact.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            detail = format!("{detail}{DETAIL_SEPARATOR}{addition}");
+        }
+        let rows = seen_symbols(
+            repo,
+            &job.commit,
+            &operation
+                .enrichment
+                .symbols
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            SYMBOL_ENRICHED,
+        );
+        append_symbols(connection, &finding.id, &rows)?;
+    }
+    // Every applied transition grows the revision, so the recomputed fingerprint
+    // moves even when the state and the evidence did not: two proposals echoing
+    // one value cannot both land.
+    let revision = finding.revision + 1;
+    let chain = attached_evidence(connection, &finding.id)?;
+    let fingerprint = finding_fingerprint(&finding.id, revision, &to_state, &chain);
+    connection.execute(
+        "UPDATE findings
+            SET state = ?1, evidence_fingerprint = ?2, revision = ?3, detail = ?4
+          WHERE id = ?5",
+        params![to_state, fingerprint, revision, detail, finding.id],
+    )?;
+    record(
+        Some(finding.id.clone()),
+        Some(finding.state.clone()),
+        Some(to_state),
+        true,
+        None,
+        Some(finding.evidence_fingerprint),
+    )
+}
+
+/// Why the finding's own committed code refuses a state change, if it does.
+///
+/// A `resolve`, `obsolete` or `reopen` is decided here and nowhere else. The
+/// finding's PRIMARY scopes carry the git hash of the committed span they were seen
+/// with, and the pinned commit's spans are what those hashes are compared with, so
+/// the question is always "is the code this finding is about different at this
+/// pin?", never "does the citation look plausible?". An enriched scope takes no
+/// part, in either direction: what a reviewer noted as context is not the code the
+/// finding is about.
+///
+/// Every answer below is a refusal unless the finding's own code says otherwise, and
+/// none of them claims the change is right. Sufficiency — that the changed code is
+/// the correct fix — is FR-23's independent challenge (W7); this is a necessary
+/// condition only.
+fn code_refusal(
+    connection: &Connection,
+    repo: &Path,
+    pin: &str,
+    finding: &Finding,
+    kind: OperationKind,
+) -> Result<Option<&'static str>, Error> {
+    if !matches!(
+        kind,
+        OperationKind::Resolve | OperationKind::Obsolete | OperationKind::Reopen
+    ) {
+        return Ok(None);
+    }
+    let scopes = symbol_scopes(connection, &finding.id)?;
+    let primaries: Vec<&SymbolScope> = scopes
+        .iter()
+        .filter(|scope| scope.origin == SYMBOL_PRIMARY)
+        .collect();
+    match kind {
+        OperationKind::Resolve => {
+            // A scope whose committed span was never read carries no baseline, and
+            // nothing can be said about its code either way.
+            if !primaries.iter().any(|scope| scope.seen_hash.is_some()) {
+                return Ok(Some(NO_BASELINE_REASON));
+            }
+            let pinned = symbol_sources(repo, pin).map_err(Error::CommittedTree)?;
+            let mut changed = false;
+            let mut present = false;
+            let mut unbaselined = false;
+            for scope in &primaries {
+                let Some(text) = pinned.get(&scope.symbol) else {
+                    continue;
+                };
+                present = true;
+                match &scope.seen_hash {
+                    Some(seen) => {
+                        if source_hash(repo, text).map_err(Error::CommittedTree)? != *seen {
+                            changed = true;
+                        }
+                    }
+                    None => unbaselined = true,
+                }
+            }
+            Ok(if changed {
+                None
+            } else if !present {
+                Some(RESOLVE_TARGET_GONE_REASON)
+            } else if unbaselined {
+                Some(NO_BASELINE_REASON)
+            } else {
+                Some(CODE_UNCHANGED_REASON)
+            })
+        }
+        OperationKind::Obsolete => {
+            // Every primary symbol has to be gone from the pin, and its code has to
+            // be gone with it: a span that merely moved is a rename.
+            if primaries.is_empty() {
+                return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+            }
+            if primaries.iter().any(|scope| scope.seen_hash.is_none()) {
+                return Ok(Some(NO_BASELINE_REASON));
+            }
+            let pinned = symbol_sources(repo, pin).map_err(Error::CommittedTree)?;
+            if primaries
+                .iter()
+                .any(|scope| pinned.contains_key(&scope.symbol))
+            {
+                return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+            }
+            // One read per distinct seeing commit, and one hash per scope: the
+            // symbol's own committed text is compared with what the pin defines, so a
+            // span that reappears under another name is not a disappearance.
+            let mut seen_sources: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+            for scope in &primaries {
+                let seen = scope.seen_hash.clone().unwrap_or_default();
+                if !seen_sources.contains_key(&scope.seen_commit) {
+                    let Ok(sources) = symbol_sources(repo, &scope.seen_commit) else {
+                        // A seeing commit Git cannot read proves no disappearance.
+                        return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                    };
+                    seen_sources.insert(scope.seen_commit.clone(), sources);
+                }
+                let Some(text) = seen_sources
+                    .get(&scope.seen_commit)
+                    .and_then(|sources| sources.get(&scope.symbol))
+                else {
+                    return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                };
+                if source_hash(repo, text).map_err(Error::CommittedTree)? != seen {
+                    // The stored hash is not the hash of that commit's span, so the
+                    // row records no baseline this store can stand behind.
+                    return Ok(Some(NO_BASELINE_REASON));
+                }
+                if !matches!(is_ancestor(repo, &scope.seen_commit, pin), Ok(true)) {
+                    return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                }
+                if pinned.values().any(|other| other == text) {
+                    return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                }
+            }
+            Ok(None)
+        }
+        OperationKind::Reopen => {
+            // The original condition is back only when a primary span hashes to the
+            // value it was seen with, so a finding with no baseline at all is
+            // unknown rather than unchanged.
+            if !primaries.iter().any(|scope| scope.seen_hash.is_some()) {
+                return Ok(Some(NO_BASELINE_REASON));
+            }
+            let pinned = symbol_sources(repo, pin).map_err(Error::CommittedTree)?;
+            for scope in &primaries {
+                let (Some(seen), Some(text)) =
+                    (scope.seen_hash.as_ref(), pinned.get(&scope.symbol))
+                else {
+                    continue;
+                };
+                if source_hash(repo, text).map_err(Error::CommittedTree)? == *seen {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(CONDITION_NOT_RETURNED_REASON))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Add symbol scopes to a finding, keeping the ones it already carries.
+///
+/// A scope the finding already records is not written twice. The one exception is a
+/// row with no hash: an enrichment naming that scope verified it at the pinned
+/// commit, so the row gains its baseline there, which is how a migrated or
+/// unreadable row stops being `no_baseline`. A row that already has a baseline is
+/// never rewritten, so a reviewer cannot move the goalposts it is judged against.
+fn append_symbols(
+    connection: &Connection,
+    finding_id: &str,
+    rows: &[SymbolRow],
+) -> Result<(), Error> {
+    let mut position: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM finding_symbols WHERE finding_id = ?1",
+        [finding_id],
+        |row| row.get(0),
+    )?;
+    for row in rows {
+        let present: Option<Option<String>> = connection
+            .query_row(
+                "SELECT seen_hash FROM finding_symbols WHERE finding_id = ?1 AND symbol_id = ?2",
+                params![finding_id, row.symbol],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match present {
+            Some(None) if row.seen_hash.is_some() => {
+                connection.execute(
+                    "UPDATE finding_symbols SET seen_commit = ?3, seen_hash = ?4
+                      WHERE finding_id = ?1 AND symbol_id = ?2",
+                    params![finding_id, row.symbol, row.seen_commit, row.seen_hash],
+                )?;
+            }
+            Some(_) => continue,
+            None => {
+                connection.execute(
+                    "INSERT INTO finding_symbols
+                        (finding_id, position, symbol_id, seen_commit, origin, seen_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        finding_id,
+                        position,
+                        row.symbol,
+                        row.seen_commit,
+                        row.origin,
+                        row.seen_hash
+                    ],
+                )?;
+                position += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What this store verified about each scope at one commit.
+///
+/// The commit's committed sources are read once and each scope's own span is hashed
+/// with the repository's hash, so the row records code rather than a commit id. A
+/// commit or span that cannot be read leaves the hash NULL: the store never infers
+/// that a symbol existed somewhere it could not look.
+fn seen_symbols(
+    repo: &Path,
+    commit: &str,
+    symbols: &[&str],
+    origin: &'static str,
+) -> Vec<SymbolRow> {
+    let sources = reviewgraph_core::reconcile::symbol_sources(repo, commit).ok();
+    symbols
+        .iter()
+        .map(|symbol| {
+            let seen_hash = sources
+                .as_ref()
+                .and_then(|sources| sources.get(*symbol))
+                .and_then(|text| source_hash(repo, text).ok())
+                .filter(|hash| !hash.is_empty());
+            SymbolRow {
+                symbol: (*symbol).to_owned(),
+                seen_commit: commit.to_owned(),
+                seen_hash,
+                origin,
+            }
+        })
+        .collect()
+}
+
+/// The state one operation moves a finding to, or `None` when it keeps the state.
+fn operation_state(kind: OperationKind) -> Option<&'static str> {
+    match kind {
+        OperationKind::Create => Some("open"),
+        OperationKind::Retain | OperationKind::Enrich => None,
+        OperationKind::Resolve => Some("resolved"),
+        OperationKind::Obsolete => Some("obsolete"),
+        OperationKind::Reopen => Some("open"),
+        OperationKind::Inconclusive => Some("needs_revalidation"),
+    }
+}
+
+/// The finding one deduplication key names within this repository.
+fn finding_by_deduplication_key(
+    connection: &Connection,
+    repository_id: i64,
+    deduplication_key: &str,
+) -> Result<Option<Finding>, Error> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT id FROM findings
+              WHERE repository_id = ?1 AND deduplication_key = ?2
+              ORDER BY rowid LIMIT 1",
+            params![repository_id, deduplication_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => select_finding(connection, &id),
+        None => Ok(None),
+    }
+}
+
+/// The fingerprint a finding is inserted with, before its own id exists.
+///
+/// The column is `NOT NULL`, so a create writes a placeholder and immediately
+/// replaces it with [`finding_fingerprint`] over the id the store minted. No caller
+/// ever observes the placeholder: it is written and replaced in one transaction.
+fn evidence_fingerprint_placeholder() -> String {
+    "unassigned".to_owned()
+}
+
 /// The stored finding `id`, with the symbol scopes it was recorded with.
 fn select_finding(connection: &Connection, id: &str) -> Result<Option<Finding>, Error> {
     let finding = connection
         .query_row(
             "SELECT id, candidate_id, deduplication_key, state, first_seen_commit,
-                    evidence_fingerprint, title, detail
+                    evidence_fingerprint, title, detail, revision
                FROM findings WHERE id = ?1",
             [id],
             |row| {
@@ -2405,6 +4959,7 @@ fn select_finding(connection: &Connection, id: &str) -> Result<Option<Finding>, 
                     evidence_fingerprint: row.get(5)?,
                     title: row.get(6)?,
                     detail: row.get(7)?,
+                    revision: row.get(8)?,
                     symbols: Vec::new(),
                 })
             },
@@ -2417,12 +4972,166 @@ fn select_finding(connection: &Connection, id: &str) -> Result<Option<Finding>, 
     Ok(Some(finding))
 }
 
+/// The scopes of one finding with the commit each was verified to exist at.
+///
+/// A scope cites a commit when this store verified it: the pinned commit a
+/// `create` or an `enrich` read it from, or the `record_finding` seam's
+/// `first_seen_commit`. `obsolete` rests on such a scope, so it changes a finding
+/// only when a symbol it recorded as existing has since disappeared.
+fn symbol_scopes(connection: &Connection, finding_id: &str) -> Result<Vec<SymbolScope>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT symbol_id, seen_commit, seen_hash, origin FROM finding_symbols
+          WHERE finding_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([finding_id], |row| {
+        Ok(SymbolScope {
+            symbol: row.get(0)?,
+            seen_commit: row.get(1)?,
+            seen_hash: row.get(2)?,
+            origin: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The symbol scopes of one finding, in recorded order.
 fn finding_symbols(connection: &Connection, finding_id: &str) -> Result<Vec<String>, Error> {
     let mut statement = connection
         .prepare("SELECT symbol_id FROM finding_symbols WHERE finding_id = ?1 ORDER BY position")?;
     let rows = statement.query_map([finding_id], |row| row.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every finding of one candidate, ordered by deduplication key.
+fn candidate_findings(
+    connection: &Connection,
+    repository_id: i64,
+    candidate: &str,
+) -> Result<Vec<Finding>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM findings
+          WHERE repository_id = ?1 AND candidate_id = ?2
+          ORDER BY deduplication_key, id",
+    )?;
+    let ids = statement.query_map(params![repository_id, candidate], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut findings = Vec::new();
+    for id in ids {
+        let id = id?;
+        if let Some(finding) = select_finding(connection, &id)? {
+            findings.push(finding);
+        }
+    }
+    Ok(findings)
+}
+
+/// The latest applied transition of one finding, if anything was ever applied.
+fn latest_applied_transition(
+    connection: &Connection,
+    finding_id: &str,
+) -> Result<Option<Transition>, Error> {
+    let id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM finding_transitions
+              WHERE finding_id = ?1 AND applied = 1
+              ORDER BY id DESC LIMIT 1",
+            [finding_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => select_transition(connection, id),
+        None => Ok(None),
+    }
+}
+
+/// One transition row by its identifier.
+fn select_transition(connection: &Connection, id: i64) -> Result<Option<Transition>, Error> {
+    let statement = format!("{TRANSITION_SELECT} WHERE id = ?1");
+    Ok(connection
+        .query_row(&statement, [id], transition_row)
+        .optional()?)
+}
+
+/// Whether a recorded reconciliation produced the transition's claim attempt.
+///
+/// Every transition this store writes today is written here, so the answer is yes
+/// for every row. The check is what would keep a finding closed by another path out
+/// of the automatically-resolved summary if such a path is added.
+fn reconciliation_recorded(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+) -> Result<bool, Error> {
+    let recorded: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM reconciliations WHERE job_id = ?1 AND attempt = ?2",
+            params![job_id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(recorded.is_some())
+}
+
+/// The order findings are reported in: deduplication key, then identifier.
+fn key_order(left: &Finding, right: &Finding) -> std::cmp::Ordering {
+    left.deduplication_key
+        .cmp(&right.deduplication_key)
+        .then_with(|| left.id.cmp(&right.id))
+}
+
+/// Creates one candidate's claims refused because another candidate records the
+/// finding they proposed.
+///
+/// Only a refusal recorded against a shown finding has `duplicate_finding_id`, and
+/// only that provenance is read here. The refusal's reason text is never parsed as
+/// an id: a local key the claim was not shown may happen to read like a foreign
+/// finding's id, and it must not disclose that candidate, id or key.
+fn candidate_duplicates(
+    connection: &Connection,
+    repository_id: i64,
+    candidate: &str,
+) -> Result<Vec<DuplicateElsewhere>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT t.id FROM finding_transitions t
+           JOIN jobs j ON j.id = t.job_id
+           JOIN findings f ON f.id = t.duplicate_finding_id
+          WHERE j.repository_id = ?1 AND j.candidate_id = ?2
+            AND t.operation = 'create' AND t.applied = 0
+            AND f.candidate_id <> ?2
+          ORDER BY t.id",
+    )?;
+    let ids = statement.query_map(params![repository_id, candidate], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    let mut duplicates = Vec::new();
+    for id in ids {
+        let Some(transition) = select_transition(connection, id?)? else {
+            continue;
+        };
+        let Some(duplicate_finding_id) = transition.duplicate_finding_id.as_deref() else {
+            continue;
+        };
+        let Some(target) = select_finding(connection, duplicate_finding_id)? else {
+            continue;
+        };
+        if target.candidate_id == candidate {
+            continue;
+        }
+        duplicates.push(DuplicateElsewhere {
+            transition,
+            candidate_id: target.candidate_id,
+            finding_id: target.id,
+            deduplication_key: target.deduplication_key,
+        });
+    }
+    duplicates.sort_by(|left, right| {
+        left.deduplication_key
+            .cmp(&right.deduplication_key)
+            .then_with(|| left.transition.id.cmp(&right.transition.id))
+    });
+    Ok(duplicates)
 }
 
 /// The selection `rg_related` answers for one reviewer job.
@@ -2491,7 +5200,7 @@ fn intersecting_findings(
     let statement = format!(
         "SELECT findings.id, findings.candidate_id, findings.deduplication_key,
                 findings.state, findings.first_seen_commit, findings.evidence_fingerprint,
-                findings.title, findings.detail
+                findings.title, findings.detail, findings.revision
            FROM findings
           WHERE findings.repository_id = ?1
             AND EXISTS (
@@ -2517,6 +5226,7 @@ fn intersecting_findings(
             evidence_fingerprint: row.get(5)?,
             title: row.get(6)?,
             detail: row.get(7)?,
+            revision: row.get(8)?,
             symbols: Vec::new(),
         })
     })?;
@@ -2862,6 +5572,20 @@ fn candidate_generation(
         })
 }
 
+/// Whether one candidate's review is closed.
+fn candidate_closed(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+) -> Result<bool, Error> {
+    let state: String = connection.query_row(
+        "SELECT state FROM candidates WHERE repository_id = ?1 AND id = ?2",
+        params![repository_id, candidate_id],
+        |row| row.get(0),
+    )?;
+    Ok(state == "closed")
+}
+
 /// Insert one queued job for `generation`, or report the job that identity has.
 ///
 /// This is the one insert path for a submission and for the review work a
@@ -3028,6 +5752,756 @@ fn record_failure(
         .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })
 }
 
+/// What the engine observes about the change one router job decides on.
+///
+/// The reads come from the pinned commits — the candidate's base commit and the
+/// job's own commit — so a moved `HEAD` changes nothing about an existing job.
+/// Nothing here reads the worktree or a reviewer's input.
+fn route_evidence(
+    worktree: &Path,
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+) -> Result<ChangeEvidence, Error> {
+    let candidate =
+        select_candidate(connection, repository_id, &job.candidate_id)?.ok_or_else(|| {
+            Error::CandidateNotFound {
+                id: job.candidate_id.clone(),
+            }
+        })?;
+    let base = candidate.base_commit;
+    let delta = reviewgraph_core::read_commit_delta(worktree, &base, &job.commit)
+        .map_err(Error::CommittedTree)?;
+    let base_sources = reviewgraph_core::read_committed_sources(
+        worktree,
+        &base,
+        reviewgraph_core::SOURCE_EXTENSIONS,
+    )
+    .map_err(Error::CommittedTree)?;
+    let head_sources = reviewgraph_core::read_committed_sources(
+        worktree,
+        &job.commit,
+        reviewgraph_core::SOURCE_EXTENSIONS,
+    )
+    .map_err(Error::CommittedTree)?;
+    route::derive(&delta, &base_sources, &head_sources, route::EVIDENCE_DEPTH)
+        .map_err(Error::CommittedTree)
+}
+
+/// The commit the candidate's branch resolves to now, as an immutable id.
+///
+/// The candidate's pinned base is fixed, so a judgement or a routing refusal reads
+/// the head the branch carries now: a judgement made before a commit is history,
+/// not a verdict about the new head.
+fn pinned_head(repo: &Path, candidate: &Candidate) -> Result<String, Error> {
+    git::rev_parse(repo, &format!("{}^{{commit}}", candidate.branch_ref))?.ok_or_else(|| {
+        Error::BranchNotCommit {
+            branch: candidate.branch_ref.clone(),
+        }
+    })
+}
+
+/// The depth the coverage surface reads.
+///
+/// A dependency is the definition identity that changed, not the callers it
+/// reaches: the caller graph is what the impact report answers, and no coverage
+/// dependency names it.
+const COVERAGE_DEPTH: u32 = 1;
+
+/// The concrete change between two commits: the symbol identities and the files.
+struct ChangeSurface {
+    /// `{file}#{name}` identities, sorted.
+    symbols: Vec<String>,
+    /// Repository-relative paths, sorted.
+    files: Vec<String>,
+}
+
+/// Read what changed between two committed trees.
+///
+/// Both sides are read from Git, so staged, unstaged and untracked worktree state
+/// never takes part, and a commit Git cannot read is an error instead of an empty
+/// surface.
+fn change_surface(repo: &Path, from: &str, to: &str) -> Result<ChangeSurface, Error> {
+    let delta =
+        reviewgraph_core::read_commit_delta(repo, from, to).map_err(Error::CommittedTree)?;
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    for file in delta.files() {
+        files.insert(file.path().to_owned());
+        if let Some(previous) = file.previous_path() {
+            files.insert(previous.to_owned());
+        }
+    }
+    let from_sources =
+        reviewgraph_core::read_committed_sources(repo, from, reviewgraph_core::SOURCE_EXTENSIONS)
+            .map_err(Error::CommittedTree)?;
+    let to_sources =
+        reviewgraph_core::read_committed_sources(repo, to, reviewgraph_core::SOURCE_EXTENSIONS)
+            .map_err(Error::CommittedTree)?;
+    let impact = ChangeImpact::between(&from_sources, &to_sources, COVERAGE_DEPTH)
+        .map_err(Error::CommittedTree)?;
+    let mut symbols: BTreeSet<String> = BTreeSet::new();
+    for changed in &impact.changed {
+        symbols.insert(symbol_id(&changed.file, &changed.name));
+    }
+    for moved in &impact.moved {
+        symbols.insert(symbol_id(&moved.from_file, &moved.from_name));
+        symbols.insert(symbol_id(&moved.to_file, &moved.to_name));
+    }
+    Ok(ChangeSurface {
+        symbols: symbols.into_iter().collect(),
+        files: files.into_iter().collect(),
+    })
+}
+
+/// The dependencies a judgement records: the reviewed change at the scope the
+/// check's `invalidation` field declares.
+///
+/// A symbol dependency selects from the reviewed change and nothing else, so
+/// `Symbols` means the changed definitions a reader would judge, not every definition
+/// in the repository. A file dependency is a path kind and is kind-wide: the unit
+/// depends on every file of that kind, so any such file that changes between the
+/// judged commit and the pinned head invalidates it. That is why nothing here reads a
+/// file's text: what a program reads cannot be known without program analysis, and a
+/// scanner that guessed kept leaving stale verdicts current. A kind-wide dependency
+/// costs one re-review, and [`Staleness::PathKind`] reports the kind and the files
+/// that moved so that cost is visible.
+fn declared_dependencies(
+    record: &catalog::CheckRecord,
+    surface: &ChangeSurface,
+) -> (Vec<String>, Vec<String>) {
+    let kinds: BTreeSet<DependencyKind> = record
+        .invalidation
+        .iter()
+        .filter_map(|dependency| catalog::dependency_kinds(dependency))
+        .flatten()
+        .copied()
+        .collect();
+    let symbols: Vec<String> = surface
+        .symbols
+        .iter()
+        .filter(|id| symbol_selected(&kinds, id))
+        .cloned()
+        .collect();
+    let path_kinds: BTreeSet<&'static str> = kinds
+        .iter()
+        .flat_map(|kind| kind.path_kinds())
+        .map(|kind| kind.name())
+        .collect();
+    (symbols, path_kinds.into_iter().map(str::to_owned).collect())
+}
+
+/// Whether one changed definition identity is a dependency of `kinds`.
+fn symbol_selected(kinds: &BTreeSet<DependencyKind>, id: &str) -> bool {
+    let file = id.rsplit_once('#').map(|(file, _)| file).unwrap_or(id);
+    let kinds_of_file = path_kinds(file);
+    kinds.iter().any(|kind| match kind {
+        DependencyKind::Symbols => true,
+        DependencyKind::TestSymbols => kinds_of_file.contains(&PathKind::Test),
+        DependencyKind::SourceSymbols => {
+            !kinds_of_file.contains(&PathKind::Test)
+                && !kinds_of_file.contains(&PathKind::Migration)
+                && !kinds_of_file.contains(&PathKind::Format)
+        }
+        DependencyKind::FormatSymbols => {
+            kinds_of_file.contains(&PathKind::Migration)
+                || kinds_of_file.contains(&PathKind::Format)
+        }
+        _ => false,
+    })
+}
+
+/// Whether two judgements record the same thing, so a repeat writes nothing.
+fn same_judgement(stored: &CoverageJudgement, submitted: &CoverageJudgement) -> bool {
+    stored.check_version == submitted.check_version
+        && stored.judged_commit == submitted.judged_commit
+        && stored.outcome == submitted.outcome
+        && stored.evidence == submitted.evidence
+        && stored.symbols == submitted.symbols
+        && stored.path_kinds == submitted.path_kinds
+}
+
+/// Every current judgement of one candidate, in check order, with its row id.
+fn select_coverage_judgements(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+) -> Result<Vec<(i64, CoverageJudgement)>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id, check_id, check_version, judged_commit, outcome, recorded_at
+           FROM coverage_units
+          WHERE repository_id = ?1 AND candidate_id = ?2
+          ORDER BY check_id",
+    )?;
+    let rows = statement
+        .query_map(params![repository_id, candidate_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut judgements = Vec::with_capacity(rows.len());
+    for (unit_id, check, check_version, judged_commit, outcome, recorded_at) in rows {
+        let symbols = stored_coverage_dependencies(connection, unit_id)?;
+        let path_kinds = stored_coverage_path_kinds(connection, unit_id)?;
+        let evidence = stored_coverage_evidence(connection, "coverage_evidence", unit_id)?;
+        judgements.push((
+            unit_id,
+            CoverageJudgement {
+                candidate_id: candidate_id.to_owned(),
+                check,
+                check_version,
+                judged_commit,
+                outcome: stored_outcome(outcome),
+                evidence,
+                symbols,
+                path_kinds,
+                recorded_at,
+            },
+        ));
+    }
+    Ok(judgements)
+}
+
+/// One current judgement of one check for one candidate, with its row id.
+fn select_coverage_judgement(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    check: &str,
+) -> Result<Option<(i64, CoverageJudgement)>, Error> {
+    Ok(
+        select_coverage_judgements(connection, repository_id, candidate_id)?
+            .into_iter()
+            .find(|(_, judgement)| judgement.check == check),
+    )
+}
+
+/// The outcome a stored row spells, or `None` for an unreviewed unit.
+fn stored_outcome(outcome: Option<String>) -> Option<Outcome> {
+    outcome.as_deref().map(|name| {
+        Outcome::from_name(name).expect("the store's check constraint keeps the outcome closed")
+    })
+}
+
+/// Any judgement kept in the history tables for one unit that records `submitted`.
+///
+/// Every history row is compared, not merely the newest one: a judgement the unit
+/// already holds is idempotent however many other judgements superseded it since, so
+/// a retry cannot grow the history with a copy of what is already there.
+fn matching_coverage_history(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    check: &str,
+    submitted: &CoverageJudgement,
+) -> Result<Option<CoverageJudgement>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id, check_version, judged_commit, outcome, recorded_at
+           FROM coverage_history
+          WHERE repository_id = ?1 AND candidate_id = ?2 AND check_id = ?3
+          ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map(params![repository_id, candidate_id, check], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (history_id, check_version, judged_commit, outcome, recorded_at) in rows {
+        let outcome = stored_outcome(outcome);
+        if check_version != submitted.check_version
+            || judged_commit != submitted.judged_commit
+            || outcome != submitted.outcome
+        {
+            continue;
+        }
+        let symbols = stored_coverage_history_symbols(connection, history_id)?;
+        let path_kinds = stored_coverage_history_path_kinds(connection, history_id)?;
+        let evidence =
+            stored_coverage_evidence(connection, "coverage_history_evidence", history_id)?;
+        if symbols != submitted.symbols
+            || path_kinds != submitted.path_kinds
+            || evidence != submitted.evidence
+        {
+            continue;
+        }
+        return Ok(Some(CoverageJudgement {
+            candidate_id: candidate_id.to_owned(),
+            check: check.to_owned(),
+            check_version,
+            judged_commit,
+            outcome,
+            evidence,
+            symbols,
+            path_kinds,
+            recorded_at,
+        }));
+    }
+    Ok(None)
+}
+
+/// The symbol dependencies recorded for one coverage row.
+fn stored_coverage_dependencies(connection: &Connection, owner: i64) -> Result<Vec<String>, Error> {
+    stored_coverage_kind(
+        connection,
+        "coverage_dependencies",
+        "unit_id",
+        owner,
+        "symbol",
+    )
+}
+
+/// The path kinds recorded for one coverage row.
+fn stored_coverage_path_kinds(connection: &Connection, owner: i64) -> Result<Vec<String>, Error> {
+    stored_coverage_kind(
+        connection,
+        "coverage_dependencies",
+        "unit_id",
+        owner,
+        "path_kind",
+    )
+}
+
+/// The symbol dependencies recorded for one history row.
+///
+/// A history row's dependencies are its own: reading the current unit's rows would
+/// borrow another judgement's symbols, and a unit with no current row has none to
+/// borrow, which made every historical-only duplicate look new.
+fn stored_coverage_history_symbols(
+    connection: &Connection,
+    owner: i64,
+) -> Result<Vec<String>, Error> {
+    stored_coverage_kind(
+        connection,
+        "coverage_history_dependencies",
+        "history_id",
+        owner,
+        "symbol",
+    )
+}
+
+/// The path kinds recorded for one history row.
+fn stored_coverage_history_path_kinds(
+    connection: &Connection,
+    owner: i64,
+) -> Result<Vec<String>, Error> {
+    stored_coverage_kind(
+        connection,
+        "coverage_history_dependencies",
+        "history_id",
+        owner,
+        "path_kind",
+    )
+}
+
+/// One kind of recorded dependency for a coverage or history row.
+fn stored_coverage_kind(
+    connection: &Connection,
+    table: &str,
+    owner: &str,
+    id: i64,
+    kind: &str,
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT value FROM {table} WHERE {owner} = ?1 AND kind = ?2 ORDER BY position"
+    ))?;
+    let rows = statement.query_map(params![id, kind], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The evidence ids recorded for one coverage or history row.
+fn stored_coverage_evidence(
+    connection: &Connection,
+    table: &str,
+    id: i64,
+) -> Result<Vec<String>, Error> {
+    let owner = if table == "coverage_evidence" {
+        "unit_id"
+    } else {
+        "history_id"
+    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT evidence_id FROM {table} WHERE {owner} = ?1 ORDER BY position"
+    ))?;
+    let rows = statement.query_map([id], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Insert one judgement into the history tables.
+fn insert_coverage_history(
+    connection: &Connection,
+    repository_id: i64,
+    superseded_by: Option<i64>,
+    judgement: &CoverageJudgement,
+) -> Result<i64, Error> {
+    connection.execute(
+        "INSERT INTO coverage_history
+            (repository_id, candidate_id, check_id, check_version, judged_commit, outcome,
+             recorded_at, superseded_by, superseded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                 CASE WHEN ?8 IS NULL THEN NULL ELSE datetime('now') END)",
+        params![
+            repository_id,
+            judgement.candidate_id,
+            judgement.check,
+            judgement.check_version,
+            judgement.judged_commit,
+            judgement.outcome.map(Outcome::as_str),
+            judgement.recorded_at,
+            superseded_by
+        ],
+    )?;
+    let history_id = connection.last_insert_rowid();
+    insert_coverage_children(
+        connection,
+        "coverage_history_dependencies",
+        "coverage_history_evidence",
+        history_id,
+        judgement,
+    )?;
+    Ok(history_id)
+}
+
+/// Replace the dependencies and evidence of one current coverage row.
+fn replace_coverage_children(
+    connection: &Connection,
+    unit_id: i64,
+    judgement: &CoverageJudgement,
+) -> Result<(), Error> {
+    // The previous judgement is already in the history tables, so its children are
+    // replaced together with the row they describe.
+    connection.execute(
+        "DELETE FROM coverage_dependencies WHERE unit_id = ?1",
+        [unit_id],
+    )?;
+    connection.execute(
+        "DELETE FROM coverage_evidence WHERE unit_id = ?1",
+        [unit_id],
+    )?;
+    insert_coverage_children(
+        connection,
+        "coverage_dependencies",
+        "coverage_evidence",
+        unit_id,
+        judgement,
+    )
+}
+
+/// Insert the dependency and evidence rows of one coverage or history row.
+fn insert_coverage_children(
+    connection: &Connection,
+    dependency_table: &str,
+    evidence_table: &str,
+    owner: i64,
+    judgement: &CoverageJudgement,
+) -> Result<(), Error> {
+    let owner_column = if dependency_table == "coverage_dependencies" {
+        "unit_id"
+    } else {
+        "history_id"
+    };
+    let dependency_sql = format!(
+        "INSERT INTO {dependency_table} ({owner_column}, position, kind, value)
+         VALUES (?1, ?2, ?3, ?4)"
+    );
+    let mut position = 0i64;
+    for (kind, values) in [
+        ("symbol", &judgement.symbols),
+        ("path_kind", &judgement.path_kinds),
+    ] {
+        for value in values {
+            connection.execute(&dependency_sql, params![owner, position, kind, value])?;
+            position += 1;
+        }
+    }
+    let evidence_sql = format!(
+        "INSERT INTO {evidence_table} ({owner_column}, position, evidence_id)
+         VALUES (?1, ?2, ?3)"
+    );
+    for (position, evidence) in judgement.evidence.iter().enumerate() {
+        connection.execute(&evidence_sql, params![owner, position as i64, evidence])?;
+    }
+    Ok(())
+}
+
+/// Why a recorded judgement no longer describes `head`, if it no longer does.
+///
+/// An unreviewed unit has nothing to invalidate. A judged one is stale when the
+/// check's own definition version moved (the digest of what it asks, so editing one
+/// check moves only its units), or when a recorded dependency changed between the
+/// commit it was judged at and `head`.
+///
+/// A symbol dependency is the exact identity that changed. A file dependency is a
+/// path kind, so it is stale as soon as any changed file shows a kind the unit
+/// records, whether or not the judged change contained it and whether or not any code
+/// reads it. The first recorded kind that moved is reported — kinds are recorded in
+/// name order, so the answer is stable between reads — together with every changed
+/// file of that kind, so a reader sees the whole cost of the dependency.
+fn coverage_staleness(
+    repo: &Path,
+    judgement: &CoverageJudgement,
+    head: &str,
+    surfaces: &mut BTreeMap<String, ChangeSurface>,
+) -> Result<Option<Staleness>, Error> {
+    if judgement.outcome.is_none() {
+        return Ok(None);
+    }
+    let Some(record) = catalog::get(&judgement.check) else {
+        // A check this build no longer installs cannot judge anything current.
+        return Ok(Some(Staleness::Retired {
+            judged: judgement.check_version.clone(),
+        }));
+    };
+    if record.version() != judgement.check_version {
+        return Ok(Some(Staleness::CheckVersion {
+            judged: judgement.check_version.clone(),
+            installed: record.version(),
+        }));
+    }
+    if judgement.judged_commit == head {
+        return Ok(None);
+    }
+    if !surfaces.contains_key(&judgement.judged_commit) {
+        let surface = change_surface(repo, &judgement.judged_commit, head)?;
+        surfaces.insert(judgement.judged_commit.clone(), surface);
+    }
+    let surface = &surfaces[&judgement.judged_commit];
+    let mut moved: Vec<(PathKind, Vec<String>)> = Vec::new();
+    for recorded in &judgement.path_kinds {
+        let Some(kind) = PathKind::from_name(recorded) else {
+            // A kind this build no longer knows cannot match a changed file; a stored
+            // row from an older build is stale through its check version instead.
+            continue;
+        };
+        let files: Vec<String> = surface
+            .files
+            .iter()
+            .filter(|path| path_kinds(path).contains(&kind))
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            moved.push((kind, files));
+        }
+    }
+    // A file carries several kinds, so `config/slo.yaml` moves `slo` and
+    // `configuration` at once. Report the most specific one, because naming the
+    // broad kind alone hides which scope the judgement actually lost.
+    if let Some((kind, files)) = moved.into_iter().max_by_key(|(kind, _)| specificity(*kind)) {
+        return Ok(Some(Staleness::PathKind { kind, files }));
+    }
+    if let Some(id) = surface
+        .symbols
+        .iter()
+        .find(|id| judgement.symbols.iter().any(|recorded| recorded == *id))
+    {
+        return Ok(Some(Staleness::Symbol { id: id.clone() }));
+    }
+    Ok(None)
+}
+
+/// The first check a plan names whose recorded coverage is stale at the head.
+struct StaleCoverage {
+    check: String,
+    staleness: Staleness,
+}
+
+impl StaleCoverage {
+    /// The stable refusal, naming the check and what moved.
+    fn message(&self) -> String {
+        format!(
+            "check `{}` has stale coverage: {}",
+            self.check,
+            self.staleness.message()
+        )
+    }
+}
+
+/// The first check `plan` names whose coverage for its candidate is stale.
+///
+/// A check with no current judgement is unreviewed and routable: that is what
+/// routing is for. Only a judgement that no longer describes the head blocks it.
+fn stale_coverage(
+    connection: &Connection,
+    repo: &Path,
+    repository_id: i64,
+    job: &Job,
+    plan: &RoutingPlan,
+) -> Result<Option<StaleCoverage>, Error> {
+    let candidate =
+        select_candidate(connection, repository_id, &job.candidate_id)?.ok_or_else(|| {
+            Error::CandidateNotFound {
+                id: job.candidate_id.clone(),
+            }
+        })?;
+    let head = pinned_head(repo, &candidate)?;
+    let mut surfaces = BTreeMap::new();
+    for review in &plan.reviews {
+        for check in &review.checks {
+            let Some((_, judgement)) =
+                select_coverage_judgement(connection, repository_id, &job.candidate_id, check)?
+            else {
+                continue;
+            };
+            if let Some(staleness) = coverage_staleness(repo, &judgement, &head, &mut surfaces)? {
+                return Ok(Some(StaleCoverage {
+                    check: check.clone(),
+                    staleness,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Record one refused plan, so the refusal stays in history without becoming a
+/// decision.
+fn record_route_refusal(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    generation: i64,
+    check: &str,
+    reason: &str,
+) -> Result<(), Error> {
+    // A refusal that repeats the previous one for this claim and plan writes
+    // nothing: the answer is the same one, and repeating it must not grow the
+    // history a router could otherwise inflate by resubmitting.
+    let previous: Option<(String, String)> = connection
+        .query_row(
+            "SELECT check_id, reason FROM routing_refusals
+              WHERE repository_id = ?1 AND job_id = ?2 ORDER BY id DESC LIMIT 1",
+            params![repository_id, job.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if previous == Some((check.to_owned(), reason.to_owned())) {
+        return Ok(());
+    }
+    connection.execute(
+        "INSERT INTO routing_refusals
+            (repository_id, job_id, candidate_id, commit_sha, generation, check_id, reason, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
+        params![
+            repository_id,
+            job.id,
+            job.candidate_id,
+            job.commit,
+            generation,
+            check,
+            reason
+        ],
+    )?;
+    Ok(())
+}
+
+/// Record what the decision rests on: the engine's reads first, then the
+/// declarations that survived them.
+fn record_observations(
+    connection: &Connection,
+    decision_id: i64,
+    derived: &ChangeEvidence,
+    plan: &RoutingPlan,
+) -> Result<Vec<RouteObservation>, Error> {
+    let mut observations = Vec::new();
+    for observation in derived.observations() {
+        let position = observations.len() as i64;
+        connection.execute(
+            "INSERT INTO routing_observations
+                (decision_id, position, observation, source, reason)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![
+                decision_id,
+                position,
+                observation.name(),
+                ObservationSource::Derived.name()
+            ],
+        )?;
+        observations.push(RouteObservation {
+            observation: observation.name().to_owned(),
+            source: ObservationSource::Derived,
+            reason: None,
+        });
+    }
+    for entry in route::effective_declarations(plan, derived) {
+        let position = observations.len() as i64;
+        connection.execute(
+            "INSERT INTO routing_observations
+                (decision_id, position, observation, source, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                decision_id,
+                position,
+                entry.observation.name(),
+                ObservationSource::Declared.name(),
+                entry.reason
+            ],
+        )?;
+        observations.push(RouteObservation {
+            observation: entry.observation.name().to_owned(),
+            source: ObservationSource::Declared,
+            reason: Some(entry.reason.clone()),
+        });
+    }
+    Ok(observations)
+}
+
+/// The observations one stored decision rests on, in decision order.
+fn stored_observations(
+    connection: &Connection,
+    decision_id: i64,
+) -> Result<Vec<RouteObservation>, Error> {
+    let mut observations = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT observation, source, reason FROM routing_observations
+          WHERE decision_id = ?1 ORDER BY position",
+    )?;
+    let mut rows = statement.query([decision_id])?;
+    while let Some(row) = rows.next()? {
+        let observation: String = row.get(0)?;
+        let source: String = row.get(1)?;
+        let reason: Option<String> = row.get(2)?;
+        observations.push(RouteObservation {
+            observation,
+            source: ObservationSource::parse(&source)
+                .expect("the store's check constraint keeps the source closed"),
+            reason,
+        });
+    }
+    Ok(observations)
+}
+
+/// The declarations a plan records: the ones the engine did not read for it.
+fn submitted_declarations(plan: &RoutingPlan, derived: &ChangeEvidence) -> Vec<(String, String)> {
+    route::effective_declarations(plan, derived)
+        .map(|entry| (entry.observation.name().to_owned(), entry.reason.clone()))
+        .collect()
+}
+
+/// The declarations one stored decision recorded, in decision order.
+fn stored_declarations(
+    connection: &Connection,
+    decision_id: i64,
+) -> Result<Vec<(String, String)>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT observation, reason FROM routing_observations
+          WHERE decision_id = ?1 AND source = 'declared' ORDER BY position",
+    )?;
+    let rows = statement.query_map([decision_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Record that a router job spent its attempts without choosing any lens.
 fn mark_routing_incomplete(
     connection: &Connection,
@@ -3094,6 +6568,7 @@ fn select_routed(
         risk,
         reviews,
         skipped,
+        observations: stored_observations(connection, decision_id)?,
         duplicate: true,
     }))
 }

@@ -1,18 +1,36 @@
-//! The engine side of FR-19: what a submitted `rg_start` plan means as work.
+//! The engine side of FR-19 and FR-28: what a change makes applicable, and what
+//! a submitted `rg_start` plan means as work.
 //!
-//! A router proposes; this module resolves what the proposal selects. It checks
-//! the document against the `rg_start` contract **and the role model** — the
-//! router is the one role allowed to call that tool — then normalizes every lens
-//! to its built-in name and refuses a check the catalog does not define or a
-//! lens the plan selects twice. The result is a typed plan the store records and
-//! the queue enqueues from, so no later reader re-interprets the document.
+//! [`select`] is the router's half of FR-28: it reads the applicability of every
+//! check record and nothing else, so a check is reached by its own criteria and
+//! never by its lens, a file kind or a metric. The lens set is then whatever the
+//! selected checks belong to, so no lens is mandatory and one with no applicable
+//! check is not routed at all.
 //!
-//! Nothing here opens a store, starts a process or touches a graph revision: a
-//! plan either becomes work or is refused.
+//! [`plan`] resolves a proposal: it checks the document against the `rg_start`
+//! contract **and the role model** — the router is the one role allowed to call
+//! that tool — then normalizes every lens to its built-in name and refuses a
+//! check the catalog does not define or a lens the plan selects twice.
+//! [`find_unapplicable`] holds that plan against what the change made applicable,
+//! so a plan cannot assign a reviewer work its own criteria do not reach. It
+//! never adds a check the router omitted: filling the plan is the router's job,
+//! and the engine only refuses what does not apply. The result is a typed plan
+//! the store records and the queue enqueues from, so no later reader
+//! re-interprets the document.
+//!
+//! Evidence comes from two places and nowhere else. [`derive`] reads the pinned
+//! base and head commits — the changed files, their kinds and the symbol-diff —
+//! for the observations structure can answer; a plan declares the rest in
+//! [`DeclaredObservation`], and a declaration of something [`derive`] could have
+//! read is ignored rather than believed. Nothing here opens a store or starts a
+//! process, and nothing reads the worktree: a plan either becomes work or is
+//! refused.
 
-use crate::Error;
-use crate::catalog;
+use std::collections::BTreeSet;
+
+use crate::catalog::{self, Observation};
 use crate::contract::{self, Document};
+use crate::{ChangeImpact, CommitDelta, CommittedSources, Error, SymbolChange};
 
 /// The role that submits a routing plan.
 pub const ROUTER_ROLE: &str = "rg-router";
@@ -25,6 +43,13 @@ pub const ROUTE_KIND: &str = "route";
 
 /// The job kind family of review work.
 pub const REVIEW_KIND: &str = "review";
+
+/// The reach depth the engine's own evidence reads.
+///
+/// A direct caller is enough to know that a change reached a caller, which is
+/// all this evidence claims; deeper reach is a reviewer's expansion of the
+/// change, not a routing fact.
+pub const EVIDENCE_DEPTH: u32 = 1;
 
 /// One lens the router selected and the work it assigns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +86,21 @@ pub struct RoutingPlan {
     pub reviews: Vec<ReviewSelection>,
     /// One entry per set-aside lens, in plan order.
     pub skipped: Vec<SkippedLens>,
+    /// The observations the router declared, in plan order.
+    ///
+    /// These are the properties of the change the engine cannot read by itself.
+    /// Selection ignores any that it could have derived, and the store keeps
+    /// them beside what it derived so a later reader sees both claims.
+    pub declared: Vec<DeclaredObservation>,
+}
+
+/// One observation a router declared, and why it says the change shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredObservation {
+    /// The declared observation.
+    pub observation: Observation,
+    /// The router's justification, as it wrote it.
+    pub reason: String,
 }
 
 /// The job kind of one lens's review work, e.g. `review.security`.
@@ -70,6 +110,291 @@ pub struct RoutingPlan {
 /// are two jobs, while the same lens at the same generation is one.
 pub fn review_kind(lens: &str) -> String {
     format!("{REVIEW_KIND}.{lens}")
+}
+
+/// The kind of file a part of a change touched, as the router observes it.
+///
+/// A file kind is not an applicability criterion of its own: it contributes the
+/// observations the catalog names. `Source` contributes none, and that is a real
+/// observation — a source change that shows no property forces no check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileKind {
+    /// A non-test source file.
+    Source,
+    /// A test file.
+    Test,
+    /// A migration.
+    Migration,
+    /// A persisted format or schema definition.
+    Format,
+}
+
+impl FileKind {
+    /// The observations a change touching this kind of file reports.
+    const fn observations(self) -> &'static [Observation] {
+        match self {
+            FileKind::Source => &[],
+            FileKind::Test => &[Observation::TestChange],
+            FileKind::Migration => &[Observation::Migration],
+            FileKind::Format => &[Observation::FormatChange],
+        }
+    }
+}
+
+/// What a router observed about a change, and all selection reads.
+///
+/// The observations are the properties FR-28's applicability column names, taken
+/// from the changed and impacted symbols, the file kinds and the surrounding
+/// evidence: a symbol was added, a test touches the clock, an SLO covers the
+/// touched path. Nothing here is a lens, a metric or a verdict, so no amount of
+/// evidence selects a check whose record names none of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeEvidence {
+    observations: BTreeSet<Observation>,
+}
+
+impl ChangeEvidence {
+    /// No observation yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The evidence with one observed property added.
+    pub fn observing(mut self, observation: Observation) -> Self {
+        self.observations.insert(observation);
+        self
+    }
+
+    /// The evidence with the observations a touched file kind contributes.
+    pub fn touching(mut self, kind: FileKind) -> Self {
+        self.observations.extend(kind.observations());
+        self
+    }
+
+    /// The evidence with what the router declared, minus what the change itself
+    /// reads.
+    ///
+    /// A declaration of an always-read observation is ignored: the engine read the
+    /// pinned change, so a plan cannot claim a test change that did not happen. A
+    /// declaration of a parsed one is taken, because the engine only parses some
+    /// languages and the change may show nothing; when the engine also read it, the
+    /// fact is already here and the claim changes nothing.
+    pub fn declaring(mut self, declared: &[DeclaredObservation]) -> Self {
+        for entry in declared {
+            if entry.observation.always_read() {
+                continue;
+            }
+            self.observations.insert(entry.observation);
+        }
+        self
+    }
+
+    /// Every observation the evidence holds, in declaration order.
+    pub fn observations(&self) -> impl Iterator<Item = Observation> + '_ {
+        self.observations.iter().copied()
+    }
+
+    /// Whether the change showed `observation`.
+    pub fn observed(&self, observation: Observation) -> bool {
+        self.observations.contains(&observation)
+    }
+}
+
+/// The evidence selection reads for one plan: what the engine derived, plus
+/// what the plan declared and the engine could not read.
+pub fn evidence_for(plan: &RoutingPlan, derived: &ChangeEvidence) -> ChangeEvidence {
+    derived.clone().declaring(&plan.declared)
+}
+
+/// The declarations that decide anything for this change.
+///
+/// A declaration of an always-read observation is dropped, and so is one the engine
+/// already read for this change: the first would let a plan claim a fact the change
+/// contradicts, the second is redundant. What is left is what the store records as
+/// the router's claim and what a replay compares against it.
+pub fn effective_declarations<'a>(
+    plan: &'a RoutingPlan,
+    derived: &'a ChangeEvidence,
+) -> impl Iterator<Item = &'a DeclaredObservation> {
+    plan.declared.iter().filter(move |entry| {
+        !entry.observation.always_read() && !derived.observed(entry.observation)
+    })
+}
+
+/// What the engine can observe about one committed change.
+///
+/// The facts are the committed diff and nothing else: the changed files and their
+/// kinds, and the symbol-granular diff between the pinned base and head. No
+/// reviewer input reaches this.
+///
+/// What the engine reads splits in two, and the reason is that parsing is
+/// language-bound while reading file kinds and symbol sets is not.
+///
+/// **Always read, never declarable**: `test_change`, `migration`,
+/// `format_change`, `symbol_added`, `symbol_changed`, `sole_caller_removed` and
+/// `structure_change`. The change contradicts a plan that claims one of these it
+/// did not show.
+///
+/// **Read from the definitions the extractor parses, so still declarable**:
+/// `symbol_renamed` (a definition moved to another path with its name intact; a move
+/// that also changed the text leaves the addition beside it, since a move and an
+/// addition answer different questions) and `signature_changed` (on such a move). A
+/// rename across names is never inferred from the text, and neither is a rename in a
+/// language this build does not parse: what the engine cannot prove, the router must
+/// declare. The reviewer prompt already carries the evidence rules for judging such a
+/// claim; one the engine also read is redundant and changes nothing.
+///
+/// **Declared-only**, because no committed text answers it: `identity_boundary`,
+/// `untrusted_input_path`, `dangerous_sink`, `sensitive_asset`,
+/// `behavior_change`, `failure_path`, `workload_sensitive`,
+/// `internal_shape_coupling`, `uncontrolled_test_input`, `e2e_test`,
+/// `destructive_write`, `deploy_order_sensitive`, `slo_defined`, `hot_path`,
+/// `cache_added`, `batching`, `algorithm_change` and `benchmark_present`.
+pub fn derive(
+    delta: &CommitDelta,
+    base: &CommittedSources,
+    head: &CommittedSources,
+    depth: u32,
+) -> Result<ChangeEvidence, Error> {
+    let mut evidence = ChangeEvidence::new();
+    for file in delta.files() {
+        evidence = evidence.touching(file_kind(file.path()));
+        // A rename is read as the deletion plus the addition it is: the path the
+        // file came from counts too, so moving a test out of `tests/` is still a
+        // test change.
+        if let Some(previous) = file.previous_path() {
+            evidence = evidence.touching(file_kind(previous));
+        }
+    }
+    let impact = ChangeImpact::between(base, head, depth)?;
+    // A move is reported as the pairing, not as the raw rows, and it suppresses the
+    // addition only when the two definition texts are byte-identical: a same-name
+    // definition that arrived with different code is a move and an addition at once,
+    // because the two observations answer different questions.
+    let moved_to: BTreeSet<(&str, &str)> = impact
+        .moved
+        .iter()
+        .filter(|moved| moved.identical)
+        .map(|moved| (moved.to_file.as_str(), moved.to_name.as_str()))
+        .collect();
+    for moved in &impact.moved {
+        evidence = evidence.observing(Observation::SymbolRenamed);
+        if moved.signature_changed {
+            evidence = evidence.observing(Observation::SignatureChanged);
+        }
+    }
+    for changed in &impact.changed {
+        match changed.change {
+            SymbolChange::Added
+                if moved_to.contains(&(changed.file.as_str(), changed.name.as_str())) => {}
+            SymbolChange::Added => {
+                evidence = evidence.observing(Observation::SymbolAdded);
+            }
+            SymbolChange::Modified => {
+                evidence = evidence.observing(Observation::SymbolChanged);
+            }
+            // A removal is a change no v2 criterion names by itself: the symbols
+            // its callers reached are what the next observations cover.
+            SymbolChange::Removed => {}
+        }
+        if !changed.lost_callers.is_empty() {
+            // A caller that stopped calling is a caller set the change altered.
+            evidence = evidence.observing(Observation::StructureChange);
+        }
+    }
+    // A definition that still exists and lost its only caller is read from the
+    // edges, so an untouched target is seen too.
+    if !impact.orphaned.is_empty() {
+        evidence = evidence.observing(Observation::SoleCallerRemoved);
+    }
+    Ok(evidence)
+}
+
+/// The kind of file `path` names, by the conventions [`crate::paths::path_kinds`]
+/// states.
+///
+/// A kind contributes its observations, so the precedence picks the one the change
+/// reports most: a test file is a test even under a migrations directory, and a
+/// migration is a migration even when it carries a format extension.
+fn file_kind(path: &str) -> FileKind {
+    let kinds = crate::paths::path_kinds(path);
+    if kinds.contains(&crate::paths::PathKind::Test) {
+        FileKind::Test
+    } else if kinds.contains(&crate::paths::PathKind::Migration) {
+        FileKind::Migration
+    } else if kinds.contains(&crate::paths::PathKind::Format) {
+        FileKind::Format
+    } else {
+        FileKind::Source
+    }
+}
+
+/// One lens the change makes applicable, with the checks it assigns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedLens {
+    /// The built-in lens name.
+    pub lens: &'static str,
+    /// The applicable checks of that lens, in catalog order.
+    pub checks: Vec<&'static str>,
+}
+
+/// The checks an observed change makes applicable, per lens.
+///
+/// The lens set is derived from the selected checks, so it carries no lens that
+/// has no work and no lens the criteria did not reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    lenses: Vec<SelectedLens>,
+}
+
+impl Selection {
+    /// The lenses this selection routes, in catalog order.
+    pub fn lenses(&self) -> &[SelectedLens] {
+        &self.lenses
+    }
+
+    /// Every selected check, in catalog order.
+    pub fn checks(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.lenses
+            .iter()
+            .flat_map(|lens| lens.checks.iter().copied())
+    }
+
+    /// Whether `check` is selected.
+    pub fn selects(&self, check: &str) -> bool {
+        self.checks().any(|selected| selected == check)
+    }
+}
+
+/// The checks `evidence` makes applicable, per lens, in catalog order.
+///
+/// `applies_when` is the only input: a check is selected exactly when one of the
+/// observations its record names was observed. A lens is routed only because one
+/// of its checks applies, so no lens is mandatory and none is inferred.
+pub fn select(evidence: &ChangeEvidence) -> Selection {
+    let mut lenses: Vec<SelectedLens> = Vec::new();
+    for record in catalog::CHECKS {
+        if !holds(record, evidence) {
+            continue;
+        }
+        match lenses.iter_mut().find(|lens| lens.lens == record.lens) {
+            Some(lens) => lens.checks.push(record.id),
+            None => lenses.push(SelectedLens {
+                lens: record.lens,
+                checks: vec![record.id],
+            }),
+        }
+    }
+    Selection { lenses }
+}
+
+/// Whether `evidence` satisfies one record's applicability.
+fn holds(record: &catalog::CheckRecord, evidence: &ChangeEvidence) -> bool {
+    record
+        .applies_when
+        .observations()
+        .iter()
+        .any(|observation| evidence.observed(*observation))
 }
 
 /// Validate `document` as the router's plan and return it as work.
@@ -95,6 +420,11 @@ pub fn plan(document: &Document<'_>) -> Result<RoutingPlan, Error> {
             )));
         }
         let checks = texts(entry, "checks", &format!("{path}.checks"))?;
+        if checks.is_empty() {
+            // A lens with nothing to judge is not a lens: an empty check list can
+            // never select one, so it contributes no review and no job.
+            continue;
+        }
         for (position, check) in checks.iter().enumerate() {
             if !catalog::known(check) {
                 return Err(refuse(format!(
@@ -133,13 +463,95 @@ pub fn plan(document: &Document<'_>) -> Result<RoutingPlan, Error> {
         });
     }
 
+    // A plan that selects nothing needs its justification, whether it wrote an
+    // empty `reviews` array or only entries without checks.
+    if reviews.is_empty() && skipped.is_empty() {
+        return Err(refuse(contract::EMPTY_PLAN_REASON.to_owned()));
+    }
+
+    let declared = match field(document, "declared") {
+        Some(_) => declared_observations(document)?,
+        None => Vec::new(),
+    };
+
     Ok(RoutingPlan {
         candidate_id,
         commit,
         risk,
         reviews,
         skipped,
+        declared,
     })
+}
+
+/// One check a plan names that the change does not make applicable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unapplicable {
+    /// The field the plan named the check at, e.g. `reviews[0].checks[1]`.
+    pub field: String,
+    /// The check identifier.
+    pub check: &'static str,
+    /// The applicability the check's record states.
+    pub applies_when: &'static str,
+}
+
+impl Unapplicable {
+    /// The refusal text: what the plan named, and why it does not apply.
+    pub fn message(&self) -> String {
+        format!(
+            "field `{}` names `{}`, which the change does not make applicable: {}",
+            self.field, self.check, self.applies_when
+        )
+    }
+}
+
+/// The first check `plan` names that `evidence` does not make applicable.
+///
+/// The answer carries the field the plan wrote the check at, the check itself and
+/// the applicability its record states, so a refusal can say what the change did
+/// not reach. `evidence` is what selection reads, which is [`evidence_for`] once
+/// the plan's declarations are merged.
+pub fn find_unapplicable(plan: &RoutingPlan, evidence: &ChangeEvidence) -> Option<Unapplicable> {
+    let selection = select(evidence);
+    for (index, review) in plan.reviews.iter().enumerate() {
+        for (position, check) in review.checks.iter().enumerate() {
+            // `plan` refused an identifier the catalog does not define, so the
+            // record exists here.
+            let Some(record) = catalog::get(check) else {
+                continue;
+            };
+            if selection.selects(check) {
+                continue;
+            }
+            return Some(Unapplicable {
+                field: format!("reviews[{index}].checks[{position}]"),
+                check: record.id,
+                applies_when: record.applies_when.text(),
+            });
+        }
+    }
+    None
+}
+
+/// The observations a plan declared, refused by name when one is not in the
+/// catalog's closed set.
+fn declared_observations(document: &Document<'_>) -> Result<Vec<DeclaredObservation>, Error> {
+    let mut declared = Vec::new();
+    for (index, entry) in items(document, "declared", "declared")?.iter().enumerate() {
+        let path = format!("declared[{index}]");
+        let name = text(entry, "observation", &format!("{path}.observation"))?;
+        let observation = Observation::from_name(name).ok_or_else(|| {
+            refuse(format!(
+                "field `{path}.observation` names `{name}`, which is not an observation the catalog defines: {}",
+                Observation::names().collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+        declared.push(DeclaredObservation {
+            observation,
+            reason: text(entry, "reason", &format!("{path}.reason"))?.to_owned(),
+        });
+    }
+    Ok(declared)
 }
 
 /// The value of one field of an object document.

@@ -16,11 +16,13 @@ mod error;
 mod git;
 mod graph;
 mod impact;
+pub mod paths;
 mod size;
 // The worker tool contracts are public: the CLI checks documents against them
 // and the daemon will read the same shapes.
 pub mod catalog;
 pub mod contract;
+pub mod manifest;
 pub mod reconcile;
 pub mod route;
 pub mod worker;
@@ -29,14 +31,14 @@ pub use code2graph::SymbolKind;
 pub use error::Error;
 pub use git::SOURCE_EXTENSIONS;
 pub use git::{
-    CommitDelta, CommittedSources, DeltaChange, FileDelta, read_commit_delta,
-    read_committed_sources, resolve_commit,
+    CommitDelta, CommittedSources, DeltaChange, FileDelta, TreeEntry, commit_entry, hash_object,
+    is_ancestor, objects, read_commit_delta, read_committed_sources, resolve_commit,
 };
 pub use graph::{
     Callee, Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,
     StructuralGraph, UnresolvedCall, is_query_target_kind, is_resolved_tier,
 };
-pub use impact::{ChangeImpact, ChangedSymbol, SymbolChange};
+pub use impact::{ChangeImpact, ChangedSymbol, MovedDefinition, OrphanedDefinition, SymbolChange};
 pub use size::{
     CommitSize, DEFAULT_MAX_CHANGED_LINES, FileSize, NORMAL_MAX_CHANGED_LINES, SizeClass,
     validate_max_changed_lines,

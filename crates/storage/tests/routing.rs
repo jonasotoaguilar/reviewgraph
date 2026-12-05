@@ -9,8 +9,12 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use reviewgraph_core::route::{ReviewSelection, RoutingPlan, SkippedLens};
-use reviewgraph_storage::{Candidate, Claim, Database, Error, Job, OpenCandidate, database_path};
+use reviewgraph_core::catalog::Observation;
+use reviewgraph_core::route::{DeclaredObservation, ReviewSelection, RoutingPlan, SkippedLens};
+use reviewgraph_storage::{
+    Candidate, Claim, Database, Error, Job, ObservationSource, OpenCandidate, RouteObservation,
+    database_path,
+};
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -228,6 +232,16 @@ fn two_review_plan(fixture: &Fixture) -> RoutingPlan {
             lens: "maintainability".to_owned(),
             reason: "no structural impact".to_owned(),
         }],
+        declared: vec![
+            DeclaredObservation {
+                observation: Observation::IdentityBoundary,
+                reason: "the session ownership changed".to_owned(),
+            },
+            DeclaredObservation {
+                observation: Observation::BehaviorChange,
+                reason: "the invariant changed".to_owned(),
+            },
+        ],
     }
 }
 
@@ -240,7 +254,7 @@ fn an_accepted_plan_enqueues_one_review_job_per_review_and_finishes_the_router_j
     let plan = two_review_plan(&fixture);
 
     let routed = database
-        .submit_route(&router.id, &token, &plan)
+        .submit_route(repo, &router.id, &token, &plan)
         .expect("accept the routing plan");
     assert!(!routed.duplicate);
     assert_eq!(routed.risk, "high");
@@ -391,7 +405,7 @@ fn a_duplicate_submission_changes_nothing_and_returns_the_same_job_ids() {
     let (router, token) = claimed_router_job(&mut database, &fixture);
     let plan = two_review_plan(&fixture);
     let first = database
-        .submit_route(&router.id, &token, &plan)
+        .submit_route(repo, &router.id, &token, &plan)
         .expect("accept the routing plan");
     let before = (
         job_rows(database.path()),
@@ -404,7 +418,7 @@ fn a_duplicate_submission_changes_nothing_and_returns_the_same_job_ids() {
     );
 
     let repeat = database
-        .submit_route(&router.id, &token, &plan)
+        .submit_route(repo, &router.id, &token, &plan)
         .expect("a duplicate submission is idempotent");
     assert!(repeat.duplicate, "the decision was already recorded");
     assert_eq!(repeat.job, first.job);
@@ -431,7 +445,7 @@ fn a_duplicate_submission_changes_nothing_and_returns_the_same_job_ids() {
     other.reviews.truncate(1);
     other.risk = "low".to_owned();
     assert!(matches!(
-        database.submit_route(&router.id, &token, &other),
+        database.submit_route(repo, &router.id, &token, &other),
         Err(Error::RouteReplayMismatch { .. })
     ));
 
@@ -469,10 +483,11 @@ fn an_empty_plan_records_the_decision_and_enqueues_nothing() {
                 reason: "no hot path changed".to_owned(),
             },
         ],
+        declared: Vec::new(),
     };
 
     let routed = database
-        .submit_route(&router.id, &token, &plan)
+        .submit_route(repo, &router.id, &token, &plan)
         .expect("an empty plan is a routing decision");
     assert!(!routed.duplicate);
     assert!(routed.reviews.is_empty());
@@ -528,7 +543,7 @@ fn a_plan_for_another_job_is_refused_and_writes_nothing() {
     let mut plan = two_review_plan(&fixture);
     plan.commit = other_commit;
     let error = database
-        .submit_route(&router.id, &token, &plan)
+        .submit_route(repo, &router.id, &token, &plan)
         .expect_err("a plan for another commit cannot route this job");
     match &error {
         Error::RoutePlanMismatch { field, plan, job } => {
@@ -542,7 +557,7 @@ fn a_plan_for_another_job_is_refused_and_writes_nothing() {
     let mut plan = two_review_plan(&fixture);
     plan.candidate_id = "another-candidate".to_owned();
     let error = database
-        .submit_route(&router.id, &token, &plan)
+        .submit_route(repo, &router.id, &token, &plan)
         .expect_err("a plan for another candidate cannot route this job");
     assert!(
         matches!(&error, Error::RoutePlanMismatch { field, .. } if *field == "candidate_id"),
@@ -650,7 +665,7 @@ fn a_router_job_at_its_attempt_limit_is_recorded_incomplete_not_approved() {
     // approval: the job is terminal, so the submission is refused and the store
     // keeps exactly what it recorded.
     let error = database
-        .submit_route(&router.id, &token, &two_review_plan(&fixture))
+        .submit_route(repo, &router.id, &token, &two_review_plan(&fixture))
         .expect_err("an incomplete router job cannot decide");
     assert!(
         matches!(&error, Error::JobAlreadyFailed { .. }),
@@ -683,7 +698,7 @@ fn a_plan_for_a_superseded_generation_is_refused_and_writes_nothing() {
     let before = job_rows(database.path());
 
     let error = database
-        .submit_route(&router.id, &token, &two_review_plan(&fixture))
+        .submit_route(repo, &router.id, &token, &two_review_plan(&fixture))
         .expect_err("a decision for the old generation cannot review the new one");
     assert!(
         matches!(
@@ -723,7 +738,7 @@ fn only_router_work_accepts_a_plan() {
     };
 
     let error = database
-        .submit_route(&review.job.id, &token, &two_review_plan(&fixture))
+        .submit_route(repo, &review.job.id, &token, &two_review_plan(&fixture))
         .expect_err("a review job is not router work");
     assert!(
         matches!(
@@ -763,7 +778,7 @@ fn routing_writes_no_graph_revision_and_starts_no_review() {
         .expect("the candidate is stored");
 
     database
-        .submit_route(&router.id, &token, &two_review_plan(&fixture))
+        .submit_route(repo, &router.id, &token, &two_review_plan(&fixture))
         .expect("accept the routing plan");
 
     let after = (
@@ -788,4 +803,343 @@ fn routing_writes_no_graph_revision_and_starts_no_review() {
         database.path(),
         "the assertions read the store they describe"
     );
+}
+
+/// A repository whose candidate reviews one commit that added a test file, which
+/// is a fact the engine reads by itself.
+fn fixture_with_a_test_change() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "tests/value.test.ts",
+        "import { value } from '../lib';\ntest('value', () => value());\n",
+    );
+    let head = commit(repo, "add a test");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        commit: head,
+    }
+}
+
+#[test]
+fn a_plan_naming_a_check_the_change_does_not_make_applicable_is_refused_and_kept() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    let plan = RoutingPlan {
+        candidate_id: fixture.candidate.id.clone(),
+        commit: fixture.commit.clone(),
+        risk: "high".to_owned(),
+        reviews: vec![ReviewSelection {
+            lens: "performance".to_owned(),
+            checks: vec!["performance/unmeasured_optimization".to_owned()],
+            symbols: Vec::new(),
+            reason: None,
+        }],
+        skipped: Vec::new(),
+        declared: Vec::new(),
+    };
+
+    let error = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect_err("no hot path, cache, batching or algorithm change applies");
+    assert!(matches!(&error, Error::RouteNotApplicable(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("performance/unmeasured_optimization"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Changed hot paths, added caches, batching, or algorithm changes"),
+        "the refusal states the applicability: {message}"
+    );
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+    assert_eq!(count(database.path(), "routing_reviews"), 0);
+    assert_eq!(
+        count(database.path(), "jobs"),
+        1,
+        "no review work is invented"
+    );
+
+    // The refusal is history, and the claim that earned it can still decide.
+    let refusals = database.route_refusals().expect("list the refusals");
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].job_id, router.id);
+    assert_eq!(refusals[0].candidate_id, fixture.candidate.id);
+    assert_eq!(refusals[0].commit, fixture.commit);
+    assert_eq!(refusals[0].generation, 1);
+    assert_eq!(refusals[0].check, "performance/unmeasured_optimization");
+    assert!(refusals[0].reason.contains("does not make applicable"));
+
+    let corrected = two_review_plan(&fixture);
+    let routed = database
+        .submit_route(repo, &router.id, &token, &corrected)
+        .expect("a corrected plan still routes on the same claim");
+    assert!(!routed.duplicate);
+    assert_eq!(
+        database.route_refusals().expect("list the refusals").len(),
+        1,
+        "the refusal stays in history"
+    );
+}
+
+#[test]
+fn the_decision_keeps_what_the_engine_read_beside_what_the_router_declared() {
+    let fixture = fixture_with_a_test_change();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    let plan = RoutingPlan {
+        candidate_id: fixture.candidate.id.clone(),
+        commit: fixture.commit.clone(),
+        risk: "medium".to_owned(),
+        reviews: vec![ReviewSelection {
+            lens: "correctness".to_owned(),
+            checks: vec![
+                "correctness/test_implementation_coupling".to_owned(),
+                "correctness/test_determinism".to_owned(),
+            ],
+            symbols: Vec::new(),
+            reason: None,
+        }],
+        skipped: Vec::new(),
+        declared: vec![DeclaredObservation {
+            observation: Observation::UncontrolledTestInput,
+            reason: "the test reads the clock".to_owned(),
+        }],
+    };
+
+    let routed = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("the changed test and the declared input make both checks apply");
+    assert!(
+        routed.observations.iter().any(|observation| observation
+            == &RouteObservation {
+                observation: "test_change".to_owned(),
+                source: ObservationSource::Derived,
+                reason: None,
+            }),
+        "{:?}",
+        routed.observations
+    );
+    let declared = routed
+        .observations
+        .iter()
+        .find(|observation| observation.source == ObservationSource::Declared)
+        .expect("the declared observation is kept");
+    assert_eq!(declared.observation, "uncontrolled_test_input");
+    assert_eq!(declared.reason.as_deref(), Some("the test reads the clock"));
+
+    // The replay reads the same record back.
+    let repeat = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("a duplicate submission reports the stored decision");
+    assert!(repeat.duplicate);
+    assert_eq!(repeat.observations, routed.observations);
+
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
+    let rows: Vec<(String, String, Option<String>)> = connection
+        .prepare("SELECT observation, source, reason FROM routing_observations ORDER BY position")
+        .expect("prepare the observation query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query the observations")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the observations");
+    assert!(
+        rows.contains(&("test_change".to_owned(), "derived".to_owned(), None)),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "uncontrolled_test_input".to_owned(),
+            "declared".to_owned(),
+            Some("the test reads the clock".to_owned())
+        )),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_replay_that_changes_only_its_declarations_is_not_the_same_plan() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    let plan = two_review_plan(&fixture);
+    database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("accept the routing plan");
+
+    let mut changed = two_review_plan(&fixture);
+    changed.declared.push(DeclaredObservation {
+        observation: Observation::SloDefined,
+        reason: "an SLO covers the touched path".to_owned(),
+    });
+    assert!(matches!(
+        database.submit_route(repo, &router.id, &token, &changed),
+        Err(Error::RouteReplayMismatch { .. })
+    ));
+}
+
+/// A plan whose only check no change makes applicable: nothing is declared, and
+/// the commit touches nothing a performance criterion names.
+fn not_applicable_plan(fixture: &Fixture) -> RoutingPlan {
+    RoutingPlan {
+        candidate_id: fixture.candidate.id.clone(),
+        commit: fixture.commit.clone(),
+        risk: "low".to_owned(),
+        reviews: vec![ReviewSelection {
+            lens: "performance".to_owned(),
+            checks: vec!["performance/unmeasured_optimization".to_owned()],
+            symbols: Vec::new(),
+            reason: None,
+        }],
+        skipped: Vec::new(),
+        declared: Vec::new(),
+    }
+}
+
+#[test]
+fn repeating_an_identical_refusal_records_it_once_and_answers_the_same_way() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    let plan = not_applicable_plan(&fixture);
+
+    let first = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect_err("the named check does not apply");
+    let first = first.to_string();
+    for _ in 0..99 {
+        let repeated = database
+            .submit_route(repo, &router.id, &token, &plan)
+            .expect_err("the same refusal answers the same way");
+        assert_eq!(repeated.to_string(), first, "the answer is idempotent");
+    }
+    assert_eq!(
+        count(database.path(), "routing_refusals"),
+        1,
+        "a router cannot grow the history by repeating itself"
+    );
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+
+    // A genuinely different refusal is its own row.
+    let mut different = not_applicable_plan(&fixture);
+    different.reviews[0].checks = vec!["performance/scaling".to_owned()];
+    let other = database
+        .submit_route(repo, &router.id, &token, &different)
+        .expect_err("the other performance check does not apply either");
+    assert_ne!(other.to_string(), first);
+    assert_eq!(count(database.path(), "routing_refusals"), 2);
+}
+
+#[test]
+fn only_a_live_claim_can_record_a_refusal() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    {
+        let connection =
+            rusqlite::Connection::open(database.path()).expect("open the store directly");
+        connection
+            .execute(
+                "UPDATE jobs SET lease_expires_at = datetime('now', '-1 seconds') WHERE id = ?1",
+                [&router.id],
+            )
+            .expect("expire the lease");
+    }
+
+    let error = database
+        .submit_route(repo, &router.id, &token, &not_applicable_plan(&fixture))
+        .expect_err("an expired claim cannot refuse anything");
+    assert!(matches!(&error, Error::JobLeaseExpired { .. }), "{error:?}");
+    assert_eq!(
+        count(database.path(), "routing_refusals"),
+        0,
+        "an expired claim writes no history"
+    );
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+
+    // The same inactive lease answers an applicable plan the same way: liveness is
+    // checked before anything is recorded.
+    let error = database
+        .submit_route(repo, &router.id, &token, &two_review_plan(&fixture))
+        .expect_err("an expired claim cannot decide either");
+    assert!(matches!(&error, Error::JobLeaseExpired { .. }), "{error:?}");
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+}
+
+#[test]
+fn a_declaration_the_engine_also_read_is_redundant() {
+    // The commit renames a TypeScript definition, so the engine reads the rename
+    // itself; a plan that declares it anyway changes nothing, records nothing extra
+    // and replays as the same decision.
+    let fixture = fixture_with_a_test_change();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    let plan = RoutingPlan {
+        candidate_id: fixture.candidate.id.clone(),
+        commit: fixture.commit.clone(),
+        risk: "medium".to_owned(),
+        reviews: vec![ReviewSelection {
+            lens: "correctness".to_owned(),
+            checks: vec!["correctness/test_implementation_coupling".to_owned()],
+            symbols: Vec::new(),
+            reason: None,
+        }],
+        skipped: Vec::new(),
+        declared: vec![DeclaredObservation {
+            observation: Observation::TestChange,
+            reason: "the engine reads this already".to_owned(),
+        }],
+    };
+
+    let routed = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("the declared observation is ignored, not refused");
+    assert!(
+        routed
+            .observations
+            .iter()
+            .any(|observation| observation.observation == "test_change"
+                && observation.source == ObservationSource::Derived),
+        "{:?}",
+        routed.observations
+    );
+    assert!(
+        routed
+            .observations
+            .iter()
+            .all(|observation| observation.source == ObservationSource::Derived),
+        "a redundant declaration is not recorded as a claim: {:?}",
+        routed.observations
+    );
+
+    let repeat = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect("the same plan is still the same decision");
+    assert!(repeat.duplicate);
+    assert_eq!(repeat.observations, routed.observations);
 }

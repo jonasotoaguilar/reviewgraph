@@ -31,6 +31,12 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Router engine side | Implemented and verified | `router submit`, schema ten; symbol existence and required coverage stay open |
 | Headless worker launcher | Implemented and verified | `worker run`, durable row decides, descendants killed on timeout |
 | Analysis gate and related-finding selection | Implemented and verified | `job analysis`, `job related`, `job violations`, schema 11 |
+| Finding reconciliation operations and history | Implemented and verified | `job reconcile`, `job transitions`, schema 12 |
+| Check catalog v2 record | Implemented and verified | `CheckRecord`, 62 records, catalog version 2 |
+| Lens manifests and reviewer prompts | Implemented and verified | `catalog manifest`, `catalog prompt`, derived with declared ownership |
+| Router selection by applicability | Implemented and verified | `router submit` derives what the commit shows, `router refusals`; schema thirteen |
+| Coverage units and invalidation | Implemented and verified | `coverage`, `coverage record`; a unit is stale when its check's digest or a declared path kind moved; schema fourteen |
+| Candidate finalization report | Implemented and verified | `candidate close` reports pending, auto-resolved and elsewhere-recorded findings |
 
 ## Workstreams and dependencies
 
@@ -42,7 +48,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | W2 | Event capture, hooks and daemon | W1 (done) | FR-01, FR-03 |
 | W3 | Review pipeline and job queue (sizing and queue done) | W1, W2 (done) | FR-03, FR-06, FR-10 |
 | W4 | Pi worker integration and tool contracts | W3, Pi spike | FR-16 to FR-21 |
-| W5 | Unbiased finding reconciliation (analysis gate and selection done) | W4 | FR-27 |
+| W5 | Unbiased finding reconciliation (done) | W4 | FR-27 |
 | W6 | Check catalog v2 and lens manifests | W4 | FR-05, FR-28 |
 | W7 | Independent challenge and verification | W4 | FR-22, FR-23 |
 | W8 | Native analyzers, secrets and dependencies | W1 | FR-15 |

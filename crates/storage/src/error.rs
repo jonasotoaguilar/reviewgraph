@@ -107,6 +107,12 @@ pub enum Error {
         /// The value the job is bound to.
         job: String,
     },
+    /// A plan named a check the change does not make applicable.
+    ///
+    /// The cause is the router's own refusal: it names the field, the check and
+    /// the applicability the record states, so a caller reports why the plan
+    /// could not be routed exactly as the engine decided it.
+    RouteNotApplicable(reviewgraph_core::route::Unapplicable),
     /// The router job belongs to a generation the candidate has superseded.
     RouteGenerationSuperseded {
         /// The identifier exactly as supplied by the caller.
@@ -156,6 +162,35 @@ pub enum Error {
     /// The cause is the contract refusal itself, so the caller reports the tool
     /// and the offending field exactly as the contract named them.
     AnalysisPayload(reviewgraph_core::Error),
+    /// A reconciliation payload does not match the `rg_submit` contract.
+    ///
+    /// The cause is the contract refusal itself, so an operation outside the
+    /// table or a missing operation field is reported exactly as named.
+    ReconcilePayload(reviewgraph_core::Error),
+    /// The job already reconciled a different payload for this claim attempt.
+    ReconcileReplayMismatch {
+        /// The job whose stored reconciliation differs.
+        id: String,
+    },
+    /// The submission repeats a top-level field that disagrees with the claim.
+    ReconcileMismatch {
+        /// The payload field that disagreed: `job_id` or `commit`.
+        field: &'static str,
+        /// The value the payload carried.
+        payload: String,
+        /// The value the claim is bound to.
+        job: String,
+    },
+    /// One submission proposes two operations for the same finding or key.
+    DuplicateReconcileOperation {
+        /// The finding identifier or deduplication key named twice.
+        identifier: String,
+    },
+    /// The claim has not read its related history, so reconciliation stays closed.
+    RelatedNotRead {
+        /// The job the refused reconciliation named.
+        id: String,
+    },
     /// Reading the committed tree of a job's pinned commits failed.
     ///
     /// The cause is the same [`reviewgraph_core::Error`] a committed read
@@ -199,6 +234,38 @@ pub enum Error {
     FindingNotFound {
         /// The identifier exactly as supplied by the caller.
         id: String,
+    },
+    /// The check named by a coverage judgement is not a built-in check.
+    UnknownCheck {
+        /// The check identifier exactly as supplied by the caller.
+        check: String,
+    },
+    /// A coverage outcome is not one the check's record defines.
+    UnknownOutcome {
+        /// The check whose record was read.
+        check: String,
+        /// The outcome exactly as supplied by the caller.
+        outcome: String,
+    },
+    /// A judgement was submitted for a commit that is not the candidate's head.
+    CoverageCommitNotHead {
+        /// The candidate the judgement names.
+        candidate: String,
+        /// The commit the judgement was submitted for.
+        commit: String,
+        /// The commit the candidate's branch is pinned at now.
+        head: String,
+    },
+    /// A routing plan named a check whose coverage is stale.
+    ///
+    /// The cause carries the stable reason: the check and why its recorded
+    /// judgement no longer describes the pinned head. The refusal is history, so
+    /// the claim can still submit a plan whose checks are current.
+    RouteCoverageStale {
+        /// The check whose coverage is stale.
+        check: String,
+        /// Why it is stale, naming the check and what moved.
+        reason: String,
     },
 }
 
@@ -276,6 +343,9 @@ impl fmt::Display for Error {
                 formatter,
                 "routing plan field `{field}` is `{plan}`, but the job is bound to `{job}`"
             ),
+            Self::RouteNotApplicable(unapplicable) => {
+                write!(formatter, "{}", unapplicable.message())
+            }
             Self::RouteGenerationSuperseded {
                 id,
                 job_generation,
@@ -310,6 +380,27 @@ impl fmt::Display for Error {
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
             Self::AnalysisPayload(error) => write!(formatter, "{error}"),
+            Self::ReconcilePayload(error) => write!(formatter, "{error}"),
+            Self::ReconcileReplayMismatch { id } => write!(
+                formatter,
+                "job `{id}` already reconciled a different payload for this claim attempt; a replay must repeat the stored payload exactly"
+            ),
+            Self::ReconcileMismatch {
+                field,
+                payload,
+                job,
+            } => write!(
+                formatter,
+                "submission field `{field}` is `{payload}`, but the claim is bound to `{job}`"
+            ),
+            Self::DuplicateReconcileOperation { identifier } => write!(
+                formatter,
+                "the submission proposes two operations for `{identifier}`; one submission proposes at most one operation per finding"
+            ),
+            Self::RelatedNotRead { id } => write!(
+                formatter,
+                "job `{id}` has not read its related history for this claim; read it with `rg_related` before proposing operations"
+            ),
             Self::CommittedTree(error) => write!(formatter, "{error}"),
             Self::AnalysisReplayMismatch { id } => write!(
                 formatter,
@@ -335,6 +426,25 @@ impl fmt::Display for Error {
             Self::FindingNotFound { id } => {
                 write!(formatter, "no finding `{id}` in this repository")
             }
+            Self::UnknownCheck { check } => {
+                write!(formatter, "check `{check}` is not a built-in check")
+            }
+            Self::UnknownOutcome { check, outcome } => write!(
+                formatter,
+                "outcome `{outcome}` is not one the record for `{check}` defines: {}",
+                reviewgraph_core::catalog::Outcome::names()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::CoverageCommitNotHead {
+                candidate,
+                commit,
+                head,
+            } => write!(
+                formatter,
+                "candidate `{candidate}` is pinned at `{head}`, so a judgement at `{commit}` is not current; record it as historical if that is what it is"
+            ),
+            Self::RouteCoverageStale { reason, .. } => write!(formatter, "{reason}"),
         }
     }
 }
@@ -346,6 +456,7 @@ impl StdError for Error {
             Self::Sqlite(error) => Some(error),
             Self::Graph(error) => Some(error),
             Self::AnalysisPayload(error) => Some(error),
+            Self::ReconcilePayload(error) => Some(error),
             Self::CommittedTree(error) => Some(error),
             _ => None,
         }

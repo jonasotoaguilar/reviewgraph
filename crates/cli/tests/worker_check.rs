@@ -988,3 +988,197 @@ fn a_verifier_target_must_be_unambiguous() {
     );
     accepted(&batch, "rg_verify_submit", "rg-verify");
 }
+
+#[test]
+fn a_reviewer_result_may_carry_reconciliation_operations() {
+    // FR-27 step 3: the proposals travel in the reviewer's `rg_submit`, alongside
+    // the findings it produced itself. A create states its finding; every other
+    // operation names its target and echoes the fingerprint it was shown.
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_submit",
+            "--job",
+            "review",
+            "--json",
+        ],
+        r#"{
+          "verdict": "passed",
+          "operations": [
+            {
+              "operation": "create",
+              "deduplication_key": "missing-ownership-check",
+              "check_id": "check-id-1",
+              "category": "authorization",
+              "severity": "high",
+              "confidence": "high",
+              "symbol_id": "target",
+              "path": "src/api.ts",
+              "line_start": 1,
+              "line_end": 2,
+              "title": "Missing ownership check",
+              "evidence_ids": ["evidence-1"],
+              "causal_explanation": "The sink runs first",
+              "suggestion": "Validate ownership"
+            },
+            {
+              "operation": "enrich",
+              "finding": "missing-ownership-check",
+              "fingerprint": "fingerprint",
+              "evidence_ids": ["evidence-2"],
+              "reason": "the sink is reachable twice",
+              "detail": "the second call skips the guard",
+              "symbols": ["src/api.ts#target"],
+              "impact": "external callers only"
+            },
+            {"operation": "retain", "finding": "f1", "fingerprint": "fingerprint"},
+            {"operation": "resolve", "finding": "f2", "fingerprint": "fingerprint",
+             "evidence_ids": ["evidence-3"], "reason": "the guard is in place"},
+            {"operation": "obsolete", "finding": "f3", "fingerprint": "fingerprint",
+             "evidence_ids": ["evidence-4"], "reason": "the path is gone"},
+            {"operation": "reopen", "finding": "f4", "fingerprint": "fingerprint",
+             "evidence_ids": ["evidence-5"]},
+            {"operation": "inconclusive", "finding": "f5", "fingerprint": "fingerprint",
+             "reason": "the runtime evidence is missing"}
+          ]
+        }"#,
+    );
+
+    accepted(&output, "rg_submit", "lens-reviewer");
+}
+
+#[test]
+fn an_operation_outside_the_seven_is_refused() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_submit",
+            "--role",
+            "lens-reviewer",
+            "--json",
+        ],
+        r#"{"verdict":"passed","operations":[{"operation":"supersede",
+            "finding":"f","fingerprint":"fingerprint"}]}"#,
+    );
+
+    refused(&output, "rg_submit", "operations[0].operation");
+    let message = envelope(&output)["error"]["message"]
+        .as_str()
+        .expect("the refusal has a message")
+        .to_owned();
+    // The refusal states the seven operations, not just the bad one.
+    for operation in [
+        "create",
+        "retain",
+        "enrich",
+        "resolve",
+        "obsolete",
+        "reopen",
+        "inconclusive",
+    ] {
+        assert!(message.contains(operation), "`{message}` names {operation}");
+    }
+}
+
+#[test]
+fn an_operation_that_names_no_target_or_fingerprint_is_refused() {
+    // A proposal the daemon cannot check against one finding is not a request it
+    // could keep, so the contract refuses it instead of guessing.
+    let dir = tempfile::tempdir().expect("scratch directory");
+    for document in [
+        r#"{"verdict":"passed","operations":[{"operation":"retain","fingerprint":"fingerprint"}]}"#,
+        r#"{"verdict":"passed","operations":[{"operation":"retain","finding":"f"}]}"#,
+        r#"{"verdict":"passed","operations":[{"operation":"retain","finding":"f",
+            "fingerprint":"fingerprint","title":"a title that goes nowhere"}]}"#,
+    ] {
+        let output = check_stdin(
+            dir.path(),
+            &[
+                "worker",
+                "check",
+                "--tool",
+                "rg_submit",
+                "--role",
+                "lens-reviewer",
+                "--json",
+            ],
+            document,
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert_eq!(envelope(&output)["error"]["kind"], "invalid_usage");
+    }
+}
+
+#[test]
+fn two_operations_for_one_finding_are_refused_by_name() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_submit",
+            "--role",
+            "lens-reviewer",
+            "--json",
+        ],
+        r#"{"verdict":"passed","operations":[
+            {"operation":"retain","finding":"shared-key","fingerprint":"fingerprint"},
+            {"operation":"enrich","finding":"shared-key","fingerprint":"fingerprint",
+             "evidence_ids":["evidence-1"],"reason":"more evidence"}
+        ]}"#,
+    );
+    refused(&output, "rg_submit", "shared-key");
+}
+
+#[test]
+fn enrichment_fields_belong_to_enrich_alone() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    for field in ["detail", "symbols", "impact"] {
+        let document = format!(
+            r#"{{"verdict":"passed","operations":[
+                {{"operation":"retain","finding":"f","fingerprint":"fingerprint",
+                  "{field}":"value"}}]}}"#
+        );
+        let output = check_stdin(
+            dir.path(),
+            &[
+                "worker",
+                "check",
+                "--tool",
+                "rg_submit",
+                "--role",
+                "lens-reviewer",
+                "--json",
+            ],
+            &document,
+        );
+        refused(&output, "rg_submit", field);
+    }
+
+    // A symbol scope the store could not intersect is refused too.
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_submit",
+            "--role",
+            "lens-reviewer",
+            "--json",
+        ],
+        r#"{"verdict":"passed","operations":[{"operation":"enrich","finding":"f",
+            "fingerprint":"fingerprint","symbols":["src/api.ts"]}]}"#,
+    );
+    refused(&output, "rg_submit", "symbols");
+}

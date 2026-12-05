@@ -9,8 +9,11 @@
 use reviewgraph_core::Error;
 use reviewgraph_core::contract::{
     BLAST_LEVELS, CHECK_OUTCOMES, CONFIDENCES, Document, EXPLOITABILITY, Field, Kind, LENSES,
-    REACHABILITY, RISK_LEVELS, SEVERITIES, TOOL_CONTRACTS, ToolContract, VERDICTS,
+    OPERATIONS, REACHABILITY, RISK_LEVELS, SEVERITIES, TOOL_CONTRACTS, ToolContract, VERDICTS,
     VERIFICATION_DECISIONS, authorized_contract,
+};
+use reviewgraph_core::reconcile::{
+    OperationKind, commit_path, commit_reference, finding_fingerprint,
 };
 
 /// The contract for `tool`, read from the table the daemon and the CLI share.
@@ -99,7 +102,8 @@ fn rg_start_matches_the_prd_plan() {
             ("commit", true),
             ("risk", true),
             ("reviews", true),
-            ("skipped", false)
+            ("skipped", false),
+            ("declared", false)
         ]
     );
     assert_eq!(kind_of(start.fields(), "commit"), Kind::Text);
@@ -135,6 +139,11 @@ fn rg_start_matches_the_prd_plan() {
     assert_eq!(shape(skipped), [("lens", true), ("reason", true)]);
     assert_eq!(kind_of(skipped, "lens"), Kind::Lens);
 
+    // What the engine cannot derive, the router declares with a justification.
+    let declared = object_fields(start.fields(), "declared");
+    assert_eq!(shape(declared), [("observation", true), ("reason", true)]);
+    assert_eq!(kind_of(declared, "observation"), Kind::Text);
+
     // FR-19 returns immediately; scheduling is daemon-owned.
     assert_eq!(start.result(), r#"{accepted, job_ids, status: "queued"}"#);
 }
@@ -150,6 +159,7 @@ fn rg_submit_matches_the_prd_result() {
             ("commit", false),
             ("checks", false),
             ("findings", false),
+            ("operations", false),
             ("limitations", false)
         ]
     );
@@ -274,6 +284,454 @@ fn rg_submit_matches_the_prd_result() {
     assert_eq!(
         shape(object_fields(security, "missing_mitigation")),
         [("description", true)]
+    );
+}
+
+/// The seven operations of FR-27's operations table.
+const OPERATION_TABLE: [&str; 7] = [
+    "create",
+    "retain",
+    "enrich",
+    "resolve",
+    "obsolete",
+    "reopen",
+    "inconclusive",
+];
+
+/// One finding the contract already defines, as a `create` states it.
+fn proposed_finding() -> Vec<(&'static str, Document<'static>)> {
+    vec![
+        ("check_id", Document::Text("check-id-1")),
+        ("category", Document::Text("authorization")),
+        ("severity", Document::Text("high")),
+        ("confidence", Document::Text("high")),
+        ("symbol_id", Document::Text("target")),
+        ("path", Document::Text("src/api.ts")),
+        ("line_start", Document::Number(4.0)),
+        ("line_end", Document::Number(8.0)),
+        ("title", Document::Text("Missing ownership check")),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text("evidence-1")]),
+        ),
+        ("causal_explanation", Document::Text("The sink runs first")),
+        ("suggestion", Document::Text("Validate ownership")),
+    ]
+}
+
+/// An `rg_submit` payload carrying exactly `operations`.
+fn submit_with(operations: Vec<Document<'static>>) -> Document<'static> {
+    Document::Object(vec![
+        ("verdict", Document::Text("passed")),
+        ("operations", Document::Array(operations)),
+    ])
+}
+
+#[test]
+fn rg_submit_accepts_the_seven_reconciliation_operations() {
+    // FR-27 step 3: a reviewer proposes operations on existing findings through
+    // `rg_submit`, so the contract names all seven of the table's operations.
+    let submit = contract_of("rg_submit");
+    let operations = object_fields(submit.fields(), "operations");
+    assert_eq!(
+        kind_of(operations, "operation"),
+        Kind::Choice(OPERATIONS),
+        "one operation is one closed choice"
+    );
+    assert_eq!(OPERATIONS, OPERATION_TABLE);
+    for field in object_fields(submit.fields(), "findings") {
+        assert!(
+            operations.iter().any(|entry| entry.name() == field.name()),
+            "`create` states `{}`, as a finding does",
+            field.name()
+        );
+    }
+    assert_eq!(
+        object_fields(operations, "security"),
+        object_fields(object_fields(submit.fields(), "findings"), "security"),
+        "a created finding's security payload is the finding's own shape"
+    );
+    // FR-27's `enrich` adds detail, affected symbols, scope and impact, so the
+    // operation accepts them beside the evidence; the rule below allows them on
+    // `enrich` only.
+    assert_eq!(
+        shape(operations)
+            .iter()
+            .filter(|(name, _)| matches!(*name, "detail" | "symbols" | "impact"))
+            .map(|(name, required)| (*name, *required))
+            .collect::<Vec<_>>(),
+        [("detail", false), ("symbols", false), ("impact", false)]
+    );
+    assert_eq!(kind_of(operations, "detail"), Kind::Text);
+    assert_eq!(kind_of(operations, "symbols"), Kind::Texts);
+    assert_eq!(kind_of(operations, "impact"), Kind::Text);
+    // Only `operation` is required at the shape level; the rule below decides
+    // what each operation must carry.
+    assert_eq!(
+        shape(operations)
+            .iter()
+            .filter(|(_, required)| *required)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        ["operation"]
+    );
+}
+
+#[test]
+fn a_create_states_its_finding_and_an_existing_operation_echoes_its_fingerprint() {
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push((
+        "deduplication_key",
+        Document::Text("missing-ownership-check"),
+    ));
+    check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![Document::Object(create)]),
+    )
+    .expect("a create that states its finding is valid");
+
+    for operation in OPERATION_TABLE.iter().filter(|name| **name != "create") {
+        let proposal = Document::Object(vec![
+            ("operation", Document::Text(operation)),
+            ("finding", Document::Text("finding-key")),
+            ("fingerprint", Document::Text("fingerprint")),
+            ("evidence_ids", Document::Array(Vec::new())),
+            ("reason", Document::Text("the reviewer's reason")),
+        ]);
+        check("lens-reviewer", "rg_submit", &submit_with(vec![proposal]))
+            .unwrap_or_else(|error| panic!("`{operation}` is a valid operation: {error}"));
+    }
+}
+
+#[test]
+fn an_operation_is_refused_when_it_names_nothing_or_must_state_more() {
+    // No operation outside the table is a request the daemon could apply.
+    let unknown = submit_with(vec![Document::Object(vec![
+        ("operation", Document::Text("supersede")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ])]);
+    let refusal =
+        check("lens-reviewer", "rg_submit", &unknown).expect_err("an unknown operation is refused");
+    let message = refusal.to_string();
+    assert!(message.contains("operations[0].operation"), "{message}");
+    for operation in OPERATION_TABLE {
+        assert!(message.contains(operation), "`{message}` names {operation}");
+    }
+
+    // An operation on an existing finding without the target or the fingerprint
+    // it was shown could be applied to the wrong finding or over newer state.
+    for missing in ["finding", "fingerprint"] {
+        let mut proposal = vec![
+            ("operation", Document::Text("retain")),
+            ("finding", Document::Text("finding-key")),
+            ("fingerprint", Document::Text("fingerprint")),
+        ];
+        proposal.retain(|(name, _)| *name != missing);
+        let refusal = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![Document::Object(proposal)]),
+        )
+        .expect_err("the target and the fingerprint are both required");
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("operations[0].{missing}")),
+            "{refusal}"
+        );
+    }
+
+    // A create names no existing finding, and it must state the finding it
+    // proposes: a title is part of that shape.
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push(("deduplication_key", Document::Text("deduplication-key")));
+    create.retain(|(name, _)| *name != "title");
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![Document::Object(create)]),
+    )
+    .expect_err("a create without its title is refused");
+    assert!(
+        refusal.to_string().contains("operations[0].title"),
+        "{refusal}"
+    );
+
+    // A field of a proposed finding on an operation that targets an existing one
+    // is refused rather than silently ignored.
+    let misdirected = submit_with(vec![Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        ("title", Document::Text("a title that would go nowhere")),
+    ])]);
+    let refusal = check("lens-reviewer", "rg_submit", &misdirected)
+        .expect_err("a field the operation does not accept is refused");
+    assert!(
+        refusal.to_string().contains("operations[0].title"),
+        "{refusal}"
+    );
+
+    // A create has no existing target, so an echo of a fingerprint is refused.
+    let mut echoed = proposed_finding();
+    echoed.push(("operation", Document::Text("create")));
+    echoed.push(("deduplication_key", Document::Text("deduplication-key")));
+    echoed.push(("fingerprint", Document::Text("fingerprint")));
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![Document::Object(echoed)]),
+    )
+    .expect_err("a create carries no fingerprint to echo");
+    assert!(
+        refusal.to_string().contains("operations[0].fingerprint"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn an_enrich_may_add_detail_symbols_and_impact_but_no_other_operation_may() {
+    let enrich = Document::Object(vec![
+        ("operation", Document::Text("enrich")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text("evidence-1")]),
+        ),
+        ("detail", Document::Text("the sink is reached twice")),
+        (
+            "symbols",
+            Document::Array(vec![Document::Text("src/api.ts#target")]),
+        ),
+        ("impact", Document::Text("external callers only")),
+    ]);
+    check("lens-reviewer", "rg_submit", &submit_with(vec![enrich]))
+        .expect("an enrich may state what it adds");
+
+    // Every other operation carries only evidence and its reason; a `create`
+    // states its finding instead, and none of them adds enrichment fields.
+    for operation in OPERATION_TABLE
+        .iter()
+        .filter(|name| !matches!(**name, "enrich" | "create"))
+    {
+        for field in ["detail", "symbols", "impact"] {
+            let mut proposal = vec![
+                ("operation", Document::Text(operation)),
+                ("finding", Document::Text("finding-key")),
+                ("fingerprint", Document::Text("fingerprint")),
+            ];
+            proposal.push((field, Document::Text("value")));
+            let refusal = check(
+                "lens-reviewer",
+                "rg_submit",
+                &submit_with(vec![Document::Object(proposal)]),
+            )
+            .expect_err("the field belongs to `enrich` alone");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains(&format!("operations[0].{field}")),
+                "{refusal}"
+            );
+        }
+    }
+
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push(("deduplication_key", Document::Text("deduplication-key")));
+    for field in ["detail", "symbols", "impact"] {
+        let mut proposal = create.clone();
+        proposal.push((field, Document::Text("value")));
+        let refusal = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![Document::Object(proposal)]),
+        )
+        .expect_err("a create states its finding, not an enrichment");
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("operations[0].{field}")),
+            "{refusal}"
+        );
+    }
+
+    // A symbol scope is `{file}#{name}`, the identifier the selection intersects.
+    let malformed = Document::Object(vec![
+        ("operation", Document::Text("enrich")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        (
+            "symbols",
+            Document::Array(vec![Document::Text("src/api.ts")]),
+        ),
+    ]);
+    let refusal = check("lens-reviewer", "rg_submit", &submit_with(vec![malformed]))
+        .expect_err("a symbol without its file is refused");
+    assert!(
+        refusal.to_string().contains("operations[0].symbols"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn one_submission_proposes_at_most_one_operation_per_finding() {
+    // AC-35: two operations on one finding would apply one after the other and
+    // describe state the reviewer never saw, so the whole submission is refused.
+    let first = Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("shared-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ]);
+    let second = Document::Object(vec![
+        ("operation", Document::Text("enrich")),
+        ("finding", Document::Text("shared-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text("evidence-1")]),
+        ),
+    ]);
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![first, second]),
+    )
+    .expect_err("two operations on one finding are refused");
+    let message = refusal.to_string();
+    assert!(message.contains("shared-key"), "{message}");
+
+    // Two creates for one deduplication key are the same new finding said twice.
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push(("deduplication_key", Document::Text("same-key")));
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![
+            Document::Object(create.clone()),
+            Document::Object(create),
+        ]),
+    )
+    .expect_err("two creates for one key are refused");
+    assert!(refusal.to_string().contains("same-key"), "{refusal}");
+
+    // Distinct findings in one submission are exactly what reconciliation is for.
+    let other = Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("another-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ]);
+    let first = Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("shared-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ]);
+    check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![first, other]),
+    )
+    .expect("one submission may reconcile several findings");
+}
+
+#[test]
+fn the_operation_names_round_trip_through_the_engine_enum() {
+    for (index, name) in OPERATION_TABLE.iter().enumerate() {
+        let kind = OperationKind::from_name(name)
+            .unwrap_or_else(|| panic!("`{name}` is a known operation"));
+        assert_eq!(kind.name(), *name);
+        assert_eq!(kind as usize, index, "the enum follows the table's order");
+    }
+    assert!(OperationKind::from_name("supersede").is_none());
+}
+
+#[test]
+fn a_fingerprint_is_bound_to_its_finding_and_moves_on_every_change() {
+    // A stale proposal is recognized by comparing stored state, so the value must
+    // depend on the finding it belongs to, the revision of that finding, its state
+    // and the evidence chain attached to it.
+    let evidence = ["evidence-1".to_owned()];
+    let first = finding_fingerprint("finding-a", 0, "open", &evidence);
+    assert_eq!(
+        first,
+        finding_fingerprint("finding-a", 0, "open", &evidence),
+        "the same state hashes the same"
+    );
+    assert_ne!(
+        first,
+        finding_fingerprint("finding-b", 0, "open", &evidence),
+        "a value computed for one finding never names another"
+    );
+    assert_ne!(
+        first,
+        finding_fingerprint("finding-a", 1, "open", &evidence),
+        "a revision moves the fingerprint even with no new evidence"
+    );
+    assert_ne!(
+        first,
+        finding_fingerprint("finding-a", 0, "resolved", &evidence),
+        "a state change moves the fingerprint"
+    );
+    assert_ne!(
+        first,
+        finding_fingerprint(
+            "finding-a",
+            0,
+            "open",
+            &["evidence-1".to_owned(), "evidence-2".to_owned()]
+        ),
+        "new evidence moves the fingerprint"
+    );
+    assert_eq!(first.len(), 16, "a fingerprint is a stable short hash");
+}
+
+#[test]
+fn evidence_is_classified_by_its_form() {
+    // FR-27's evidence grammar: a commit reference, a path at the pinned commit,
+    // or an opaque engine identifier. The first two bind evidence to one commit.
+    assert!(commit_reference("abc1234"));
+    assert!(commit_reference(&"a".repeat(64)));
+    assert!(
+        !commit_reference("abc123"),
+        "six hex digits is no commit id"
+    );
+    assert!(!commit_reference(&"a".repeat(65)));
+    assert!(
+        !commit_reference("evidence-1"),
+        "an engine id is not a commit"
+    );
+    assert!(!commit_reference("abc123g"), "a commit id is hex only");
+
+    let commit = "a".repeat(40);
+    assert_eq!(
+        commit_path(&format!("{commit}:src/api.ts"), &commit),
+        Some("src/api.ts")
+    );
+    assert_eq!(
+        commit_path("evidence-1", &commit),
+        None,
+        "an engine id names no commit path"
+    );
+    assert_eq!(
+        commit_path(&format!("{commit}:"), &commit),
+        Some(""),
+        "an empty path is still a path citation, refused later as naming no file"
+    );
+    assert_eq!(
+        commit_path(&format!("{}:src/api.ts", "b".repeat(40)), &commit),
+        None,
+        "the path is bound to the job's pinned commit"
+    );
+    assert_eq!(
+        commit_path(&format!("{}:src/api.ts", commit.to_uppercase()), &commit),
+        Some("src/api.ts"),
+        "the sha half is hex, so its case is not significant"
     );
 }
 
@@ -458,5 +916,94 @@ fn rg_submit_refuses_an_unknown_verdict() {
     assert!(message.contains("verdict"), "{message}");
     for verdict in VERDICTS {
         assert!(message.contains(verdict), "`{message}` names {verdict}");
+    }
+}
+
+#[test]
+fn an_evidence_id_is_one_line_of_text() {
+    // A control character inside a citation is a second, hidden value: a NUL ends a
+    // C string and a newline splits one. An id that is nothing but whitespace is
+    // already refused as empty; an embedded control character is refused here.
+    let refused_for = |hidden: &'static str| {
+        let refused = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![Document::Object(vec![
+                ("operation", Document::Text("retain")),
+                ("finding", Document::Text("finding-key")),
+                ("fingerprint", Document::Text("fingerprint")),
+                (
+                    "evidence_ids",
+                    Document::Array(vec![Document::Text(hidden)]),
+                ),
+            ])]),
+        )
+        .expect_err("a control character is refused");
+        let message = refused.to_string();
+        assert!(
+            message.contains("operations[0].evidence_ids[0]"),
+            "the refusal names the field: {message}"
+        );
+        message
+    };
+
+    for hidden in ["\0", "a\0b", "a\nb", "a\tb", "a\rb"] {
+        let message = refused_for(hidden);
+        assert!(
+            message.contains("control characters"),
+            "an embedded control character is refused as one: {message}"
+        );
+    }
+    // A value that is only whitespace never reaches the rule: it is an empty one.
+    for blank in ["\n", "\t"] {
+        let message = refused_for(blank);
+        assert!(message.contains("empty string"), "{message}");
+    }
+}
+
+#[test]
+fn an_evidence_id_is_a_bounded_citation() {
+    // An evidence id reaches Git and the store, so the contract bounds its length
+    // before anything can hand it to a command line: 256 bytes is the limit.
+    let existing = |evidence: &'static str| {
+        Document::Object(vec![
+            ("operation", Document::Text("retain")),
+            ("finding", Document::Text("finding-key")),
+            ("fingerprint", Document::Text("fingerprint")),
+            (
+                "evidence_ids",
+                Document::Array(vec![Document::Text(evidence)]),
+            ),
+        ])
+    };
+    let exact = Box::leak("a".repeat(256).into_boxed_str());
+    check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![existing(exact)]),
+    )
+    .expect("256 bytes is an evidence id");
+
+    for (length, evidence) in [(257usize, 257usize), (140000, 140000)] {
+        let over = Box::leak("a".repeat(length).into_boxed_str());
+        let refused = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![existing(over)]),
+        )
+        .expect_err("an over-long evidence id is refused");
+        let message = refused.to_string();
+        assert!(
+            message.contains("operations[0].evidence_ids[0]"),
+            "the refusal names the field: {message}"
+        );
+        assert!(
+            message.contains("256"),
+            "{length} bytes is over the limit: {message}"
+        );
+        assert!(
+            !message.contains(&"a".repeat(evidence)),
+            "the refusal echoes no id"
+        );
     }
 }

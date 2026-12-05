@@ -1,8 +1,9 @@
 //! Committed-tree access: read exact blobs of one commit, never the worktree.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::Error;
 
@@ -269,6 +270,183 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
         rev: rev.to_owned(),
     })?;
     Ok(commit.trim().to_owned())
+}
+
+/// One entry of a commit's tree, exactly as `git ls-tree` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    /// Octal mode Git reports, for example `100644`, `040000`, `120000`, `160000`.
+    pub mode: String,
+    /// Object type: `blob`, `tree` or `commit`.
+    pub kind: String,
+    /// Full object id of the entry.
+    pub oid: String,
+    /// Repository-relative path, exactly as Git reports it.
+    pub path: String,
+}
+
+impl TreeEntry {
+    /// Whether this entry is a regular file Git stores as a blob.
+    ///
+    /// A directory is a tree, a submodule is a commit and a symlink is a blob whose
+    /// *content is a link target*: none of them is the file a citation names, and a
+    /// symlink is never followed to say otherwise.
+    pub fn is_regular_file(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755") && self.kind == "blob"
+    }
+}
+
+/// The entry `path` names in `commit`'s tree, when the commit has one.
+///
+/// One `git ls-tree` read of the exact commit answers the whole question — the mode,
+/// the object type and the path Git matched — so a citation can tell a regular file
+/// from a directory, a gitlink or a symlink without ever reading a link target. The
+/// path is a literal path, never a pathspec expression, and an entry Git reports under
+/// another path is not a match for this one.
+pub fn commit_entry(repo: &Path, commit: &str, path: &str) -> Result<Option<TreeEntry>, Error> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            commit,
+            "--",
+        ])
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let listing = String::from_utf8(output.stdout).map_err(|_| Error::Git {
+        command: format!("git ls-tree --full-tree {commit}"),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })?;
+    for record in listing.split('\0').filter(|record| !record.is_empty()) {
+        let (metadata, entry_path) = match record.split_once('\t') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let mut fields = metadata.split(' ');
+        let (Some(mode), Some(kind), Some(oid), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if entry_path == path {
+            return Ok(Some(TreeEntry {
+                mode: mode.to_owned(),
+                kind: kind.to_owned(),
+                oid: oid.to_owned(),
+                path: entry_path.to_owned(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The full ids of every object one hex prefix names, whatever its kind.
+///
+/// The prefix is resolved as an object prefix (`git rev-parse --disambiguate`),
+/// never as a revision: a branch or tag whose name happens to be hex digits is not
+/// an object id and names nothing here. Every object kind is listed, so a prefix
+/// shared by a commit and a blob names two objects and not one; a caller that needs
+/// an unambiguous id must therefore require exactly one entry here, not one entry of
+/// the kind it hoped for. A prefix Git cannot read names no object at all. Hex
+/// digits are case-insensitive, as they are to Git itself.
+pub fn objects(repo: &Path, prefix: &str) -> Result<Vec<String>, Error> {
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", &format!("--disambiguate={prefix}")])
+        .output()?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let listing = String::from_utf8(output.stdout).map_err(|_| Error::Git {
+        command: format!("git rev-parse --disambiguate={prefix}"),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })?;
+    let mut ids: Vec<String> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Whether `ancestor` is reachable from `descendant`; a commit reaches itself.
+///
+/// Asked of Git (`git merge-base --is-ancestor`), so the answer is one commit's
+/// position in this repository's history rather than a comparison of ids. A
+/// revision Git cannot read is an error, never a "no".
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            ancestor,
+            descendant,
+        ])
+        .output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Git {
+            command: format!("git merge-base --is-ancestor {ancestor} {descendant}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
+}
+
+/// The object hash Git gives `bytes` in this repository, without writing the object.
+///
+/// `git hash-object --stdin` is the repository's own hash algorithm, so this code
+/// carries no second hashing implementation and matches whatever object format the
+/// repository uses. The bytes travel on standard input, never on a command line.
+pub fn hash_object(repo: &Path, bytes: &[u8]) -> Result<String, Error> {
+    let mut child = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("standard input is piped")
+        .write_all(bytes)?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(Error::Git {
+            command: "git hash-object --stdin".to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    String::from_utf8(output.stdout)
+        .map(|hash| hash.trim().to_owned())
+        .map_err(|_| Error::Git {
+            command: "git hash-object --stdin".to_owned(),
+            stderr: "output is not valid UTF-8".to_owned(),
+        })
 }
 
 /// One `--name-status` record: how a path changed and the rename it came from.

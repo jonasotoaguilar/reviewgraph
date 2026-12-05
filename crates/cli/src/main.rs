@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
+use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::worker;
@@ -24,8 +25,9 @@ use reviewgraph_core::{
 use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
-    Candidate, Claim, Database, Error as StorageError, Finding, Job, OpenCandidate, RecordedEvent,
-    ResultOutcome, RetentionPreview,
+    Candidate, CandidateFinalization, Claim, Database, DuplicateElsewhere, Error as StorageError,
+    FinalizationEntry, Finding, Job, OpenCandidate, RecordedEvent, ResultOutcome, RetentionPreview,
+    RouteObservation, RouteRefusal, Staleness, Transition,
 };
 use serde::Serialize;
 
@@ -39,6 +41,10 @@ const EXIT_RUNTIME_FAILURE: u8 = 5;
 
 /// The stable failure kind of a stored job whose commit is not a pinned id.
 const COMMIT_NOT_PINNED_KIND: &str = "job_commit_not_pinned";
+
+/// The stable failure kind of a reconciliation attempted before the claim read
+/// its related history.
+const RELATED_NOT_READ_KIND: &str = "related_not_recorded";
 
 /// Whole seconds in one day, the unit retention is supplied in.
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -92,6 +98,10 @@ enum Command {
     Router(RouterArgs),
     /// Report the private worker roles, their tools and their prohibitions.
     Worker(WorkerArgs),
+    /// Print the lens manifest and reviewer prompt the check catalog derives.
+    Catalog(CatalogArgs),
+    /// Report and record the check coverage one candidate carries.
+    Coverage(CoverageArgs),
 }
 
 #[derive(Debug, Args)]
@@ -355,6 +365,10 @@ enum JobAction {
     Analysis(JobAnalysisArgs),
     /// Report the findings whose scope intersects a job's commit.
     Related(JobRelatedArgs),
+    /// Validate a reviewer's `rg_submit` proposals and apply the ones that hold.
+    Reconcile(JobReconcileArgs),
+    /// Report one finding's reconciliation history, oldest first.
+    Transitions(JobTransitionsArgs),
     /// Report the protocol violations recorded for this repository's jobs.
     Violations(JobViolationsArgs),
 }
@@ -469,6 +483,47 @@ struct JobRelatedArgs {
 }
 
 #[derive(Debug, Args)]
+struct JobReconcileArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Reviewer job whose proposals are being reconciled.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+
+    /// `rg_submit` payload document, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    file: String,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    clap::ArgGroup::new("selector")
+        .required(true)
+        .args(["finding", "job", "key"])
+))]
+struct JobTransitionsArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Finding whose history is listed, by identifier or deduplication key.
+    #[arg(long, value_name = "ID|KEY")]
+    finding: Option<String>,
+
+    /// Every transition one job recorded, including the creates no finding owns.
+    #[arg(long, value_name = "ID")]
+    job: Option<String>,
+
+    /// History of the finding one deduplication key names.
+    #[arg(long, value_name = "KEY")]
+    key: Option<String>,
+}
+
+#[derive(Debug, Args)]
 struct JobViolationsArgs {
     #[command(flatten)]
     target: JobTargetArgs,
@@ -488,6 +543,14 @@ struct RouterArgs {
 enum RouterAction {
     /// Accept a router's plan and enqueue one review job per selected lens.
     Submit(RouterSubmitArgs),
+    /// Report the plans this repository's engine refused to route, oldest first.
+    Refusals(RouterRefusalsArgs),
+}
+
+#[derive(Debug, Args)]
+struct RouterRefusalsArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
 }
 
 #[derive(Debug, Args)]
@@ -552,6 +615,83 @@ struct WorkerRolesArgs {
     /// Emit one stable JSON envelope on stdout instead of the human report.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CatalogArgs {
+    #[command(subcommand)]
+    action: CatalogAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum CatalogAction {
+    /// Render the checks one lens owns and what each of them requires.
+    Manifest(CatalogRenderArgs),
+    /// Render the reviewer prompt one lens's manifest produces.
+    Prompt(CatalogRenderArgs),
+}
+
+#[derive(Debug, Args)]
+struct CatalogRenderArgs {
+    /// Lens to render; one of the five registered lenses.
+    #[arg(long, value_name = "LENS")]
+    lens: String,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CoverageArgs {
+    #[command(subcommand)]
+    action: Option<CoverageAction>,
+
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Candidate whose coverage is reported; required unless a subcommand is used.
+    #[arg(long, value_name = "ID")]
+    candidate: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum CoverageAction {
+    /// Record one check's judgement of a candidate at a pinned commit.
+    Record(CoverageRecordArgs),
+}
+
+#[derive(Debug, Args)]
+struct CoverageRecordArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Candidate the judgement belongs to.
+    #[arg(long, value_name = "ID")]
+    candidate: String,
+
+    /// Check being judged, e.g. `correctness/behavior_contract`.
+    #[arg(long, value_name = "CHECK")]
+    check: String,
+
+    /// Outcome the check reached: passed, failed, not_applicable or inconclusive.
+    #[arg(long, value_name = "OUTCOME")]
+    outcome: String,
+
+    /// Commit the judgement was made at.
+    #[arg(long, value_name = "SHA")]
+    commit: String,
+
+    /// Evidence id the judgement rests on; repeat for each one.
+    #[arg(long = "evidence", value_name = "ID")]
+    evidence: Vec<String>,
+
+    /// Record a judgement at a commit that is not the candidate's pinned head.
+    ///
+    /// A historical judgement never becomes the current verdict; it is kept so a
+    /// late result stays visible instead of replacing newer coverage.
+    #[arg(long)]
+    historical: bool,
 }
 
 #[derive(Debug, Args)]
@@ -835,6 +975,24 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 }
                 Ok(())
             }
+            JobAction::Reconcile(args) => {
+                let report = reconcile_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_reconcile_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Transitions(args) => {
+                let report = job_transitions(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_transitions_human(&report);
+                }
+                Ok(())
+            }
             JobAction::Violations(args) => {
                 let report = job_violations(args)?;
                 if args.target.json {
@@ -852,6 +1010,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_router_submit_human(&report);
+                }
+                Ok(())
+            }
+            RouterAction::Refusals(args) => {
+                let report = route_refusals(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_router_refusals_human(&report);
                 }
                 Ok(())
             }
@@ -892,6 +1059,62 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 }
             }
         },
+        Command::Catalog(args) => match &args.action {
+            CatalogAction::Manifest(args) => {
+                let manifest = lens_manifest(&args.lens).map_err(manifest_failure)?;
+                if args.json {
+                    print_json(&ManifestReport::from(&manifest), &[]);
+                } else {
+                    print!("{}", manifest.text());
+                }
+                Ok(())
+            }
+            CatalogAction::Prompt(args) => {
+                let prompt = lens_manifest(&args.lens)
+                    .map_err(manifest_failure)?
+                    .prompt();
+                if args.json {
+                    print_json(&PromptReport::from(&prompt), &[]);
+                } else {
+                    print!("{}", prompt.text);
+                }
+                Ok(())
+            }
+        },
+        Command::Coverage(args) => match &args.action {
+            Some(CoverageAction::Record(args)) => {
+                let report = record_coverage(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_coverage_record_human(&report);
+                }
+                Ok(())
+            }
+            None => {
+                let candidate = args.candidate.as_deref().ok_or_else(|| {
+                    Failure::invalid_usage(
+                        "`coverage` needs `--candidate`, or use `coverage record`".to_owned(),
+                    )
+                })?;
+                let report = coverage_report(&args.target, candidate)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_coverage_human(&report);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Classify a derivation failure: an unknown lens is the caller's mistake,
+/// while a catalog record the manifest needs and does not have is this build's.
+fn manifest_failure(error: ManifestError) -> Failure {
+    match error {
+        ManifestError::UnknownLens { .. } => Failure::invalid_usage(error.to_string()),
+        _ => Failure::runtime(error),
     }
 }
 
@@ -1132,21 +1355,80 @@ fn open_candidate(args: &CandidateOpenArgs) -> Result<OpenReport, Failure> {
 }
 
 /// Close a candidate by identifier, or the active one of a branch.
-fn close_candidate(args: &CandidateCloseArgs) -> Result<OpenReport, Failure> {
+///
+/// A candidate that is already closed reports the same finalization instead of
+/// failing: the record it closed is still what the orchestrator needs, and a repeat
+/// must neither duplicate the report nor rewrite the recorded reason. A repeat with
+/// no reason, or with exactly the recorded one, is idempotent. A different reason is
+/// refused before anything is written, because silently keeping the old reason would
+/// report a closure the caller did not ask for.
+fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
     let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
     let candidate = match &args.candidate {
-        Some(id) => database
-            .close_candidate(id, args.reason.as_deref())
-            .map_err(candidate_failure)?,
-        None => database
-            .close_active_candidate(&args.repo, args.branch.as_deref(), args.reason.as_deref())
-            .map_err(candidate_failure)?,
+        Some(id) => match database.close_candidate(id, args.reason.as_deref()) {
+            Ok(candidate) => candidate,
+            Err(StorageError::CandidateAlreadyClosed { .. }) => {
+                let candidate = database
+                    .candidate(id)
+                    .map_err(candidate_failure)?
+                    .ok_or_else(|| {
+                        candidate_failure(StorageError::CandidateNotFound { id: id.clone() })
+                    })?;
+                repeat_close(candidate, args.reason.as_deref())?
+            }
+            Err(error) => return Err(candidate_failure(error)),
+        },
+        None => match database.close_active_candidate(
+            &args.repo,
+            args.branch.as_deref(),
+            args.reason.as_deref(),
+        ) {
+            Ok(candidate) => candidate,
+            Err(error @ StorageError::CandidateNotFound { .. }) => {
+                match database
+                    .newest_candidate_on_branch(&args.repo, args.branch.as_deref())
+                    .map_err(candidate_failure)?
+                {
+                    Some(candidate) if candidate.state == "closed" => {
+                        repeat_close(candidate, args.reason.as_deref())?
+                    }
+                    _ => return Err(candidate_failure(error)),
+                }
+            }
+            Err(error) => return Err(candidate_failure(error)),
+        },
     };
+    let findings = database
+        .finalization(&candidate.id)
+        .map_err(candidate_failure)?;
 
-    Ok(OpenReport {
+    Ok(CloseReport {
         repository: path_text(database.repository().common_dir()),
         candidate: CandidateReport::from(candidate),
+        findings: FindingsReport::from(findings),
     })
+}
+
+/// Accept a repeat close only when it asks for the reason already recorded.
+///
+/// No reason on the repeat is idempotent whatever the stored reason. A requested
+/// reason must equal the stored one; anything else is a conflict that names both
+/// sides and writes nothing.
+fn repeat_close(candidate: Candidate, requested: Option<&str>) -> Result<Candidate, Failure> {
+    let Some(requested) = requested else {
+        return Ok(candidate);
+    };
+    if candidate.closed_reason.as_deref() == Some(requested) {
+        return Ok(candidate);
+    }
+    let recorded = match candidate.closed_reason.as_deref() {
+        Some(reason) => format!("reason `{reason}`"),
+        None => "no reason".to_owned(),
+    };
+    Err(Failure::runtime(format!(
+        "candidate `{}` is already closed with {recorded}; refusing to replace it with reason `{requested}`",
+        candidate.id
+    )))
 }
 
 /// Report every stored candidate, or exactly the one asked for.
@@ -1325,6 +1607,106 @@ fn related_findings(args: &JobRelatedArgs) -> Result<RelatedReport, Failure> {
     })
 }
 
+/// Validate a reviewer's proposals and apply the ones that hold.
+///
+/// The payload is checked against the `rg_submit` contract before the store is
+/// opened, so a malformed submission creates and writes nothing. A refusal inside
+/// the submission is not a failure of the command: the operation is reported with
+/// its reason and the command exits zero, because the refusals are the answer.
+fn reconcile_job(args: &JobReconcileArgs) -> Result<ReconcileReport, Failure> {
+    let parsed = read_tool_document(reconcile::SUBMIT_TOOL, &args.file)?;
+    let document = document_of(&parsed);
+    reconcile::reconciliation_payload(&document)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // A store is only opened when it already exists: reconciling a job nobody
+    // stored must not create one.
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let reconciled = database
+        .reconcile(&args.target.repo, &args.job, &args.lease_token, &document)
+        .map_err(reconcile_failure)?;
+    Ok(ReconcileReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: reconciled.job_id,
+        attempt: reconciled.attempt,
+        commit: reconciled.commit,
+        generation: reconciled.generation,
+        recorded_at: reconciled.recorded_at,
+        duplicate: reconciled.duplicate,
+        counts: TransitionCounts {
+            applied: reconciled.applied,
+            refused: reconciled.refused,
+            stale: reconciled.stale,
+        },
+        operations: reconciled
+            .transitions
+            .into_iter()
+            .map(TransitionReport::from)
+            .collect(),
+    })
+}
+
+/// Report one finding's or one job's reconciliation history.
+///
+/// Every proposal that named the selection is listed, applied or not, so a refused
+/// or delayed one is as visible as the transition that took effect. `--job` is the
+/// only selection that lists a refused `create`: it names no finding, so no
+/// finding's own history can hold it.
+fn job_transitions(args: &JobTransitionsArgs) -> Result<TransitionsReport, Failure> {
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let (selector, target, transitions) = match (&args.finding, &args.job, &args.key) {
+        (Some(finding), _, _) => (
+            "finding",
+            finding,
+            database.transitions(finding).map_err(Failure::runtime)?,
+        ),
+        (_, Some(job), _) => (
+            "job",
+            job,
+            database.job_transitions(job).map_err(Failure::runtime)?,
+        ),
+        (_, _, Some(key)) => (
+            "key",
+            key,
+            database.key_transitions(key).map_err(Failure::runtime)?,
+        ),
+        (None, None, None) => unreachable!("clap requires one selector"),
+    };
+    Ok(TransitionsReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        selector,
+        target: target.clone(),
+        transitions: transitions
+            .into_iter()
+            .map(TransitionReport::from)
+            .collect(),
+    })
+}
+
+/// Classify a reconciliation refusal: a payload, a replay or a role is usage.
+fn reconcile_failure(error: StorageError) -> Failure {
+    match &error {
+        StorageError::ReconcilePayload(_)
+        | StorageError::ReconcileReplayMismatch { .. }
+        | StorageError::ReconcileMismatch { .. }
+        | StorageError::DuplicateReconcileOperation { .. }
+        | StorageError::JobNotReviewer { .. } => Failure::invalid_usage(error.to_string()),
+        StorageError::AnalysisNotRecorded { .. } => {
+            Failure::runtime_kind(reconcile::ANALYSIS_MISSING_REASON, error.to_string())
+        }
+        StorageError::RelatedNotRead { .. } => {
+            Failure::runtime_kind(RELATED_NOT_READ_KIND, error.to_string())
+        }
+        StorageError::JobCommitNotPinned { .. } => {
+            Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
+}
+
 /// Report the protocol violations recorded for this repository's jobs.
 fn job_violations(args: &JobViolationsArgs) -> Result<ViolationsReport, Failure> {
     let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
@@ -1387,8 +1769,10 @@ fn submit_route(args: &RouterSubmitArgs) -> Result<RouterSubmitReport, Failure> 
     let plan = route::plan(&document_of(&parsed))
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    // The engine reads what the pinned commits show, so the plan is held to the
+    // checks the change makes applicable before any work is enqueued.
     let routed = database
-        .submit_route(&args.job, &args.lease_token, &plan)
+        .submit_route(&args.target.repo, &args.job, &args.lease_token, &plan)
         .map_err(route_failure)?;
 
     Ok(RouterSubmitReport {
@@ -1420,6 +1804,27 @@ fn submit_route(args: &RouterSubmitArgs) -> Result<RouterSubmitReport, Failure> 
                 reason: entry.reason,
             })
             .collect(),
+        observations: routed
+            .observations
+            .into_iter()
+            .map(RouteObservationReport::from)
+            .collect(),
+    })
+}
+
+/// Report the routing refusals this repository recorded, oldest first.
+fn route_refusals(args: &RouterRefusalsArgs) -> Result<RouteRefusalsReport, Failure> {
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let refusals = database
+        .route_refusals()
+        .map_err(Failure::runtime)?
+        .into_iter()
+        .map(RouteRefusalReport::from)
+        .collect();
+    Ok(RouteRefusalsReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        refusals,
     })
 }
 
@@ -1429,9 +1834,77 @@ fn route_failure(error: StorageError) -> Failure {
     match error {
         StorageError::JobNotRoutable { .. }
         | StorageError::RoutePlanMismatch { .. }
-        | StorageError::RouteGenerationSuperseded { .. } => {
-            Failure::invalid_usage(error.to_string())
-        }
+        | StorageError::RouteGenerationSuperseded { .. }
+        | StorageError::RouteNotApplicable(_)
+        | StorageError::RouteCoverageStale { .. } => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
+    }
+}
+
+/// Report one candidate's coverage units with the state derived for each.
+fn coverage_report(target: &JobTargetArgs, candidate: &str) -> Result<CoverageReport, Failure> {
+    let database = Database::open(&target.repo).map_err(Failure::runtime)?;
+    let units = database
+        .coverage_state(candidate)
+        .map_err(Failure::runtime)?
+        .into_iter()
+        .map(CoverageUnitReport::from)
+        .collect();
+    Ok(CoverageReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        candidate_id: candidate.to_owned(),
+        units,
+    })
+}
+
+/// Record one check's judgement of a candidate.
+///
+/// The store validates the outcome against the check's record, records the
+/// dependencies the check declares and refuses a judgement at a commit that is
+/// not the candidate's pinned head unless the caller states it is historical.
+fn record_coverage(args: &CoverageRecordArgs) -> Result<CoverageRecordReport, Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let evidence: Vec<&str> = args.evidence.iter().map(String::as_str).collect();
+    let recorded = database
+        .record_coverage(
+            &args.candidate,
+            &args.check,
+            &args.commit,
+            &args.outcome,
+            &evidence,
+            args.historical,
+        )
+        .map_err(coverage_failure)?;
+    Ok(CoverageRecordReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        candidate_id: recorded.judgement.candidate_id,
+        check: recorded.judgement.check,
+        outcome: recorded
+            .judgement
+            .outcome
+            .map(reviewgraph_core::catalog::Outcome::as_str),
+        check_version: recorded.judgement.check_version,
+        judged_commit: recorded.judgement.judged_commit,
+        evidence: recorded.judgement.evidence,
+        symbols: recorded.judgement.symbols,
+        path_kinds: recorded.judgement.path_kinds,
+        recorded_at: recorded.judgement.recorded_at,
+        state: recorded.state.name(),
+        stale_reason: recorded.staleness.as_ref().map(Staleness::message),
+        duplicate: recorded.duplicate,
+        historical: recorded.historical,
+    })
+}
+
+/// Classify a coverage refusal: a caller mistake is invalid usage, while a store
+/// or Git failure is this build's runtime failure.
+fn coverage_failure(error: StorageError) -> Failure {
+    match error {
+        StorageError::UnknownCheck { .. }
+        | StorageError::UnknownOutcome { .. }
+        | StorageError::CoverageCommitNotHead { .. } => Failure::invalid_usage(error.to_string()),
         other => Failure::runtime(other),
     }
 }
@@ -1714,21 +2187,51 @@ fn retention_cutoff(days: i64) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
-fn print_close_human(report: &OpenReport) {
-    print_open_human(report);
+fn print_close_human(report: &CloseReport) {
+    print_candidate_human(&report.candidate);
     if let Some(reason) = &report.candidate.closed_reason {
         println!("reason {reason}");
     }
+    print_findings_human(&report.findings);
 }
 
 fn print_open_human(report: &OpenReport) {
-    let candidate = &report.candidate;
+    print_candidate_human(&report.candidate);
+}
+
+fn print_candidate_human(candidate: &CandidateReport) {
     println!("candidate {}", candidate.id);
     println!("branch {}", candidate.branch_ref);
     println!("base {}", candidate.base_commit);
     println!("head {}", candidate.head_commit);
     println!("generation {}", candidate.generation);
     println!("state {}", candidate.state);
+}
+
+/// The finalization report in readable form: how many findings each section holds,
+/// with the deduplication keys that identify them.
+fn print_findings_human(report: &FindingsReport) {
+    println!("pending {}", report.pending.len());
+    for entry in &report.pending {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!(
+        "resolved automatically {}",
+        report.resolved_automatically.len()
+    );
+    for entry in &report.resolved_automatically {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!(
+        "already recorded elsewhere {}",
+        report.already_recorded_elsewhere.len()
+    );
+    for duplicate in &report.already_recorded_elsewhere {
+        println!(
+            "  {} candidate {} finding {}",
+            duplicate.deduplication_key, duplicate.candidate_id, duplicate.finding_id
+        );
+    }
 }
 
 fn print_status_human(report: &StatusReport) {
@@ -1856,6 +2359,59 @@ fn print_job_related_human(report: &RelatedReport) {
     println!("related findings {}", report.findings.len());
 }
 
+fn print_job_reconcile_human(report: &ReconcileReport) {
+    println!(
+        "job {} attempt {} at {}: {} applied, {} refused, {} stale{}",
+        report.job,
+        report.attempt,
+        report.commit,
+        report.counts.applied,
+        report.counts.refused,
+        report.counts.stale,
+        if report.duplicate {
+            " (already reconciled)"
+        } else {
+            ""
+        }
+    );
+    for operation in &report.operations {
+        print_transition_human(operation);
+    }
+}
+
+fn print_job_transitions_human(report: &TransitionsReport) {
+    println!("{} {}", report.selector, report.target);
+    for transition in &report.transitions {
+        print_transition_human(transition);
+    }
+    println!("transitions {}", report.transitions.len());
+}
+
+fn print_transition_human(transition: &TransitionReport) {
+    let states = format!(
+        "{} -> {}",
+        transition.from_state.as_deref().unwrap_or("none"),
+        transition.to_state.as_deref().unwrap_or("none")
+    );
+    let detail = transition
+        .rejection_reason
+        .as_deref()
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
+    println!(
+        "{} {} {} {states}{detail}",
+        transition.outcome,
+        transition.operation,
+        transition.finding_id.as_deref().unwrap_or("none")
+    );
+    if !transition.evidence_ids.is_empty() {
+        println!("evidence {}", transition.evidence_ids.join(" "));
+    }
+    if let Some(reason) = &transition.reason {
+        println!("reason {reason}");
+    }
+}
+
 fn print_job_violations_human(report: &ViolationsReport) {
     println!("repository {}", report.repository);
     for violation in &report.violations {
@@ -1865,6 +2421,56 @@ fn print_job_violations_human(report: &ViolationsReport) {
         );
     }
     println!("violations {}", report.violations.len());
+}
+
+fn print_router_refusals_human(report: &RouteRefusalsReport) {
+    println!("repository {}", report.repository);
+    for refusal in &report.refusals {
+        println!(
+            "refused {} {} at {} recorded {}",
+            refusal.job_id, refusal.check, refusal.commit, refusal.recorded_at
+        );
+    }
+    println!("refusals {}", report.refusals.len());
+}
+
+fn print_coverage_human(report: &CoverageReport) {
+    println!("repository {}", report.repository);
+    println!("candidate {}", report.candidate_id);
+    for unit in &report.units {
+        println!(
+            "unit {} {} judged {} version {} state {}",
+            unit.check,
+            unit.outcome.unwrap_or("unreviewed"),
+            unit.judged_commit,
+            unit.check_version,
+            unit.state
+        );
+        if let Some(reason) = &unit.stale_reason {
+            println!("  stale {reason}");
+        }
+    }
+    println!("units {}", report.units.len());
+}
+
+fn print_coverage_record_human(report: &CoverageRecordReport) {
+    let outcome = if report.duplicate {
+        "already recorded"
+    } else if report.historical {
+        "recorded as history"
+    } else {
+        "recorded"
+    };
+    println!(
+        "coverage {} {} {outcome} state {}",
+        report.check,
+        report.outcome.unwrap_or("unreviewed"),
+        report.state
+    );
+    println!("judged {}", report.judged_commit);
+    if let Some(reason) = &report.stale_reason {
+        println!("stale {reason}");
+    }
 }
 
 fn print_router_submit_human(report: &RouterSubmitReport) {
@@ -2507,6 +3113,124 @@ struct OpenReport {
     candidate: CandidateReport,
 }
 
+/// One closed candidate and the findings its finalization reports.
+#[derive(Serialize)]
+struct CloseReport {
+    repository: String,
+    candidate: CandidateReport,
+    findings: FindingsReport,
+}
+
+/// The findings that remain pending and the ones reconciliation closed by itself.
+#[derive(Serialize)]
+struct FindingsReport {
+    pending: Vec<FinalizationEntryReport>,
+    resolved_automatically: Vec<FinalizationEntryReport>,
+    already_recorded_elsewhere: Vec<DuplicateElsewhereReport>,
+}
+
+impl From<CandidateFinalization> for FindingsReport {
+    fn from(finalization: CandidateFinalization) -> Self {
+        Self {
+            pending: finalization
+                .pending
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            resolved_automatically: finalization
+                .resolved
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            already_recorded_elsewhere: finalization
+                .duplicates
+                .into_iter()
+                .map(DuplicateElsewhereReport::from)
+                .collect(),
+        }
+    }
+}
+
+/// One finding of the finalization report.
+///
+/// The transition fields are null for a pending finding nothing was applied to. A
+/// finding that has one reports the operation, evidence, reason, commit and claim
+/// attempt of its latest applied transition; for a resolved or obsolete finding that
+/// transition is the one that closed it.
+#[derive(Serialize)]
+struct FinalizationEntryReport {
+    finding_id: String,
+    deduplication_key: String,
+    state: String,
+    title: String,
+    symbols: Vec<String>,
+    operation: Option<String>,
+    evidence_ids: Vec<String>,
+    reason: Option<String>,
+    commit: Option<String>,
+    attempt: Option<i64>,
+}
+
+impl From<FinalizationEntry> for FinalizationEntryReport {
+    fn from(entry: FinalizationEntry) -> Self {
+        let (operation, evidence_ids, reason, commit, attempt) = match entry.transition {
+            Some(transition) => (
+                Some(transition.operation),
+                evidence_ids(&transition.evidence),
+                transition.reason,
+                Some(transition.commit),
+                Some(transition.attempt),
+            ),
+            None => (None, Vec::new(), None, None, None),
+        };
+        Self {
+            finding_id: entry.finding.id,
+            deduplication_key: entry.finding.deduplication_key,
+            state: entry.finding.state,
+            title: entry.finding.title,
+            symbols: entry.finding.symbols,
+            operation,
+            evidence_ids,
+            reason,
+            commit,
+            attempt,
+        }
+    }
+}
+
+/// A refused `create` naming a finding another candidate already records.
+#[derive(Serialize)]
+struct DuplicateElsewhereReport {
+    candidate_id: String,
+    finding_id: String,
+    deduplication_key: String,
+    operation: String,
+    evidence_ids: Vec<String>,
+    reason: Option<String>,
+    commit: String,
+    attempt: i64,
+}
+
+impl From<DuplicateElsewhere> for DuplicateElsewhereReport {
+    fn from(duplicate: DuplicateElsewhere) -> Self {
+        Self {
+            candidate_id: duplicate.candidate_id,
+            finding_id: duplicate.finding_id,
+            deduplication_key: duplicate.deduplication_key,
+            operation: duplicate.transition.operation,
+            evidence_ids: evidence_ids(&duplicate.transition.evidence),
+            reason: duplicate.transition.reason,
+            commit: duplicate.transition.commit,
+            attempt: duplicate.transition.attempt,
+        }
+    }
+}
+
+/// The evidence identifiers a transition stored as canonical JSON text.
+fn evidence_ids(evidence: &str) -> Vec<String> {
+    serde_json::from_str(evidence).unwrap_or_default()
+}
+
 #[derive(Serialize)]
 struct StatusReport {
     repository: String,
@@ -2787,6 +3511,11 @@ struct RelatedReport {
 }
 
 /// One finding as the related query reports it.
+///
+/// `fingerprint` is the only field this report gained for FR-27: it is the value a
+/// reconciliation operation echoes, and it repeats `evidence_fingerprint`, which is
+/// the same stored value. Every other field is exactly what the report always
+/// carried.
 #[derive(Serialize)]
 struct FindingReport {
     id: String,
@@ -2794,6 +3523,8 @@ struct FindingReport {
     deduplication_key: String,
     state: String,
     first_seen_commit: String,
+    /// The fingerprint a reconciliation operation echoes back as `fingerprint`.
+    fingerprint: String,
     evidence_fingerprint: String,
     title: String,
     detail: String,
@@ -2808,10 +3539,99 @@ impl From<Finding> for FindingReport {
             deduplication_key: finding.deduplication_key,
             state: finding.state,
             first_seen_commit: finding.first_seen_commit,
+            fingerprint: finding.evidence_fingerprint.clone(),
             evidence_fingerprint: finding.evidence_fingerprint,
             title: finding.title,
             detail: finding.detail,
             symbols: finding.symbols,
+        }
+    }
+}
+
+/// One claim attempt's reconciliation: what was applied, refused and stale.
+#[derive(Serialize)]
+struct ReconcileReport {
+    repository: String,
+    database: String,
+    job: String,
+    attempt: i64,
+    commit: String,
+    generation: i64,
+    recorded_at: String,
+    duplicate: bool,
+    counts: TransitionCounts,
+    operations: Vec<TransitionReport>,
+}
+
+/// How many proposals each outcome accounted for.
+#[derive(Serialize)]
+struct TransitionCounts {
+    applied: u64,
+    refused: u64,
+    stale: u64,
+}
+
+/// One finding's or one job's reconciliation history.
+#[derive(Serialize)]
+struct TransitionsReport {
+    repository: String,
+    database: String,
+    /// Which selection produced it: `finding`, `key` or `job`.
+    selector: &'static str,
+    /// The identifier exactly as the caller supplied it.
+    target: String,
+    transitions: Vec<TransitionReport>,
+}
+
+/// One proposal as the store kept it, applied or not.
+#[derive(Serialize)]
+struct TransitionReport {
+    operation: String,
+    /// `applied`, `stale` or `refused`.
+    outcome: &'static str,
+    /// The claim attempt that proposed it.
+    claim_attempt: i64,
+    finding_id: Option<String>,
+    from_state: Option<String>,
+    to_state: Option<String>,
+    evidence_ids: Vec<String>,
+    reason: Option<String>,
+    rejection_reason: Option<String>,
+    /// What a refused `create` duplicated: a shown finding's stored id, or, for a
+    /// finding this claim was never shown, only the key the proposal wrote.
+    duplicate_of: Option<String>,
+    fingerprint_seen: Option<String>,
+    fingerprint_current: Option<String>,
+    commit: String,
+    recorded_at: String,
+}
+
+impl From<Transition> for TransitionReport {
+    fn from(transition: Transition) -> Self {
+        let outcome = if transition.applied {
+            "applied"
+        } else if transition.rejection_reason.as_deref() == Some(reconcile::STALE_REASON) {
+            "stale"
+        } else {
+            "refused"
+        };
+        // The evidence is stored as the canonical JSON array the store wrote.
+        let evidence_ids = serde_json::from_str(&transition.evidence).unwrap_or_default();
+        Self {
+            operation: transition.operation,
+            outcome,
+            claim_attempt: transition.attempt,
+            finding_id: transition.finding_id,
+            from_state: transition.from_state,
+            to_state: transition.to_state,
+            evidence_ids,
+            reason: transition.reason,
+            rejection_reason: transition.rejection_reason,
+            duplicate_of: transition.duplicate_of,
+            fingerprint_seen: transition.fingerprint_seen,
+            fingerprint_current: transition.fingerprint_current,
+            commit: transition.commit,
+            recorded_at: transition.recorded_at,
         }
     }
 }
@@ -2822,6 +3642,71 @@ struct ViolationsReport {
     repository: String,
     database: String,
     violations: Vec<ViolationReport>,
+}
+
+/// The coverage units one candidate carries, with the state derived for each.
+#[derive(Serialize)]
+struct CoverageReport {
+    repository: String,
+    database: String,
+    candidate_id: String,
+    units: Vec<CoverageUnitReport>,
+}
+
+/// One current coverage unit: its judgement, dependencies and derived state.
+#[derive(Serialize)]
+struct CoverageUnitReport {
+    check: String,
+    /// The recorded outcome; `None` is an unreviewed unit, never a pass.
+    outcome: Option<&'static str>,
+    judged_commit: String,
+    check_version: String,
+    state: &'static str,
+    stale_reason: Option<String>,
+    evidence: Vec<String>,
+    symbols: Vec<String>,
+    path_kinds: Vec<String>,
+    recorded_at: String,
+}
+
+impl From<reviewgraph_storage::CoverageUnit> for CoverageUnitReport {
+    fn from(unit: reviewgraph_storage::CoverageUnit) -> Self {
+        Self {
+            check: unit.judgement.check,
+            outcome: unit
+                .judgement
+                .outcome
+                .map(reviewgraph_core::catalog::Outcome::as_str),
+            judged_commit: unit.judgement.judged_commit,
+            check_version: unit.judgement.check_version,
+            state: unit.state.name(),
+            stale_reason: unit.staleness.as_ref().map(Staleness::message),
+            evidence: unit.judgement.evidence,
+            symbols: unit.judgement.symbols,
+            path_kinds: unit.judgement.path_kinds,
+            recorded_at: unit.judgement.recorded_at,
+        }
+    }
+}
+
+/// One recorded judgement, as the store now holds it.
+#[derive(Serialize)]
+struct CoverageRecordReport {
+    repository: String,
+    database: String,
+    candidate_id: String,
+    check: String,
+    outcome: Option<&'static str>,
+    check_version: String,
+    judged_commit: String,
+    evidence: Vec<String>,
+    symbols: Vec<String>,
+    path_kinds: Vec<String>,
+    recorded_at: String,
+    state: &'static str,
+    stale_reason: Option<String>,
+    duplicate: bool,
+    historical: bool,
 }
 
 /// One recorded protocol violation: the job, the refused tool and why.
@@ -2848,6 +3733,60 @@ struct RouterSubmitReport {
     job_ids: Vec<String>,
     reviews: Vec<RoutedReviewReport>,
     skipped: Vec<RoutingSkipReport>,
+    observations: Vec<RouteObservationReport>,
+}
+
+/// One property of the change the decision rests on, and where it came from.
+#[derive(Serialize)]
+struct RouteObservationReport {
+    observation: String,
+    source: &'static str,
+    reason: Option<String>,
+}
+
+impl From<RouteObservation> for RouteObservationReport {
+    fn from(observation: RouteObservation) -> Self {
+        Self {
+            observation: observation.observation,
+            source: observation.source.name(),
+            reason: observation.reason,
+        }
+    }
+}
+
+/// The routing refusals this repository recorded, oldest first.
+#[derive(Serialize)]
+struct RouteRefusalsReport {
+    repository: String,
+    database: String,
+    refusals: Vec<RouteRefusalReport>,
+}
+
+/// One refused plan: the job, what it named and why it was not routed.
+#[derive(Serialize)]
+struct RouteRefusalReport {
+    job_id: String,
+    candidate_id: String,
+    commit: String,
+    generation: i64,
+    /// The check the plan named that the change does not make applicable.
+    check: String,
+    reason: String,
+    recorded_at: String,
+}
+
+impl From<RouteRefusal> for RouteRefusalReport {
+    fn from(refusal: RouteRefusal) -> Self {
+        Self {
+            check: refusal.check,
+            job_id: refusal.job_id,
+            candidate_id: refusal.candidate_id,
+            commit: refusal.commit,
+            generation: refusal.generation,
+            reason: refusal.reason,
+            recorded_at: refusal.recorded_at,
+        }
+    }
 }
 
 /// One lens the plan selected and the review job that carries it.
@@ -2894,6 +3833,105 @@ impl From<Job> for JobReport {
             lease_expires_at: job.lease_expires_at,
             failure_reason: job.failure_reason,
             created_at: job.created_at,
+        }
+    }
+}
+
+/// The structured lens manifest: the catalog version and every record the lens
+/// owns, each with what it asks, when it applies, the evidence it requires, when
+/// a finding is allowed and the rule for each outcome.
+#[derive(Serialize)]
+struct ManifestReport {
+    lens: &'static str,
+    catalog_version: u32,
+    checks: Vec<ManifestCheckReport>,
+}
+
+#[derive(Serialize)]
+struct ManifestCheckReport {
+    id: &'static str,
+    purpose: &'static str,
+    applies_when: &'static str,
+    evidence_required: Vec<EvidenceReport>,
+    finding_requires: Vec<FindingConditionReport>,
+    outcomes: OutcomesReport,
+}
+
+#[derive(Serialize)]
+struct EvidenceReport {
+    id: &'static str,
+    description: &'static str,
+}
+
+#[derive(Serialize)]
+struct FindingConditionReport {
+    condition: &'static str,
+    requires: Vec<&'static str>,
+}
+
+/// The four outcome rules, spelled as the contract spells the outcomes.
+#[derive(Serialize)]
+struct OutcomesReport {
+    passed: &'static str,
+    failed: &'static str,
+    not_applicable: &'static str,
+    inconclusive: &'static str,
+}
+
+/// The rendered reviewer prompt plus the catalog version that produced it.
+#[derive(Serialize)]
+struct PromptReport {
+    lens: &'static str,
+    catalog_version: u32,
+    text: String,
+}
+
+impl From<&LensManifest<'_>> for ManifestReport {
+    fn from(manifest: &LensManifest<'_>) -> Self {
+        Self {
+            lens: manifest.lens,
+            catalog_version: manifest.catalog_version,
+            checks: manifest
+                .checks
+                .iter()
+                .map(|check| ManifestCheckReport {
+                    id: check.id,
+                    purpose: check.purpose,
+                    applies_when: check.applies_when.text(),
+                    evidence_required: check
+                        .evidence_required
+                        .iter()
+                        .map(|evidence| EvidenceReport {
+                            id: evidence.id,
+                            description: evidence.description,
+                        })
+                        .collect(),
+                    finding_requires: check
+                        .finding_requires
+                        .iter()
+                        .map(|condition| FindingConditionReport {
+                            condition: condition.condition,
+                            requires: condition.requires.to_vec(),
+                        })
+                        .collect(),
+                    outcomes: OutcomesReport {
+                        passed: check.outcomes.passed,
+                        failed: check.outcomes.failed,
+                        not_applicable: check.outcomes.not_applicable,
+                        inconclusive: check.outcomes.inconclusive,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<&ReviewPrompt> for PromptReport {
+    fn from(prompt: &ReviewPrompt) -> Self {
+        Self {
+            lens: prompt.lens,
+            catalog_version: prompt.catalog_version,
+            text: prompt.text.clone(),
         }
     }
 }
