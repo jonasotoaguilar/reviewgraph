@@ -81,7 +81,12 @@
 //!   An `obsolete` may also cite the file that held its scope at that scope's seen
 //!   commit when the pin carries nothing at that path: the file's absence at the pin
 //!   is the claim being made, so the citation names the code the finding was written
-//!   about. A `resolve` keeps needing a regular file at the pin.
+//!   about. The citation is still written `<pinned sha>:<path>`, because every
+//!   citation names the pin; what the engine checks is that the path was a regular
+//!   file at that scope's seen commit and inside the finding's scope. A citation of
+//!   the form `<seen commit>:<path>` is therefore refused `evidence_not_at_commit`
+//!   like any other commit that is not the pin. A `resolve` keeps needing a regular
+//!   file at the pin.
 //! - A closure needs verifiable evidence: `resolve` and `obsolete` are refused
 //!   `evidence_not_verifiable` unless one of their evidence ids is such a citation.
 //!   An opaque identifier with a reason is still accepted beside one, and remains the
