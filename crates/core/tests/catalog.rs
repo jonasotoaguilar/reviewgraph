@@ -843,3 +843,64 @@ fn every_declared_file_dependency_names_a_path_kind() {
     assert_eq!(DependencyKind::SourceSymbols.path_kinds(), &[]);
     assert_eq!(DependencyKind::FormatSymbols.path_kinds(), &[]);
 }
+
+/// A regenerated data file is a wide dependency, and this pins how wide.
+///
+/// The cost is deliberate: a judgement that reads data must not survive the data
+/// changing, and a classification cannot know which files a program reads. It is
+/// stated as numbers so narrowing the rule to shrink it is a visible change, not a
+/// quiet one. Of the installed checks, a regenerated `fixtures/sample.csv` or
+/// `config/sample.yaml` stales 11, a `tests/fixtures/sample.json` stales 13, and a
+/// regenerated `config/slo.yaml` stales 11 (62 checks at this writing).
+#[test]
+fn a_regenerated_data_file_stales_a_stated_share_of_the_catalog() {
+    use std::collections::BTreeSet;
+
+    use reviewgraph_core::catalog::{CHECKS, CheckRecord, dependency_kinds};
+    use reviewgraph_core::paths::{PathKind, path_kinds};
+
+    fn declared(record: &CheckRecord) -> BTreeSet<PathKind> {
+        record
+            .invalidation
+            .iter()
+            .filter_map(|dependency| dependency_kinds(dependency))
+            .flatten()
+            .flat_map(|kind| kind.path_kinds())
+            .copied()
+            .collect()
+    }
+
+    for (probe, expected) in [
+        ("fixtures/sample.csv", 11),
+        ("config/sample.yaml", 11),
+        ("tests/fixtures/sample.json", 13),
+        ("config/slo.yaml", 11),
+    ] {
+        let kinds = path_kinds(probe);
+        let staled: Vec<&str> = CHECKS
+            .iter()
+            .filter(|record| !declared(record).is_disjoint(&kinds))
+            .map(|record| record.id)
+            .collect();
+        assert_eq!(
+            staled.len(),
+            expected,
+            "`{probe}` ({kinds:?}) stales {staled:?} of {} checks",
+            CHECKS.len()
+        );
+    }
+
+    // The wider classification is reported, so these concrete costs are visible.
+    for (probe, check) in [
+        ("fixtures/sample.csv", "correctness/test_determinism"),
+        ("fixtures/sample.csv", "resilience/rollback_reversibility"),
+        ("config/slo.yaml", "resilience/rollback_reversibility"),
+    ] {
+        let kinds = path_kinds(probe);
+        let record = reviewgraph_core::catalog::get(check).expect("the check is installed");
+        assert!(
+            !declared(record).is_disjoint(&kinds),
+            "`{probe}` is a kind `{check}` declares"
+        );
+    }
+}

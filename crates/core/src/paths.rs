@@ -15,6 +15,31 @@
 //! and is visible in the reported reason, while a missed dependency hides a stale
 //! verdict. Routing keeps its own narrower reading of file kinds; this module is the
 //! one classifier both use.
+//!
+//! A path has a *set* of kinds, not one. The classification errs toward more on
+//! purpose and takes the wider reading every time the narrower one hid a stale
+//! verdict:
+//!
+//! - A data file (`.csv`, `.json`, `.yaml`, `.yml`, `.toml`, `.xml`, `.ini`, `.conf`,
+//!   `.properties`, `.tsv`, `.jsonl`, `.ndjson`) is configuration wherever it lives,
+//!   so a determinism test reading `data/seed.csv` is staled when the data is
+//!   regenerated.
+//! - An environment file is configuration by its name (`.env`, `.env.local`,
+//!   `.env.example`, `.env.production`). The name is classified; the file is never
+//!   opened.
+//! - An SLO definition is `slo` *and* `configuration`. The earlier choice to exclude
+//!   configuration so that "a changed SLO config stales SLO only" cost a real
+//!   rollback judgement, which did not notice a deployment-order change to
+//!   `config/metrics.yaml`.
+//! - `perf/` is a benchmark directory, like `bench/` and `benchmarks/`, so an
+//!   optimization judged on `perf/throughput.csv` is staled when it changes.
+//!
+//! The cost is real and is not hidden. Measured over the installed checks (62 at this
+//! writing), one regenerated data file — `fixtures/sample.csv` or
+//! `config/sample.yaml` — stales 11 checks, a `tests/fixtures/sample.json` stales 13,
+//! and a regenerated `config/slo.yaml` stales 11. That is most of the security lens, which declares
+//! configuration paths, and it is the accepted price of not missing a changed input;
+//! narrowing the rule to shrink it is what left stale verdicts current.
 
 use std::collections::BTreeSet;
 
@@ -37,9 +62,9 @@ pub enum PathKind {
     Configuration,
     /// A service-level objective definition or its instrumentation.
     ///
-    /// An SLO path is its own kind and is not also configuration: a changed SLO
-    /// definition invalidates the SLO check, not every check that depends on
-    /// configuration.
+    /// An SLO path is also [`PathKind::Configuration`]: excluding it cost a real
+    /// rollback judgement, which did not notice a deployment-order change to a
+    /// metrics definition.
     Slo,
 }
 
@@ -90,8 +115,8 @@ const FORMAT_WORDS: &[&str] = &["schema", "ddl"];
 /// The words a fixture path is named with.
 const FIXTURE_WORDS: &[&str] = &["fixture", "fixtures", "testdata", "golden"];
 
-/// The words a benchmark path is named with.
-const BENCHMARK_WORDS: &[&str] = &["bench", "benches", "benchmark", "benchmarks"];
+/// The words a benchmark path is named with, as a whole path segment or file name.
+const BENCHMARK_WORDS: &[&str] = &["bench", "benches", "benchmark", "benchmarks", "perf"];
 
 /// The words a documentation path is named with.
 const DOCUMENTATION_WORDS: &[&str] = &["doc", "docs", "documentation"];
@@ -121,7 +146,11 @@ const CONFIGURATION_WORDS: &[&str] = &[
     "ci",
 ];
 
-/// The extensions a configuration file carries.
+/// The extensions configuration and data files carry, wherever they live.
+///
+/// A judgement that reads data must not survive the data changing, so a data file is
+/// configuration in any directory: `data/seed.csv` and `perf/throughput.csv` are as
+/// much configuration as `ops/deploy.yaml`.
 const CONFIGURATION_EXTENSIONS: &[&str] = &[
     "toml",
     "yaml",
@@ -132,6 +161,11 @@ const CONFIGURATION_EXTENSIONS: &[&str] = &[
     "env",
     "properties",
     "json",
+    "csv",
+    "tsv",
+    "xml",
+    "jsonl",
+    "ndjson",
 ];
 
 /// The file names that are configuration whatever their extension.
@@ -165,19 +199,23 @@ const SLO_WORDS: &[&str] = &[
 /// - **format**: a `.sql` file, or a name with `schema` or `ddl` as a word, so
 ///   `db/schema.sql` and `schema/v2.ddl` are format definitions.
 /// - **fixture**: naming `fixture`, `fixtures`, `testdata` or `golden` as a word.
-/// - **benchmark**: naming `bench`, `benches`, `benchmark` or `benchmarks` as a word.
+/// - **benchmark**: naming `bench`, `benches`, `benchmark`, `benchmarks` or `perf` as
+///   a word, so `perf/throughput.csv` is a benchmark.
 /// - **documentation**: naming `doc`, `docs` or `documentation` as a word, or
 ///   carrying a `md`, `markdown`, `rst`, `adoc` or `txt` extension.
 /// - **configuration**: naming one of the configuration words (configuration,
 ///   deployment, helm, kubernetes, terraform, docker, compose, pipeline, workflow,
 ///   dependency, lock, ci, settings) as a word, carrying a `toml`, `yaml`, `yml`,
-///   `ini`, `conf`, `cfg`, `env`, `properties` or `json` extension, or being a
-///   `Dockerfile`, `Makefile`, `Justfile` or `Procfile`.
+///   `ini`, `conf`, `cfg`, `env`, `properties`, `json`, `csv`, `tsv`, `xml`, `jsonl`
+///   or `ndjson` extension, being a `Dockerfile`, `Makefile`, `Justfile` or
+///   `Procfile`, or being an environment file whose name starts with `.env`. Data
+///   files are configuration in every directory.
 /// - **slo**: naming an SLO, monitoring, telemetry, metric, instrumentation,
-///   observability, alert or dashboard word. An SLO path is not also configuration.
+///   observability, alert or dashboard word. An SLO path is also configuration.
 ///
-/// A path can be several of the other kinds at once (`tests/fixtures/seed.txt` is a
-/// test, a fixture and documentation), and a source file can be none of them. A word
+/// A path can be several kinds at once: `tests/fixtures/sample.json` is a test, a
+/// fixture and configuration, and `config/slo.yaml` is configuration and SLO. A
+/// source file can be none of them. A word
 /// starts and ends at a non-alphanumeric character, and a plural or a continuation
 /// suffix ends it too: `migrations` names `migration`, while `middle` does not name
 /// `ddl`.
@@ -213,14 +251,16 @@ pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
     if names(CONFIGURATION_WORDS)
         || CONFIGURATION_EXTENSIONS.contains(&extension)
         || CONFIGURATION_NAMES.contains(&name)
+        // An environment file is classified by its name and never opened.
+        || name.starts_with(".env")
     {
         kinds.insert(PathKind::Configuration);
     }
     if names(SLO_WORDS) {
+        // An SLO definition is configuration too: a deployment-order change to a
+        // metrics definition is exactly what a rollback judgement has to notice.
         kinds.insert(PathKind::Slo);
-        // An SLO path is its own scope, so changing it does not stale every check
-        // that declares configuration.
-        kinds.remove(&PathKind::Configuration);
+        kinds.insert(PathKind::Configuration);
     }
     kinds
 }

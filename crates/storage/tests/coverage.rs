@@ -1245,23 +1245,24 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
         CoverageState::Current
     );
 
-    // An SLO path is its own kind, so it moves SLO compliance and not the test
-    // check that depends on configuration.
+    // An SLO definition is configuration too, so changing it moves SLO compliance
+    // and every check that declares the configuration kind.
     write(repo, "ops/slo.yaml", "target: 99.99\n");
     commit(repo, "change the slo");
     let units = database
         .coverage_state(&fixture.candidate.id)
         .expect("read the coverage");
-    assert_eq!(
-        state_of(&units, "resilience/slo_compliance").state,
-        CoverageState::Stale,
-        "an SLO path moves SLO compliance"
-    );
-    assert_eq!(
-        state_of(&units, "correctness/test_determinism").state,
-        CoverageState::Current,
-        "an SLO path is not a configuration path"
-    );
+    for check in [
+        "resilience/slo_compliance",
+        "resilience/rollback_reversibility",
+        "correctness/test_determinism",
+    ] {
+        assert_eq!(
+            state_of(&units, check).state,
+            CoverageState::Stale,
+            "`{check}` declares a configuration kind"
+        );
+    }
 
     // A deploy path is configuration, so it moves every check that declares the
     // kind — the cost is visible, not hidden behind one unit.
@@ -1565,7 +1566,7 @@ fn a_migration_that_was_not_judged_stales_rollback_only() {
 }
 
 #[test]
-fn a_changed_slo_configuration_stales_slo_only() {
+fn a_changed_slo_configuration_stales_slo_and_every_configuration_check() {
     let fixture = fixture();
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
@@ -1586,16 +1587,23 @@ fn a_changed_slo_configuration_stales_slo_only() {
         .expect("record a judgement");
     }
 
-    // An SLO path is its own kind, not a configuration path, so it moves only the
-    // check that declares SLO files.
+    // An SLO definition is configuration as well as an SLO path, so a check that
+    // declares deployment configuration notices it too; narrowing the rule to make
+    // the fan-out smaller cost a real rollback judgement.
     write(repo, "ops/slo.yaml", "target: 99.99\n");
     commit(repo, "change the slo");
     let units = database
         .coverage_state(&fixture.candidate.id)
         .expect("read the coverage");
+    let slo = state_of(&units, "resilience/slo_compliance");
+    assert_eq!(slo.state, CoverageState::Stale);
     assert_eq!(
-        state_of(&units, "resilience/slo_compliance").state,
-        CoverageState::Stale
+        slo.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Slo,
+            files: vec!["ops/slo.yaml".to_owned()],
+        }),
+        "the reason names the most specific kind that moved, not the broadest one"
     );
     for check in [
         "resilience/rollback_reversibility",
@@ -1603,8 +1611,8 @@ fn a_changed_slo_configuration_stales_slo_only() {
     ] {
         assert_eq!(
             state_of(&units, check).state,
-            CoverageState::Current,
-            "`{check}` does not declare an SLO kind"
+            CoverageState::Stale,
+            "`{check}` declares the configuration kind"
         );
     }
 }
@@ -1682,5 +1690,152 @@ fn the_stale_reason_names_the_path_kind_and_the_files_that_moved_it() {
     assert!(
         reason.contains("tests/fixtures/seed.txt"),
         "the reason names the file that moved: {reason}"
+    );
+}
+
+/// A repository with a test reading a CSV data file, benchmark data, and a metrics
+/// configuration deployment change.
+fn fixture_with_data_files() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         export const seed = readFileSync('data/seed.csv');\n",
+    );
+    write(repo, "data/seed.csv", "id,value\n1,2\n");
+    write(repo, "perf/throughput.csv", "ops,seconds\n100,1.2\n");
+    write(repo, "config/metrics.yaml", "deployment: order\n");
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    write(repo, "notes/lunch.md", "lunch: soup\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         export const seed = readFileSync('data/seed.csv');\n\
+         export const count = seed.length;\n",
+    );
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    let head = commit(repo, "judged change");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_determinism_test_reading_a_csv_data_file_is_staled_when_it_changes() {
+    let fixture = fixture_with_data_files();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+        &["test-source"],
+        false,
+    )
+    .expect("record a judgement");
+
+    // The test reads `data/seed.csv`; regenerating the CSV must not leave the old
+    // verdict current, whatever the test does with the bytes.
+    write(repo, "data/seed.csv", "id,value\n1,3\n");
+    commit(repo, "regenerate the seed");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Configuration,
+            files: vec!["data/seed.csv".to_owned()],
+        })
+    );
+}
+
+#[test]
+fn an_optimization_judged_on_a_benchmark_data_file_is_staled_when_it_changes() {
+    let fixture = fixture_with_data_files();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "performance/unmeasured_optimization",
+        &fixture.head,
+        "passed",
+        &["workload-assumptions"],
+        false,
+    )
+    .expect("record an optimization judgement");
+
+    write(repo, "perf/throughput.csv", "ops,seconds\n100,0.9\n");
+    commit(repo, "regenerate the benchmark");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "performance/unmeasured_optimization");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Benchmark,
+            files: vec!["perf/throughput.csv".to_owned()],
+        })
+    );
+}
+
+#[test]
+fn a_rollback_after_a_metrics_configuration_change_is_staled() {
+    let fixture = fixture_with_data_files();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "resilience/rollback_reversibility",
+        &fixture.head,
+        "passed",
+        &["migration"],
+        false,
+    )
+    .expect("record a rollback judgement");
+
+    // A metrics definition is an SLO path and configuration, so a check that
+    // declares deployment configuration must notice the deployment-order change.
+    write(repo, "config/metrics.yaml", "deployment: reverse\n");
+    commit(repo, "reverse the deployment order");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "resilience/rollback_reversibility");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Configuration,
+            files: vec!["config/metrics.yaml".to_owned()],
+        })
     );
 }

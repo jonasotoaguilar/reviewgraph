@@ -1097,6 +1097,22 @@ impl Staleness {
 /// `unreviewed`, and it is never a pass. `symbols` and `files` are the concrete
 /// dependencies of the reviewed change at the scope the check's `invalidation`
 /// field declares at judging time. A symbol dependency is the changed definition; a
+/// How narrow a kind is, so a stale reason names the scope that moved rather than the
+/// broadest one that also covers it. `configuration` is last because it accepts data
+/// files in every directory and therefore says the least about a specific change.
+fn specificity(kind: PathKind) -> u8 {
+    match kind {
+        PathKind::Slo => 8,
+        PathKind::Migration => 7,
+        PathKind::Fixture => 6,
+        PathKind::Benchmark => 5,
+        PathKind::Test => 4,
+        PathKind::Format => 3,
+        PathKind::Documentation => 2,
+        PathKind::Configuration => 1,
+    }
+}
+
 /// file dependency is a path kind, so `not_applicable` and `inconclusive` rest on the
 /// same evidence a `passed` would.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6237,6 +6253,7 @@ fn coverage_staleness(
         surfaces.insert(judgement.judged_commit.clone(), surface);
     }
     let surface = &surfaces[&judgement.judged_commit];
+    let mut moved: Vec<(PathKind, Vec<String>)> = Vec::new();
     for recorded in &judgement.path_kinds {
         let Some(kind) = PathKind::from_name(recorded) else {
             // A kind this build no longer knows cannot match a changed file; a stored
@@ -6250,8 +6267,14 @@ fn coverage_staleness(
             .cloned()
             .collect();
         if !files.is_empty() {
-            return Ok(Some(Staleness::PathKind { kind, files }));
+            moved.push((kind, files));
         }
+    }
+    // A file carries several kinds, so `config/slo.yaml` moves `slo` and
+    // `configuration` at once. Report the most specific one, because naming the
+    // broad kind alone hides which scope the judgement actually lost.
+    if let Some((kind, files)) = moved.into_iter().max_by_key(|(kind, _)| specificity(*kind)) {
+        return Ok(Some(Staleness::PathKind { kind, files }));
     }
     if let Some(id) = surface
         .symbols
