@@ -270,7 +270,7 @@ fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
         "the symbol the judgement rests on, as the check's dependency reads"
     );
     assert_eq!(
-        symbol_scoped.judgement.files,
+        symbol_scoped.judgement.path_kinds,
         Vec::<String>::new(),
         "a symbol-scoped check records no file dependency"
     );
@@ -288,9 +288,9 @@ fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
     .expect("record a second judgement");
     assert_eq!(file_scoped.judgement.outcome, Some(Outcome::NotApplicable));
     assert_eq!(
-        file_scoped.judgement.files,
-        ["ops/deploy.yaml"],
-        "only the configuration path the check declares is a dependency"
+        file_scoped.judgement.path_kinds,
+        ["configuration"],
+        "the file dependency is the path kind the check declares"
     );
     assert_eq!(file_scoped.judgement.symbols, Vec::<String>::new());
 
@@ -308,7 +308,7 @@ fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
         dependency_rows(database.path()),
         vec![
             ("symbol".to_owned(), "lib.ts#value".to_owned()),
-            ("file".to_owned(), "ops/deploy.yaml".to_owned()),
+            ("path_kind".to_owned(), "configuration".to_owned()),
         ]
     );
     assert_eq!(count(database.path(), "coverage_evidence"), 1);
@@ -512,8 +512,8 @@ fn a_file_dependency_moves_file_coverage_and_leaves_symbol_coverage() {
         );
     }
 
-    // The configuration path the file-scoped check declared moves it, and leaves
-    // the symbol-scoped check alone.
+    // A configuration path moves the kind-wide dependency and leaves the
+    // symbol-scoped check alone.
     write(repo, "ops/deploy.yaml", "replicas: 3\n");
     commit(repo, "change deploy");
     let units = database
@@ -523,8 +523,9 @@ fn a_file_dependency_moves_file_coverage_and_leaves_symbol_coverage() {
     assert_eq!(files.state, CoverageState::Stale);
     assert_eq!(
         files.staleness,
-        Some(Staleness::File {
-            path: "ops/deploy.yaml".to_owned()
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Configuration,
+            files: vec!["ops/deploy.yaml".to_owned()],
         })
     );
     let symbols = state_of(&units, "correctness/behavior_contract");
@@ -1090,16 +1091,16 @@ fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
     )
     .expect("record the test judgement");
 
-    // The judged change touched `lib.ts`, but a determinism check reads tests and
-    // the paths they read, not source files.
+    // The judged change touched `lib.ts`, but a determinism check depends on the
+    // test, fixture and configuration kinds, not on source files.
     let units = database
         .coverage_state(&fixture.candidate.id)
         .expect("read the coverage");
     let unit = state_of(&units, "correctness/test_determinism");
     assert_eq!(
-        unit.judgement.files,
-        ["tests/fixtures/seed.txt", "tests/value.test.ts"],
-        "only the test and the path it reads are dependencies"
+        unit.judgement.path_kinds,
+        ["configuration", "fixture", "test"],
+        "the declared kinds are the file dependency"
     );
     assert_eq!(unit.judgement.symbols, Vec::<String>::new());
 
@@ -1118,7 +1119,7 @@ fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
 }
 
 #[test]
-fn a_fixture_read_by_a_changed_test_stales_it_and_the_router_refuses_it() {
+fn a_changed_fixture_stales_the_test_check_and_the_router_refuses_it() {
     let fixture = fixture_with_paths();
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
@@ -1133,8 +1134,8 @@ fn a_fixture_read_by_a_changed_test_stales_it_and_the_router_refuses_it() {
     )
     .expect("record the test judgement");
 
-    // The changed test reads the fixture, so editing the fixture invalidates the
-    // judgement even though the fixture itself was not part of the change.
+    // The fixture is a file of a kind the check declares, so editing it invalidates
+    // the judgement whatever the test does with it.
     write(repo, "tests/fixtures/seed.txt", "seed two\n");
     let moved = commit(repo, "change the seed");
     let units = database
@@ -1144,8 +1145,9 @@ fn a_fixture_read_by_a_changed_test_stales_it_and_the_router_refuses_it() {
     assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
     assert_eq!(
         unit.staleness,
-        Some(Staleness::File {
-            path: "tests/fixtures/seed.txt".to_owned()
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Fixture,
+            files: vec!["tests/fixtures/seed.txt".to_owned()],
         })
     );
 
@@ -1243,18 +1245,8 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
         CoverageState::Current
     );
 
-    // A deploy path carries the SLO, so it moves SLO compliance too.
-    write(repo, "ops/deploy.yaml", "replicas: 3\n");
-    commit(repo, "change the deploy");
-    let units = database
-        .coverage_state(&fixture.candidate.id)
-        .expect("read the coverage");
-    assert_eq!(
-        state_of(&units, "resilience/slo_compliance").state,
-        CoverageState::Stale,
-        "an SLO or deploy path moves SLO compliance"
-    );
-
+    // An SLO path is its own kind, so it moves SLO compliance and not the test
+    // check that depends on configuration.
     write(repo, "ops/slo.yaml", "target: 99.99\n");
     commit(repo, "change the slo");
     let units = database
@@ -1262,12 +1254,33 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
         .expect("read the coverage");
     assert_eq!(
         state_of(&units, "resilience/slo_compliance").state,
-        CoverageState::Stale
+        CoverageState::Stale,
+        "an SLO path moves SLO compliance"
     );
     assert_eq!(
         state_of(&units, "correctness/test_determinism").state,
-        CoverageState::Current
+        CoverageState::Current,
+        "an SLO path is not a configuration path"
     );
+
+    // A deploy path is configuration, so it moves every check that declares the
+    // kind — the cost is visible, not hidden behind one unit.
+    write(repo, "ops/deploy.yaml", "replicas: 3\n");
+    commit(repo, "change the deploy");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    for check in [
+        "correctness/test_determinism",
+        "resilience/rollback_reversibility",
+        "resilience/slo_compliance",
+    ] {
+        assert_eq!(
+            state_of(&units, check).state,
+            CoverageState::Stale,
+            "`{check}` declares a configuration kind"
+        );
+    }
 }
 
 #[test]
@@ -1352,4 +1365,322 @@ fn two_handles_recording_one_unit_keep_both_judgements() {
     assert_eq!(count(first.path(), "coverage_history"), 1);
     assert_eq!(unit_rows(first.path())[0].1, Some("failed".to_owned()));
     assert_eq!(history_rows(first.path())[0].1, Some("passed".to_owned()));
+}
+
+/// A repository whose judged change touched only a test that reads data in every
+/// form a program can hide a read behind.
+fn fixture_with_reads() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         import * as path from 'node:path';\n\
+         import alias from '../data/alias.json';\n\
+         import { loadSchema } from './helper';\n\
+         const seed = readFileSync(path.join('data', 'seed.json'));\n\
+         const directory = 'data';\n\
+         const name = 'composed.json';\n\
+         const composed = readFileSync(path.join(directory, name));\n\
+         const template = readFileSync(`${base}/template.json`);\n\
+         export function read() { return [seed, alias, composed, template, loadSchema()]; }\n",
+    );
+    write(
+        repo,
+        "tests/helper.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         export function readHelperData() { return readFileSync('data/helper.json'); }\n\
+         export function loadSchema() { return readFileSync('data/implicit.schema.json'); }\n",
+    );
+    for target in [
+        "data/seed.json",
+        "data/composed.json",
+        "data/alias.json",
+        "data/template.json",
+        "data/helper.json",
+        "data/implicit.schema.json",
+        "tests/fixtures/seed.txt",
+    ] {
+        write(repo, target, "{}\n");
+    }
+    write(repo, "notes/lunch.md", "lunch: soup\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         import * as path from 'node:path';\n\
+         import alias from '../data/alias.json';\n\
+         import { readHelperData, loadSchema } from './helper';\n\
+         const seed = readFileSync(path.join('data', 'seed.json'));\n\
+         const directory = 'data';\n\
+         const name = 'composed.json';\n\
+         const composed = readFileSync(path.join(directory, name));\n\
+         const template = readFileSync(`${base}/template.json`);\n\
+         export function read() { return [seed, alias, composed, template, readHelperData(), loadSchema()]; }\n",
+    );
+    let head = commit(repo, "judged change");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_changed_data_file_stales_the_test_check_whatever_the_code_does_with_it() {
+    // Each target is read by the test through a form a string scanner cannot follow:
+    // `path.join`, a composed variable, an import alias, an interpolated template, a
+    // two-hop helper and an implicitly loaded schema. The dependency is the path
+    // kind, so the changed file stales the check without knowing how it is read.
+    let fixture = fixture_with_reads();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let mut head = fixture.head.clone();
+    for target in [
+        "data/seed.json",
+        "data/composed.json",
+        "data/alias.json",
+        "data/template.json",
+        "data/helper.json",
+        "data/implicit.schema.json",
+        "tests/fixtures/seed.txt",
+    ] {
+        let judged = record(
+            &mut database,
+            &fixture,
+            "correctness/test_determinism",
+            &head,
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("record a current judgement");
+        assert_eq!(
+            judged.state,
+            CoverageState::Current,
+            "`{target}`'s judgement starts current"
+        );
+
+        write(repo, target, "{\"moved\": true}\n");
+        head = commit(repo, "move a read target");
+        let units = database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage");
+        let unit = state_of(&units, "correctness/test_determinism");
+        assert_eq!(
+            unit.state,
+            CoverageState::Stale,
+            "the changed `{target}` is a file of a kind the check declares: {unit:?}"
+        );
+        let reason = unit
+            .staleness
+            .as_ref()
+            .expect("a stale unit has a reason")
+            .message();
+        assert!(reason.contains(target), "{target}: {reason}");
+    }
+
+    // The router sees the same stale judgement and refuses the check.
+    let (router, token) = claimed_router_job(&mut database, &fixture, &head);
+    let error = database
+        .submit_route(
+            repo,
+            &router.id,
+            &token,
+            &plan(
+                &fixture,
+                &head,
+                "correctness",
+                &["correctness/test_determinism"],
+                Observation::UncontrolledTestInput,
+            ),
+        )
+        .expect_err("a changed file of a declared kind is not a current verdict");
+    assert!(
+        matches!(&error, Error::RouteCoverageStale { check, .. } if check == "correctness/test_determinism"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_migration_that_was_not_judged_stales_rollback_only() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for check in [
+        "resilience/rollback_reversibility",
+        "correctness/test_determinism",
+        "resilience/slo_compliance",
+    ] {
+        record(
+            &mut database,
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("record a judgement");
+    }
+
+    // The judged change had no migration; a migration appearing later is still a
+    // changed file of a kind rollback declares.
+    write(
+        repo,
+        "db/migrations/002_more.sql",
+        "alter table thing add column more int;\n",
+    );
+    commit(repo, "add a migration");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    assert_eq!(
+        state_of(&units, "resilience/rollback_reversibility").state,
+        CoverageState::Stale
+    );
+    for check in ["correctness/test_determinism", "resilience/slo_compliance"] {
+        assert_eq!(
+            state_of(&units, check).state,
+            CoverageState::Current,
+            "`{check}` does not declare a migration kind"
+        );
+    }
+}
+
+#[test]
+fn a_changed_slo_configuration_stales_slo_only() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for check in [
+        "resilience/slo_compliance",
+        "resilience/rollback_reversibility",
+        "correctness/test_determinism",
+    ] {
+        record(
+            &mut database,
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("record a judgement");
+    }
+
+    // An SLO path is its own kind, not a configuration path, so it moves only the
+    // check that declares SLO files.
+    write(repo, "ops/slo.yaml", "target: 99.99\n");
+    commit(repo, "change the slo");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    assert_eq!(
+        state_of(&units, "resilience/slo_compliance").state,
+        CoverageState::Stale
+    );
+    for check in [
+        "resilience/rollback_reversibility",
+        "correctness/test_determinism",
+    ] {
+        assert_eq!(
+            state_of(&units, check).state,
+            CoverageState::Current,
+            "`{check}` does not declare an SLO kind"
+        );
+    }
+}
+
+#[test]
+fn two_checks_declaring_the_same_path_kind_both_stale() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for check in [
+        "correctness/test_determinism",
+        "correctness/test_implementation_coupling",
+    ] {
+        record(
+            &mut database,
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("record a judgement");
+    }
+
+    write(repo, "tests/other.test.ts", "test('other', () => {});\n");
+    commit(repo, "add a test");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    for check in [
+        "correctness/test_determinism",
+        "correctness/test_implementation_coupling",
+    ] {
+        assert_eq!(
+            state_of(&units, check).state,
+            CoverageState::Stale,
+            "`{check}` declares a test kind"
+        );
+    }
+}
+
+#[test]
+fn the_stale_reason_names_the_path_kind_and_the_files_that_moved_it() {
+    let fixture = fixture_with_paths();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+        &["test-source"],
+        false,
+    )
+    .expect("record a judgement");
+
+    write(repo, "tests/fixtures/seed.txt", "seed two\n");
+    commit(repo, "move the fixture");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let reason = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit has a reason")
+        .message();
+    assert!(
+        reason.contains("kind `fixture`"),
+        "the reason names the path kind: {reason}"
+    );
+    assert!(
+        reason.contains("tests/fixtures/seed.txt"),
+        "the reason names the file that moved: {reason}"
+    );
 }

@@ -43,10 +43,12 @@
 //! Coverage is tracked per check and candidate: one current unit per pair, with the
 //! check's own version (the digest of its definition), judged commit, outcome,
 //! evidence and the dependencies the check's `invalidation` field declares at judging
-//! time. The state a read reports is derived, never written: a unit is stale when the
-//! check's definition version moved or a recorded dependency changed between the
-//! judged commit and the candidate's head, and a superseded judgement is kept in
-//! history instead of being overwritten.
+//! time. A symbol dependency is the reviewed change's changed definition; a file
+//! dependency is a path kind, so any file of a declared kind that changes
+//! invalidates the unit. The state a read reports is derived, never written: a unit
+//! is stale when the check's definition version moved or a recorded dependency
+//! changed between the judged commit and the candidate's head, and a superseded
+//! judgement is kept in history instead of being overwritten.
 //! The router refuses a plan that names a stale check, because an old verdict is not
 //! a current one.
 //!
@@ -68,7 +70,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
-use reviewgraph_core::paths::{PathKind, literal_strings, path_kinds, resolve_read};
+use reviewgraph_core::paths::{PathKind, path_kinds};
 use reviewgraph_core::reconcile::{
     ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
     CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
@@ -83,9 +85,7 @@ use reviewgraph_core::reconcile::{
 };
 use reviewgraph_core::route::{self, ChangeEvidence, RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
-use reviewgraph_core::{
-    ChangeImpact, commit_entry, committed_paths, committed_text, is_ancestor, objects,
-};
+use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -578,15 +578,17 @@ CREATE INDEX routing_refusals_by_job
 /// (`CheckRecord::version`), not a catalog-wide constant, so editing one check
 /// invalidates only the units that depend on it. The outcome is nullable because a
 /// unit can exist before it is judged; a NULL is `unreviewed`, never a pass. A
-/// dependency row is one symbol identity (`{file}#{name}`) or one repository-relative
-/// path the judgement rests on, selected from what the check's `invalidation` field
-/// declares at judging time, including the paths a selected file reads. The state a
-/// read reports — current, stale or unreviewed — is derived from those rows and the
-/// pinned commits; no read rewrites a unit.
+/// dependency row is one symbol identity (`{file}#{name}`) or one path kind (`test`,
+/// `fixture`, `configuration`, `slo`, ...) the check declares at judging time. A file
+/// dependency is a kind, not a path a file reads: what a program reads needs program
+/// analysis, so the unit depends on every file of that kind, and the derived reason
+/// names the kind and the files that moved it. The state a read reports — current,
+/// stale or unreviewed — is derived from those rows and the pinned commits; no read
+/// rewrites a unit.
 ///
-/// This version is still unmerged and is written in place: a store created by the
-/// earlier schema-14 build of this slice stores `catalog_version` instead of
-/// `check_version` and must be recreated.
+/// This version is still unmerged and is written in place: a store created by an
+/// earlier schema-14 build of this slice stores `catalog_version` or file paths where
+/// this build stores `check_version` and path kinds, and must be recreated.
 ///
 /// The history tables keep every superseded judgement with the dependencies and
 /// evidence it rested on, so replacing a verdict never erases what was believed
@@ -608,7 +610,7 @@ CREATE TABLE coverage_units (
 CREATE TABLE coverage_dependencies (
     unit_id INTEGER NOT NULL REFERENCES coverage_units (id),
     position INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('symbol', 'file')),
+    kind TEXT NOT NULL CHECK (kind IN ('symbol', 'path_kind')),
     value TEXT NOT NULL,
     PRIMARY KEY (unit_id, position)
 );
@@ -639,7 +641,7 @@ CREATE INDEX coverage_history_by_unit
 CREATE TABLE coverage_history_dependencies (
     history_id INTEGER NOT NULL REFERENCES coverage_history (id),
     position INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('symbol', 'file')),
+    kind TEXT NOT NULL CHECK (kind IN ('symbol', 'path_kind')),
     value TEXT NOT NULL,
     PRIMARY KEY (history_id, position)
 );
@@ -1056,10 +1058,16 @@ pub enum Staleness {
         /// The `{file}#{name}` identity that changed.
         id: String,
     },
-    /// A file the judgement depended on changed after it was judged.
-    File {
-        /// The repository-relative path that changed.
-        path: String,
+    /// A file of a path kind the judgement depends on changed after it was judged.
+    ///
+    /// The kind is reported whole: a changed fixture stales every test check that
+    /// declares fixtures, and the reason names the kind and each file that moved so a
+    /// reader sees that cost instead of a single hidden path.
+    PathKind {
+        /// The path kind that moved.
+        kind: PathKind,
+        /// Every changed file of that kind, sorted.
+        files: Vec<String>,
     },
 }
 
@@ -1074,7 +1082,11 @@ impl Staleness {
                 "the check is no longer installed; the judgement was made under version {judged}"
             ),
             Staleness::Symbol { id } => format!("`{id}` changed after the judgement"),
-            Staleness::File { path } => format!("`{path}` changed after the judgement"),
+            Staleness::PathKind { kind, files } => format!(
+                "files of kind `{}` changed after the judgement: {}",
+                kind.name(),
+                files.join(", ")
+            ),
         }
     }
 }
@@ -1084,8 +1096,9 @@ impl Staleness {
 /// The outcome is `None` for a unit that exists but was never judged; that is
 /// `unreviewed`, and it is never a pass. `symbols` and `files` are the concrete
 /// dependencies of the reviewed change at the scope the check's `invalidation`
-/// field declares at judging time, plus the paths a selected file reads, so
-/// `not_applicable` and `inconclusive` rest on the same evidence a `passed` would.
+/// field declares at judging time. A symbol dependency is the changed definition; a
+/// file dependency is a path kind, so `not_applicable` and `inconclusive` rest on the
+/// same evidence a `passed` would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageJudgement {
     /// Candidate the judgement belongs to.
@@ -1102,8 +1115,8 @@ pub struct CoverageJudgement {
     pub evidence: Vec<String>,
     /// The `{file}#{name}` symbols the judgement depends on, in recorded order.
     pub symbols: Vec<String>,
-    /// The repository-relative files the judgement depends on, in recorded order.
-    pub files: Vec<String>,
+    /// The path kinds the judgement depends on, as stable names in sorted order.
+    pub path_kinds: Vec<String>,
     /// When the store recorded the judgement.
     pub recorded_at: String,
 }
@@ -3094,8 +3107,7 @@ impl Database {
             });
         }
         let surface = change_surface(self.repository.common_dir(), &stored.base_commit, commit)?;
-        let (symbols, files) =
-            declared_dependencies(self.repository.common_dir(), commit, record, &surface)?;
+        let (symbols, path_kinds) = declared_dependencies(record, &surface);
         let mut judgement = CoverageJudgement {
             candidate_id: candidate.to_owned(),
             check: check.to_owned(),
@@ -3104,7 +3116,7 @@ impl Database {
             outcome: Some(outcome),
             evidence: evidence.iter().map(|id| (*id).to_owned()).collect(),
             symbols,
-            files,
+            path_kinds,
             recorded_at: String::new(),
         };
 
@@ -5823,25 +5835,19 @@ fn change_surface(repo: &Path, from: &str, to: &str) -> Result<ChangeSurface, Er
 /// The dependencies a judgement records: the reviewed change at the scope the
 /// check's `invalidation` field declares.
 ///
-/// Each declared dependency selects from the change the judgement was made on, never
-/// from the whole repository: a changed definition is a dependency when its file
-/// shows a path kind the check names, and a changed path is one when it shows that
-/// kind. So a test check depends on the tests and fixtures the change touched, a
-/// rollback check on its migrations and format definitions, and neither on an
-/// unrelated note that also happened to change.
-///
-/// A selected file that reads a path makes that path a dependency too, because
-/// editing the fixture a test reads invalidates the test's judgement even though the
-/// fixture itself was not part of the change. The rule is one hop and deliberately
-/// generous: every quoted run is a candidate, and one that resolves to a tracked file
-/// at the judged commit is recorded. Over-reporting a dependency costs one re-review;
-/// missing one leaves a stale verdict looking current.
+/// A symbol dependency selects from the reviewed change and nothing else, so
+/// `Symbols` means the changed definitions a reader would judge, not every definition
+/// in the repository. A file dependency is a path kind and is kind-wide: the unit
+/// depends on every file of that kind, so any such file that changes between the
+/// judged commit and the pinned head invalidates it. That is why nothing here reads a
+/// file's text: what a program reads cannot be known without program analysis, and a
+/// scanner that guessed kept leaving stale verdicts current. A kind-wide dependency
+/// costs one re-review, and [`Staleness::PathKind`] reports the kind and the files
+/// that moved so that cost is visible.
 fn declared_dependencies(
-    repo: &Path,
-    commit: &str,
     record: &catalog::CheckRecord,
     surface: &ChangeSurface,
-) -> Result<(Vec<String>, Vec<String>), Error> {
+) -> (Vec<String>, Vec<String>) {
     let kinds: BTreeSet<DependencyKind> = record
         .invalidation
         .iter()
@@ -5855,28 +5861,12 @@ fn declared_dependencies(
         .filter(|id| symbol_selected(&kinds, id))
         .cloned()
         .collect();
-    let mut files: BTreeSet<String> = surface
-        .files
+    let path_kinds: BTreeSet<&'static str> = kinds
         .iter()
-        .filter(|path| file_selected(&kinds, path))
-        .cloned()
+        .flat_map(|kind| kind.path_kinds())
+        .map(|kind| kind.name())
         .collect();
-    if kinds.iter().any(|kind| kind.selects_files()) && !files.is_empty() {
-        let tracked = committed_paths(repo, commit).map_err(Error::CommittedTree)?;
-        let readers: Vec<String> = files.iter().cloned().collect();
-        for reader in readers {
-            let Some(text) = committed_text(repo, commit, &reader).map_err(Error::CommittedTree)?
-            else {
-                continue;
-            };
-            for literal in literal_strings(&text) {
-                if let Some(path) = resolve_read(&reader, literal, &tracked) {
-                    files.insert(path);
-                }
-            }
-        }
-    }
-    Ok((symbols, files.into_iter().collect()))
+    (symbols, path_kinds.into_iter().map(str::to_owned).collect())
 }
 
 /// Whether one changed definition identity is a dependency of `kinds`.
@@ -5899,24 +5889,6 @@ fn symbol_selected(kinds: &BTreeSet<DependencyKind>, id: &str) -> bool {
     })
 }
 
-/// Whether one changed path is a dependency of `kinds`.
-fn file_selected(kinds: &BTreeSet<DependencyKind>, path: &str) -> bool {
-    let kinds_of_file = path_kinds(path);
-    kinds.iter().any(|kind| match kind {
-        DependencyKind::TestFiles => kinds_of_file.contains(&PathKind::Test),
-        DependencyKind::FormatFiles => {
-            kinds_of_file.contains(&PathKind::Migration)
-                || kinds_of_file.contains(&PathKind::Format)
-        }
-        DependencyKind::ConfigurationFiles => kinds_of_file.contains(&PathKind::Configuration),
-        DependencyKind::DocumentationFiles => kinds_of_file.contains(&PathKind::Documentation),
-        DependencyKind::FixtureFiles => kinds_of_file.contains(&PathKind::Fixture),
-        DependencyKind::BenchmarkFiles => kinds_of_file.contains(&PathKind::Benchmark),
-        DependencyKind::SloFiles => kinds_of_file.contains(&PathKind::Slo),
-        _ => false,
-    })
-}
-
 /// Whether two judgements record the same thing, so a repeat writes nothing.
 fn same_judgement(stored: &CoverageJudgement, submitted: &CoverageJudgement) -> bool {
     stored.check_version == submitted.check_version
@@ -5924,7 +5896,7 @@ fn same_judgement(stored: &CoverageJudgement, submitted: &CoverageJudgement) -> 
         && stored.outcome == submitted.outcome
         && stored.evidence == submitted.evidence
         && stored.symbols == submitted.symbols
-        && stored.files == submitted.files
+        && stored.path_kinds == submitted.path_kinds
 }
 
 /// Every current judgement of one candidate, in check order, with its row id.
@@ -5954,7 +5926,7 @@ fn select_coverage_judgements(
     let mut judgements = Vec::with_capacity(rows.len());
     for (unit_id, check, check_version, judged_commit, outcome, recorded_at) in rows {
         let symbols = stored_coverage_dependencies(connection, unit_id)?;
-        let files = stored_coverage_files(connection, unit_id)?;
+        let path_kinds = stored_coverage_path_kinds(connection, unit_id)?;
         let evidence = stored_coverage_evidence(connection, "coverage_evidence", unit_id)?;
         judgements.push((
             unit_id,
@@ -5966,7 +5938,7 @@ fn select_coverage_judgements(
                 outcome: stored_outcome(outcome),
                 evidence,
                 symbols,
-                files,
+                path_kinds,
                 recorded_at,
             },
         ));
@@ -6033,11 +6005,11 @@ fn matching_coverage_history(
             continue;
         }
         let symbols = stored_coverage_dependencies(connection, history_id)?;
-        let files = stored_coverage_history_files(connection, history_id)?;
+        let path_kinds = stored_coverage_history_path_kinds(connection, history_id)?;
         let evidence =
             stored_coverage_evidence(connection, "coverage_history_evidence", history_id)?;
         if symbols != submitted.symbols
-            || files != submitted.files
+            || path_kinds != submitted.path_kinds
             || evidence != submitted.evidence
         {
             continue;
@@ -6050,7 +6022,7 @@ fn matching_coverage_history(
             outcome,
             evidence,
             symbols,
-            files,
+            path_kinds,
             recorded_at,
         }));
     }
@@ -6068,19 +6040,19 @@ fn stored_coverage_dependencies(connection: &Connection, owner: i64) -> Result<V
     )
 }
 
-/// The file dependencies recorded for one coverage row.
-fn stored_coverage_files(connection: &Connection, owner: i64) -> Result<Vec<String>, Error> {
+/// The path kinds recorded for one coverage row.
+fn stored_coverage_path_kinds(connection: &Connection, owner: i64) -> Result<Vec<String>, Error> {
     stored_coverage_kind(
         connection,
         "coverage_dependencies",
         "unit_id",
         owner,
-        "file",
+        "path_kind",
     )
 }
 
-/// The file dependencies recorded for one history row.
-fn stored_coverage_history_files(
+/// The path kinds recorded for one history row.
+fn stored_coverage_history_path_kinds(
     connection: &Connection,
     owner: i64,
 ) -> Result<Vec<String>, Error> {
@@ -6089,7 +6061,7 @@ fn stored_coverage_history_files(
         "coverage_history_dependencies",
         "history_id",
         owner,
-        "file",
+        "path_kind",
     )
 }
 
@@ -6204,7 +6176,10 @@ fn insert_coverage_children(
          VALUES (?1, ?2, ?3, ?4)"
     );
     let mut position = 0i64;
-    for (kind, values) in [("symbol", &judgement.symbols), ("file", &judgement.files)] {
+    for (kind, values) in [
+        ("symbol", &judgement.symbols),
+        ("path_kind", &judgement.path_kinds),
+    ] {
         for value in values {
             connection.execute(&dependency_sql, params![owner, position, kind, value])?;
             position += 1;
@@ -6225,8 +6200,14 @@ fn insert_coverage_children(
 /// An unreviewed unit has nothing to invalidate. A judged one is stale when the
 /// check's own definition version moved (the digest of what it asks, so editing one
 /// check moves only its units), or when a recorded dependency changed between the
-/// commit it was judged at and `head`; the first dependency that moved is named, so
-/// the reason is stable between reads.
+/// commit it was judged at and `head`.
+///
+/// A symbol dependency is the exact identity that changed. A file dependency is a
+/// path kind, so it is stale as soon as any changed file shows a kind the unit
+/// records, whether or not the judged change contained it and whether or not any code
+/// reads it. The first recorded kind that moved is reported — kinds are recorded in
+/// name order, so the answer is stable between reads — together with every changed
+/// file of that kind, so a reader sees the whole cost of the dependency.
 fn coverage_staleness(
     repo: &Path,
     judgement: &CoverageJudgement,
@@ -6256,12 +6237,21 @@ fn coverage_staleness(
         surfaces.insert(judgement.judged_commit.clone(), surface);
     }
     let surface = &surfaces[&judgement.judged_commit];
-    if let Some(path) = surface
-        .files
-        .iter()
-        .find(|path| judgement.files.iter().any(|recorded| recorded == *path))
-    {
-        return Ok(Some(Staleness::File { path: path.clone() }));
+    for recorded in &judgement.path_kinds {
+        let Some(kind) = PathKind::from_name(recorded) else {
+            // A kind this build no longer knows cannot match a changed file; a stored
+            // row from an older build is stale through its check version instead.
+            continue;
+        };
+        let files: Vec<String> = surface
+            .files
+            .iter()
+            .filter(|path| path_kinds(path).contains(&kind))
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            return Ok(Some(Staleness::PathKind { kind, files }));
+        }
     }
     if let Some(id) = surface
         .symbols

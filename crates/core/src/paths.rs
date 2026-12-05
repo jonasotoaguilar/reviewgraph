@@ -1,18 +1,20 @@
-//! What a repository-relative path is, and which paths a body of text reads.
+//! What a repository-relative path is, for the dependency scopes a check declares.
 //!
-//! The coverage model resolves a check's declared dependency scopes against the
-//! reviewed change, so it needs two mechanical answers. [`path_kinds`] says what a
-//! path is, so a test check selects test files and fixtures while a rollback check
-//! selects migrations and format definitions, and neither depends on an unrelated
-//! note. [`literal_strings`] and [`resolve_read`] answer the second: a changed file
-//! that reads a path makes that path a dependency too, so editing the fixture a
-//! test reads invalidates the test's judgement.
+//! The coverage model resolves a check's declared dependency scopes against changed
+//! files. A file dependency is a *path kind*, not a path a file reads: for each path
+//! kind a check declares — test file, fixture, benchmark, configuration, SLO,
+//! migration, format, documentation — any file of that kind that changes between the
+//! judged commit and the pinned head invalidates the judgement.
 //!
-//! Both err toward more dependencies on purpose. A path can be several kinds at
-//! once (a fixture under `tests/` is a test file and a fixture), and a quoted run
-//! that happens to name a tracked file counts as a read even when it is a comment or
-//! an expectation. An extra dependency costs one re-review; a missed one leaves a
-//! stale verdict looking current.
+//! That is deliberate, and it is why no read is resolved here. What a program reads
+//! cannot be known without program analysis: a hand-written scanner missed
+//! `join('data', 'seed.json')`, a composed variable, an import alias, an interpolated
+//! template and a read two helper calls away, and each miss left an old verdict
+//! looking current. A kind-wide dependency errs toward more instead: the changed
+//! fixture stales every test check that declares fixtures, which costs one re-review
+//! and is visible in the reported reason, while a missed dependency hides a stale
+//! verdict. Routing keeps its own narrower reading of file kinds; this module is the
+//! one classifier both use.
 
 use std::collections::BTreeSet;
 
@@ -34,7 +36,43 @@ pub enum PathKind {
     /// Configuration, deployment, dependency and instrumentation paths.
     Configuration,
     /// A service-level objective definition or its instrumentation.
+    ///
+    /// An SLO path is its own kind and is not also configuration: a changed SLO
+    /// definition invalidates the SLO check, not every check that depends on
+    /// configuration.
     Slo,
+}
+
+impl PathKind {
+    /// The stable name the store records and reports use.
+    pub const fn name(self) -> &'static str {
+        match self {
+            PathKind::Test => "test",
+            PathKind::Migration => "migration",
+            PathKind::Format => "format",
+            PathKind::Fixture => "fixture",
+            PathKind::Benchmark => "benchmark",
+            PathKind::Documentation => "documentation",
+            PathKind::Configuration => "configuration",
+            PathKind::Slo => "slo",
+        }
+    }
+
+    /// The kind `name` spells, or `None` when it names none.
+    pub fn from_name(name: &str) -> Option<PathKind> {
+        [
+            PathKind::Test,
+            PathKind::Migration,
+            PathKind::Format,
+            PathKind::Fixture,
+            PathKind::Benchmark,
+            PathKind::Documentation,
+            PathKind::Configuration,
+            PathKind::Slo,
+        ]
+        .into_iter()
+        .find(|kind| kind.name() == name)
+    }
 }
 
 /// The directories whose files are tests.
@@ -136,12 +174,13 @@ const SLO_WORDS: &[&str] = &[
 ///   `ini`, `conf`, `cfg`, `env`, `properties` or `json` extension, or being a
 ///   `Dockerfile`, `Makefile`, `Justfile` or `Procfile`.
 /// - **slo**: naming an SLO, monitoring, telemetry, metric, instrumentation,
-///   observability, alert or dashboard word.
+///   observability, alert or dashboard word. An SLO path is not also configuration.
 ///
-/// A path can be several kinds at once, and a source file can be none of them.
-/// A word starts and ends at a non-alphanumeric character, and a plural or a
-/// continuation suffix ends it too: `migrations` names `migration`, while
-/// `middle` does not name `ddl`.
+/// A path can be several of the other kinds at once (`tests/fixtures/seed.txt` is a
+/// test, a fixture and documentation), and a source file can be none of them. A word
+/// starts and ends at a non-alphanumeric character, and a plural or a continuation
+/// suffix ends it too: `migrations` names `migration`, while `middle` does not name
+/// `ddl`.
 pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
     let lower = path.to_ascii_lowercase();
     let mut parts: Vec<&str> = lower.split('/').collect();
@@ -179,6 +218,9 @@ pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
     }
     if names(SLO_WORDS) {
         kinds.insert(PathKind::Slo);
+        // An SLO path is its own scope, so changing it does not stale every check
+        // that declares configuration.
+        kinds.remove(&PathKind::Configuration);
     }
     kinds
 }
@@ -207,137 +249,4 @@ fn mentions(path: &str, word: &str) -> bool {
         from = end;
     }
     false
-}
-
-/// Every quoted run in `text`, one line at a time.
-///
-/// The scan is deliberately coarse: it takes whatever stands between two `'`, `"`
-/// or `` ` `` characters on one line, escapes included, and makes no attempt to tell
-/// code from a comment, a string or a test expectation. A run that does not name a
-/// tracked file is ignored by [`resolve_read`], so a false candidate costs nothing
-/// while a missed read would hide a stale verdict. A quote that never closes on its
-/// line ends the line's candidates: nothing after it is claimed.
-pub fn literal_strings(text: &str) -> Vec<&str> {
-    let mut strings = Vec::new();
-    for line in text.lines() {
-        let bytes = line.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            let quote = bytes[index];
-            if quote != b'\'' && quote != b'"' && quote != b'`' {
-                index += 1;
-                continue;
-            }
-            let start = index + 1;
-            let mut end = start;
-            let mut escaped = false;
-            while end < bytes.len() {
-                let byte = bytes[end];
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == quote {
-                    break;
-                }
-                end += 1;
-            }
-            if end == bytes.len() {
-                break;
-            }
-            if let Some(literal) = line.get(start..end) {
-                strings.push(literal);
-            }
-            index = end + 1;
-        }
-    }
-    strings
-}
-
-/// The tracked file `literal` names for a reader at `importer`, or `None`.
-///
-/// A literal is tried as a repository-relative path and against the reading file's
-/// directory, so both a test-relative literal and a repository-relative one resolve.
-/// A specifier with no extension also tries the `ts`, `tsx` and `json` suffixes and
-/// an `index.ts` beside it, which is how an import names a module. Only a path
-/// `tracked` holds is a dependency: a URL, an absolute path, a name nothing tracks,
-/// or a literal with an interpolated expression names nothing.
-pub fn resolve_read(importer: &str, literal: &str, tracked: &BTreeSet<String>) -> Option<String> {
-    let literal = literal.trim();
-    if literal.is_empty()
-        || literal.starts_with('/')
-        || literal.contains("://")
-        || literal.contains("${")
-        || literal.contains('\0')
-    {
-        return None;
-    }
-    let directory = importer
-        .rsplit_once('/')
-        .map(|(directory, _)| directory)
-        .unwrap_or_default();
-    let mut bases: Vec<String> = Vec::new();
-    if literal.starts_with("./") || literal.starts_with("../") {
-        if let Some(path) = join(directory, literal) {
-            bases.push(path);
-        }
-    } else {
-        if let Some(path) = normalize(literal) {
-            bases.push(path);
-        }
-        if let Some(path) = join(directory, literal) {
-            if !bases.contains(&path) {
-                bases.push(path);
-            }
-        }
-    }
-    for base in bases {
-        for candidate in candidates(&base) {
-            if tracked.contains(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// The paths a specifier can name, the specifier itself first.
-fn candidates(base: &str) -> Vec<String> {
-    let mut candidates = vec![base.to_owned()];
-    let named = base.rsplit_once('/').map(|(_, name)| name).unwrap_or(base);
-    if named.rsplit_once('.').is_none() {
-        for suffix in ["ts", "tsx", "json"] {
-            candidates.push(format!("{base}.{suffix}"));
-        }
-        candidates.push(format!("{base}/index.ts"));
-    }
-    candidates
-}
-
-/// `literal` resolved against `directory`.
-fn join(directory: &str, literal: &str) -> Option<String> {
-    if directory.is_empty() {
-        normalize(literal)
-    } else {
-        normalize(&format!("{directory}/{literal}"))
-    }
-}
-
-/// `path` with `.` and empty segments removed and `..` applied, or `None` when it
-/// climbs above the repository root or names nothing.
-fn normalize(path: &str) -> Option<String> {
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop()?;
-            }
-            other => segments.push(other),
-        }
-    }
-    if segments.is_empty() {
-        return None;
-    }
-    Some(segments.join("/"))
 }

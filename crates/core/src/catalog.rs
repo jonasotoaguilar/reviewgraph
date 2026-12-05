@@ -14,6 +14,7 @@
 //! a pass, so `not_applicable` and `inconclusive` cannot be read as one.
 
 use crate::contract::LENSES;
+use crate::paths::PathKind;
 
 /// The catalog's own label, reported by the lens manifests and prompts.
 ///
@@ -395,12 +396,15 @@ impl AppliesWhen {
 /// dependency, and [`CheckRecord::validate`] refuses a record whose entry states
 /// none, so editing a dependency's prose cannot silently lose the read.
 ///
-/// A kind selects from the *reviewed scope* — the symbols and files the change
-/// showed between the candidate's base and the commit the judgement was made at —
-/// so a check depends on the part of the change it names and on nothing else. A
-/// symbol kind selects definition identities whose file shows the named path kinds;
-/// a file kind selects changed paths of that kind. `Symbols` is the one kind that
-/// selects every changed definition.
+/// A symbol kind selects definition identities from the reviewed change — the
+/// symbols the change showed between the candidate's base and the commit the
+/// judgement was made at. A file kind names a [`PathKind`], and it is kind-wide: any
+/// file of that kind that changes between the judged commit and the pinned head
+/// invalidates the judgement, whether or not it was part of the reviewed change and
+/// whether or not any code reads it. What a program reads cannot be known without
+/// program analysis, so a scanner kept missing `join`, aliases, templates and helpers
+/// and left stale verdicts current; a kind-wide dependency only costs a re-review,
+/// and the reported reason names the kind and the files that moved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DependencyKind {
     /// Any changed definition identity, `{file}#{name}`.
@@ -411,37 +415,42 @@ pub enum DependencyKind {
     SourceSymbols,
     /// A changed definition in a migration or format definition.
     FormatSymbols,
-    /// A changed test file.
+    /// Any changed test file.
     TestFiles,
-    /// A changed migration or format definition.
+    /// Any changed migration or format definition.
     FormatFiles,
-    /// A changed configuration, deployment or dependency path.
+    /// Any changed configuration, deployment or dependency path.
     ConfigurationFiles,
-    /// A changed documentation path.
+    /// Any changed documentation path.
     DocumentationFiles,
-    /// A changed fixture path.
+    /// Any changed fixture path.
     FixtureFiles,
-    /// A changed benchmark path.
+    /// Any changed benchmark path.
     BenchmarkFiles,
-    /// A changed service-level objective definition or its instrumentation.
+    /// Any changed service-level objective definition or its instrumentation.
     SloFiles,
 }
 
 impl DependencyKind {
-    /// Whether the kind selects changed definition identities.
-    pub const fn selects_symbols(self) -> bool {
-        matches!(
-            self,
+    /// The path kinds this file dependency covers, empty for a symbol dependency.
+    ///
+    /// The mapping is the whole vocabulary: a unit that declares a file kind
+    /// depends on every file of these kinds, so a changed file of one kind
+    /// invalidates the unit without anyone having to know what reads it.
+    pub const fn path_kinds(self) -> &'static [PathKind] {
+        match self {
+            DependencyKind::TestFiles => &[PathKind::Test],
+            DependencyKind::FormatFiles => &[PathKind::Migration, PathKind::Format],
+            DependencyKind::ConfigurationFiles => &[PathKind::Configuration],
+            DependencyKind::DocumentationFiles => &[PathKind::Documentation],
+            DependencyKind::FixtureFiles => &[PathKind::Fixture],
+            DependencyKind::BenchmarkFiles => &[PathKind::Benchmark],
+            DependencyKind::SloFiles => &[PathKind::Slo],
             DependencyKind::Symbols
-                | DependencyKind::TestSymbols
-                | DependencyKind::SourceSymbols
-                | DependencyKind::FormatSymbols
-        )
-    }
-
-    /// Whether the kind selects changed paths.
-    pub const fn selects_files(self) -> bool {
-        !self.selects_symbols()
+            | DependencyKind::TestSymbols
+            | DependencyKind::SourceSymbols
+            | DependencyKind::FormatSymbols => &[],
+        }
     }
 }
 
@@ -460,9 +469,15 @@ pub fn dependency_kinds(dependency: &str) -> Option<&'static [DependencyKind]> {
 
 const SYMBOLS: &[DependencyKind] = &[DependencyKind::Symbols];
 const TEST_FILES: &[DependencyKind] = &[DependencyKind::TestFiles];
-const TEST_SYMBOLS: &[DependencyKind] = &[DependencyKind::TestSymbols];
 const TEST_SYMBOLS_AND_FILES: &[DependencyKind] =
     &[DependencyKind::TestSymbols, DependencyKind::TestFiles];
+
+/// A test's external inputs are its own files and the data files it feeds on, so a
+/// changed configuration or fixture path invalidates a determinism judgement.
+const TEST_INPUTS: &[DependencyKind] = &[
+    DependencyKind::TestFiles,
+    DependencyKind::ConfigurationFiles,
+];
 const SOURCE_SYMBOLS: &[DependencyKind] = &[DependencyKind::SourceSymbols];
 const FORMAT_FILES: &[DependencyKind] = &[DependencyKind::FormatFiles];
 const FORMAT_SYMBOLS: &[DependencyKind] = &[DependencyKind::FormatSymbols];
@@ -477,11 +492,12 @@ const SLO_SCOPE: &[DependencyKind] =
 
 /// Every declared invalidation dependency and what it reads.
 ///
-/// The scope is the reviewed change only, so `identity symbols` means the changed
-/// definitions a reader would judge under that check, not every definition in the
-/// repository. A test check names tests and the paths they read, a rollback check
-/// names migrations and format definitions, an SLO check names SLO and
-/// instrumentation paths, and a note is none of them.
+/// A symbol dependency reads the reviewed change only, so `identity symbols` means
+/// the changed definitions a reader would judge under that check, not every
+/// definition in the repository. A file dependency names a path kind and is
+/// kind-wide, so a test check depends on every test, fixture and data file that
+/// changes, a rollback check on every migration and format definition, an SLO check
+/// on every SLO and instrumentation path, and a note is none of them.
 const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
     // security identity
     ("identity symbols", SYMBOLS),
@@ -516,7 +532,7 @@ const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
     ("the production symbols asserted on", SOURCE_SYMBOLS),
     ("their signatures", SOURCE_SYMBOLS),
     // correctness/test_determinism
-    ("the external inputs they touch", TEST_FILES),
+    ("the external inputs they touch", TEST_INPUTS),
     ("fixtures and setup", FIXTURE_FILES),
     // maintainability/test_scope_cost
     ("test symbols", TEST_SYMBOLS_AND_FILES),

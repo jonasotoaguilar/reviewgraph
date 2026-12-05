@@ -1,13 +1,10 @@
-//! What a repository path is, and which paths a body of text names.
+//! What a repository path is, for the dependency scopes a check declares.
 //!
-//! The coverage model resolves a check's declared dependency kinds against the
-//! reviewed change. A test file, a migration, a deploy file and an SLO path are
-//! different kinds, so the classification and the read resolution are stated here
-//! once and shared with routing.
+//! A file dependency is a path kind, not a path a file reads: what a program reads
+//! cannot be known without program analysis. The classification is stated here once
+//! and shared with routing.
 
-use std::collections::BTreeSet;
-
-use reviewgraph_core::paths::{PathKind, literal_strings, path_kinds, resolve_read};
+use reviewgraph_core::paths::{PathKind, path_kinds};
 
 #[test]
 fn a_note_is_documentation_and_no_other_declared_kind() {
@@ -49,6 +46,10 @@ fn each_declared_scope_is_read_from_the_path_alone() {
     );
     let slo = path_kinds("ops/slo.yaml");
     assert!(slo.contains(&PathKind::Slo), "an SLO file is SLO: {slo:?}");
+    assert!(
+        !slo.contains(&PathKind::Configuration),
+        "an SLO path is its own kind, not configuration: {slo:?}"
+    );
     assert!(path_kinds("benches/hot.ts").contains(&PathKind::Benchmark));
     assert!(path_kinds("tests/value.test.ts").contains(&PathKind::Test));
     assert!(path_kinds("db/schema.sql").contains(&PathKind::Format));
@@ -64,65 +65,20 @@ fn each_declared_scope_is_read_from_the_path_alone() {
 }
 
 #[test]
-fn a_quoted_run_is_a_candidate_path_and_an_escape_ends_it() {
-    let text = "import { value } from './lib';\n\
-                readFileSync(\"tests/fixtures/seed.txt\");\n\
-                const escaped = 'a\\'b';\n";
-    assert_eq!(
-        literal_strings(text),
-        ["./lib", "tests/fixtures/seed.txt", "a\\'b"]
-    );
-    assert_eq!(
-        literal_strings("const unterminated = 'open\nconst closed = 'x';"),
-        ["x"],
-        "a quote that never closes on its line names nothing"
-    );
-}
-
-#[test]
-fn a_read_path_resolves_against_the_committed_tree_or_names_nothing() {
-    let tracked: BTreeSet<String> = [
-        "lib.ts",
-        "src/data/config.json",
-        "src/data/index.ts",
-        "tests/fixtures/seed.txt",
-        "tests/value.test.ts",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-
-    // An import specifier without an extension resolves to a tracked source.
-    assert_eq!(
-        resolve_read("tests/value.test.ts", "../lib", &tracked).as_deref(),
-        Some("lib.ts")
-    );
-    // A literal path resolves as written.
-    assert_eq!(
-        resolve_read("tests/value.test.ts", "tests/fixtures/seed.txt", &tracked).as_deref(),
-        Some("tests/fixtures/seed.txt")
-    );
-    // A literal path resolves against the reading file's directory.
-    assert_eq!(
-        resolve_read("src/app.ts", "data/config.json", &tracked).as_deref(),
-        Some("src/data/config.json")
-    );
-    // A directory specifier resolves to the index file the tree tracks.
-    assert_eq!(
-        resolve_read("lib.ts", "src/data", &tracked).as_deref(),
-        Some("src/data/index.ts")
-    );
-    for unresolved in [
-        "https://example.invalid/x",
-        "/etc/passwd",
-        "./missing",
-        "unrelated/name",
-        "",
+fn a_path_kind_round_trips_through_its_stable_name() {
+    for kind in [
+        PathKind::Test,
+        PathKind::Migration,
+        PathKind::Format,
+        PathKind::Fixture,
+        PathKind::Benchmark,
+        PathKind::Documentation,
+        PathKind::Configuration,
+        PathKind::Slo,
     ] {
-        assert_eq!(
-            resolve_read("lib.ts", unresolved, &tracked),
-            None,
-            "`{unresolved}` names no tracked file"
-        );
+        assert_eq!(PathKind::from_name(kind.name()), Some(kind));
     }
+    assert_eq!(PathKind::from_name("Test"), None, "names are exact");
+    assert_eq!(PathKind::from_name("tests"), None);
+    assert_eq!(PathKind::from_name(""), None);
 }

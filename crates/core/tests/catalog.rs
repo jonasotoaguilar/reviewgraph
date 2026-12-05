@@ -789,3 +789,57 @@ fn a_checks_version_is_the_digest_of_its_own_definition() {
         "the identifier and lens are identity, not behaviour"
     );
 }
+
+#[test]
+fn every_declared_file_dependency_names_a_path_kind() {
+    use reviewgraph_core::catalog::{DependencyKind, dependency_kinds};
+    use reviewgraph_core::paths::PathKind;
+
+    // A file dependency is a path kind, so the whole rule is "any file of this kind
+    // that changed invalidates the unit".
+    for (dependency, expected) in [
+        ("test file symbols", vec![PathKind::Test]),
+        ("test symbols", vec![PathKind::Test]),
+        (
+            "the external inputs they touch",
+            vec![PathKind::Test, PathKind::Configuration],
+        ),
+        ("fixtures and setup", vec![PathKind::Fixture]),
+        ("benchmark artifacts", vec![PathKind::Benchmark]),
+        (
+            "configuration and dependency versions",
+            vec![PathKind::Configuration],
+        ),
+        ("deployment configuration", vec![PathKind::Configuration]),
+        (
+            "SLO definitions",
+            vec![PathKind::Configuration, PathKind::Slo],
+        ),
+        (
+            "schema and format versions",
+            vec![PathKind::Migration, PathKind::Format],
+        ),
+        (
+            "conventions and documentation",
+            vec![PathKind::Documentation],
+        ),
+    ] {
+        let kinds = dependency_kinds(dependency).expect("the dependency is declared");
+        let mut path_kinds: Vec<PathKind> = kinds
+            .iter()
+            .flat_map(|kind| kind.path_kinds())
+            .copied()
+            .collect();
+        path_kinds.sort();
+        path_kinds.dedup();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(path_kinds, expected, "`{dependency}` names its path kinds");
+    }
+
+    // A symbol dependency names no path kind.
+    assert_eq!(DependencyKind::Symbols.path_kinds(), &[]);
+    assert_eq!(DependencyKind::TestSymbols.path_kinds(), &[]);
+    assert_eq!(DependencyKind::SourceSymbols.path_kinds(), &[]);
+    assert_eq!(DependencyKind::FormatSymbols.path_kinds(), &[]);
+}

@@ -1889,7 +1889,7 @@ fn record_coverage(args: &CoverageRecordArgs) -> Result<CoverageRecordReport, Fa
         judged_commit: recorded.judgement.judged_commit,
         evidence: recorded.judgement.evidence,
         symbols: recorded.judgement.symbols,
-        files: recorded.judgement.files,
+        path_kinds: recorded.judgement.path_kinds,
         recorded_at: recorded.judgement.recorded_at,
         state: recorded.state.name(),
         stale_reason: recorded.staleness.as_ref().map(Staleness::message),
@@ -3665,7 +3665,7 @@ struct CoverageUnitReport {
     stale_reason: Option<String>,
     evidence: Vec<String>,
     symbols: Vec<String>,
-    files: Vec<String>,
+    path_kinds: Vec<String>,
     recorded_at: String,
 }
 
@@ -3683,7 +3683,7 @@ impl From<reviewgraph_storage::CoverageUnit> for CoverageUnitReport {
             stale_reason: unit.staleness.as_ref().map(Staleness::message),
             evidence: unit.judgement.evidence,
             symbols: unit.judgement.symbols,
-            files: unit.judgement.files,
+            path_kinds: unit.judgement.path_kinds,
             recorded_at: unit.judgement.recorded_at,
         }
     }
@@ -3701,7 +3701,7 @@ struct CoverageRecordReport {
     judged_commit: String,
     evidence: Vec<String>,
     symbols: Vec<String>,
-    files: Vec<String>,
+    path_kinds: Vec<String>,
     recorded_at: String,
     state: &'static str,
     stale_reason: Option<String>,

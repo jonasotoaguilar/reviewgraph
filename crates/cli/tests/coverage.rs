@@ -167,6 +167,11 @@ fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
     assert_eq!(data["evidence"], json!(["intended-vs-observed"]));
     assert_eq!(data["symbols"], json!(["lib.ts#value"]));
     assert_eq!(
+        data["path_kinds"],
+        json!([]),
+        "a symbol-scoped check records no file kind"
+    );
+    assert_eq!(
         data["check_version"],
         json!(
             reviewgraph_core::catalog::get("correctness/behavior_contract")
@@ -190,7 +195,7 @@ fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
         "stale_reason",
         "evidence",
         "symbols",
-        "files",
+        "path_kinds",
         "recorded_at",
     ] {
         assert_eq!(
@@ -325,4 +330,37 @@ fn the_list_needs_a_candidate() {
     let refused = run(fixture.dir.path(), &["coverage", "--json"]);
     assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
     assert_eq!(envelope(&refused)["error"]["kind"], "invalid_usage");
+}
+
+#[test]
+fn a_stale_unit_reports_the_path_kind_and_the_files_that_moved_it() {
+    let fixture = fixture();
+    let recorded = record(
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    // A fixture that appears after the judgement is a changed file of a kind the
+    // check declares, whatever the tests do with it.
+    write(fixture.dir.path(), "tests/fixtures/seed.txt", "seed\n");
+    commit(fixture.dir.path(), "add a fixture");
+
+    let listed = list(&fixture);
+    let units = listed["data"]["units"].as_array().expect("units");
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["state"], "stale");
+    let reason = units[0]["stale_reason"]
+        .as_str()
+        .expect("a stale unit reports why");
+    assert!(
+        reason.contains("kind `fixture`"),
+        "the reason names the path kind: {reason}"
+    );
+    assert!(
+        reason.contains("tests/fixtures/seed.txt"),
+        "the reason names the file that moved: {reason}"
+    );
 }
