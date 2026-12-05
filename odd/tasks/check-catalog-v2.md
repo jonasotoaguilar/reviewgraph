@@ -26,7 +26,9 @@ W6 of the implementation plan: one record shape drives routing, review, invalida
 
 ## Progress
 
-- T1 to T5 — pending.
+- T1 — delivered and verified.
+- T2 — delivered `6f23bea`, `8c479c7`, `72f9268`; rejected twice, once for a circular ownership guard and once for a prompt that ordered the work without saying history stays closed. Verified.
+- T3, T4, T5 — pending.
 
 ## Named limits carried in
 

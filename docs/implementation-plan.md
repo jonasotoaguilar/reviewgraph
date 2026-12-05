@@ -33,6 +33,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Analysis gate and related-finding selection | Implemented and verified | `job analysis`, `job related`, `job violations`, schema 11 |
 | Finding reconciliation operations and history | Implemented and verified | `job reconcile`, `job transitions`, schema 12 |
 | Check catalog v2 record | Implemented and verified | `CheckRecord`, 62 records, catalog version 2 |
+| Lens manifests and reviewer prompts | Implemented and verified | `catalog manifest`, `catalog prompt`, derived with declared ownership |
 | Candidate finalization report | Implemented and verified | `candidate close` reports pending, auto-resolved and elsewhere-recorded findings |
 
 ## Workstreams and dependencies
