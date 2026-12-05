@@ -985,3 +985,47 @@ fn an_ambiguous_body_never_pairs() {
         impact.moved
     );
 }
+
+#[test]
+fn identical_bodies_on_both_sides_stay_unpaired() {
+    let body = "{ const total = attempts.length; return total * baseDelay; }";
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path();
+    git(repo, &["init", "-q", "-b", "base"]);
+    write(
+        repo,
+        "src/one.ts",
+        &format!("export function first() {body}\n"),
+    );
+    write(
+        repo,
+        "src/two.ts",
+        &format!("export function second() {body}\n"),
+    );
+    let base = commit(repo, "base");
+
+    git(repo, &["switch", "-qc", "candidate"]);
+    // Two definitions go and two arrive, all four with the same body: no pairing
+    // says which one is which.
+    fs::remove_file(repo.join("src/one.ts")).unwrap();
+    fs::remove_file(repo.join("src/two.ts")).unwrap();
+    write(
+        repo,
+        "src/three.ts",
+        &format!("export function third() {body}\n"),
+    );
+    write(
+        repo,
+        "src/four.ts",
+        &format!("export function fourth() {body}\n"),
+    );
+    let head = commit(repo, "replace both");
+
+    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head), 1)
+        .expect("compare committed candidates");
+    assert!(
+        impact.moved.is_empty(),
+        "two removals and two additions with identical bodies stay unpaired: {:?}",
+        impact.moved
+    );
+}

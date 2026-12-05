@@ -1168,3 +1168,131 @@ fn a_declaration_the_engine_also_read_is_redundant() {
             .selects("maintainability/naming_contract")
     );
 }
+
+#[test]
+fn a_sentence_in_a_string_or_a_comment_is_not_code_substance() {
+    // Both bodies arrive here from the verification report: each one only looks
+    // substantial because a sentence inside it is counted as code.
+    for body in [
+        r#"{ return "account not available"; }"#,
+        "{ /* standard default behavior */ return 0; }",
+    ] {
+        let dir = tempfile::tempdir().expect("create fixture directory");
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(
+            repo,
+            "src/payment.ts",
+            &format!("export function paymentError() {body}\n"),
+        );
+        let base = commit(repo, "base");
+        // The definition is deleted and an unrelated one appears in another file
+        // with the same body.
+        std::fs::remove_file(repo.join("src/payment.ts")).expect("remove the old file");
+        write(
+            repo,
+            "src/audit.ts",
+            &format!("export function auditError() {body}\n"),
+        );
+        let head = commit(repo, "replace the helper");
+
+        let evidence = derived(repo, &base, &head);
+        assert!(
+            !evidence.observed(Observation::SymbolRenamed),
+            "`{body}` carries no code substance: {:?}",
+            evidence.observations().collect::<Vec<_>>()
+        );
+        assert!(
+            evidence.observed(Observation::SymbolAdded),
+            "the addition is reported for `{body}`"
+        );
+        assert!(
+            route::select(&evidence).selects("maintainability/dead_code"),
+            "dead_code follows the addition for `{body}`"
+        );
+    }
+}
+
+#[test]
+fn a_body_that_differs_only_in_a_comment_is_the_same_definition() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function target() { const total = attempts.length; /* keep the delay */ return total * baseDelay; }\n",
+    );
+    let base = commit(repo, "base");
+    // The definition is renamed and the comment it carried is dropped: a comment is
+    // not part of the symbol.
+    write(
+        repo,
+        "lib.ts",
+        "export function amount() { const total = attempts.length; return total * baseDelay; }\n",
+    );
+    let head = commit(repo, "rename and drop the comment");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolRenamed),
+        "{:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(!evidence.observed(Observation::SymbolAdded));
+}
+
+#[test]
+fn a_body_whose_string_literal_differs_is_not_the_same_definition() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function target() { const total = attempts.length; if (total === 0) { throw new Error(\"account not available\"); } return total; }\n",
+    );
+    let base = commit(repo, "base");
+    // Same code, different message: what a definition says is part of what it is.
+    write(
+        repo,
+        "lib.ts",
+        "export function amount() { const total = attempts.length; if (total === 0) { throw new Error(\"audit default behavior\"); } return total; }\n",
+    );
+    let head = commit(repo, "rename and reword");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolAdded),
+        "{:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(!evidence.observed(Observation::SymbolRenamed));
+}
+
+#[test]
+fn a_rename_of_a_body_with_a_string_literal_still_pairs() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function target() { const total = attempts.length; if (total === 0) { throw new Error(\"account not available\"); } return total * baseDelay; }\n",
+    );
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function amount() { const total = attempts.length; if (total === 0) { throw new Error(\"account not available\"); } return total * baseDelay; }\n",
+    );
+    let head = commit(repo, "rename the helper");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolRenamed),
+        "{:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(!evidence.observed(Observation::SymbolAdded));
+}

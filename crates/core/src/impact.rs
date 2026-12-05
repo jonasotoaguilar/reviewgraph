@@ -58,9 +58,16 @@ pub struct ChangedSymbol {
 /// which is also what makes a swap of identical bodies between files deterministic.
 /// The second pass pairs what is left by an identical body once each definition's
 /// own name is normalised, and only when that body carries at least
-/// [`MIN_PAIRING_TOKENS`] significant tokens — a trivial one-liner is deliberately
-/// reported as an addition and a removal, because two unrelated helpers can share
-/// one.
+/// [`MIN_PAIRING_TOKENS`] significant code tokens — a trivial one-liner is
+/// deliberately reported as an addition and a removal, because two unrelated
+/// helpers can share one.
+///
+/// Bodies are compared with their comments removed and their whitespace collapsed,
+/// so a body that only lost or gained a comment is still the same definition, and
+/// with the text of string and template literals kept, because a literal is program
+/// data and two definitions that throw different messages are not one symbol. The
+/// token count behind the threshold removes literal text as well: a sentence in a
+/// string is prose, not code substance.
 ///
 /// Where continuity cannot be established the answer is an addition plus a
 /// removal, never a pairing: a body equal to more than one candidate on either
@@ -229,21 +236,119 @@ fn body(text: &str) -> &str {
     &text[signature(text).len()..]
 }
 
-/// The smallest body, in significant tokens, that may be paired by its text alone.
+/// The smallest body, in significant code tokens, that may be paired by its text
+/// alone.
 ///
 /// A token is significant when it is a run of two or more alphanumeric characters,
+/// counted after comments and the text of string and template literals are removed,
 /// so `{ return 0; }` has one while
 /// `{ const total = attempts.length; return total * baseDelay; }` has seven. A
-/// trivial one-liner is deliberately reported as an addition and a removal: two
-/// unrelated helpers can share one, so it is not evidence that the definitions are
-/// the same.
+/// sentence in a string or a comment is not evidence that two definitions are the
+/// same symbol, so it does not count: `{ return "account not available"; }` and
+/// `{ /* standard default behavior */ return 0; }` both carry one token and are
+/// trivial. A trivial one-liner is deliberately reported as an addition and a
+/// removal, because two unrelated helpers can share one.
 const MIN_PAIRING_TOKENS: usize = 3;
 
-/// How many significant tokens `body` carries.
+/// Whether a scrub keeps the text of string and template literals.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Literals {
+    /// Keep it: what a definition says is part of what it is.
+    Keep,
+    /// Drop it: a sentence is not code substance.
+    Drop,
+}
+
+/// `text` with its comments removed and its string and template literals kept or
+/// dropped.
+///
+/// The scanner knows the three quote characters, the two comment forms and
+/// backslash escapes; it reads a whole template literal as one literal, its
+/// interpolation text included. Anything it does not recognise is copied through,
+/// so an unterminated literal or comment simply ends the text.
+fn scrub(text: &str, literals: Literals) -> String {
+    let source: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut index = 0;
+    while index < source.len() {
+        let character = source[index];
+        let next = source.get(index + 1).copied();
+        if character == '/' && next == Some('/') {
+            while index < source.len() && source[index] != '\n' {
+                index += 1;
+            }
+            out.push(' ');
+        } else if character == '/' && next == Some('*') {
+            index += 2;
+            while index < source.len()
+                && !(source[index] == '*' && source.get(index + 1) == Some(&'/'))
+            {
+                index += 1;
+            }
+            index = (index + 2).min(source.len());
+            out.push(' ');
+        } else if matches!(character, '\'' | '"' | '`') {
+            let quote = character;
+            index += 1;
+            if literals == Literals::Keep {
+                out.push(quote);
+            }
+            while index < source.len() {
+                let current = source[index];
+                if current == '\\' {
+                    if literals == Literals::Keep {
+                        out.push(current);
+                    }
+                    index += 1;
+                    if let Some(&escaped) = source.get(index) {
+                        if literals == Literals::Keep {
+                            out.push(escaped);
+                        }
+                        index += 1;
+                    }
+                    continue;
+                }
+                index += 1;
+                if current == quote {
+                    if literals == Literals::Keep {
+                        out.push(current);
+                    }
+                    break;
+                }
+                if literals == Literals::Keep {
+                    out.push(current);
+                }
+            }
+            out.push(' ');
+        } else {
+            out.push(character);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// How many significant code tokens `body` carries.
 fn significant_tokens(body: &str) -> usize {
-    body.split(|character: char| !character.is_alphanumeric())
+    scrub(body, Literals::Drop)
+        .split(|character: char| !character.is_alphanumeric())
         .filter(|token| token.len() >= 2)
         .count()
+}
+
+/// The body two candidates are compared on.
+///
+/// Comments are removed, because a comment is not part of the program and a body
+/// that differs only there is the same definition; runs of whitespace collapse for
+/// the same reason, since a comment leaves a gap and reformatting says nothing.
+/// String and template literals are kept, because a literal is program data: two
+/// definitions that throw different messages do not say the same thing, so they are
+/// not one symbol.
+fn shape(body: &str) -> String {
+    scrub(body, Literals::Keep)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Whether the signature changed between two name-normalised definition texts.
@@ -273,6 +378,8 @@ fn moved_definitions(
         .iter()
         .map(|symbol| normalised_text(candidate, symbol))
         .collect::<Result<_, _>>()?;
+    let removed_shapes: Vec<String> = removed_texts.iter().map(|text| shape(body(text))).collect();
+    let added_shapes: Vec<String> = added_texts.iter().map(|text| shape(body(text))).collect();
     let mut moved = Vec::new();
     let mut removed_used = vec![false; removed_texts.len()];
     let mut added_used = vec![false; added_texts.len()];
@@ -286,7 +393,7 @@ fn moved_definitions(
                 !added_used[other]
                     && candidate_symbol.name == symbol.name
                     && candidate_symbol.kind == symbol.kind
-                    && body(&added_texts[other]) == body(&removed_texts[index])
+                    && added_shapes[other] == removed_shapes[index]
             });
         if let Some(other) = found {
             removed_used[index] = true;
@@ -302,15 +409,18 @@ fn moved_definitions(
     // Second pass: the same non-trivial body under another name, and only when
     // nothing else could be it.
     let mut removed_bodies: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, text) in removed_texts.iter().enumerate() {
+    for (index, shape) in removed_shapes.iter().enumerate() {
         if !removed_used[index] {
-            removed_bodies.entry(body(text)).or_default().push(index);
+            removed_bodies
+                .entry(shape.as_str())
+                .or_default()
+                .push(index);
         }
     }
     let mut added_bodies: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, text) in added_texts.iter().enumerate() {
+    for (index, shape) in added_shapes.iter().enumerate() {
         if !added_used[index] {
-            added_bodies.entry(body(text)).or_default().push(index);
+            added_bodies.entry(shape.as_str()).or_default().push(index);
         }
     }
     for (shape, removed_at) in removed_bodies {
