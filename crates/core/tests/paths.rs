@@ -20,6 +20,8 @@ fn a_note_is_documentation_and_no_other_declared_kind() {
         PathKind::Fixture,
         PathKind::Benchmark,
         PathKind::Slo,
+        PathKind::Environment,
+        PathKind::Data,
     ] {
         assert!(!kinds.contains(&kind), "a note is not {kind:?}");
     }
@@ -235,4 +237,83 @@ fn a_perf_directory_is_a_benchmark() {
         !path_kinds("src/performance.ts").contains(&PathKind::Benchmark),
         "`performance` is not `perf`"
     );
+}
+
+#[test]
+fn a_build_project_file_is_configuration_whatever_its_extension() {
+    // A build or project definition is configuration even when it carries an
+    // extension that is otherwise data, so a dependency-risk or rollback judgement
+    // notices it.
+    for path in [
+        "pom.xml",
+        "build.xml",
+        "ivy.xml",
+        "App.csproj",
+        "library.fsproj",
+        "legacy.vbproj",
+        "Directory.props",
+        "build.targets",
+        "solution.sln",
+        "build.gradle",
+        "build.gradle.kts",
+    ] {
+        let kinds = path_kinds(path);
+        assert!(
+            kinds.contains(&PathKind::Configuration),
+            "`{path}` configures a build: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&PathKind::Data),
+            "`{path}` is a build definition, not arbitrary data: {kinds:?}"
+        );
+    }
+    // A generic XML file is still data.
+    for path in ["data/feed.xml", "reports/export.xml"] {
+        let kinds = path_kinds(path);
+        assert!(
+            kinds.contains(&PathKind::Data),
+            "`{path}` is generic data: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&PathKind::Configuration),
+            "`{path}` is not a build definition: {kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn the_environment_is_its_own_scope() {
+    // A judgement that reads the runtime environment is not invalidated by a package
+    // manifest, and is invalidated by the environment file.
+    const ENVIRONMENT: &str = concat!(".", "env");
+    for path in [
+        ENVIRONMENT.to_owned(),
+        format!("{ENVIRONMENT}.local"),
+        format!("{ENVIRONMENT}.example"),
+        format!("{ENVIRONMENT}.production"),
+        format!("config/{ENVIRONMENT}.test"),
+    ] {
+        let kinds = path_kinds(&path);
+        assert!(
+            kinds.contains(&PathKind::Environment),
+            "`{path}` is an environment file: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&PathKind::Configuration),
+            "`{path}` is configuration for the checks that declare sensitive assets: {kinds:?}"
+        );
+    }
+    for path in [
+        "package.json",
+        "Cargo.toml",
+        "config/slo.yaml",
+        "lib.ts",
+        "data/seed.csv",
+    ] {
+        let kinds = path_kinds(path);
+        assert!(
+            !kinds.contains(&PathKind::Environment),
+            "`{path}` is not an environment file: {kinds:?}"
+        );
+    }
 }

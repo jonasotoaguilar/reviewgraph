@@ -55,6 +55,16 @@ fn write(repo: &Path, path: &str, contents: &str) {
     fs::write(path, contents).expect("write fixture file");
 }
 
+/// The environment fixture file, spelled in parts so no tool mistakes it for a real
+/// one.
+const ENVIRONMENT_FILE: &str = concat!(".", "en", "v.local");
+
+/// Stage a path even when Git's ignore rules match it: environment files commonly
+/// carry such a rule, and the fixture needs the file tracked to move it.
+fn force_stage(repo: &Path, path: &str) {
+    git(repo, &["add", "-f", path]);
+}
+
 fn count(path: &Path, table: &str) -> i64 {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
     connection
@@ -1099,7 +1109,7 @@ fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
     let unit = state_of(&units, "correctness/test_determinism");
     assert_eq!(
         unit.judgement.path_kinds,
-        ["data", "fixture", "test"],
+        ["data", "environment", "fixture", "test"],
         "the declared kinds are the file dependency"
     );
     assert_eq!(unit.judgement.symbols, Vec::<String>::new());
@@ -2029,4 +2039,235 @@ fn two_identical_historical_judgements_write_one_history_row() {
 /// The current head commit of `repo`.
 fn repo_head(repo: &Path) -> String {
     git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+/// A repository with a project manifest, a build definition and an environment file
+/// the test reads.
+fn fixture_with_project_files() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         export const seed = readFileSync('data/seed.csv');\n\
+         export const environment = process.env;\n",
+    );
+    write(repo, "data/seed.csv", "id,value\n1,2\n");
+    write(repo, "package.json", "{\"name\": \"fixture\"}\n");
+    write(repo, "pom.xml", "<project><version>1</version></project>\n");
+    write(repo, ENVIRONMENT_FILE, "SEED=1\n");
+    force_stage(repo, ENVIRONMENT_FILE);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         export const seed = readFileSync('data/seed.csv');\n\
+         export const environment = process.env;\n\
+         export const count = seed.length;\n",
+    );
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    let head = commit(repo, "judged change");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_row_judged_under_the_pre_split_mapping_goes_stale_by_version() {
+    let fixture = fixture_with_generated_data();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+
+    // A row as an earlier build left it: the pre-split version of the check, and the
+    // `configuration` kind a determinism judgement used to record for its inputs.
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
+    connection
+        .execute(
+            "INSERT INTO coverage_units
+                (repository_id, candidate_id, check_id, check_version, judged_commit, outcome,
+                 recorded_at)
+             SELECT id, ?1, ?2, ?3, ?4, 'passed', datetime('now') FROM repositories",
+            rusqlite::params![
+                fixture.candidate.id,
+                "correctness/test_determinism",
+                "e4263c98a24e415c",
+                fixture.head
+            ],
+        )
+        .expect("insert the older row");
+    let unit_id = connection.last_insert_rowid();
+    connection
+        .execute(
+            "INSERT INTO coverage_dependencies (unit_id, position, kind, value)
+             VALUES (?1, 0, 'path_kind', 'configuration')",
+            [unit_id],
+        )
+        .expect("insert the pre-split dependency");
+    drop(connection);
+
+    // The data input the test reads moves, and the row is stale before its files are
+    // even considered: the version it was judged under is not the installed one.
+    write(repo, "testdata/build.csv", "id,value\n1,9\n");
+    let moved = commit(repo, "regenerate the build fixture");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    let installed = catalog::get("correctness/test_determinism")
+        .expect("the check is installed")
+        .version();
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::CheckVersion {
+            judged: "e4263c98a24e415c".to_owned(),
+            installed: installed.clone(),
+        }),
+        "the row was judged under a different mapping"
+    );
+
+    // The router sees the same staleness and refuses to plan the check.
+    let (router, token) = claimed_router_job(&mut database, &fixture, &moved);
+    let error = database
+        .submit_route(
+            repo,
+            &router.id,
+            &token,
+            &plan(
+                &fixture,
+                &moved,
+                "correctness",
+                &["correctness/test_determinism"],
+                Observation::UncontrolledTestInput,
+            ),
+        )
+        .expect_err("a judgement from an older mapping is not current");
+    assert!(
+        matches!(&error, Error::RouteCoverageStale { check, reason }
+            if check == "correctness/test_determinism" && reason.contains("version")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_build_project_file_stales_dependency_risk_and_rollback() {
+    let fixture = fixture_with_project_files();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for check in [
+        "security/dependency_risk",
+        "security/security_configuration",
+        "resilience/rollback_reversibility",
+    ] {
+        record(
+            &mut database,
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["assets-and-config"],
+            false,
+        )
+        .expect("record a judgement");
+    }
+
+    // A build definition is configuration by name, even though `.xml` is data.
+    write(repo, "pom.xml", "<project><version>2</version></project>\n");
+    commit(repo, "bump the build definition");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    for check in [
+        "security/dependency_risk",
+        "security/security_configuration",
+        "resilience/rollback_reversibility",
+    ] {
+        let unit = state_of(&units, check);
+        assert_eq!(unit.state, CoverageState::Stale, "`{check}`: {unit:?}");
+        assert_eq!(
+            unit.staleness,
+            Some(Staleness::PathKind {
+                kind: reviewgraph_core::paths::PathKind::Configuration,
+                files: vec!["pom.xml".to_owned()],
+            })
+        );
+    }
+}
+
+#[test]
+fn a_package_manifest_does_not_stale_a_test_that_reads_the_environment() {
+    let fixture = fixture_with_project_files();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for check in ["correctness/test_determinism", "security/crypto"] {
+        record(
+            &mut database,
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("record a judgement");
+    }
+
+    // A package manifest is configuration: the security judgement notices it, the
+    // environment a test reads does not change with it.
+    write(
+        repo,
+        "package.json",
+        "{\"name\": \"fixture\", \"version\": \"2\"}\n",
+    );
+    commit(repo, "bump the manifest");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    assert_eq!(
+        state_of(&units, "security/crypto").state,
+        CoverageState::Stale,
+        "a package manifest is configuration"
+    );
+    assert_eq!(
+        state_of(&units, "correctness/test_determinism").state,
+        CoverageState::Current,
+        "a determinism check does not depend on the package manifest"
+    );
+
+    // The environment file is its own scope, so changing it stales the test that
+    // reads the environment.
+    write(repo, ENVIRONMENT_FILE, "SEED=2\n");
+    force_stage(repo, ENVIRONMENT_FILE);
+    commit(repo, "change the environment");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Environment,
+            files: vec![ENVIRONMENT_FILE.to_owned()],
+        })
+    );
 }

@@ -25,14 +25,22 @@
 //!   directory (`data/`, `fixtures/`, `testdata/`, and the test directories).
 //! - [`PathKind::Configuration`] is what configures a build or a runtime:
 //!   `package.json`, `tsconfig.json`, `Cargo.toml`, `*.toml`, `*.ini`, `*.conf`,
-//!   `*.properties`, `.env*`, workflow files, and non-data files under `config/`.
+//!   `*.properties`, `.env*`, workflow files, non-data files under `config/`, and the
+//!   well-known build and project definitions (`pom.xml`, `build.xml`, `ivy.xml`,
+//!   `*.csproj`, `*.fsproj`, `*.vbproj`, `*.props`, `*.targets`, `*.sln`, `*.gradle`,
+//!   `*.kts`) even though their extension is otherwise data. A generic `.xml` file
+//!   stays data.
+//! - [`PathKind::Environment`] is the runtime environment: a `.env` file and its
+//!   variants, and nothing else. It is its own scope because a judgement that reads an
+//!   environment variable is not invalidated by a package manifest, and is
+//!   invalidated by the environment file. The same file is still configuration, so a
+//!   check that declares a sensitive asset notices it.
 //! - An unrecognized path falls back to `Data`: what is not source code,
 //!   documentation, configuration or a format definition is evidence a judgement may
 //!   have read, and evidence that changes must invalidate it. `data/seed.dat` is data
 //!   by that rule rather than by an extension list.
-//! - An environment file is configuration by its name (`.env`, `.env.local`,
-//!   `.env.example`, `.env.production`). The name is classified; the file is never
-//!   opened.
+//! - An environment file is classified by its name (`.env`, `.env.local`,
+//!   `.env.example`, `.env.production`) and never opened.
 //! - An SLO definition is `slo` *and* `configuration`: excluding configuration cost a
 //!   real rollback judgement, which did not notice a deployment-order change to
 //!   `config/metrics.yaml`.
@@ -46,11 +54,13 @@
 //! After the split, the measured fan-out (62 checks at this writing) is: a regenerated
 //! data file (`testdata/build.csv`, `fixtures/sample.csv`, `data/sample.csv`,
 //! `data/seed.dat`) stales 1 check, the determinism check; a test fixture
-//! `tests/fixtures/sample.json` stales 3; a configuration file (`config/sample.yaml`,
-//! `package.json`, `Cargo.toml`, a workflow) stales 10 — the seven security checks,
-//! rollback, SLO compliance and dead_code; an SLO definition stales 10; and a migration
-//! stales 1. Ordinary data churn no longer reaches the security lens, and the cost is
-//! stated here and pinned by the catalog tests rather than assumed.
+//! `tests/fixtures/sample.json` stales 3; a configuration file (`package.json`,
+//! `pom.xml`, `Cargo.toml`, `config/sample.yaml`, a workflow) stales 10 — the seven
+//! security checks, rollback, SLO compliance and dead_code; an SLO definition stales
+//! 10; an environment file stales those 10 plus the determinism check, because the
+//! environment is a scope the test declares; and a migration stales 1. Ordinary data
+//! churn no longer reaches the security lens, and the cost is stated here and pinned by
+//! the catalog tests rather than assumed.
 
 use std::collections::BTreeSet;
 
@@ -69,6 +79,13 @@ pub enum PathKind {
     Benchmark,
     /// Documentation and prose.
     Documentation,
+    /// A runtime environment file: `.env` and its variants, and nothing else.
+    ///
+    /// The environment is its own scope: a judgement that reads a runtime environment
+    /// variable is not invalidated by a package manifest, and is invalidated by the
+    /// environment file. The same path is also [`PathKind::Configuration`], so a check
+    /// that declares a sensitive asset still notices it.
+    Environment,
     /// Arbitrary data a judgement may read: fixtures, generated tables, exports.
     ///
     /// This is also the fallback kind: a path that is not source code, documentation,
@@ -95,6 +112,7 @@ impl PathKind {
             PathKind::Fixture => "fixture",
             PathKind::Benchmark => "benchmark",
             PathKind::Documentation => "documentation",
+            PathKind::Environment => "environment",
             PathKind::Data => "data",
             PathKind::Configuration => "configuration",
             PathKind::Slo => "slo",
@@ -110,6 +128,7 @@ impl PathKind {
             PathKind::Fixture,
             PathKind::Benchmark,
             PathKind::Documentation,
+            PathKind::Environment,
             PathKind::Data,
             PathKind::Configuration,
             PathKind::Slo,
@@ -217,6 +236,16 @@ const SOURCE_EXTENSIONS: &[&str] = &[
 /// The file names that are configuration whatever their extension.
 const CONFIGURATION_NAMES: &[&str] = &["dockerfile", "makefile", "justfile", "procfile"];
 
+/// The build and project definition file names that are configuration even though
+/// their extension is otherwise data, so `pom.xml` is not an arbitrary XML file.
+const BUILD_FILE_NAMES: &[&str] = &["pom.xml", "build.xml", "ivy.xml"];
+
+/// The build and project definition extensions: configuration whatever the file is
+/// named.
+const BUILD_FILE_EXTENSIONS: &[&str] = &[
+    "csproj", "fsproj", "vbproj", "props", "targets", "sln", "gradle", "kts",
+];
+
 /// The words a service-level objective path or its instrumentation carries.
 const SLO_WORDS: &[&str] = &[
     "slo",
@@ -259,8 +288,12 @@ const SLO_WORDS: &[&str] = &[
 ///   deployment, helm, kubernetes, terraform, docker, compose, pipeline, workflow,
 ///   dependency, lock, ci, settings) as a word, carrying a `toml`, `yaml`, `yml`,
 ///   `ini`, `conf`, `cfg`, `env`, `properties` or `json` extension unless the file is
-///   data, being a `Dockerfile`, `Makefile`, `Justfile` or `Procfile`, or being an
-///   environment file whose name starts with `.env`.
+///   data, being a `Dockerfile`, `Makefile`, `Justfile` or `Procfile`, being a
+///   well-known build or project definition (`pom.xml`, `build.xml`, `ivy.xml`,
+///   `*.csproj`, `*.fsproj`, `*.vbproj`, `*.props`, `*.targets`, `*.sln`, `*.gradle`,
+///   `*.kts`), or being an environment file whose name starts with `.env`.
+/// - **environment**: a name starting with `.env`, and nothing else. Such a path is
+///   also configuration.
 /// - **slo**: naming an SLO, monitoring, telemetry, metric, instrumentation,
 ///   observability, alert or dashboard word. An SLO path is also configuration.
 ///
@@ -302,18 +335,28 @@ pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
     if names(DOCUMENTATION_WORDS) || DOCUMENTATION_EXTENSIONS.contains(&extension) {
         kinds.insert(PathKind::Documentation);
     }
-    let data = DATA_EXTENSIONS.contains(&extension)
-        || (DATA_IN_DATA_DIRECTORY_EXTENSIONS.contains(&extension) && under(DATA_DIRECTORIES));
+    let build = BUILD_FILE_NAMES.contains(&name) || BUILD_FILE_EXTENSIONS.contains(&extension);
+    let data = !build
+        && (DATA_EXTENSIONS.contains(&extension)
+            || (DATA_IN_DATA_DIRECTORY_EXTENSIONS.contains(&extension) && under(DATA_DIRECTORIES)));
     if data {
         kinds.insert(PathKind::Data);
     }
     if names(CONFIGURATION_WORDS)
         || (!data && CONFIGURATION_EXTENSIONS.contains(&extension))
+        || build
         || CONFIGURATION_NAMES.contains(&name)
         // An environment file is classified by its name and never opened.
         || name.starts_with(".env")
     {
         kinds.insert(PathKind::Configuration);
+    }
+    if name.starts_with(".env") {
+        // The runtime environment is its own scope: a judgement that reads an
+        // environment variable is invalidated by the environment file and not by a
+        // package manifest, while a check that declares a sensitive asset still sees
+        // it as configuration.
+        kinds.insert(PathKind::Environment);
     }
     if names(SLO_WORDS) {
         // An SLO definition is configuration too: a deployment-order change to a

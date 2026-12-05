@@ -421,6 +421,8 @@ pub enum DependencyKind {
     FormatFiles,
     /// Any changed data path: fixtures, generated tables, exports.
     DataFiles,
+    /// Any changed runtime environment file, `.env` and its variants.
+    EnvironmentFiles,
     /// Any changed configuration, deployment or dependency path.
     ConfigurationFiles,
     /// Any changed documentation path.
@@ -434,6 +436,29 @@ pub enum DependencyKind {
 }
 
 impl DependencyKind {
+    /// The stable name this kind hashes and stores under.
+    ///
+    /// The name is part of a check's version: changing which dependency kind a
+    /// declaration maps to changes the version, so a row judged under the earlier
+    /// mapping is stale even though the declaration text is unchanged.
+    pub const fn name(self) -> &'static str {
+        match self {
+            DependencyKind::Symbols => "symbols",
+            DependencyKind::TestSymbols => "test_symbols",
+            DependencyKind::SourceSymbols => "source_symbols",
+            DependencyKind::FormatSymbols => "format_symbols",
+            DependencyKind::TestFiles => "test_files",
+            DependencyKind::FormatFiles => "format_files",
+            DependencyKind::DataFiles => "data_files",
+            DependencyKind::ConfigurationFiles => "configuration_files",
+            DependencyKind::EnvironmentFiles => "environment_files",
+            DependencyKind::DocumentationFiles => "documentation_files",
+            DependencyKind::FixtureFiles => "fixture_files",
+            DependencyKind::BenchmarkFiles => "benchmark_files",
+            DependencyKind::SloFiles => "slo_files",
+        }
+    }
+
     /// The path kinds this file dependency covers, empty for a symbol dependency.
     ///
     /// The mapping is the whole vocabulary: a unit that declares a file kind
@@ -444,6 +469,7 @@ impl DependencyKind {
             DependencyKind::TestFiles => &[PathKind::Test],
             DependencyKind::FormatFiles => &[PathKind::Migration, PathKind::Format],
             DependencyKind::DataFiles => &[PathKind::Data],
+            DependencyKind::EnvironmentFiles => &[PathKind::Environment],
             DependencyKind::ConfigurationFiles => &[PathKind::Configuration],
             DependencyKind::DocumentationFiles => &[PathKind::Documentation],
             DependencyKind::FixtureFiles => &[PathKind::Fixture],
@@ -475,12 +501,16 @@ const TEST_FILES: &[DependencyKind] = &[DependencyKind::TestFiles];
 const TEST_SYMBOLS_AND_FILES: &[DependencyKind] =
     &[DependencyKind::TestSymbols, DependencyKind::TestFiles];
 
-/// A test's external inputs are its own files and the data files it feeds on, so a
-/// changed fixture or data path invalidates a determinism judgement. Build and runtime
-/// configuration is a separate scope: a check that declares a sensitive asset must
-/// not be dragged by ordinary data churn, and a test must not be dragged by a deploy
-/// file it never reads.
-const TEST_INPUTS: &[DependencyKind] = &[DependencyKind::TestFiles, DependencyKind::DataFiles];
+/// A test's external inputs are its own files, the data files it feeds on and the
+/// runtime environment it reads, so a changed fixture, data or environment path
+/// invalidates a determinism judgement. Build and runtime configuration is a separate
+/// scope: a check that declares a sensitive asset must not be dragged by ordinary data
+/// churn, and a test must not be dragged by a package manifest it never reads.
+const TEST_INPUTS: &[DependencyKind] = &[
+    DependencyKind::TestFiles,
+    DependencyKind::DataFiles,
+    DependencyKind::EnvironmentFiles,
+];
 const SOURCE_SYMBOLS: &[DependencyKind] = &[DependencyKind::SourceSymbols];
 const FORMAT_FILES: &[DependencyKind] = &[DependencyKind::FormatFiles];
 const FORMAT_SYMBOLS: &[DependencyKind] = &[DependencyKind::FormatSymbols];
@@ -498,9 +528,10 @@ const SLO_SCOPE: &[DependencyKind] =
 /// A symbol dependency reads the reviewed change only, so `identity symbols` means
 /// the changed definitions a reader would judge under that check, not every
 /// definition in the repository. A file dependency names a path kind and is
-/// kind-wide, so a test check depends on every test, fixture and data file that
-/// changes, a rollback check on every migration, format and configuration path, an
-/// SLO check on every SLO and instrumentation path, and a note is none of them.
+/// kind-wide, so a test check depends on every test, fixture, data and environment
+/// path that changes, a rollback check on every migration, format and configuration
+/// path, an SLO check on every SLO and instrumentation path, and a note is none of
+/// them.
 ///
 /// Data and configuration are separate kinds because they move for different reasons:
 /// a fixture regenerated on every build is data, so it stales the judgement that read
@@ -685,6 +716,13 @@ impl CheckRecord {
     /// one check and only its units become stale, and a real catalog-wide upgrade is
     /// every digest changing at once. Two records with identical definitions share a
     /// version, which is correct — they ask the same question.
+    /// The digest covers the declaration and its resolved dependencies.
+    ///
+    /// Every declaration is hashed together with the [`DependencyKind`]s and
+    /// [`PathKind`]s it resolves to, so changing a mapping — `configuration` to
+    /// `data`, say — bumps every check that declares it. A stored row from the earlier
+    /// mapping is then stale by version instead of keeping a verdict that the mapping
+    /// no longer supports; hashing only the prose left exactly that hole.
     pub fn digest(&self) -> u64 {
         let mut hash = DIGEST_OFFSET;
         let field = |hash: &mut u64, bytes: &[u8]| {
@@ -712,6 +750,20 @@ impl CheckRecord {
         }
         for dependency in self.invalidation {
             field(&mut hash, dependency.as_bytes());
+            // The version covers the resolved mapping, not only the declaration text:
+            // a declaration whose kinds or path kinds change is a different check, so
+            // a row judged under the earlier mapping is stale by version.
+            match dependency_kinds(dependency) {
+                Some(kinds) => {
+                    for kind in kinds {
+                        field(&mut hash, kind.name().as_bytes());
+                        for path in kind.path_kinds() {
+                            field(&mut hash, path.name().as_bytes());
+                        }
+                    }
+                }
+                None => field(&mut hash, b"<unmapped>"),
+            }
         }
         hash
     }

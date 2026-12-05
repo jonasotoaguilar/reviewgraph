@@ -1099,9 +1099,10 @@ impl Staleness {
 /// just above it for the same reason.
 fn specificity(kind: PathKind) -> u8 {
     match kind {
-        PathKind::Slo => 9,
-        PathKind::Migration => 8,
-        PathKind::Fixture => 7,
+        PathKind::Slo => 10,
+        PathKind::Migration => 9,
+        PathKind::Fixture => 8,
+        PathKind::Environment => 7,
         PathKind::Benchmark => 6,
         PathKind::Test => 5,
         PathKind::Format => 4,
