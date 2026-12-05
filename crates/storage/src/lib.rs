@@ -579,10 +579,12 @@ CREATE INDEX routing_refusals_by_job
 /// invalidates only the units that depend on it. The outcome is nullable because a
 /// unit can exist before it is judged; a NULL is `unreviewed`, never a pass. A
 /// dependency row is one symbol identity (`{file}#{name}`) or one path kind (`test`,
-/// `fixture`, `configuration`, `slo`, ...) the check declares at judging time. A file
-/// dependency is a kind, not a path a file reads: what a program reads needs program
-/// analysis, so the unit depends on every file of that kind, and the derived reason
-/// names the kind and the files that moved it. The state a read reports — current,
+/// `fixture`, `data`, `configuration`, `slo`, ...) the check declares at judging time.
+/// Data and configuration are separate kinds, so a regenerated fixture stales the
+/// judgement that read it and leaves a security judgement that declares configuration
+/// current. A file dependency is a kind, not a path a file reads: what a program
+/// reads needs program analysis, so the unit depends on every file of that kind, and
+/// the derived reason names the kind and the files that moved it. The state a read reports — current,
 /// stale or unreviewed — is derived from those rows and the pinned commits; no read
 /// rewrites a unit.
 ///
@@ -1091,30 +1093,32 @@ impl Staleness {
     }
 }
 
-/// One judgement recorded for a coverage unit.
-///
-/// The outcome is `None` for a unit that exists but was never judged; that is
-/// `unreviewed`, and it is never a pass. `symbols` and `files` are the concrete
-/// dependencies of the reviewed change at the scope the check's `invalidation`
-/// field declares at judging time. A symbol dependency is the changed definition; a
 /// How narrow a kind is, so a stale reason names the scope that moved rather than the
-/// broadest one that also covers it. `configuration` is last because it accepts data
-/// files in every directory and therefore says the least about a specific change.
+/// broadest one that also covers it. `configuration` is last because it covers whole
+/// families of files and therefore says the least about a specific change; `data` is
+/// just above it for the same reason.
 fn specificity(kind: PathKind) -> u8 {
     match kind {
-        PathKind::Slo => 8,
-        PathKind::Migration => 7,
-        PathKind::Fixture => 6,
-        PathKind::Benchmark => 5,
-        PathKind::Test => 4,
-        PathKind::Format => 3,
-        PathKind::Documentation => 2,
+        PathKind::Slo => 9,
+        PathKind::Migration => 8,
+        PathKind::Fixture => 7,
+        PathKind::Benchmark => 6,
+        PathKind::Test => 5,
+        PathKind::Format => 4,
+        PathKind::Documentation => 3,
+        PathKind::Data => 2,
         PathKind::Configuration => 1,
     }
 }
 
-/// file dependency is a path kind, so `not_applicable` and `inconclusive` rest on the
-/// same evidence a `passed` would.
+/// One judgement recorded for a coverage unit.
+///
+/// The outcome is `None` for a unit that exists but was never judged; that is
+/// `unreviewed`, and it is never a pass. `symbols` and `path_kinds` are the concrete
+/// dependencies of the reviewed change at the scope the check's `invalidation` field
+/// declares at judging time. A symbol dependency is the changed definition; a file
+/// dependency is a path kind, so `not_applicable` and `inconclusive` rest on the same
+/// evidence a `passed` would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageJudgement {
     /// Candidate the judgement belongs to.
@@ -6020,7 +6024,7 @@ fn matching_coverage_history(
         {
             continue;
         }
-        let symbols = stored_coverage_dependencies(connection, history_id)?;
+        let symbols = stored_coverage_history_symbols(connection, history_id)?;
         let path_kinds = stored_coverage_history_path_kinds(connection, history_id)?;
         let evidence =
             stored_coverage_evidence(connection, "coverage_history_evidence", history_id)?;
@@ -6064,6 +6068,24 @@ fn stored_coverage_path_kinds(connection: &Connection, owner: i64) -> Result<Vec
         "unit_id",
         owner,
         "path_kind",
+    )
+}
+
+/// The symbol dependencies recorded for one history row.
+///
+/// A history row's dependencies are its own: reading the current unit's rows would
+/// borrow another judgement's symbols, and a unit with no current row has none to
+/// borrow, which made every historical-only duplicate look new.
+fn stored_coverage_history_symbols(
+    connection: &Connection,
+    owner: i64,
+) -> Result<Vec<String>, Error> {
+    stored_coverage_kind(
+        connection,
+        "coverage_history_dependencies",
+        "history_id",
+        owner,
+        "symbol",
     )
 }
 

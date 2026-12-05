@@ -419,6 +419,8 @@ pub enum DependencyKind {
     TestFiles,
     /// Any changed migration or format definition.
     FormatFiles,
+    /// Any changed data path: fixtures, generated tables, exports.
+    DataFiles,
     /// Any changed configuration, deployment or dependency path.
     ConfigurationFiles,
     /// Any changed documentation path.
@@ -441,6 +443,7 @@ impl DependencyKind {
         match self {
             DependencyKind::TestFiles => &[PathKind::Test],
             DependencyKind::FormatFiles => &[PathKind::Migration, PathKind::Format],
+            DependencyKind::DataFiles => &[PathKind::Data],
             DependencyKind::ConfigurationFiles => &[PathKind::Configuration],
             DependencyKind::DocumentationFiles => &[PathKind::Documentation],
             DependencyKind::FixtureFiles => &[PathKind::Fixture],
@@ -473,11 +476,11 @@ const TEST_SYMBOLS_AND_FILES: &[DependencyKind] =
     &[DependencyKind::TestSymbols, DependencyKind::TestFiles];
 
 /// A test's external inputs are its own files and the data files it feeds on, so a
-/// changed configuration or fixture path invalidates a determinism judgement.
-const TEST_INPUTS: &[DependencyKind] = &[
-    DependencyKind::TestFiles,
-    DependencyKind::ConfigurationFiles,
-];
+/// changed fixture or data path invalidates a determinism judgement. Build and runtime
+/// configuration is a separate scope: a check that declares a sensitive asset must
+/// not be dragged by ordinary data churn, and a test must not be dragged by a deploy
+/// file it never reads.
+const TEST_INPUTS: &[DependencyKind] = &[DependencyKind::TestFiles, DependencyKind::DataFiles];
 const SOURCE_SYMBOLS: &[DependencyKind] = &[DependencyKind::SourceSymbols];
 const FORMAT_FILES: &[DependencyKind] = &[DependencyKind::FormatFiles];
 const FORMAT_SYMBOLS: &[DependencyKind] = &[DependencyKind::FormatSymbols];
@@ -497,9 +500,12 @@ const SLO_SCOPE: &[DependencyKind] =
 /// definition in the repository. A file dependency names a path kind and is
 /// kind-wide, so a test check depends on every test, fixture and data file that
 /// changes, a rollback check on every migration, format and configuration path, an
-/// SLO check on every SLO and instrumentation path, and a note is none of them. The
-/// fan-out is the accepted cost and is measured: regenerating one data file stales 11
-/// of the 62 installed checks, and a test fixture stales 13.
+/// SLO check on every SLO and instrumentation path, and a note is none of them.
+///
+/// Data and configuration are separate kinds because they move for different reasons:
+/// a fixture regenerated on every build is data, so it stales the judgement that read
+/// it and leaves a security judgement that declares configuration current. The
+/// fan-out of the split is measured in the catalog tests.
 const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
     // security identity
     ("identity symbols", SYMBOLS),

@@ -802,7 +802,7 @@ fn every_declared_file_dependency_names_a_path_kind() {
         ("test symbols", vec![PathKind::Test]),
         (
             "the external inputs they touch",
-            vec![PathKind::Test, PathKind::Configuration],
+            vec![PathKind::Test, PathKind::Data],
         ),
         ("fixtures and setup", vec![PathKind::Fixture]),
         ("benchmark artifacts", vec![PathKind::Benchmark]),
@@ -844,16 +844,15 @@ fn every_declared_file_dependency_names_a_path_kind() {
     assert_eq!(DependencyKind::FormatSymbols.path_kinds(), &[]);
 }
 
-/// A regenerated data file is a wide dependency, and this pins how wide.
+/// How wide each kind of path dependency is, stated as numbers.
 ///
-/// The cost is deliberate: a judgement that reads data must not survive the data
-/// changing, and a classification cannot know which files a program reads. It is
-/// stated as numbers so narrowing the rule to shrink it is a visible change, not a
-/// quiet one. Of the installed checks, a regenerated `fixtures/sample.csv` or
-/// `config/sample.yaml` stales 11, a `tests/fixtures/sample.json` stales 13, and a
-/// regenerated `config/slo.yaml` stales 11 (62 checks at this writing).
+/// Data and configuration are separate kinds, so the numbers show the split working:
+/// ordinary data churn does not stale a check that declares configuration, and a
+/// build or runtime configuration change does not stale a check that declares data.
+/// Pinning them makes widening or silently narrowing the classification a visible
+/// change.
 #[test]
-fn a_regenerated_data_file_stales_a_stated_share_of_the_catalog() {
+fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
     use std::collections::BTreeSet;
 
     use reviewgraph_core::catalog::{CHECKS, CheckRecord, dependency_kinds};
@@ -870,37 +869,63 @@ fn a_regenerated_data_file_stales_a_stated_share_of_the_catalog() {
             .collect()
     }
 
-    for (probe, expected) in [
-        ("fixtures/sample.csv", 11),
-        ("config/sample.yaml", 11),
-        ("tests/fixtures/sample.json", 13),
-        ("config/slo.yaml", 11),
-    ] {
+    fn staled_by(probe: &str) -> Vec<&'static str> {
         let kinds = path_kinds(probe);
-        let staled: Vec<&str> = CHECKS
+        CHECKS
             .iter()
             .filter(|record| !declared(record).is_disjoint(&kinds))
             .map(|record| record.id)
-            .collect();
+            .collect()
+    }
+
+    for (probe, expected) in [
+        // A committed fixture regenerated on every build.
+        ("testdata/build.csv", 1),
+        ("fixtures/sample.csv", 1),
+        // Ordinary data.
+        ("data/sample.csv", 1),
+        ("data/seed.dat", 1),
+        ("tests/fixtures/sample.json", 3),
+        // Build and runtime configuration.
+        ("config/sample.yaml", 10),
+        ("package.json", 10),
+        ("Cargo.toml", 10),
+        (".github/workflows/ci.yml", 10),
+        // An SLO definition and a migration.
+        ("config/slo.yaml", 10),
+        ("db/migrations/001_add.sql", 1),
+    ] {
+        let staled = staled_by(probe);
         assert_eq!(
             staled.len(),
             expected,
-            "`{probe}` ({kinds:?}) stales {staled:?} of {} checks",
+            "`{probe}` ({:?}) stales {staled:?} of {} checks",
+            path_kinds(probe),
             CHECKS.len()
         );
     }
 
-    // The wider classification is reported, so these concrete costs are visible.
-    for (probe, check) in [
-        ("fixtures/sample.csv", "correctness/test_determinism"),
-        ("fixtures/sample.csv", "resilience/rollback_reversibility"),
-        ("config/slo.yaml", "resilience/rollback_reversibility"),
-    ] {
-        let kinds = path_kinds(probe);
-        let record = reviewgraph_core::catalog::get(check).expect("the check is installed");
-        assert!(
-            !declared(record).is_disjoint(&kinds),
-            "`{probe}` is a kind `{check}` declares"
-        );
-    }
+    // The split is the point: a build fixture and ordinary data move the test check
+    // and nothing in the security lens, while configuration moves the security lens
+    // and not the test check.
+    let fixture = staled_by("testdata/build.csv");
+    assert!(
+        fixture.contains(&"correctness/test_determinism"),
+        "{fixture:?}"
+    );
+    assert!(
+        !fixture.iter().any(|check| check.starts_with("security/")),
+        "ordinary data churn does not stale a security judgement: {fixture:?}"
+    );
+    let configuration = staled_by("config/sample.yaml");
+    assert!(
+        configuration
+            .iter()
+            .any(|check| check.starts_with("security/")),
+        "a configuration change moves the security lens: {configuration:?}"
+    );
+    assert!(
+        !configuration.contains(&"correctness/test_determinism"),
+        "a configuration change is not data a test read: {configuration:?}"
+    );
 }

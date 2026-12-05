@@ -73,6 +73,7 @@ fn a_path_kind_round_trips_through_its_stable_name() {
         PathKind::Fixture,
         PathKind::Benchmark,
         PathKind::Documentation,
+        PathKind::Data,
         PathKind::Configuration,
         PathKind::Slo,
     ] {
@@ -84,27 +85,93 @@ fn a_path_kind_round_trips_through_its_stable_name() {
 }
 
 #[test]
-fn every_data_file_is_configuration_wherever_it_lives() {
-    // A judgement that reads data must not survive the data changing, so the
-    // extensions data arrives in are configuration whatever directory holds them.
+fn every_data_file_is_data_and_never_configuration() {
+    // A regenerated data file must stale the judgement that read it, and must not
+    // drag a check whose declared scope is build or runtime configuration.
     for path in [
         "data/seed.csv",
         "perf/throughput.csv",
-        "data/seed.json",
-        "ops/values.yaml",
-        "ops/values.yml",
-        "config/settings.toml",
+        "testdata/build.csv",
         "data/feed.xml",
+        "data/events.jsonl",
+        "data/report.tsv",
+        "data/seed.json",
+        "tests/fixtures/sample.json",
+        "tests/fixtures/sample.yaml",
+        "fixtures/sample.yml",
+        "spec/data/sample.json",
+    ] {
+        let kinds = path_kinds(path);
+        assert!(
+            kinds.contains(&PathKind::Data),
+            "`{path}` is a data file: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&PathKind::Configuration),
+            "`{path}` is data, not build or runtime configuration: {kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn a_build_or_runtime_configuration_file_is_configuration_and_never_data() {
+    for path in [
+        "package.json",
+        "tsconfig.json",
+        "Cargo.toml",
+        "config/settings.toml",
+        "ops/values.toml",
         "etc/app.ini",
         "etc/app.conf",
         "config/app.properties",
-        "data/report.tsv",
-        "data/events.jsonl",
+        ".github/workflows/ci.yml",
+        "config/sample.yaml",
+        "config/slo.yaml",
+        "ops/deploy.yaml",
     ] {
         let kinds = path_kinds(path);
         assert!(
             kinds.contains(&PathKind::Configuration),
-            "`{path}` is a data file: {kinds:?}"
+            "`{path}` configures a build or a runtime: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&PathKind::Data),
+            "`{path}` is configuration, not arbitrary data: {kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_file_is_data_by_the_fallback() {
+    // The extension of a file a judgement read is not evidence that it is source,
+    // documentation or configuration, so an unrecognized path falls back to data:
+    // evidence changing must invalidate the judgement that rested on it.
+    for path in [
+        "data/seed.dat",
+        "data/seed",
+        "data/sample.bin",
+        "fixtures/sample.bin",
+    ] {
+        let kinds = path_kinds(path);
+        assert!(
+            kinds.contains(&PathKind::Data),
+            "`{path}` falls back to data: {kinds:?}"
+        );
+    }
+    // Source code, documentation, configuration and format definitions are known.
+    for path in [
+        "lib.ts",
+        "src/main.rs",
+        "app/main.go",
+        "pkg/handler.py",
+        "notes/lunch.md",
+        "package.json",
+        "db/migrations/001_add.sql",
+    ] {
+        let kinds = path_kinds(path);
+        assert!(
+            !kinds.contains(&PathKind::Data),
+            "`{path}` is not unknown data: {kinds:?}"
         );
     }
 }
@@ -112,12 +179,16 @@ fn every_data_file_is_configuration_wherever_it_lives() {
 #[test]
 fn a_fixture_data_file_keeps_both_kinds() {
     let kinds = path_kinds("tests/fixtures/sample.json");
-    for kind in [PathKind::Test, PathKind::Fixture, PathKind::Configuration] {
+    for kind in [PathKind::Test, PathKind::Fixture, PathKind::Data] {
         assert!(
             kinds.contains(&kind),
             "a fixture data file is {kind:?} too: {kinds:?}"
         );
     }
+    assert!(
+        !kinds.contains(&PathKind::Configuration),
+        "a fixture is not a build configuration: {kinds:?}"
+    );
 }
 
 #[test]

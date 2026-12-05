@@ -1099,7 +1099,7 @@ fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
     let unit = state_of(&units, "correctness/test_determinism");
     assert_eq!(
         unit.judgement.path_kinds,
-        ["configuration", "fixture", "test"],
+        ["data", "fixture", "test"],
         "the declared kinds are the file dependency"
     );
     assert_eq!(unit.judgement.symbols, Vec::<String>::new());
@@ -1255,7 +1255,6 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
     for check in [
         "resilience/slo_compliance",
         "resilience/rollback_reversibility",
-        "correctness/test_determinism",
     ] {
         assert_eq!(
             state_of(&units, check).state,
@@ -1263,16 +1262,20 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
             "`{check}` declares a configuration kind"
         );
     }
+    assert_eq!(
+        state_of(&units, "correctness/test_determinism").state,
+        CoverageState::Current,
+        "a determinism check declares data, not configuration"
+    );
 
-    // A deploy path is configuration, so it moves every check that declares the
-    // kind — the cost is visible, not hidden behind one unit.
+    // A deploy path is configuration, so it moves the checks that declare the kind,
+    // and leaves the test check alone.
     write(repo, "ops/deploy.yaml", "replicas: 3\n");
     commit(repo, "change the deploy");
     let units = database
         .coverage_state(&fixture.candidate.id)
         .expect("read the coverage");
     for check in [
-        "correctness/test_determinism",
         "resilience/rollback_reversibility",
         "resilience/slo_compliance",
     ] {
@@ -1282,6 +1285,11 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
             "`{check}` declares a configuration kind"
         );
     }
+    assert_eq!(
+        state_of(&units, "correctness/test_determinism").state,
+        CoverageState::Current,
+        "a deploy file is not data the test read"
+    );
 }
 
 #[test]
@@ -1605,16 +1613,16 @@ fn a_changed_slo_configuration_stales_slo_and_every_configuration_check() {
         }),
         "the reason names the most specific kind that moved, not the broadest one"
     );
-    for check in [
-        "resilience/rollback_reversibility",
-        "correctness/test_determinism",
-    ] {
-        assert_eq!(
-            state_of(&units, check).state,
-            CoverageState::Stale,
-            "`{check}` declares the configuration kind"
-        );
-    }
+    assert_eq!(
+        state_of(&units, "resilience/rollback_reversibility").state,
+        CoverageState::Stale,
+        "a rollback check declares the configuration kind"
+    );
+    assert_eq!(
+        state_of(&units, "correctness/test_determinism").state,
+        CoverageState::Current,
+        "a determinism check declares data, not build or runtime configuration"
+    );
 }
 
 #[test]
@@ -1768,7 +1776,7 @@ fn a_determinism_test_reading_a_csv_data_file_is_staled_when_it_changes() {
     assert_eq!(
         unit.staleness,
         Some(Staleness::PathKind {
-            kind: reviewgraph_core::paths::PathKind::Configuration,
+            kind: reviewgraph_core::paths::PathKind::Data,
             files: vec!["data/seed.csv".to_owned()],
         })
     );
@@ -1838,4 +1846,187 @@ fn a_rollback_after_a_metrics_configuration_change_is_staled() {
             files: vec!["config/metrics.yaml".to_owned()],
         })
     );
+}
+
+/// A repository whose test reads a committed, generated data file, alongside a
+/// deployment configuration and an unknown-extension data file.
+fn fixture_with_generated_data() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         export const build = readFileSync('testdata/build.csv');\n",
+    );
+    write(repo, "testdata/build.csv", "id,value\n1,2\n");
+    write(repo, "data/seed.dat", "seed: one\n");
+    write(repo, "ops/deploy.yaml", "replicas: 1\n");
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    write(repo, "notes/lunch.md", "lunch: soup\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "tests/reader.test.ts",
+        "import { readFileSync } from 'node:fs';\n\
+         export const build = readFileSync('testdata/build.csv');\n\
+         export const seed = readFileSync('data/seed.dat');\n",
+    );
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    let head = commit(repo, "judged change");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_build_only_csv_stales_determinism_and_leaves_crypto_current() {
+    let fixture = fixture_with_generated_data();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for check in ["correctness/test_determinism", "security/crypto"] {
+        record(
+            &mut database,
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("record a judgement");
+    }
+
+    // The fixture is regenerated on every build. Determinism rests on the data, so
+    // it stales; crypto rests on build and runtime configuration, so it does not.
+    for refresh in 1..=2 {
+        write(
+            repo,
+            "testdata/build.csv",
+            &format!("id,value\n1,{}\n", refresh + 2),
+        );
+        commit(repo, "regenerate the build fixture");
+        let units = database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage");
+        let determinism = state_of(&units, "correctness/test_determinism");
+        assert_eq!(
+            determinism.state,
+            CoverageState::Stale,
+            "refresh {refresh}: the data the test read moved: {determinism:?}"
+        );
+        assert_eq!(
+            determinism.staleness,
+            Some(Staleness::PathKind {
+                kind: reviewgraph_core::paths::PathKind::Fixture,
+                files: vec!["testdata/build.csv".to_owned()],
+            }),
+            "the reason names the narrowest declared kind and the file"
+        );
+        assert_eq!(
+            state_of(&units, "security/crypto").state,
+            CoverageState::Current,
+            "refresh {refresh}: a build fixture is not a security asset"
+        );
+
+        // Re-judging restores the determinism unit, so the next refresh is a fresh
+        // judgement rather than the same stale one read twice.
+        record(
+            &mut database,
+            &fixture,
+            "correctness/test_determinism",
+            &repo_head(repo),
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("re-judge the test");
+    }
+}
+
+#[test]
+fn a_data_file_with_no_recognized_extension_stales_the_test_check() {
+    let fixture = fixture_with_generated_data();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+        &["test-source"],
+        false,
+    )
+    .expect("record a judgement");
+
+    // `.dat` is not a configuration extension and is not source, so the fallback
+    // makes it data: an unknown file a judgement read is evidence.
+    write(repo, "data/seed.dat", "seed: two\n");
+    commit(repo, "regenerate the seed");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Data,
+            files: vec!["data/seed.dat".to_owned()],
+        })
+    );
+}
+
+#[test]
+fn two_identical_historical_judgements_write_one_history_row() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    // A commit that is not the pinned head, judged only as history: there is no
+    // current unit row, so its dependencies cannot be borrowed from one.
+    write(repo, "lib.ts", "export function value() { return 9; }\n");
+    let older = commit(repo, "an older commit");
+    write(repo, "lib.ts", "export function value() { return 10; }\n");
+    commit(repo, "move the head");
+    for _ in 0..2 {
+        let recorded = record(
+            &mut database,
+            &fixture,
+            "correctness/behavior_contract",
+            &older,
+            "inconclusive",
+            &["intended-vs-observed"],
+            true,
+        )
+        .expect("record a historical judgement");
+        assert!(recorded.historical);
+    }
+    assert_eq!(
+        count(database.path(), "coverage_history"),
+        1,
+        "the second identical historical judgement is a duplicate, not a new row"
+    );
+    assert_eq!(count(database.path(), "coverage_units"), 0);
+}
+
+/// The current head commit of `repo`.
+fn repo_head(repo: &Path) -> String {
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
 }

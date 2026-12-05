@@ -16,30 +16,41 @@
 //! verdict. Routing keeps its own narrower reading of file kinds; this module is the
 //! one classifier both use.
 //!
-//! A path has a *set* of kinds, not one. The classification errs toward more on
-//! purpose and takes the wider reading every time the narrower one hid a stale
-//! verdict:
+//! A path has a *set* of kinds, not one, and data is not configuration. The
+//! classification errs toward more on purpose, but it keeps the two apart because
+//! they move for different reasons:
 //!
-//! - A data file (`.csv`, `.json`, `.yaml`, `.yml`, `.toml`, `.xml`, `.ini`, `.conf`,
-//!   `.properties`, `.tsv`, `.jsonl`, `.ndjson`) is configuration wherever it lives,
-//!   so a determinism test reading `data/seed.csv` is staled when the data is
-//!   regenerated.
+//! - [`PathKind::Data`] is arbitrary data a judgement may read: `.csv`, `.tsv`,
+//!   `.xml`, `.jsonl` and `.ndjson` anywhere, and `.json`/`.yaml`/`.yml` under a data
+//!   directory (`data/`, `fixtures/`, `testdata/`, and the test directories).
+//! - [`PathKind::Configuration`] is what configures a build or a runtime:
+//!   `package.json`, `tsconfig.json`, `Cargo.toml`, `*.toml`, `*.ini`, `*.conf`,
+//!   `*.properties`, `.env*`, workflow files, and non-data files under `config/`.
+//! - An unrecognized path falls back to `Data`: what is not source code,
+//!   documentation, configuration or a format definition is evidence a judgement may
+//!   have read, and evidence that changes must invalidate it. `data/seed.dat` is data
+//!   by that rule rather than by an extension list.
 //! - An environment file is configuration by its name (`.env`, `.env.local`,
 //!   `.env.example`, `.env.production`). The name is classified; the file is never
 //!   opened.
-//! - An SLO definition is `slo` *and* `configuration`. The earlier choice to exclude
-//!   configuration so that "a changed SLO config stales SLO only" cost a real
-//!   rollback judgement, which did not notice a deployment-order change to
+//! - An SLO definition is `slo` *and* `configuration`: excluding configuration cost a
+//!   real rollback judgement, which did not notice a deployment-order change to
 //!   `config/metrics.yaml`.
-//! - `perf/` is a benchmark directory, like `bench/` and `benchmarks/`, so an
-//!   optimization judged on `perf/throughput.csv` is staled when it changes.
+//! - `perf/` is a benchmark directory, like `bench/` and `benchmarks/`.
 //!
-//! The cost is real and is not hidden. Measured over the installed checks (62 at this
-//! writing), one regenerated data file — `fixtures/sample.csv` or
-//! `config/sample.yaml` — stales 11 checks, a `tests/fixtures/sample.json` stales 13,
-//! and a regenerated `config/slo.yaml` stales 11. That is most of the security lens, which declares
-//! configuration paths, and it is the accepted price of not missing a changed input;
-//! narrowing the rule to shrink it is what left stale verdicts current.
+//! The split exists because the wider reading was measured and failed. When data was
+//! configuration, a fixture regenerated on every build (`testdata/build.csv`) staled
+//! 11 of the 62 installed checks — the whole security lens among them — so those
+//! checks could never become reusable in a repository that commits generated data.
+//!
+//! After the split, the measured fan-out (62 checks at this writing) is: a regenerated
+//! data file (`testdata/build.csv`, `fixtures/sample.csv`, `data/sample.csv`,
+//! `data/seed.dat`) stales 1 check, the determinism check; a test fixture
+//! `tests/fixtures/sample.json` stales 3; a configuration file (`config/sample.yaml`,
+//! `package.json`, `Cargo.toml`, a workflow) stales 10 — the seven security checks,
+//! rollback, SLO compliance and dead_code; an SLO definition stales 10; and a migration
+//! stales 1. Ordinary data churn no longer reaches the security lens, and the cost is
+//! stated here and pinned by the catalog tests rather than assumed.
 
 use std::collections::BTreeSet;
 
@@ -58,6 +69,12 @@ pub enum PathKind {
     Benchmark,
     /// Documentation and prose.
     Documentation,
+    /// Arbitrary data a judgement may read: fixtures, generated tables, exports.
+    ///
+    /// This is also the fallback kind: a path that is not source code, documentation,
+    /// configuration or a format definition is data, because an unknown file a
+    /// judgement read is evidence and evidence that changes must invalidate it.
+    Data,
     /// Configuration, deployment, dependency and instrumentation paths.
     Configuration,
     /// A service-level objective definition or its instrumentation.
@@ -78,6 +95,7 @@ impl PathKind {
             PathKind::Fixture => "fixture",
             PathKind::Benchmark => "benchmark",
             PathKind::Documentation => "documentation",
+            PathKind::Data => "data",
             PathKind::Configuration => "configuration",
             PathKind::Slo => "slo",
         }
@@ -92,6 +110,7 @@ impl PathKind {
             PathKind::Fixture,
             PathKind::Benchmark,
             PathKind::Documentation,
+            PathKind::Data,
             PathKind::Configuration,
             PathKind::Slo,
         ]
@@ -146,11 +165,30 @@ const CONFIGURATION_WORDS: &[&str] = &[
     "ci",
 ];
 
-/// The extensions configuration and data files carry, wherever they live.
+/// The extensions that are data wherever the file lives.
+const DATA_EXTENSIONS: &[&str] = &["csv", "tsv", "xml", "jsonl", "ndjson"];
+
+/// The extensions that are data only under a data directory, and configuration
+/// elsewhere (`package.json`, `tsconfig.json`, `config/settings.yaml`).
+const DATA_IN_DATA_DIRECTORY_EXTENSIONS: &[&str] = &["json", "yaml", "yml"];
+
+/// The directories that hold data rather than build or runtime configuration.
+const DATA_DIRECTORIES: &[&str] = &[
+    "data",
+    "fixtures",
+    "testdata",
+    "test",
+    "tests",
+    "__tests__",
+    "spec",
+    "specs",
+];
+
+/// The extensions configuration files carry.
 ///
-/// A judgement that reads data must not survive the data changing, so a data file is
-/// configuration in any directory: `data/seed.csv` and `perf/throughput.csv` are as
-/// much configuration as `ops/deploy.yaml`.
+/// A configuration file configures a build or a runtime; arbitrary data is
+/// [`PathKind::Data`] instead, so a check that declares a sensitive asset is not
+/// staled by a regenerated CSV.
 const CONFIGURATION_EXTENSIONS: &[&str] = &[
     "toml",
     "yaml",
@@ -161,11 +199,19 @@ const CONFIGURATION_EXTENSIONS: &[&str] = &[
     "env",
     "properties",
     "json",
-    "csv",
-    "tsv",
-    "xml",
-    "jsonl",
-    "ndjson",
+];
+
+/// The extensions a source-code file carries.
+///
+/// This is the one list that keeps a file out of the [`PathKind::Data`] fallback: a
+/// path this classifier does not recognize is data, because an unknown file a
+/// judgement read is evidence, and evidence that changes must invalidate it.
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "go", "py", "pyi", "rb", "java",
+    "kt", "kts", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "swift", "scala", "php", "sh",
+    "bash", "zsh", "fish", "lua", "pl", "pm", "ex", "exs", "erl", "hrl", "hs", "ml", "mli", "clj",
+    "cljs", "dart", "vue", "svelte", "sql", "proto", "graphql", "gql", "asm", "s", "zig", "nim",
+    "r", "jl", "groovy", "gradle", "cmake", "mk", "wat",
 ];
 
 /// The file names that are configuration whatever their extension.
@@ -203,19 +249,27 @@ const SLO_WORDS: &[&str] = &[
 ///   a word, so `perf/throughput.csv` is a benchmark.
 /// - **documentation**: naming `doc`, `docs` or `documentation` as a word, or
 ///   carrying a `md`, `markdown`, `rst`, `adoc` or `txt` extension.
+/// - **data**: carrying a `csv`, `tsv`, `xml`, `jsonl` or `ndjson` extension anywhere,
+///   carrying a `json`, `yaml` or `yml` extension under a `data`, `fixtures`,
+///   `testdata`, `test`, `tests`, `__tests__`, `spec` or `specs` directory, or being
+///   any other path that is neither source code, documentation, configuration nor a
+///   format definition. The fallback is data because an unknown file a judgement read
+///   is evidence.
 /// - **configuration**: naming one of the configuration words (configuration,
 ///   deployment, helm, kubernetes, terraform, docker, compose, pipeline, workflow,
 ///   dependency, lock, ci, settings) as a word, carrying a `toml`, `yaml`, `yml`,
-///   `ini`, `conf`, `cfg`, `env`, `properties`, `json`, `csv`, `tsv`, `xml`, `jsonl`
-///   or `ndjson` extension, being a `Dockerfile`, `Makefile`, `Justfile` or
-///   `Procfile`, or being an environment file whose name starts with `.env`. Data
-///   files are configuration in every directory.
+///   `ini`, `conf`, `cfg`, `env`, `properties` or `json` extension unless the file is
+///   data, being a `Dockerfile`, `Makefile`, `Justfile` or `Procfile`, or being an
+///   environment file whose name starts with `.env`.
 /// - **slo**: naming an SLO, monitoring, telemetry, metric, instrumentation,
 ///   observability, alert or dashboard word. An SLO path is also configuration.
 ///
+/// A source-code file is the one thing the data fallback leaves alone; the extension
+/// list is the explicit statement of what source code is.
+///
 /// A path can be several kinds at once: `tests/fixtures/sample.json` is a test, a
-/// fixture and configuration, and `config/slo.yaml` is configuration and SLO. A
-/// source file can be none of them. A word
+/// fixture and data, and `config/slo.yaml` is configuration and SLO. A source file can
+/// be none of them. A word
 /// starts and ends at a non-alphanumeric character, and a plural or a continuation
 /// suffix ends it too: `migrations` names `migration`, while `middle` does not name
 /// `ddl`.
@@ -248,8 +302,13 @@ pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
     if names(DOCUMENTATION_WORDS) || DOCUMENTATION_EXTENSIONS.contains(&extension) {
         kinds.insert(PathKind::Documentation);
     }
+    let data = DATA_EXTENSIONS.contains(&extension)
+        || (DATA_IN_DATA_DIRECTORY_EXTENSIONS.contains(&extension) && under(DATA_DIRECTORIES));
+    if data {
+        kinds.insert(PathKind::Data);
+    }
     if names(CONFIGURATION_WORDS)
-        || CONFIGURATION_EXTENSIONS.contains(&extension)
+        || (!data && CONFIGURATION_EXTENSIONS.contains(&extension))
         || CONFIGURATION_NAMES.contains(&name)
         // An environment file is classified by its name and never opened.
         || name.starts_with(".env")
@@ -261,6 +320,17 @@ pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
         // metrics definition is exactly what a rollback judgement has to notice.
         kinds.insert(PathKind::Slo);
         kinds.insert(PathKind::Configuration);
+    }
+    // The fallback is data: an unrecognized file that a judgement read is evidence,
+    // and evidence changing must invalidate the judgement. Only source code,
+    // documentation, configuration and format definitions are known well enough to
+    // stay out of it.
+    let known = kinds.contains(&PathKind::Documentation)
+        || kinds.contains(&PathKind::Configuration)
+        || kinds.contains(&PathKind::Format)
+        || kinds.contains(&PathKind::Migration);
+    if !known && !SOURCE_EXTENSIONS.contains(&extension) {
+        kinds.insert(PathKind::Data);
     }
     kinds
 }
