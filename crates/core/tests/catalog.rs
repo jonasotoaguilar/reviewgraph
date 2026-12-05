@@ -7,7 +7,8 @@
 //! neither is a pass.
 
 use reviewgraph_core::catalog::{
-    self, CATALOG_VERSION, CHECKS, CheckRecord, Evidence, FindingCondition, Outcome, OutcomeRules,
+    self, CATALOG_VERSION, CHECKS, CatalogError, CheckRecord, Evidence, FindingCondition, Outcome,
+    OutcomeRules,
 };
 use reviewgraph_core::contract::CHECK_OUTCOMES;
 
@@ -427,6 +428,133 @@ fn an_outcome_rule_may_not_name_another_outcome() {
     let message = format!("{error:?}");
     assert!(message.contains("not_applicable"), "{message}");
     assert!(message.contains("passed"), "{message}");
+}
+
+fn rule_naming(outcome: Outcome, text: &'static str, base: OutcomeRules) -> OutcomeRules {
+    match outcome {
+        Outcome::Passed => OutcomeRules {
+            passed: text,
+            ..base
+        },
+        Outcome::Failed => OutcomeRules {
+            failed: text,
+            ..base
+        },
+        Outcome::NotApplicable => OutcomeRules {
+            not_applicable: text,
+            ..base
+        },
+        Outcome::Inconclusive => OutcomeRules {
+            inconclusive: text,
+            ..base
+        },
+    }
+}
+
+/// Each outcome's spelling in lowercase and uppercase.
+const OUTCOME_CASES: &[(&'static str, &'static str)] = &[
+    ("passed", "PASSED"),
+    ("failed", "FAILED"),
+    ("not_applicable", "NOT_APPLICABLE"),
+    ("inconclusive", "INCONCLUSIVE"),
+];
+
+#[test]
+fn outcome_prose_names_another_outcome_only_case_insensitively_and_whole() {
+    let original = *record("correctness/test_determinism");
+
+    for (lower, upper) in OUTCOME_CASES {
+        let named = Outcome::ALL
+            .iter()
+            .find(|outcome| outcome.as_str() == *lower)
+            .copied()
+            .expect("a known outcome spelling");
+
+        // A rule may name its own outcome in any casing.
+        for text in [*lower, *upper] {
+            let record = CheckRecord {
+                outcomes: rule_naming(named, text, original.outcomes),
+                ..original
+            };
+            record.validate().unwrap_or_else(|error| {
+                panic!(
+                    "`{}` naming itself in {text:?} is fine: {error:?}",
+                    named.as_str()
+                )
+            });
+        }
+
+        // Every other outcome is refused in either casing.
+        for held in Outcome::ALL {
+            if held == named {
+                continue;
+            }
+            for text in [*lower, *upper] {
+                let record = CheckRecord {
+                    outcomes: rule_naming(held, text, original.outcomes),
+                    ..original
+                };
+                match record.validate() {
+                    Err(CatalogError::ContradictoryOutcome { outcome, names, .. }) => {
+                        assert_eq!(outcome, held.as_str());
+                        assert_eq!(names, named.as_str());
+                    }
+                    other => panic!(
+                        "`{}` naming `{}` in {text:?} was accepted: {other:?}",
+                        held.as_str(),
+                        named.as_str()
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn outcome_prose_with_punctuation_still_names_the_outcome() {
+    let original = *record("correctness/test_determinism");
+    for text in [
+        "Record (PASSED),",
+        "Record \"Passed\"!",
+        "the result: passed.",
+    ] {
+        let record = CheckRecord {
+            outcomes: rule_naming(Outcome::Failed, text, original.outcomes),
+            ..original
+        };
+        assert!(
+            matches!(
+                record.validate(),
+                Err(CatalogError::ContradictoryOutcome {
+                    outcome: "failed",
+                    names: "passed",
+                    ..
+                })
+            ),
+            "{text:?} names passed"
+        );
+    }
+}
+
+#[test]
+fn a_word_merely_containing_an_outcome_is_not_a_name() {
+    let original = *record("correctness/test_determinism");
+    let cases: &[(Outcome, &'static str)] = &[
+        (Outcome::Failed, "the unsurpassed baseline"),
+        (Outcome::Passed, "the unfailed attempt"),
+        (Outcome::Passed, "not_applicable_extra is documentation"),
+        (Outcome::Passed, "inconclusively reported"),
+        (Outcome::Failed, "the suite passes"),
+    ];
+    for (held, text) in cases {
+        let record = CheckRecord {
+            outcomes: rule_naming(*held, text, original.outcomes),
+            ..original
+        };
+        record
+            .validate()
+            .unwrap_or_else(|error| panic!("{text:?} does not name an outcome: {error:?}"));
+    }
 }
 
 #[test]

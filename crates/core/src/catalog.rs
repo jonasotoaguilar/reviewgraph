@@ -279,7 +279,7 @@ impl CheckRecord {
         for outcome in Outcome::ALL {
             let rule = self.outcomes.rule(outcome);
             for other in Outcome::ALL {
-                if other != outcome && rule.contains(other.as_str()) {
+                if other != outcome && names_outcome(rule, other.as_str()) {
                     return Err(CatalogError::ContradictoryOutcome {
                         check: self.id,
                         outcome: outcome.as_str(),
@@ -362,6 +362,25 @@ impl CheckRecord {
         }
         Ok(())
     }
+}
+
+/// Whether `text` names `outcome` as a standalone word, ignoring case.
+///
+/// A word boundary is any character that is not alphanumeric and not `_`.
+/// Therefore `PASSED`, `(passed),` and `not_applicable.` name an outcome, while
+/// `unsurpassed`, `inconclusively` and `not_applicable_extra` do not.
+fn names_outcome(text: &str, outcome: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices(outcome).any(|(index, matched)| {
+        let before = lower[..index].chars().next_back();
+        let after = lower[index + matched.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
+/// Whether `character` is part of a word for outcome-name matching.
+fn is_word(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 /// Validate a catalog: every record must be usable and every identifier unique.
