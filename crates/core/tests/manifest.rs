@@ -151,6 +151,49 @@ fn the_prompt_states_every_field_of_every_check_the_lens_owns() {
 }
 
 #[test]
+fn the_prompt_states_the_history_gate_before_the_related_query() {
+    // FR-27's gate is observable: history stays locked until the analysis is
+    // persisted, so the prompt must say so before it names `rg_related`.
+    const GATE: &str = "History unlocks only after your analysis is persisted.";
+
+    for lens in LENSES {
+        let prompt = lens_manifest(lens)
+            .unwrap_or_else(|error| panic!("`{lens}`: {error}"))
+            .prompt();
+
+        let analysis = prompt
+            .text
+            .find("rg_analysis")
+            .expect("the sequence names rg_analysis");
+        let gate = prompt
+            .text
+            .find(GATE)
+            .unwrap_or_else(|| panic!("the `{lens}` prompt states the gate"));
+        let related = prompt
+            .text
+            .find("rg_related")
+            .expect("the sequence names rg_related");
+        assert!(
+            analysis < gate && gate < related,
+            "the gate sits between the analysis and the related query for `{lens}`: {}",
+            prompt.text
+        );
+
+        // The consequence of querying early, and what the reviewer must do.
+        for consequence in [
+            "fails and is recorded as a protocol violation",
+            "record the analysis first",
+        ] {
+            assert!(
+                prompt.text.contains(consequence),
+                "the `{lens}` prompt states `{consequence}`: {}",
+                prompt.text
+            );
+        }
+    }
+}
+
+#[test]
 fn the_prompt_carries_the_full_fr27_sequence_and_no_pass_rules() {
     for lens in LENSES {
         let prompt = lens_manifest(lens)

@@ -263,6 +263,36 @@ fn the_builtin_resilience_manifest_lists_rollback_reversibility_or_fails_naming_
 }
 
 #[test]
+fn every_lens_prompt_states_the_history_gate_before_the_related_query() {
+    // FR-27's gate, as the PRD states it: the daemon persists the analysis and
+    // only then unlocks history, so a query before that point fails and is
+    // recorded as a protocol violation.
+    for lens in LENSES {
+        let prompt = prompt_json(lens);
+        let text = prompt["text"].as_str().expect("the prompt is text");
+
+        let gate = text.find("History unlocks only after your analysis is persisted.");
+        let gate = gate.unwrap_or_else(|| panic!("the `{lens}` prompt states the gate: {text}"));
+        let related = text
+            .find("rg_related")
+            .expect("the sequence names rg_related");
+        assert!(
+            gate < related,
+            "the gate comes before the first related query for `{lens}`: {text}"
+        );
+        for consequence in [
+            "fails and is recorded as a protocol violation",
+            "record the analysis first",
+        ] {
+            assert!(
+                text.contains(consequence),
+                "the `{lens}` prompt states `{consequence}`: {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_lens_prompt_carries_the_fr27_sequence_in_order() {
     for lens in LENSES {
         let prompt = prompt_json(lens);

@@ -169,11 +169,12 @@ impl LensManifest<'_> {
     }
 }
 
-/// FR-27 steps 1 to 3 and the empty-related-set rule, in the PRD's order: the
-/// reviewer judges on the current evidence first, the engine chooses what it may
-/// compare against, and only then may it submit.
+/// FR-27 steps 1 to 3, the history gate that separates step 1 from step 2 and
+/// the empty-related-set rule, in the PRD's order: the reviewer judges on the
+/// current evidence first, history unlocks only once that analysis is persisted,
+/// the engine chooses what it may compare against, and only then may it submit.
 const ORDER_RULES: &str = "Order of work (FR-27):
-1. Judge the change on the current evidence first and keep the analysis independent: record the checks you evaluated, their outcomes and your own findings with their evidence through rg_analysis.\n2. Then call rg_related; the engine, not the reviewer, chooses the related set, and only findings whose scope intersects this commit come back.\n3. Then compare both and submit your new findings and any proposed operations on existing ones together through rg_submit.\n4. When no related finding exists the related set is empty, reconciliation is skipped, and the analysis still stands as recorded.";
+1. Judge the change on the current evidence first and keep the analysis independent: record the checks you evaluated, their outcomes and your own findings with their evidence through rg_analysis.\nHistory unlocks only after your analysis is persisted. A related query before that point fails and is recorded as a protocol violation, so record the analysis first.\n2. Then call rg_related; the engine, not the reviewer, chooses the related set, and only findings whose scope intersects this commit come back.\n3. Then compare both and submit your new findings and any proposed operations on existing ones together through rg_submit.\n4. When no related finding exists the related set is empty, reconciliation is skipped, and the analysis still stands as recorded.";
 
 /// FR-28's S3: a check is judged at the revision under review or not at all.
 const NO_INHERITED_PASS_RULE: &str = "A check never passes by inheritance: a new or changed check starts unreviewed until it is evaluated at the current revision.";
