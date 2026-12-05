@@ -13,6 +13,8 @@
 //! the record declares. And the outcomes are an explicit set: only `passed` is
 //! a pass, so `not_applicable` and `inconclusive` cannot be read as one.
 
+use crate::contract::LENSES;
+
 /// The catalog version. The whole catalog is versioned as one unit for now, so
 /// every record carries this version.
 pub const CATALOG_VERSION: u32 = 2;
@@ -194,6 +196,22 @@ pub enum CatalogError {
         /// The lens the record claims.
         lens: &'static str,
     },
+    /// The record claims a lens the catalog does not register.
+    UnregisteredLens {
+        /// The check being validated.
+        check: &'static str,
+        /// The lens the record claims.
+        lens: &'static str,
+    },
+    /// An outcome rule's prose names another outcome, so it contradicts itself.
+    ContradictoryOutcome {
+        /// The check being validated.
+        check: &'static str,
+        /// The outcome whose rule was read.
+        outcome: &'static str,
+        /// The other outcome its prose names.
+        names: &'static str,
+    },
     /// A finding condition requires evidence the record does not declare.
     UnnamedEvidence {
         /// The check being validated.
@@ -230,6 +248,12 @@ impl CheckRecord {
             });
         }
         let prefix = format!("{}/", self.lens);
+        if !LENSES.contains(&self.lens) {
+            return Err(CatalogError::UnregisteredLens {
+                check: self.id,
+                lens: self.lens,
+            });
+        }
         if !self.id.starts_with(&prefix) {
             return Err(CatalogError::LensMismatch {
                 check: self.id,
@@ -249,6 +273,19 @@ impl CheckRecord {
                     check: self.id,
                     field,
                 });
+            }
+        }
+        // An outcome's rule is prose, but it may not say another outcome holds.
+        for outcome in Outcome::ALL {
+            let rule = self.outcomes.rule(outcome);
+            for other in Outcome::ALL {
+                if other != outcome && rule.contains(other.as_str()) {
+                    return Err(CatalogError::ContradictoryOutcome {
+                        check: self.id,
+                        outcome: outcome.as_str(),
+                        names: other.as_str(),
+                    });
+                }
             }
         }
         if self.evidence_required.is_empty() {
@@ -493,10 +530,10 @@ const MAINTAINABILITY: V1Group = V1Group {
 const PERFORMANCE: V1Group = V1Group {
     lens: "performance",
     purpose: "The change introduces no meaningful resource, latency or scalability regression.",
-    applies_when: "Changed code or contracts reach workload-sensitive loops, queries, allocation, caches or call frequency",
+    applies_when: "Changed code or contracts reach workload-sensitive loops, queries, allocation, caches, contention or call frequency",
     evidence: &[Evidence::new(
         "workload",
-        "workload and cardinality assumptions, loops/queries, allocation, call frequency, measurements if available",
+        "workload and cardinality assumptions, loops/queries, allocation, call frequency, measurements if available; no invented timings",
     )],
     finding: &[FindingCondition {
         condition: V1_FINDING,
@@ -522,7 +559,7 @@ const TEST_IMPLEMENTATION_COUPLING: CheckRecord = CheckRecord {
     ],
     finding_requires: &[FindingCondition {
         condition: "An assertion that breaks under a behavior-preserving refactor, shown against the concrete internal symbol",
-        requires: &["assertions", "production-symbols"],
+        requires: &["test-source", "assertions", "production-symbols"],
     }],
     outcomes: OutcomeRules::standard(),
     invalidation: &[
@@ -545,7 +582,7 @@ const TEST_DETERMINISM: CheckRecord = CheckRecord {
     ],
     finding_requires: &[FindingCondition {
         condition: "An uncontrolled input that reaches an assertion, or an assertion on a non-deterministic order",
-        requires: &["test-source", "uncontrolled-inputs"],
+        requires: &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     }],
     outcomes: OutcomeRules::standard(),
     invalidation: &[
@@ -619,7 +656,7 @@ const NAMING_CONTRACT: CheckRecord = CheckRecord {
     ],
     finding_requires: &[FindingCondition {
         condition: "The name states an action or contract the implementation contradicts, shown by the code path",
-        requires: &["definition", "callers"],
+        requires: &["definition", "callers", "sibling-conventions"],
     }],
     outcomes: OutcomeRules::standard(),
     invalidation: &[
@@ -665,7 +702,7 @@ const SLO_COMPLIANCE: CheckRecord = CheckRecord {
     ],
     finding_requires: &[FindingCondition {
         condition: "A quantifiable breach traceable to the change, not an assumed one",
-        requires: &["slo-definition", "measured-impact"],
+        requires: &["slo-definition", "covered-path", "measured-impact"],
     }],
     outcomes: OutcomeRules {
         passed: PASSED_RULE,
@@ -694,7 +731,7 @@ const UNMEASURED_OPTIMIZATION: CheckRecord = CheckRecord {
         ),
         Evidence::new(
             "benchmark-measurement",
-            "any benchmark or measurement present",
+            "any benchmark or measurement present, or an explicit statement that no measurement is present",
         ),
     ],
     finding_requires: &[FindingCondition {

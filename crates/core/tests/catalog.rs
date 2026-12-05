@@ -7,7 +7,7 @@
 //! neither is a pass.
 
 use reviewgraph_core::catalog::{
-    self, CATALOG_VERSION, CHECKS, CheckRecord, Evidence, FindingCondition, Outcome,
+    self, CATALOG_VERSION, CHECKS, CheckRecord, Evidence, FindingCondition, Outcome, OutcomeRules,
 };
 use reviewgraph_core::contract::CHECK_OUTCOMES;
 
@@ -331,6 +331,102 @@ fn a_record_without_evidence_or_a_finding_condition_is_rejected() {
         ..original
     };
     assert!(empty_item.validate().is_err());
+}
+
+#[test]
+fn every_v2_finding_requires_the_evidence_its_row_names() {
+    for (id, _, _) in V2_CHECKS {
+        let record = record(id);
+        let declared: std::collections::BTreeSet<&str> = record
+            .evidence_required
+            .iter()
+            .map(|evidence| evidence.id)
+            .collect();
+        let required: std::collections::BTreeSet<&str> = record
+            .finding_requires
+            .iter()
+            .flat_map(|condition| condition.requires.iter().copied())
+            .collect();
+        assert_eq!(
+            required, declared,
+            "`{id}` can only find on the evidence its row names"
+        );
+    }
+
+    // Documenting that no measurement was taken satisfies the benchmark
+    // evidence; requiring an artifact would make the no-measurement branch
+    // impossible to judge.
+    let benchmark = record("performance/unmeasured_optimization")
+        .evidence_required
+        .iter()
+        .find(|evidence| evidence.id == "benchmark-measurement")
+        .expect("the row names benchmark evidence");
+    assert!(
+        benchmark.description.contains("no measurement is present"),
+        "documenting no measurement is enough: {}",
+        benchmark.description
+    );
+}
+
+#[test]
+fn a_lens_outside_the_registered_five_is_rejected() {
+    let original = *record("resilience/slo_compliance");
+
+    let unregistered = CheckRecord {
+        id: "observability/slo_compliance",
+        lens: "observability",
+        ..original
+    };
+    let error = unregistered
+        .validate()
+        .expect_err("a lens the catalog does not register is not a record");
+    let message = format!("{error:?}");
+    assert!(message.contains("observability"), "{message}");
+
+    let wrong_namespace = CheckRecord {
+        lens: "correctness",
+        ..original
+    };
+    let error = wrong_namespace
+        .validate()
+        .expect_err("the lens must also own the identifier's namespace");
+    let message = format!("{error:?}");
+    assert!(message.contains("correctness"), "{message}");
+}
+
+#[test]
+fn performance_applicability_covers_contention_and_keeps_the_timing_guardrail() {
+    let contention = record("performance/contention");
+    assert!(
+        contention.applies_when.contains("contention"),
+        "a contention-only change reaches the check: {}",
+        contention.applies_when
+    );
+    assert!(
+        contention
+            .evidence_required
+            .iter()
+            .any(|evidence| evidence.description.contains("no invented timings")),
+        "the Performance row keeps its no-invented-timings guardrail"
+    );
+}
+
+#[test]
+fn an_outcome_rule_may_not_name_another_outcome() {
+    let original = *record("correctness/test_determinism");
+    let contradictory = CheckRecord {
+        outcomes: OutcomeRules {
+            not_applicable: "the check passed without the required evidence",
+            ..original.outcomes
+        },
+        ..original
+    };
+    let error = contradictory
+        .validate()
+        .expect_err("a not_applicable rule cannot say the check passed");
+    let message = format!("{error:?}");
+    assert!(message.contains("not_applicable"), "{message}");
+    assert!(message.contains("passed"), "{message}");
 }
 
 #[test]
