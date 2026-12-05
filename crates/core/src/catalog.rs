@@ -190,8 +190,8 @@ pub enum Observation {
     /// A symbol definition exists in both commits with different definition
     /// text.
     SymbolChanged,
-    /// A symbol exists at the candidate head under a name it did not have at
-    /// the base.
+    /// A symbol exists at the candidate head under a name, a path, or both, that
+    /// it did not have at the base.
     SymbolRenamed,
     /// A symbol's signature changed.
     SignatureChanged,
@@ -303,13 +303,14 @@ impl Observation {
             .map(|observation| observation.name())
     }
 
-    /// Whether the engine derives this observation from the pinned change.
+    /// Whether the engine derives this observation from the pinned change, so a
+    /// router's declaration of it is ignored in favour of the read.
     ///
-    /// A derived observation is one the committed diff answers by itself: a
-    /// changed test file, a migration, a schema version, a definition added or
-    /// changed, a caller the change removed. Everything else is a property of
-    /// the change the engine cannot read structurally, so a router declares it
-    /// and a declaration of a derived one is ignored in favour of the read.
+    /// The committed diff answers these by itself: a changed test file, a
+    /// migration or a format path, a definition added, changed, renamed or moved,
+    /// a definition whose only caller went away, and the callers such a change
+    /// altered. [`crate::route::derive`] states the whole boundary, including the
+    /// observations that stay declared-only.
     pub const fn derived(self) -> bool {
         matches!(
             self,
@@ -318,6 +319,7 @@ impl Observation {
                 | Observation::FormatChange
                 | Observation::SymbolAdded
                 | Observation::SymbolChanged
+                | Observation::SymbolRenamed
                 | Observation::SoleCallerRemoved
                 | Observation::StructureChange
         )

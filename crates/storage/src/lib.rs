@@ -1141,6 +1141,9 @@ pub struct ProtocolViolation {
 }
 
 /// Whether the stored decision is exactly the plan submitted again.
+///
+/// A declaration the engine ignored is not part of the effective plan, so a
+/// replay that changes only one is still a duplicate of the decision it repeated.
 fn decision_matches(
     connection: &Connection,
     repository_id: i64,
@@ -2584,6 +2587,18 @@ impl Database {
             "finished" => return Err(Error::JobAlreadyFinished { id: id.to_owned() }),
             "failed" => return Err(Error::JobAlreadyFailed { id: id.to_owned() }),
             _ => {}
+        }
+        // A claim that lost its lease can neither decide nor record anything, so
+        // liveness is settled before the evidence is read or a row is written: an
+        // expired or foreign claim leaves the store exactly as it found it.
+        let live: bool = transaction.query_row(
+            "SELECT lease_expires_at IS NOT NULL AND lease_expires_at > datetime('now')
+               FROM jobs WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !live {
+            return Err(Error::JobLeaseExpired { id: id.to_owned() });
         }
         let generation = candidate_generation(&transaction, repository_id, &job.candidate_id)?;
         // A decision for a superseded generation cannot be applied to the
@@ -5278,6 +5293,20 @@ fn record_route_refusal(
     generation: i64,
     unapplicable: &route::Unapplicable,
 ) -> Result<(), Error> {
+    // A refusal that repeats the previous one for this claim and plan writes
+    // nothing: the answer is the same one, and repeating it must not grow the
+    // history a router could otherwise inflate by resubmitting.
+    let previous: Option<(String, String)> = connection
+        .query_row(
+            "SELECT check_id, reason FROM routing_refusals
+              WHERE repository_id = ?1 AND job_id = ?2 ORDER BY id DESC LIMIT 1",
+            params![repository_id, job.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if previous == Some((unapplicable.check.to_owned(), unapplicable.message())) {
+        return Ok(());
+    }
     connection.execute(
         "INSERT INTO routing_refusals
             (repository_id, job_id, candidate_id, commit_sha, generation, check_id, reason, recorded_at)

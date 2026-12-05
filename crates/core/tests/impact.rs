@@ -1,8 +1,8 @@
 //! Behaviour of the committed-tree reader and the structural impact queries.
 
 use reviewgraph_core::{
-    Caller, ChangeImpact, ChangedSymbol, CommittedSources, Error, Reach, ReachGap, ReachGapReason,
-    ReachableCaller, StructuralGraph, SymbolChange, SymbolKind, UnresolvedCall,
+    Caller, ChangeImpact, ChangedSymbol, CommittedSources, Error, MovedDefinition, Reach, ReachGap,
+    ReachGapReason, ReachableCaller, StructuralGraph, SymbolChange, SymbolKind, UnresolvedCall,
     read_committed_sources,
 };
 use std::fs;
@@ -605,6 +605,16 @@ fn reports_changed_symbols_and_their_caller_delta_against_the_candidate_head() {
                 name: "kept".into(),
                 line: 2,
             }],
+            // `removed` and `added` carry the same text: one definition under
+            // another name, not an addition beside a removal.
+            moved: vec![MovedDefinition {
+                from_file: "src/api.ts".into(),
+                from_name: "removed".into(),
+                to_file: "src/api.ts".into(),
+                to_name: "added".into(),
+                signature_changed: false,
+            }],
+            orphaned: vec![],
         }
     );
 }
@@ -855,6 +865,8 @@ fn reports_bounded_reach_and_gaps_for_each_changed_symbol() {
                 },
             ],
             unresolved: vec![],
+            moved: vec![],
+            orphaned: vec![],
         }
     );
 }

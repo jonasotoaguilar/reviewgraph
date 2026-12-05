@@ -37,7 +37,7 @@ pub use graph::{
     Callee, Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,
     StructuralGraph, UnresolvedCall, is_query_target_kind, is_resolved_tier,
 };
-pub use impact::{ChangeImpact, ChangedSymbol, SymbolChange};
+pub use impact::{ChangeImpact, ChangedSymbol, MovedDefinition, OrphanedDefinition, SymbolChange};
 pub use size::{
     CommitSize, DEFAULT_MAX_CHANGED_LINES, FileSize, NORMAL_MAX_CHANGED_LINES, SizeClass,
     validate_max_changed_lines,

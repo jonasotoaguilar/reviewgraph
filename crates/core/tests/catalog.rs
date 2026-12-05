@@ -631,6 +631,7 @@ fn the_engine_reads_only_the_observations_the_committed_diff_answers() {
             "test_change",
             "symbol_added",
             "symbol_changed",
+            "symbol_renamed",
             "sole_caller_removed",
             "migration",
             "format_change",

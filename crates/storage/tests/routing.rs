@@ -999,3 +999,93 @@ fn a_replay_that_changes_only_its_declarations_is_not_the_same_plan() {
         Err(Error::RouteReplayMismatch { .. })
     ));
 }
+
+/// A plan whose only check no change makes applicable: nothing is declared, and
+/// the commit touches nothing a performance criterion names.
+fn not_applicable_plan(fixture: &Fixture) -> RoutingPlan {
+    RoutingPlan {
+        candidate_id: fixture.candidate.id.clone(),
+        commit: fixture.commit.clone(),
+        risk: "low".to_owned(),
+        reviews: vec![ReviewSelection {
+            lens: "performance".to_owned(),
+            checks: vec!["performance/unmeasured_optimization".to_owned()],
+            symbols: Vec::new(),
+            reason: None,
+        }],
+        skipped: Vec::new(),
+        declared: Vec::new(),
+    }
+}
+
+#[test]
+fn repeating_an_identical_refusal_records_it_once_and_answers_the_same_way() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    let plan = not_applicable_plan(&fixture);
+
+    let first = database
+        .submit_route(repo, &router.id, &token, &plan)
+        .expect_err("the named check does not apply");
+    let first = first.to_string();
+    for _ in 0..99 {
+        let repeated = database
+            .submit_route(repo, &router.id, &token, &plan)
+            .expect_err("the same refusal answers the same way");
+        assert_eq!(repeated.to_string(), first, "the answer is idempotent");
+    }
+    assert_eq!(
+        count(database.path(), "routing_refusals"),
+        1,
+        "a router cannot grow the history by repeating itself"
+    );
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+
+    // A genuinely different refusal is its own row.
+    let mut different = not_applicable_plan(&fixture);
+    different.reviews[0].checks = vec!["performance/scaling".to_owned()];
+    let other = database
+        .submit_route(repo, &router.id, &token, &different)
+        .expect_err("the other performance check does not apply either");
+    assert_ne!(other.to_string(), first);
+    assert_eq!(count(database.path(), "routing_refusals"), 2);
+}
+
+#[test]
+fn only_a_live_claim_can_record_a_refusal() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    let (router, token) = claimed_router_job(&mut database, &fixture);
+    {
+        let connection =
+            rusqlite::Connection::open(database.path()).expect("open the store directly");
+        connection
+            .execute(
+                "UPDATE jobs SET lease_expires_at = datetime('now', '-1 seconds') WHERE id = ?1",
+                [&router.id],
+            )
+            .expect("expire the lease");
+    }
+
+    let error = database
+        .submit_route(repo, &router.id, &token, &not_applicable_plan(&fixture))
+        .expect_err("an expired claim cannot refuse anything");
+    assert!(matches!(&error, Error::JobLeaseExpired { .. }), "{error:?}");
+    assert_eq!(
+        count(database.path(), "routing_refusals"),
+        0,
+        "an expired claim writes no history"
+    );
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+
+    // The same inactive lease answers an applicable plan the same way: liveness is
+    // checked before anything is recorded.
+    let error = database
+        .submit_route(repo, &router.id, &token, &two_review_plan(&fixture))
+        .expect_err("an expired claim cannot decide either");
+    assert!(matches!(&error, Error::JobLeaseExpired { .. }), "{error:?}");
+    assert_eq!(count(database.path(), "routing_decisions"), 0);
+}

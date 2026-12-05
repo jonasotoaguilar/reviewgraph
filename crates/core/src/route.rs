@@ -12,9 +12,11 @@
 //! that tool — then normalizes every lens to its built-in name and refuses a
 //! check the catalog does not define or a lens the plan selects twice.
 //! [`find_unapplicable`] holds that plan against what the change made applicable,
-//! so a plan cannot assign a reviewer work its own criteria do not reach. The
-//! result is a typed plan the store records and the queue enqueues from, so no
-//! later reader re-interprets the document.
+//! so a plan cannot assign a reviewer work its own criteria do not reach. It
+//! never adds a check the router omitted: filling the plan is the router's job,
+//! and the engine only refuses what does not apply. The result is a typed plan
+//! the store records and the queue enqueues from, so no later reader
+//! re-interprets the document.
 //!
 //! Evidence comes from two places and nowhere else. [`derive`] reads the pinned
 //! base and head commits — the changed files, their kinds and the symbol-diff —
@@ -204,9 +206,21 @@ pub fn evidence_for(plan: &RoutingPlan, derived: &ChangeEvidence) -> ChangeEvide
 ///
 /// The facts are the committed diff and nothing else: the changed files and their
 /// kinds, and the symbol-granular diff between the pinned base and head. No
-/// reviewer input reaches this, so a property the diff cannot answer — whether an
-/// SLO covers the path, whether a path is hot, whether a test asserts on internal
-/// shape — is declared by the router instead of guessed here.
+/// reviewer input reaches this.
+///
+/// The engine reads `test_change`, `migration`, `format_change`,
+/// `symbol_added`, `symbol_changed`, `symbol_renamed` (including a definition
+/// moved to another file), `sole_caller_removed` and `structure_change`, plus
+/// `signature_changed` for the definitions it can compare — and a router may
+/// still declare a signature change in a language the engine does not parse.
+/// Everything else is **declared-only**, because no committed text answers it:
+/// `identity_boundary`, `untrusted_input_path`, `dangerous_sink`,
+/// `sensitive_asset`, `behavior_change`, `failure_path`, `workload_sensitive`,
+/// `internal_shape_coupling`, `uncontrolled_test_input`, `e2e_test`,
+/// `destructive_write`, `deploy_order_sensitive`, `slo_defined`, `hot_path`,
+/// `cache_added`, `batching`, `algorithm_change` and `benchmark_present`. A
+/// declaration of a derived observation is ignored in favour of the read; a
+/// declared-only one is taken as the router's claim.
 pub fn derive(
     delta: &CommitDelta,
     base: &CommittedSources,
@@ -224,8 +238,23 @@ pub fn derive(
         }
     }
     let impact = ChangeImpact::between(base, head, depth)?;
+    // What moved is the pairing, not the raw rows: a rename or a move is one
+    // definition under another name or path, so its head row is not an addition.
+    let moved_to: BTreeSet<(&str, &str)> = impact
+        .moved
+        .iter()
+        .map(|moved| (moved.to_file.as_str(), moved.to_name.as_str()))
+        .collect();
+    for moved in &impact.moved {
+        evidence = evidence.observing(Observation::SymbolRenamed);
+        if moved.signature_changed {
+            evidence = evidence.observing(Observation::SignatureChanged);
+        }
+    }
     for changed in &impact.changed {
         match changed.change {
+            SymbolChange::Added
+                if moved_to.contains(&(changed.file.as_str(), changed.name.as_str())) => {}
             SymbolChange::Added => {
                 evidence = evidence.observing(Observation::SymbolAdded);
             }
@@ -233,57 +262,90 @@ pub fn derive(
                 evidence = evidence.observing(Observation::SymbolChanged);
             }
             // A removal is a change no v2 criterion names by itself: the symbols
-            // its callers reached are what the next check covers.
+            // its callers reached are what the next observations cover.
             SymbolChange::Removed => {}
         }
-        if changed.lost_callers.is_empty() {
-            continue;
+        if !changed.lost_callers.is_empty() {
+            // A caller that stopped calling is a caller set the change altered.
+            evidence = evidence.observing(Observation::StructureChange);
         }
-        // A caller that stopped calling is a caller set the change altered.
-        evidence = evidence.observing(Observation::StructureChange);
-        if changed.lost_callers.len() == 1 && changed.reach.callers.is_empty() {
-            // The one caller this symbol had is gone and nothing calls it now.
-            evidence = evidence.observing(Observation::SoleCallerRemoved);
-        }
+    }
+    // A definition that still exists and lost its only caller is read from the
+    // edges, so an untouched target is seen too.
+    if !impact.orphaned.is_empty() {
+        evidence = evidence.observing(Observation::SoleCallerRemoved);
     }
     Ok(evidence)
 }
 
 /// The directories whose files are tests.
-const TEST_DIRECTORIES: &[&str] = &["test", "tests", "__tests__"];
+const TEST_DIRECTORIES: &[&str] = &["test", "tests", "__tests__", "spec", "specs"];
 
 /// The file-name shapes that make a file a test.
 const TEST_NAMES: &[&str] = &[".test.", ".spec.", "_test.", "_spec."];
 
-/// The directories whose files are migrations.
-const MIGRATION_DIRECTORIES: &[&str] = &["migration", "migrations"];
+/// The words a migration path is named with, case-insensitively.
+const MIGRATION_WORDS: &[&str] = &["migration", "migrate"];
 
-/// The directories whose files declare a persisted format or schema.
-const FORMAT_DIRECTORIES: &[&str] = &["schema", "schemas"];
+/// The words a persisted format or schema path is named with.
+const FORMAT_WORDS: &[&str] = &["schema", "ddl"];
 
-/// The file-name shapes that make a file a format definition.
-const FORMAT_NAMES: &[&str] = &[".schema."];
-
-/// The kind of file `path` names, by the shapes this build recognizes.
+/// The kind of file `path` names, by the conventions this build recognizes.
 ///
-/// The rules are deliberately narrow and path-based: a test is a file under a
-/// test directory or named like one, a migration is a file under a migrations
-/// directory, and a format is a file under a schema directory or named like one.
-/// Everything else is source, which contributes no observation by itself.
+/// The exact list, all case-insensitive on the path:
+///
+/// - **test**: under a `test`, `tests`, `__tests__`, `spec` or `specs` directory,
+///   or named `*.test.*`, `*.spec.*`, `*_test.*` or `*_spec.*`.
+/// - **migration**: naming `migration` or `migrate` as a word, so
+///   `db/migrations/001_add.sql` and `migrate/thing.ts` are migrations.
+/// - **format**: a `.sql` file, a name with `schema` or `ddl` as a word, so
+///   `db/schema.sql`, `schema/v2.ddl` and `db/002_add.sql` are format changes.
+/// - **source**: everything else, which contributes no observation by itself.
+///
+/// A word starts and ends at a non-alphanumeric character, and a plural or a
+/// continuation suffix ends it too: `migrations` names `migration`, while
+/// `middle` does not name `ddl`.
 fn file_kind(path: &str) -> FileKind {
-    let mut parts: Vec<&str> = path.split('/').collect();
+    let lower = path.to_ascii_lowercase();
+    let mut parts: Vec<&str> = lower.split('/').collect();
     let name = parts.pop().unwrap_or_default();
     let under = |directories: &[&str]| parts.iter().any(|part| directories.contains(part));
     if under(TEST_DIRECTORIES) || TEST_NAMES.iter().any(|shape| name.contains(shape)) {
         return FileKind::Test;
     }
-    if under(MIGRATION_DIRECTORIES) {
+    if MIGRATION_WORDS.iter().any(|word| mentions(&lower, word)) {
         return FileKind::Migration;
     }
-    if under(FORMAT_DIRECTORIES) || FORMAT_NAMES.iter().any(|shape| name.contains(shape)) {
+    if name.ends_with(".sql") || FORMAT_WORDS.iter().any(|word| mentions(&lower, word)) {
         return FileKind::Format;
     }
     FileKind::Source
+}
+
+/// Whether `path` names `word` as a whole word, the path already lowercased.
+fn mentions(path: &str, word: &str) -> bool {
+    let mut from = 0;
+    while let Some(index) = path[from..].find(word) {
+        let start = from + index;
+        let end = start + word.len();
+        let starts_a_word = !path[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let rest = &path[end..];
+        let ends_a_word = match rest.chars().next() {
+            None => true,
+            Some(character) if !character.is_alphanumeric() => true,
+            // A plural or continuation suffix closes the word too.
+            Some('s') => !rest[1..].chars().next().is_some_and(char::is_alphanumeric),
+            Some(_) => false,
+        };
+        if starts_a_word && ends_a_word {
+            return true;
+        }
+        from = end;
+    }
+    false
 }
 
 /// One lens the change makes applicable, with the checks it assigns.
@@ -377,6 +439,11 @@ pub fn plan(document: &Document<'_>) -> Result<RoutingPlan, Error> {
             )));
         }
         let checks = texts(entry, "checks", &format!("{path}.checks"))?;
+        if checks.is_empty() {
+            // A lens with nothing to judge is not a lens: an empty check list can
+            // never select one, so it contributes no review and no job.
+            continue;
+        }
         for (position, check) in checks.iter().enumerate() {
             if !catalog::known(check) {
                 return Err(refuse(format!(
@@ -413,6 +480,12 @@ pub fn plan(document: &Document<'_>) -> Result<RoutingPlan, Error> {
             lens: lens(entry, "lens", &format!("{path}.lens"))?.to_owned(),
             reason: text(entry, "reason", &format!("{path}.reason"))?.to_owned(),
         });
+    }
+
+    // A plan that selects nothing needs its justification, whether it wrote an
+    // empty `reviews` array or only entries without checks.
+    if reviews.is_empty() && skipped.is_empty() {
+        return Err(refuse(contract::EMPTY_PLAN_REASON.to_owned()));
     }
 
     let declared = match field(document, "declared") {

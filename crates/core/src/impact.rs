@@ -50,18 +50,61 @@ pub struct ChangedSymbol {
     pub lost_callers: Vec<Caller>,
 }
 
+/// One definition whose committed span text is the same symbol under another
+/// name, another path, or both.
+///
+/// Detection is text identity: the base text and the head text are equal once
+/// each definition's own name is replaced by a placeholder, so a pure rename or a
+/// move is one symbol that changed place instead of an addition plus a removal.
+/// A body that did not survive is not paired — that really is a removal and an
+/// addition — and a body that survived a changed signature is the same definition
+/// with `signature_changed` set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedDefinition {
+    /// Repository-relative path the definition had at the base.
+    pub from_file: String,
+    /// Name the definition had at the base.
+    pub from_name: String,
+    /// Repository-relative path it has at the candidate head.
+    pub to_file: String,
+    /// Name it has at the candidate head.
+    pub to_name: String,
+    /// Whether the signature changed while the body survived.
+    pub signature_changed: bool,
+}
+
+/// One definition that still exists and whose only caller no longer calls it.
+///
+/// The definition itself may be unchanged: the call edge that reached it is what
+/// the change removed, so the row is about the edge, not about a changed body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanedDefinition {
+    /// Repository-relative path of the definition that lost its caller.
+    pub file: String,
+    /// Name of that definition.
+    pub name: String,
+}
+
 /// Structural change report for one committed base and one committed candidate head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeImpact {
     /// Changed symbols grouped by file, name and kind in that order.
     ///
     /// Definitions that share an identity keep their committed source order.
+    /// A move or rename still appears here as its base and head rows; [`moved`]
+    /// is the pairing that says they are one definition.
+    ///
+    /// [`moved`]: Self::moved
     pub changed: Vec<ChangedSymbol>,
     /// Unattributed call sites at the candidate head, sorted by file, name, line.
     ///
     /// A changed symbol can have unresolved callers: those call sites stay visible
     /// here instead of being silently absent from the impact surface.
     pub unresolved: Vec<UnresolvedCall>,
+    /// Definitions that only changed name or path, in removal order.
+    pub moved: Vec<MovedDefinition>,
+    /// Definitions that lost their only caller, sorted by file and name.
+    pub orphaned: Vec<OrphanedDefinition>,
 }
 
 impl ChangeImpact {
@@ -90,6 +133,8 @@ impl ChangeImpact {
         let keys: BTreeSet<&DefinitionKey> = base_groups.keys().chain(head_groups.keys()).collect();
 
         let mut changed = Vec::new();
+        let mut removed: Vec<&Symbol> = Vec::new();
+        let mut added: Vec<&Symbol> = Vec::new();
         for key in keys {
             let base_symbols = base_groups.get(key).map(Vec::as_slice).unwrap_or_default();
             let head_symbols = head_groups.get(key).map(Vec::as_slice).unwrap_or_default();
@@ -109,6 +154,7 @@ impl ChangeImpact {
                 }
             }
             for symbol in &base_symbols[paired..] {
+                removed.push(symbol);
                 changed.push(changed_symbol(
                     &base_graph,
                     &head_graph,
@@ -118,6 +164,7 @@ impl ChangeImpact {
                 )?);
             }
             for symbol in &head_symbols[paired..] {
+                added.push(symbol);
                 changed.push(changed_symbol(
                     &base_graph,
                     &head_graph,
@@ -128,11 +175,155 @@ impl ChangeImpact {
             }
         }
 
+        // The base and head rows stay in `changed`; what they mean to a router is
+        // decided here, because only the text can tell an add+remove from a move.
+        let moved = moved_definitions(base, candidate, &removed, &added)?;
+        let head_definitions: BTreeSet<(&str, &str)> = head_groups
+            .keys()
+            .map(|key| (key.file.as_str(), key.name.as_str()))
+            .collect();
+        let orphaned = orphaned_definitions(&base_graph, &head_graph, &changed, &head_definitions)?;
+
         Ok(Self {
             changed,
             unresolved: head_graph.unresolved_calls(),
+            moved,
+            orphaned,
         })
     }
+}
+
+/// The placeholder a definition's own name is replaced with before comparing.
+const NAME_PLACEHOLDER: &str = "\u{0}name\u{0}";
+
+/// The committed definition text of `symbol`, with its own name replaced by a
+/// placeholder, so two texts compare as the parts a rename does not touch.
+fn normalised_text(sources: &CommittedSources, symbol: &Symbol) -> Result<String, Error> {
+    Ok(definition_text(sources, symbol)?.replace(&symbol.name, NAME_PLACEHOLDER))
+}
+
+/// The part of a definition text before its body.
+///
+/// A brace opens the body of a function, method or class; an arrow function with
+/// no brace starts its body at `=>`; a definition with neither is all signature.
+fn signature(text: &str) -> &str {
+    if let Some(index) = text.find('{') {
+        return &text[..index];
+    }
+    if let Some(index) = text.find("=>") {
+        return &text[..index + 2];
+    }
+    text
+}
+
+/// The part of a definition text from its body on.
+fn body(text: &str) -> &str {
+    &text[signature(text).len()..]
+}
+
+/// Pair the removed and added definitions that are the same symbol under another
+/// name or path.
+///
+/// An identical name-normalised text is the same definition moved or renamed. A
+/// body that survived an altered signature is the same definition too, so a move
+/// that widened a parameter list is still one definition; anything else stays a
+/// removal and an addition.
+fn moved_definitions(
+    base: &CommittedSources,
+    candidate: &CommittedSources,
+    removed: &[&Symbol],
+    added: &[&Symbol],
+) -> Result<Vec<MovedDefinition>, Error> {
+    let added_texts: Vec<String> = added
+        .iter()
+        .map(|symbol| normalised_text(candidate, symbol))
+        .collect::<Result<_, _>>()?;
+    let mut used = vec![false; added_texts.len()];
+    let mut moved = Vec::new();
+    let mut unmatched: Vec<(&Symbol, String)> = Vec::new();
+
+    for symbol in removed {
+        let text = normalised_text(base, symbol)?;
+        let found = added_texts
+            .iter()
+            .enumerate()
+            .find(|(index, other)| !used[*index] && **other == text)
+            .map(|(index, _)| index);
+        match found {
+            Some(index) => {
+                used[index] = true;
+                moved.push(moved_definition(symbol, added[index], false));
+            }
+            None => unmatched.push((symbol, text)),
+        }
+    }
+
+    for (symbol, text) in unmatched {
+        let found = added_texts
+            .iter()
+            .enumerate()
+            .find(|(index, other)| {
+                !used[*index]
+                    && !body(other).is_empty()
+                    && body(other) == body(&text)
+                    && signature(other) != signature(&text)
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = found {
+            used[index] = true;
+            moved.push(moved_definition(symbol, added[index], true));
+        }
+    }
+
+    Ok(moved)
+}
+
+fn moved_definition(removed: &Symbol, added: &Symbol, signature_changed: bool) -> MovedDefinition {
+    MovedDefinition {
+        from_file: removed.file.clone(),
+        from_name: removed.name.clone(),
+        to_file: added.file.clone(),
+        to_name: added.name.clone(),
+        signature_changed,
+    }
+}
+
+/// The definitions still present at the head whose only caller no longer calls
+/// them, read from the call edges the changed symbols carried at the base.
+///
+/// A target that is gone from the head was removed, not orphaned, and a target
+/// whose callers cannot be resolved is left unclaimed: an incomplete read is
+/// never reported as an orphan.
+fn orphaned_definitions(
+    base_graph: &StructuralGraph,
+    head_graph: &StructuralGraph,
+    changed: &[ChangedSymbol],
+    head_definitions: &BTreeSet<(&str, &str)>,
+) -> Result<Vec<OrphanedDefinition>, Error> {
+    let mut orphaned: BTreeSet<(String, String)> = BTreeSet::new();
+    for symbol in changed {
+        if symbol.change == SymbolChange::Added {
+            continue;
+        }
+        for callee in base_graph.direct_callees(&symbol.file, &symbol.name)? {
+            if !head_definitions.contains(&(callee.file.as_str(), callee.symbol.as_str())) {
+                continue;
+            }
+            let Ok(before) = base_graph.direct_callers(&callee.file, &callee.symbol) else {
+                continue;
+            };
+            let Ok(after) = head_graph.direct_callers(&callee.file, &callee.symbol) else {
+                continue;
+            };
+            if before.len() == 1 && after.is_empty() {
+                orphaned.insert((callee.file, callee.symbol));
+            }
+        }
+    }
+    Ok(orphaned
+        .into_iter()
+        .map(|(file, name)| OrphanedDefinition { file, name })
+        .collect())
 }
 
 /// One definition identity: path, name and kind, in a deterministic order.

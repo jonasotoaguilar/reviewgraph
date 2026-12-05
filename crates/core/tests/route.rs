@@ -718,3 +718,302 @@ fn the_engine_reads_a_changed_definition_and_the_caller_it_lost() {
         selected(&selection)
     );
 }
+
+#[test]
+fn a_pure_rename_is_a_rename_and_not_an_add_plus_a_removal() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function target() { return 1; }\nexport function caller() { return target(); }\n",
+    );
+    let base = commit(repo, "base");
+    // The definition and the one call site are renamed together.
+    write(
+        repo,
+        "lib.ts",
+        "export function amount() { return 1; }\nexport function caller() { return amount(); }\n",
+    );
+    let head = commit(repo, "rename target");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolRenamed),
+        "the rename is read as one moved definition: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(
+        !evidence.observed(Observation::SymbolAdded),
+        "the new name is not an addition"
+    );
+    assert!(
+        !evidence.observed(Observation::SoleCallerRemoved),
+        "the callers of the old name call the new one"
+    );
+    assert!(
+        !evidence.observed(Observation::SignatureChanged),
+        "the signature did not change with the name"
+    );
+    assert!(
+        route::select(&evidence).selects("maintainability/naming_contract"),
+        "a renamed symbol reaches the check that reads names"
+    );
+}
+
+#[test]
+fn a_definition_moved_to_another_file_with_its_body_untouched_is_a_move() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/old.ts",
+        "export function target() { return 1; }\n",
+    );
+    let base = commit(repo, "base");
+    std::fs::remove_file(repo.join("src/old.ts")).expect("remove the old file");
+    write(
+        repo,
+        "src/new.ts",
+        "export function target() { return 1; }\n",
+    );
+    let head = commit(repo, "move target");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolRenamed),
+        "the same span text in another file is the same definition: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(
+        !evidence.observed(Observation::SymbolAdded),
+        "a move is not an addition"
+    );
+    assert!(!evidence.observed(Observation::SoleCallerRemoved));
+}
+
+#[test]
+fn a_move_that_also_edits_the_body_is_a_removal_and_an_addition() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/old.ts",
+        "export function target() { return 1; }\n",
+    );
+    let base = commit(repo, "base");
+    std::fs::remove_file(repo.join("src/old.ts")).expect("remove the old file");
+    write(
+        repo,
+        "src/new.ts",
+        "export function target() { return 2; }\n",
+    );
+    let head = commit(repo, "move and edit target");
+
+    // The span text differs, so the pair is not claimed as one definition: a
+    // removal has no observation of its own, and the addition is what is left.
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolAdded),
+        "{:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(!evidence.observed(Observation::SymbolRenamed));
+}
+
+#[test]
+fn a_rename_that_changes_the_signature_says_so() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function target(a: number) { return a; }\n",
+    );
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function amount(a: number, b: number) { return a; }\n",
+    );
+    let head = commit(repo, "rename and widen");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SymbolRenamed),
+        "the body survived with the name: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(evidence.observed(Observation::SignatureChanged));
+    assert!(!evidence.observed(Observation::SymbolAdded));
+}
+
+#[test]
+fn an_unchanged_definition_that_lost_its_only_caller_is_orphaned() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function target() { return 1; }\nexport function caller() { return target(); }\n",
+    );
+    let base = commit(repo, "base");
+    // The caller is deleted; `target` itself is untouched.
+    write(repo, "lib.ts", "export function target() { return 1; }\n");
+    let head = commit(repo, "drop the caller");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observed(Observation::SoleCallerRemoved),
+        "the surviving definition lost its only caller: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(
+        route::select(&evidence).selects("maintainability/dead_code"),
+        "dead_code's applicability follows the lost caller"
+    );
+}
+
+#[test]
+fn the_engine_reads_the_database_paths_repositories_really_use() {
+    // Each path alone must reach the rollback criteria: a `.sql` file, a
+    // migrations directory, a schema or ddl name, and a path under a schema
+    // directory.
+    for (path, contents) in [
+        ("db/schema.sql", "CREATE TABLE t (id);\n"),
+        ("db/migrations/001_add.sql", "ALTER TABLE t ADD COLUMN c;\n"),
+        ("schema/v2.ddl", "id INTEGER\n"),
+        ("db/002_add.sql", "ALTER TABLE t ADD COLUMN c2;\n"),
+    ] {
+        let dir = tempfile::tempdir().expect("create fixture directory");
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "lib.ts", "export function value() { return 1; }\n");
+        let base = commit(repo, "base");
+        write(repo, path, contents);
+        let head = commit(repo, "add the database convention");
+
+        let evidence = derived(repo, &base, &head);
+        assert!(
+            evidence.observed(Observation::FormatChange)
+                || evidence.observed(Observation::Migration),
+            "`{path}` is a database artifact: {:?}",
+            evidence.observations().collect::<Vec<_>>()
+        );
+        assert!(
+            route::select(&evidence).selects("resilience/rollback_reversibility"),
+            "`{path}` reaches the rollback criteria"
+        );
+        assert!(!evidence.observed(Observation::TestChange), "`{path}`");
+    }
+}
+
+#[test]
+fn a_plain_source_edit_that_changes_no_definition_derives_nothing() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "// first note\nexport function value() { return 1; }\n",
+    );
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "// second note\nexport function value() { return 1; }\n",
+    );
+    let head = commit(repo, "edit the note");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(
+        evidence.observations().next().is_none(),
+        "a comment-only source edit shows no property: {:?}",
+        evidence.observations().collect::<Vec<_>>()
+    );
+    assert!(route::select(&evidence).lenses().is_empty());
+}
+
+#[test]
+fn an_empty_check_list_routes_no_lens() {
+    let without_justification = Document::Object(vec![
+        ("candidate_id", Document::Text("candidate-uuid")),
+        ("commit", Document::Text("full-git-sha")),
+        ("risk", Document::Text("low")),
+        (
+            "reviews",
+            Document::Array(vec![Document::Object(vec![
+                ("lens", Document::Text("performance")),
+                ("checks", Document::Array(Vec::new())),
+            ])]),
+        ),
+        ("skipped", Document::Array(Vec::new())),
+    ]);
+    // An empty list selects nothing, so the existing empty-plan rule answers: a
+    // plan that routes nothing needs its justification.
+    let error = route::plan(&without_justification).expect_err("nothing is justified here");
+    let message = error.to_string();
+    assert!(message.contains("rg_start"), "{message}");
+    assert!(message.contains("`skipped` must justify"), "{message}");
+
+    let justified = Document::Object(vec![
+        ("candidate_id", Document::Text("candidate-uuid")),
+        ("commit", Document::Text("full-git-sha")),
+        ("risk", Document::Text("low")),
+        (
+            "reviews",
+            Document::Array(vec![Document::Object(vec![
+                ("lens", Document::Text("performance")),
+                ("checks", Document::Array(Vec::new())),
+            ])]),
+        ),
+        (
+            "skipped",
+            Document::Array(vec![Document::Object(vec![
+                ("lens", Document::Text("performance")),
+                ("reason", Document::Text("nothing applies")),
+            ])]),
+        ),
+    ]);
+    let plan = route::plan(&justified).expect("a justified plan that routes nothing is valid");
+    assert!(plan.reviews.is_empty(), "{plan:?}");
+    assert_eq!(plan.skipped.len(), 1);
+
+    // An empty list beside a real one contributes no lens of its own.
+    let mixed = Document::Object(vec![
+        ("candidate_id", Document::Text("candidate-uuid")),
+        ("commit", Document::Text("full-git-sha")),
+        ("risk", Document::Text("high")),
+        (
+            "reviews",
+            Document::Array(vec![
+                Document::Object(vec![
+                    ("lens", Document::Text("performance")),
+                    ("checks", Document::Array(Vec::new())),
+                ]),
+                Document::Object(vec![
+                    ("lens", Document::Text("correctness")),
+                    (
+                        "checks",
+                        Document::Array(vec![Document::Text("correctness/behavior_contract")]),
+                    ),
+                ]),
+            ]),
+        ),
+        ("skipped", Document::Array(Vec::new())),
+    ]);
+    let plan = route::plan(&mixed).expect("the real review still routes");
+    assert_eq!(
+        plan.reviews
+            .iter()
+            .map(|review| review.lens.as_str())
+            .collect::<Vec<_>>(),
+        ["correctness"]
+    );
+}

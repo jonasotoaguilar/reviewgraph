@@ -1168,3 +1168,84 @@ fn a_plan_declaring_an_unknown_observation_is_refused_before_the_store_is_touche
     assert_eq!(count(&database, "routing_decisions"), 0);
     assert_eq!(count(&database, "routing_refusals"), 0);
 }
+
+/// A repository whose candidate reviews one commit that only touched a README.
+fn fixture_with_a_readme_change() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    write(repo, "README.md", "# project\n");
+    let base = commit(repo, "base");
+    write(repo, "README.md", "# project\n\nDocumented the flag.\n");
+    let head = commit(repo, "document the flag");
+
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let opened = envelope(&opened);
+    Fixture {
+        dir,
+        candidate: opened["data"]["candidate"]["id"]
+            .as_str()
+            .expect("candidate id")
+            .to_owned(),
+        commit: head,
+    }
+}
+
+#[test]
+fn an_empty_check_list_never_routes_a_lens() {
+    let fixture = fixture_with_a_readme_change();
+    let (job, token) = claimed_router_job(&fixture);
+    let database = database_path(&fixture);
+
+    // A lens with nothing to judge is not a lens, so this plan routes nothing:
+    // the existing empty-plan rule then requires the justification.
+    let unjustified = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("performance", &[])],
+            &[],
+            &[],
+        ),
+    );
+    let refused = submit(&fixture, &job, &token, &unjustified);
+    assert_eq!(refused.status.code(), Some(2), "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("`skipped` must justify"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(count(&database, "routing_decisions"), 0);
+    assert_eq!(count(&database, "jobs"), 1);
+
+    // Justified, it is a routing answer that enqueues nothing at all.
+    let justified = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("performance", &[])],
+            &[("performance", "no hot path changed")],
+            &[],
+        ),
+    );
+    let accepted = submit(&fixture, &job, &token, &justified);
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+    let body = envelope(&accepted);
+    assert_eq!(body["data"]["reviews"], json!([]));
+    assert_eq!(body["data"]["job_ids"], json!([]));
+    assert_eq!(count(&database, "routing_decisions"), 1);
+    assert_eq!(
+        count(&database, "jobs"),
+        1,
+        "no lens is enqueued by an empty list"
+    );
+    let rows = job_rows(&database);
+    assert!(
+        rows.iter().all(|(kind, _, _)| kind != "review.performance"),
+        "{rows:?}"
+    );
+}

@@ -318,11 +318,9 @@ impl ToolContract {
         match self.tool {
             // FR-19: a router that selects nothing must say why, because the
             // routing decision is recorded separately from coverage.
-            "rg_start" if empty("reviews") && empty("skipped") => Err(refuse(
-                self.tool,
-                "field `reviews` is empty, so `skipped` must justify why no lens applies"
-                    .to_owned(),
-            )),
+            "rg_start" if empty("reviews") && empty("skipped") => {
+                Err(refuse(self.tool, EMPTY_PLAN_REASON.to_owned()))
+            }
             // FR-20: a verdict must agree with what it reports.
             "rg_submit" => {
                 if let Some(Document::Text(verdict)) = value("verdict")
@@ -464,6 +462,14 @@ const REVIEW_FIELDS: &[Field] = &[
 
 /// One lens the router set aside, with the justification that records it.
 const SKIPPED_FIELDS: &[Field] = &[required("lens", Kind::Lens), required("reason", Kind::Text)];
+
+/// FR-19's empty-plan rule: a plan that selects nothing must say why.
+///
+/// The contract applies it to a document whose `reviews` array is empty, and the
+/// router applies the same rule once a lens entry with no checks has been
+/// dropped, so both refusals read the same.
+pub const EMPTY_PLAN_REASON: &str =
+    "field `reviews` selects no lens, so `skipped` must justify why no lens applies";
 
 /// One observation the router declares, because the engine cannot read it.
 ///
