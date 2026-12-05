@@ -720,7 +720,7 @@ fn the_engine_reads_a_changed_definition_and_the_caller_it_lost() {
 }
 
 #[test]
-fn a_pure_rename_is_a_rename_and_not_an_add_plus_a_removal() {
+fn a_rename_the_engine_cannot_prove_is_an_addition_beside_a_removal() {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -730,8 +730,10 @@ fn a_pure_rename_is_a_rename_and_not_an_add_plus_a_removal() {
         "export function target() { const total = value * 2; return total + offset; }\nexport function caller() { return target(); }\n",
     );
     let base = commit(repo, "base");
-    // The definition and the one call site are renamed together, and the body is
-    // substantial enough to be evidence of continuity.
+    // The definition and the one call site are renamed together, with the body
+    // untouched: only a name comparison could tell that apart from a removal and
+    // an unrelated addition, and the engine does not compare names it cannot
+    // prove.
     write(
         repo,
         "lib.ts",
@@ -741,25 +743,17 @@ fn a_pure_rename_is_a_rename_and_not_an_add_plus_a_removal() {
 
     let evidence = derived(repo, &base, &head);
     assert!(
-        evidence.observed(Observation::SymbolRenamed),
-        "the rename is read as one moved definition: {:?}",
+        !evidence.observed(Observation::SymbolRenamed),
+        "a rename across names is not proved from the diff: {:?}",
         evidence.observations().collect::<Vec<_>>()
     );
     assert!(
-        !evidence.observed(Observation::SymbolAdded),
-        "the new name is not an addition"
+        evidence.observed(Observation::SymbolAdded),
+        "the new name is reported as an addition"
     );
     assert!(
-        !evidence.observed(Observation::SoleCallerRemoved),
-        "the callers of the old name call the new one"
-    );
-    assert!(
-        !evidence.observed(Observation::SignatureChanged),
-        "the signature did not change with the name"
-    );
-    assert!(
-        route::select(&evidence).selects("maintainability/naming_contract"),
-        "a renamed symbol reaches the check that reads names"
+        route::select(&evidence).selects("maintainability/dead_code"),
+        "dead_code stays applicable to an addition"
     );
 }
 
@@ -785,7 +779,7 @@ fn a_definition_moved_to_another_file_with_its_body_untouched_is_a_move() {
     let evidence = derived(repo, &base, &head);
     assert!(
         evidence.observed(Observation::SymbolRenamed),
-        "the same span text in another file is the same definition: {:?}",
+        "the same name and kind in another file is the same definition: {:?}",
         evidence.observations().collect::<Vec<_>>()
     );
     assert!(
@@ -796,7 +790,7 @@ fn a_definition_moved_to_another_file_with_its_body_untouched_is_a_move() {
 }
 
 #[test]
-fn a_move_that_also_edits_the_body_is_a_removal_and_an_addition() {
+fn a_same_name_move_pairs_even_when_its_body_changed() {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -814,42 +808,45 @@ fn a_move_that_also_edits_the_body_is_a_removal_and_an_addition() {
     );
     let head = commit(repo, "move and edit target");
 
-    // The span text differs, so the pair is not claimed as one definition: a
-    // removal has no observation of its own, and the addition is what is left.
+    // The name and the kind are the evidence: nothing else is compared.
     let evidence = derived(repo, &base, &head);
     assert!(
-        evidence.observed(Observation::SymbolAdded),
+        evidence.observed(Observation::SymbolRenamed),
         "{:?}",
         evidence.observations().collect::<Vec<_>>()
     );
-    assert!(!evidence.observed(Observation::SymbolRenamed));
+    assert!(!evidence.observed(Observation::SymbolAdded));
 }
 
 #[test]
-fn a_rename_that_changes_the_signature_says_so() {
+fn a_same_name_move_that_widens_the_signature_says_so() {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
     write(
         repo,
-        "lib.ts",
-        "export function target(a: number) { const total = attempts.length; return total + a; }\n",
+        "src/old.ts",
+        "export function target(a: number) { return a; }\n",
     );
     let base = commit(repo, "base");
+    std::fs::remove_file(repo.join("src/old.ts")).expect("remove the old file");
     write(
         repo,
-        "lib.ts",
-        "export function amount(a: number, b: number) { const total = attempts.length; return total + a; }\n",
+        "src/new.ts",
+        "export function target(a: number, b: number) { return a + b; }\n",
     );
-    let head = commit(repo, "rename and widen");
+    let head = commit(repo, "move and widen target");
 
     let evidence = derived(repo, &base, &head);
     assert!(
         evidence.observed(Observation::SymbolRenamed),
-        "the body survived with the name: {:?}",
+        "{:?}",
         evidence.observations().collect::<Vec<_>>()
     );
-    assert!(evidence.observed(Observation::SignatureChanged));
+    assert!(
+        evidence.observed(Observation::SignatureChanged),
+        "the signature of the moved definition changed"
+    );
     assert!(!evidence.observed(Observation::SymbolAdded));
 }
 
@@ -1057,33 +1054,6 @@ fn a_trivial_body_shared_with_an_unrelated_symbol_is_not_a_rename() {
 }
 
 #[test]
-fn a_real_rename_of_a_non_trivial_body_still_pairs() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
-    let repo = dir.path();
-    git(repo, &["init", "-q", "-b", "main"]);
-    write(
-        repo,
-        "src/retry.ts",
-        "export function adminRetry() { const total = attempts.length; return total * baseDelay; }\n",
-    );
-    let base = commit(repo, "base");
-    write(
-        repo,
-        "src/retry.ts",
-        "export function statusRetry() { const total = attempts.length; return total * baseDelay; }\n",
-    );
-    let head = commit(repo, "rename the helper");
-
-    let evidence = derived(repo, &base, &head);
-    assert!(
-        evidence.observed(Observation::SymbolRenamed),
-        "{:?}",
-        evidence.observations().collect::<Vec<_>>()
-    );
-    assert!(!evidence.observed(Observation::SymbolAdded));
-}
-
-#[test]
 fn the_declarable_set_is_the_parsed_one() {
     // A rename in a language the engine does not parse is still the router's to
     // declare, because parsing is language-bound.
@@ -1214,85 +1184,45 @@ fn a_sentence_in_a_string_or_a_comment_is_not_code_substance() {
 }
 
 #[test]
-fn a_body_that_differs_only_in_a_comment_is_the_same_definition() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
-    let repo = dir.path();
-    git(repo, &["init", "-q", "-b", "main"]);
-    write(
-        repo,
-        "lib.ts",
-        "export function target() { const total = attempts.length; /* keep the delay */ return total * baseDelay; }\n",
-    );
-    let base = commit(repo, "base");
-    // The definition is renamed and the comment it carried is dropped: a comment is
-    // not part of the symbol.
-    write(
-        repo,
-        "lib.ts",
-        "export function amount() { const total = attempts.length; return total * baseDelay; }\n",
-    );
-    let head = commit(repo, "rename and drop the comment");
+fn a_body_that_needs_a_lexer_to_compare_is_never_paired() {
+    // Each pair shares a name-less shape only for a scanner that reads regexes,
+    // comments and string whitespace wrongly; the engine compares no bodies, so a
+    // removal beside an addition stays exactly that.
+    for (removed, added) in [
+        (
+            "export function matches(value) { const total = value.length; return /[//]/.test(value); }\n",
+            "export function matchesAny(value) { const total = value.length; return /[//]/g.exec(value) && total; }\n",
+        ),
+        (
+            "export function readFlag(state) { const total = state.count; return/*\n      */ total; }\n",
+            "export function readTotal(state) { const total = state.count; return total; }\n",
+        ),
+        (
+            "export function label(value) { const prefix = value.trim(); return prefix + \"first  second\"; }\n",
+            "export function name(value) { const prefix = value.trim(); return prefix + \"first second\"; }\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("create fixture directory");
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        write(repo, "lib.ts", removed);
+        let base = commit(repo, "base");
+        write(repo, "lib.ts", added);
+        let head = commit(repo, "replace the definition");
 
-    let evidence = derived(repo, &base, &head);
-    assert!(
-        evidence.observed(Observation::SymbolRenamed),
-        "{:?}",
-        evidence.observations().collect::<Vec<_>>()
-    );
-    assert!(!evidence.observed(Observation::SymbolAdded));
-}
-
-#[test]
-fn a_body_whose_string_literal_differs_is_not_the_same_definition() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
-    let repo = dir.path();
-    git(repo, &["init", "-q", "-b", "main"]);
-    write(
-        repo,
-        "lib.ts",
-        "export function target() { const total = attempts.length; if (total === 0) { throw new Error(\"account not available\"); } return total; }\n",
-    );
-    let base = commit(repo, "base");
-    // Same code, different message: what a definition says is part of what it is.
-    write(
-        repo,
-        "lib.ts",
-        "export function amount() { const total = attempts.length; if (total === 0) { throw new Error(\"audit default behavior\"); } return total; }\n",
-    );
-    let head = commit(repo, "rename and reword");
-
-    let evidence = derived(repo, &base, &head);
-    assert!(
-        evidence.observed(Observation::SymbolAdded),
-        "{:?}",
-        evidence.observations().collect::<Vec<_>>()
-    );
-    assert!(!evidence.observed(Observation::SymbolRenamed));
-}
-
-#[test]
-fn a_rename_of_a_body_with_a_string_literal_still_pairs() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
-    let repo = dir.path();
-    git(repo, &["init", "-q", "-b", "main"]);
-    write(
-        repo,
-        "lib.ts",
-        "export function target() { const total = attempts.length; if (total === 0) { throw new Error(\"account not available\"); } return total * baseDelay; }\n",
-    );
-    let base = commit(repo, "base");
-    write(
-        repo,
-        "lib.ts",
-        "export function amount() { const total = attempts.length; if (total === 0) { throw new Error(\"account not available\"); } return total * baseDelay; }\n",
-    );
-    let head = commit(repo, "rename the helper");
-
-    let evidence = derived(repo, &base, &head);
-    assert!(
-        evidence.observed(Observation::SymbolRenamed),
-        "{:?}",
-        evidence.observations().collect::<Vec<_>>()
-    );
-    assert!(!evidence.observed(Observation::SymbolAdded));
+        let evidence = derived(repo, &base, &head);
+        assert!(
+            !evidence.observed(Observation::SymbolRenamed),
+            "`{removed}` and `{added}` are two definitions: {:?}",
+            evidence.observations().collect::<Vec<_>>()
+        );
+        assert!(
+            evidence.observed(Observation::SymbolAdded),
+            "the addition is reported for `{added}`"
+        );
+        assert!(
+            route::select(&evidence).selects("maintainability/dead_code"),
+            "dead_code follows the addition for `{added}`"
+        );
+    }
 }

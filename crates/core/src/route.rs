@@ -236,10 +236,12 @@ pub fn effective_declarations<'a>(
 /// did not show.
 ///
 /// **Read from the definitions the extractor parses, so still declarable**:
-/// `symbol_renamed` (including a definition moved to another file) and
-/// `signature_changed`. A rename in a language this build does not parse leaves no
-/// trace, so the router's declaration stands; one the engine also read is
-/// redundant and changes nothing.
+/// `symbol_renamed` (a definition moved to another path with its name intact) and
+/// `signature_changed` (on such a move). A rename across names is never inferred
+/// from the text, and neither is a rename in a language this build does not parse:
+/// what the engine cannot prove, the router must declare. The reviewer prompt
+/// already carries the evidence rules for judging such a claim; one the engine also
+/// read is redundant and changes nothing.
 ///
 /// **Declared-only**, because no committed text answers it: `identity_boundary`,
 /// `untrusted_input_path`, `dangerous_sink`, `sensitive_asset`,

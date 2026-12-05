@@ -50,30 +50,22 @@ pub struct ChangedSymbol {
     pub lost_callers: Vec<Caller>,
 }
 
-/// One definition that the change moved: the same symbol under another name,
-/// another path, or both.
+/// One definition that the change moved: the same symbol under another path.
 ///
-/// A pairing is only made on evidence of continuity, in two passes. The first pass
-/// pairs a removed and an added definition that share a name, a kind and a body,
-/// which is also what makes a swap of identical bodies between files deterministic.
-/// The second pass pairs what is left by an identical body once each definition's
-/// own name is normalised, and only when that body carries at least
-/// [`MIN_PAIRING_TOKENS`] significant code tokens — a trivial one-liner is
-/// deliberately reported as an addition and a removal, because two unrelated
-/// helpers can share one.
+/// The rule is the name and the kind, and nothing else: a removed definition and an
+/// added definition with the same name and kind are one symbol moved, whether or not
+/// the body changed, because the name is the evidence. That rule cannot be fooled by
+/// a string, a comment or a regular expression, because it reads none of them.
 ///
-/// Bodies are compared with their comments removed and their whitespace collapsed,
-/// so a body that only lost or gained a comment is still the same definition, and
-/// with the text of string and template literals kept, because a literal is program
-/// data and two definitions that throw different messages are not one symbol. The
-/// token count behind the threshold removes literal text as well: a sentence in a
-/// string is prose, not code substance.
-///
-/// Where continuity cannot be established the answer is an addition plus a
-/// removal, never a pairing: a body equal to more than one candidate on either
-/// side is ambiguous and stays unpaired, and a rename that also rewrites the body
-/// is reported as an addition and a removal. Over-selecting review is safer than
-/// hiding one behind an inferred move.
+/// Comparing bodies instead would need a lexer this crate does not have. Every
+/// hand-written approximation of one produced a pairing that hid a review: a
+/// sentence inside a string counted as code substance, a `//` inside a regex read as
+/// a comment, a comment after `return` read as nothing at all though it changes what
+/// the statement returns. A rename across names is therefore never inferred — the
+/// removal is reported beside the addition it left — and this slice selects review
+/// over inference. A rename the engine cannot prove must be declared by the router
+/// as `symbol_renamed`, and the reviewer prompt already carries the evidence rules
+/// for judging one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedDefinition {
     /// Repository-relative path the definition had at the base.
@@ -84,7 +76,7 @@ pub struct MovedDefinition {
     pub to_file: String,
     /// Name it has at the candidate head.
     pub to_name: String,
-    /// Whether the signature changed while the body survived.
+    /// Whether the signature changed while the definition moved.
     pub signature_changed: bool,
 }
 
@@ -208,19 +200,12 @@ impl ChangeImpact {
     }
 }
 
-/// The placeholder a definition's own name is replaced with before comparing.
-const NAME_PLACEHOLDER: &str = "\u{0}name\u{0}";
-
-/// The committed definition text of `symbol`, with its own name replaced by a
-/// placeholder, so two texts compare as the parts a rename does not touch.
-fn normalised_text(sources: &CommittedSources, symbol: &Symbol) -> Result<String, Error> {
-    Ok(definition_text(sources, symbol)?.replace(&symbol.name, NAME_PLACEHOLDER))
-}
-
 /// The part of a definition text before its body.
 ///
 /// A brace opens the body of a function, method or class; an arrow function with
 /// no brace starts its body at `=>`; a definition with neither is all signature.
+/// The split only feeds the reported signature flag below: it never decides whether
+/// two definitions are the same symbol, so a brace it misreads cannot hide a review.
 fn signature(text: &str) -> &str {
     if let Some(index) = text.find('{') {
         return &text[..index];
@@ -231,161 +216,31 @@ fn signature(text: &str) -> &str {
     text
 }
 
-/// The part of a definition text from its body on.
-fn body(text: &str) -> &str {
-    &text[signature(text).len()..]
-}
-
-/// The smallest body, in significant code tokens, that may be paired by its text
-/// alone.
+/// Whether the signature changed between two definition texts.
 ///
-/// A token is significant when it is a run of two or more alphanumeric characters,
-/// counted after comments and the text of string and template literals are removed,
-/// so `{ return 0; }` has one while
-/// `{ const total = attempts.length; return total * baseDelay; }` has seven. A
-/// sentence in a string or a comment is not evidence that two definitions are the
-/// same symbol, so it does not count: `{ return "account not available"; }` and
-/// `{ /* standard default behavior */ return 0; }` both carry one token and are
-/// trivial. A trivial one-liner is deliberately reported as an addition and a
-/// removal, because two unrelated helpers can share one.
-const MIN_PAIRING_TOKENS: usize = 3;
-
-/// Whether a scrub keeps the text of string and template literals.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Literals {
-    /// Keep it: what a definition says is part of what it is.
-    Keep,
-    /// Drop it: a sentence is not code substance.
-    Drop,
-}
-
-/// `text` with its comments removed and its string and template literals kept or
-/// dropped.
-///
-/// The scanner knows the three quote characters, the two comment forms and
-/// backslash escapes; it reads a whole template literal as one literal, its
-/// interpolation text included. Anything it does not recognise is copied through,
-/// so an unterminated literal or comment simply ends the text.
-fn scrub(text: &str, literals: Literals) -> String {
-    let source: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(source.len());
-    let mut index = 0;
-    while index < source.len() {
-        let character = source[index];
-        let next = source.get(index + 1).copied();
-        if character == '/' && next == Some('/') {
-            while index < source.len() && source[index] != '\n' {
-                index += 1;
-            }
-            out.push(' ');
-        } else if character == '/' && next == Some('*') {
-            index += 2;
-            while index < source.len()
-                && !(source[index] == '*' && source.get(index + 1) == Some(&'/'))
-            {
-                index += 1;
-            }
-            index = (index + 2).min(source.len());
-            out.push(' ');
-        } else if matches!(character, '\'' | '"' | '`') {
-            let quote = character;
-            index += 1;
-            if literals == Literals::Keep {
-                out.push(quote);
-            }
-            while index < source.len() {
-                let current = source[index];
-                if current == '\\' {
-                    if literals == Literals::Keep {
-                        out.push(current);
-                    }
-                    index += 1;
-                    if let Some(&escaped) = source.get(index) {
-                        if literals == Literals::Keep {
-                            out.push(escaped);
-                        }
-                        index += 1;
-                    }
-                    continue;
-                }
-                index += 1;
-                if current == quote {
-                    if literals == Literals::Keep {
-                        out.push(current);
-                    }
-                    break;
-                }
-                if literals == Literals::Keep {
-                    out.push(current);
-                }
-            }
-            out.push(' ');
-        } else {
-            out.push(character);
-            index += 1;
-        }
-    }
-    out
-}
-
-/// How many significant code tokens `body` carries.
-fn significant_tokens(body: &str) -> usize {
-    scrub(body, Literals::Drop)
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|token| token.len() >= 2)
-        .count()
-}
-
-/// The body two candidates are compared on.
-///
-/// Comments are removed, because a comment is not part of the program and a body
-/// that differs only there is the same definition; runs of whitespace collapse for
-/// the same reason, since a comment leaves a gap and reformatting says nothing.
-/// String and template literals are kept, because a literal is program data: two
-/// definitions that throw different messages do not say the same thing, so they are
-/// not one symbol.
-fn shape(body: &str) -> String {
-    scrub(body, Literals::Keep)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Whether the signature changed between two name-normalised definition texts.
+/// This is a report, not a comparison that decides a pairing: what it answers feeds
+/// the `signature_changed` observation, which a router may also declare.
 fn signature_changed(before: &str, after: &str) -> bool {
     signature(before) != signature(after)
 }
 
 /// Pair the removed and added definitions that are the same symbol under another
-/// name or path.
+/// path.
 ///
-/// The name pass comes first: a removed `X` and an added `X` that share a kind and
-/// a body are one definition moved, whichever file they sit in, and taking the
-/// name first resolves a swap of identical bodies deterministically. The body pass
-/// then pairs the rest by an identical, non-trivial body, and only when exactly one
-/// candidate sits on each side: an ambiguous body is not evidence of anything.
+/// One rule, no lexer: the same name and the same kind are the same definition,
+/// wherever it now lives and whether or not its body changed. Nothing else is
+/// compared, so a string, a comment or a regular expression cannot make two
+/// different definitions look alike — see [`MovedDefinition`] for why the
+/// alternative was abandoned. Pairs are sorted by base file and name.
 fn moved_definitions(
     base: &CommittedSources,
     candidate: &CommittedSources,
     removed: &[&Symbol],
     added: &[&Symbol],
 ) -> Result<Vec<MovedDefinition>, Error> {
-    let removed_texts: Vec<String> = removed
-        .iter()
-        .map(|symbol| normalised_text(base, symbol))
-        .collect::<Result<_, _>>()?;
-    let added_texts: Vec<String> = added
-        .iter()
-        .map(|symbol| normalised_text(candidate, symbol))
-        .collect::<Result<_, _>>()?;
-    let removed_shapes: Vec<String> = removed_texts.iter().map(|text| shape(body(text))).collect();
-    let added_shapes: Vec<String> = added_texts.iter().map(|text| shape(body(text))).collect();
     let mut moved = Vec::new();
-    let mut removed_used = vec![false; removed_texts.len()];
-    let mut added_used = vec![false; added_texts.len()];
-
-    // First pass: the same name, the same kind and the same body, wherever it moved.
-    for (index, symbol) in removed.iter().enumerate() {
+    let mut added_used = vec![false; added.len()];
+    for symbol in removed {
         let found = added
             .iter()
             .enumerate()
@@ -393,54 +248,18 @@ fn moved_definitions(
                 !added_used[other]
                     && candidate_symbol.name == symbol.name
                     && candidate_symbol.kind == symbol.kind
-                    && added_shapes[other] == removed_shapes[index]
             });
-        if let Some(other) = found {
-            removed_used[index] = true;
-            added_used[other] = true;
-            moved.push(moved_definition(
-                symbol,
-                added[other],
-                signature_changed(&removed_texts[index], &added_texts[other]),
-            ));
-        }
-    }
-
-    // Second pass: the same non-trivial body under another name, and only when
-    // nothing else could be it.
-    let mut removed_bodies: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, shape) in removed_shapes.iter().enumerate() {
-        if !removed_used[index] {
-            removed_bodies
-                .entry(shape.as_str())
-                .or_default()
-                .push(index);
-        }
-    }
-    let mut added_bodies: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, shape) in added_shapes.iter().enumerate() {
-        if !added_used[index] {
-            added_bodies.entry(shape.as_str()).or_default().push(index);
-        }
-    }
-    for (shape, removed_at) in removed_bodies {
-        if significant_tokens(shape) < MIN_PAIRING_TOKENS {
-            continue;
-        }
-        let Some(added_at) = added_bodies.get(shape) else {
+        let Some(other) = found else {
             continue;
         };
-        if removed_at.len() != 1 || added_at.len() != 1 {
-            continue;
-        }
-        let (removed_index, added_index) = (removed_at[0], added_at[0]);
-        if removed[removed_index].kind != added[added_index].kind {
-            continue;
-        }
+        added_used[other] = true;
         moved.push(moved_definition(
-            removed[removed_index],
-            added[added_index],
-            signature_changed(&removed_texts[removed_index], &added_texts[added_index]),
+            symbol,
+            added[other],
+            signature_changed(
+                definition_text(base, symbol)?,
+                definition_text(candidate, added[other])?,
+            ),
         ));
     }
 

@@ -950,43 +950,6 @@ fn identical_bodies_swapped_between_files_pair_by_name() {
 }
 
 #[test]
-fn an_ambiguous_body_never_pairs() {
-    let body = "{ const total = attempts.length; return total * baseDelay; }";
-    let fixture = tempfile::tempdir().unwrap();
-    let repo = fixture.path();
-    git(repo, &["init", "-q", "-b", "base"]);
-    write(
-        repo,
-        "src/old.ts",
-        &format!("export function removed() {body}\n"),
-    );
-    let base = commit(repo, "base");
-
-    git(repo, &["switch", "-qc", "candidate"]);
-    fs::remove_file(repo.join("src/old.ts")).unwrap();
-    // Two added definitions carry the same body, so neither is the removed one.
-    write(
-        repo,
-        "src/one.ts",
-        &format!("export function first() {body}\n"),
-    );
-    write(
-        repo,
-        "src/two.ts",
-        &format!("export function second() {body}\n"),
-    );
-    let head = commit(repo, "ambiguous");
-
-    let impact = ChangeImpact::between(&sources(repo, &base), &sources(repo, &head), 1)
-        .expect("compare committed candidates");
-    assert!(
-        impact.moved.is_empty(),
-        "an ambiguous body stays an addition and a removal: {:?}",
-        impact.moved
-    );
-}
-
-#[test]
 fn identical_bodies_on_both_sides_stay_unpaired() {
     let body = "{ const total = attempts.length; return total * baseDelay; }";
     let fixture = tempfile::tempdir().unwrap();
@@ -1005,8 +968,8 @@ fn identical_bodies_on_both_sides_stay_unpaired() {
     let base = commit(repo, "base");
 
     git(repo, &["switch", "-qc", "candidate"]);
-    // Two definitions go and two arrive, all four with the same body: no pairing
-    // says which one is which.
+    // Two definitions go and two arrive with different names, whatever their bodies
+    // say: the name is the only evidence, and none of them shares one.
     fs::remove_file(repo.join("src/one.ts")).unwrap();
     fs::remove_file(repo.join("src/two.ts")).unwrap();
     write(
@@ -1025,7 +988,7 @@ fn identical_bodies_on_both_sides_stay_unpaired() {
         .expect("compare committed candidates");
     assert!(
         impact.moved.is_empty(),
-        "two removals and two additions with identical bodies stay unpaired: {:?}",
+        "different names are never paired, identical bodies or not: {:?}",
         impact.moved
     );
 }
