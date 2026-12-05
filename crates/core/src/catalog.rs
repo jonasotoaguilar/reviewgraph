@@ -1,83 +1,781 @@
-//! The built-in review check catalog of FR-05, as the engine validates it.
+//! The built-in review check catalog of FR-05 and FR-28.
 //!
-//! Every check has one stable namespaced identifier, `<lens>/<check>`, and the
-//! lens that owns it is the identifier's prefix. A router selects checks from
-//! this catalog and nothing else: a reviewer cannot be asked to judge a rubric
-//! the engine has no definition for, so an unknown identifier is refused before
-//! any job is enqueued.
+//! Every check has one stable namespaced identifier, `<lens>/<check>`, and one
+//! versioned record: identity and lens, purpose, applicability, required
+//! evidence, the conditions under which a finding may be emitted, the rules for
+//! each outcome, and the evidence dependencies invalidation reads. The router
+//! selects checks from this catalog and nothing else: a reviewer cannot be
+//! asked to judge a rubric the engine has no definition for, so an unknown
+//! identifier is refused before any job is enqueued.
 //!
-//! The definition record of FR-05 — purpose, applicability, required evidence,
-//! finding conditions, outcomes and invalidation dependencies — is not restated
-//! here. This module is the identity list the router is checked against, so it
-//! cannot drift into a second catalog of its own.
+//! The record makes two rules structural rather than conventional. A check
+//! names the evidence it must hold, and every finding condition names evidence
+//! the record declares. And the outcomes are an explicit set: only `passed` is
+//! a pass, so `not_applicable` and `inconclusive` cannot be read as one.
 
-/// Every built-in check identifier, in catalog order.
-pub const CHECKS: &[&str] = &[
-    "security/authentication",
-    "security/session_security",
-    "security/authorization",
-    "security/tenant_isolation",
-    "security/sql_injection",
-    "security/command_injection",
-    "security/xss",
-    "security/ssrf",
-    "security/path_traversal",
-    "security/unsafe_deserialization",
-    "security/input_validation",
-    "security/secret_exposure",
-    "security/sensitive_data",
-    "security/crypto",
-    "security/security_configuration",
-    "security/dependency_risk",
-    "security/resource_abuse",
-    "security/ai_trust_boundary",
-    "correctness/behavior_contract",
-    "correctness/business_invariants",
-    "correctness/edge_cases",
-    "correctness/state_transitions",
-    "correctness/api_compatibility",
-    "correctness/data_integrity",
-    "correctness/transaction_semantics",
-    "correctness/ordering_idempotency",
-    "correctness/regression_tests",
-    "correctness/test_implementation_coupling",
-    "correctness/test_determinism",
-    "resilience/error_propagation",
-    "resilience/timeout_cancellation",
-    "resilience/retry_backoff",
-    "resilience/partial_failure",
-    "resilience/recovery",
-    "resilience/concurrency_safety",
-    "resilience/resource_cleanup",
-    "resilience/observability",
-    "resilience/degradation",
-    "resilience/failure_tests",
-    "resilience/rollback_reversibility",
-    "resilience/slo_compliance",
-    "maintainability/architecture_boundaries",
-    "maintainability/coupling_cohesion",
-    "maintainability/complexity",
-    "maintainability/duplication",
-    "maintainability/abstraction_fit",
-    "maintainability/interface_clarity",
-    "maintainability/testability",
-    "maintainability/documentation_contract",
-    "maintainability/test_scope_cost",
-    "maintainability/dead_code",
-    "maintainability/naming_contract",
-    "performance/algorithmic_complexity",
-    "performance/query_efficiency",
-    "performance/io_roundtrips",
-    "performance/memory_allocation",
-    "performance/cache_behavior",
-    "performance/contention",
-    "performance/hot_path",
-    "performance/scaling",
-    "performance/benchmark_regression",
-    "performance/unmeasured_optimization",
-];
+/// The catalog version. The whole catalog is versioned as one unit for now, so
+/// every record carries this version.
+pub const CATALOG_VERSION: u32 = 2;
+
+/// The current catalog version.
+pub fn version() -> u32 {
+    CATALOG_VERSION
+}
+
+/// One outcome a check can record, from FR-05 and FR-28.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The check's property holds on the required evidence.
+    Passed,
+    /// The required evidence satisfies the finding condition.
+    Failed,
+    /// The check's applicability criteria do not hold.
+    NotApplicable,
+    /// The required evidence is missing or ambiguous.
+    Inconclusive,
+}
+
+impl Outcome {
+    /// Every outcome, in the order FR-05 states them.
+    pub const ALL: [Outcome; 4] = [
+        Outcome::Passed,
+        Outcome::Failed,
+        Outcome::NotApplicable,
+        Outcome::Inconclusive,
+    ];
+
+    /// The outcome's contract spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::NotApplicable => "not_applicable",
+            Outcome::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// Whether the outcome is a pass. Nothing except `passed` is.
+    pub const fn is_pass(self) -> bool {
+        matches!(self, Outcome::Passed)
+    }
+}
+
+/// Whether a set of outcomes records a pass. Only an explicit `passed` is one.
+pub fn is_pass(outcomes: &[Outcome]) -> bool {
+    outcomes.iter().any(|outcome| outcome.is_pass())
+}
+
+/// The rule each outcome follows for one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutcomeRules {
+    /// What makes the check pass.
+    pub passed: &'static str,
+    /// What makes the check fail.
+    pub failed: &'static str,
+    /// Why the check does not apply, and that this is not a pass.
+    pub not_applicable: &'static str,
+    /// Why no outcome is claimed, and that this is not a pass.
+    pub inconclusive: &'static str,
+}
+
+/// The rule for `passed`.
+const PASSED_RULE: &str = "the required evidence shows the checked property holds";
+
+/// The rule for `failed`.
+const FAILED_RULE: &str = "the finding condition is satisfied by the named evidence";
+
+/// The rule for `not_applicable`.
+const NOT_APPLICABLE_RULE: &str =
+    "no applicability criterion holds, so the check is not judged; this is not a pass";
+
+/// The rule for `inconclusive`.
+const INCONCLUSIVE_RULE: &str =
+    "the required evidence is missing or ambiguous, so no outcome is claimed; this is not a pass";
+
+impl OutcomeRules {
+    /// The rules every check starts from.
+    pub const fn standard() -> Self {
+        OutcomeRules {
+            passed: PASSED_RULE,
+            failed: FAILED_RULE,
+            not_applicable: NOT_APPLICABLE_RULE,
+            inconclusive: INCONCLUSIVE_RULE,
+        }
+    }
+
+    /// The rule for one outcome.
+    pub const fn rule(self, outcome: Outcome) -> &'static str {
+        match outcome {
+            Outcome::Passed => self.passed,
+            Outcome::Failed => self.failed,
+            Outcome::NotApplicable => self.not_applicable,
+            Outcome::Inconclusive => self.inconclusive,
+        }
+    }
+}
+
+/// One item of evidence a check must hold before it may be judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evidence {
+    /// Stable name a finding condition can require.
+    pub id: &'static str,
+    /// What the evidence is, as the check row states it.
+    pub description: &'static str,
+}
+
+impl Evidence {
+    /// One named evidence item.
+    pub const fn new(id: &'static str, description: &'static str) -> Self {
+        Evidence { id, description }
+    }
+}
+
+/// The condition under which a finding may be emitted, and the evidence it
+/// must rest on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindingCondition {
+    /// What the evidence must show before a finding is allowed.
+    pub condition: &'static str,
+    /// Evidence names from the check's `evidence_required` that must be held.
+    pub requires: &'static [&'static str],
+}
+
+/// The versioned record every check in both catalogs shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckRecord {
+    /// The stable namespaced identifier, `<lens>/<check>`.
+    pub id: &'static str,
+    /// The catalog version this record belongs to.
+    pub version: u32,
+    /// The lens that owns the check.
+    pub lens: &'static str,
+    /// The property the check evaluates, in one sentence.
+    pub purpose: &'static str,
+    /// Applicability criteria the router evaluates.
+    pub applies_when: &'static str,
+    /// Evidence a reviewer must hold before judging.
+    pub evidence_required: &'static [Evidence],
+    /// Conditions under which a finding may be emitted.
+    pub finding_requires: &'static [FindingCondition],
+    /// Rules for `passed`, `failed`, `not_applicable` and `inconclusive`.
+    pub outcomes: OutcomeRules,
+    /// Evidence dependencies used for incremental invalidation.
+    pub invalidation: &'static [&'static str],
+}
+
+/// Why a record or catalog is not a usable definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogError {
+    /// A required text field is empty.
+    EmptyField {
+        /// The check being validated.
+        check: &'static str,
+        /// The empty field.
+        field: &'static str,
+    },
+    /// A required list item is empty.
+    EmptyItem {
+        /// The check being validated.
+        check: &'static str,
+        /// The field holding the list.
+        field: &'static str,
+        /// The item's position.
+        index: usize,
+    },
+    /// The record's version is zero.
+    ZeroVersion {
+        /// The check being validated.
+        check: &'static str,
+    },
+    /// The identifier names a lens other than the record's own.
+    LensMismatch {
+        /// The record identifier.
+        check: &'static str,
+        /// The lens the record claims.
+        lens: &'static str,
+    },
+    /// A finding condition requires evidence the record does not declare.
+    UnnamedEvidence {
+        /// The check being validated.
+        check: &'static str,
+        /// The finding condition's position.
+        condition: usize,
+        /// The evidence name that is not declared.
+        evidence: &'static str,
+    },
+    /// The catalog defines one identifier twice.
+    DuplicateId {
+        /// The duplicated identifier.
+        check: &'static str,
+    },
+}
+
+impl CheckRecord {
+    /// Validate one record, including that every finding rests on evidence the
+    /// record names and that no field a reader depends on is empty.
+    pub fn validate(&self) -> Result<(), CatalogError> {
+        if self.id.trim().is_empty() {
+            return Err(CatalogError::EmptyField {
+                check: self.id,
+                field: "id",
+            });
+        }
+        if self.version == 0 {
+            return Err(CatalogError::ZeroVersion { check: self.id });
+        }
+        if self.lens.trim().is_empty() {
+            return Err(CatalogError::EmptyField {
+                check: self.id,
+                field: "lens",
+            });
+        }
+        let prefix = format!("{}/", self.lens);
+        if !self.id.starts_with(&prefix) {
+            return Err(CatalogError::LensMismatch {
+                check: self.id,
+                lens: self.lens,
+            });
+        }
+        for (field, value) in [
+            ("purpose", self.purpose),
+            ("applies_when", self.applies_when),
+            ("outcomes.passed", self.outcomes.passed),
+            ("outcomes.failed", self.outcomes.failed),
+            ("outcomes.not_applicable", self.outcomes.not_applicable),
+            ("outcomes.inconclusive", self.outcomes.inconclusive),
+        ] {
+            if value.trim().is_empty() {
+                return Err(CatalogError::EmptyField {
+                    check: self.id,
+                    field,
+                });
+            }
+        }
+        if self.evidence_required.is_empty() {
+            return Err(CatalogError::EmptyField {
+                check: self.id,
+                field: "evidence_required",
+            });
+        }
+        for (index, evidence) in self.evidence_required.iter().enumerate() {
+            if evidence.id.trim().is_empty() {
+                return Err(CatalogError::EmptyItem {
+                    check: self.id,
+                    field: "evidence_required.id",
+                    index,
+                });
+            }
+            if evidence.description.trim().is_empty() {
+                return Err(CatalogError::EmptyItem {
+                    check: self.id,
+                    field: "evidence_required.description",
+                    index,
+                });
+            }
+        }
+        if self.finding_requires.is_empty() {
+            return Err(CatalogError::EmptyField {
+                check: self.id,
+                field: "finding_requires",
+            });
+        }
+        for (index, condition) in self.finding_requires.iter().enumerate() {
+            if condition.condition.trim().is_empty() {
+                return Err(CatalogError::EmptyItem {
+                    check: self.id,
+                    field: "finding_requires.condition",
+                    index,
+                });
+            }
+            if condition.requires.is_empty() {
+                return Err(CatalogError::EmptyItem {
+                    check: self.id,
+                    field: "finding_requires.requires",
+                    index,
+                });
+            }
+            for named in condition.requires {
+                if !self
+                    .evidence_required
+                    .iter()
+                    .any(|evidence| evidence.id == *named)
+                {
+                    return Err(CatalogError::UnnamedEvidence {
+                        check: self.id,
+                        condition: index,
+                        evidence: named,
+                    });
+                }
+            }
+        }
+        if self.invalidation.is_empty() {
+            return Err(CatalogError::EmptyField {
+                check: self.id,
+                field: "invalidation",
+            });
+        }
+        for (index, dependency) in self.invalidation.iter().enumerate() {
+            if dependency.trim().is_empty() {
+                return Err(CatalogError::EmptyItem {
+                    check: self.id,
+                    field: "invalidation",
+                    index,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate a catalog: every record must be usable and every identifier unique.
+pub fn validate(checks: &[CheckRecord]) -> Result<(), CatalogError> {
+    for (index, check) in checks.iter().enumerate() {
+        check.validate()?;
+        if checks[..index].iter().any(|earlier| earlier.id == check.id) {
+            return Err(CatalogError::DuplicateId { check: check.id });
+        }
+    }
+    Ok(())
+}
+
+/// The record the catalog defines for `check`.
+pub fn get(check: &str) -> Option<&'static CheckRecord> {
+    CHECKS.iter().find(|record| record.id == check)
+}
 
 /// Whether `check` is one of the built-in checks.
 pub fn known(check: &str) -> bool {
-    CHECKS.contains(&check)
+    get(check).is_some()
 }
+
+/// The finding condition every v1 check shares.
+const V1_FINDING: &str = "the named evidence shows the defect the purpose states; style preference, a pattern's presence, a metric alone or a file name is not the finding";
+
+/// The shared shape of a v1 check's lens-level row in FR-05.
+struct V1Group {
+    lens: &'static str,
+    purpose: &'static str,
+    applies_when: &'static str,
+    evidence: &'static [Evidence],
+    finding: &'static [FindingCondition],
+    invalidation: &'static [&'static str],
+}
+
+/// One v1 check from its FR-05 row.
+const fn v1(id: &'static str, group: &'static V1Group) -> CheckRecord {
+    CheckRecord {
+        id,
+        version: CATALOG_VERSION,
+        lens: group.lens,
+        purpose: group.purpose,
+        applies_when: group.applies_when,
+        evidence_required: group.evidence,
+        finding_requires: group.finding,
+        outcomes: OutcomeRules::standard(),
+        invalidation: group.invalidation,
+    }
+}
+
+const SECURITY_IDENTITY: V1Group = V1Group {
+    lens: "security",
+    purpose: "Identity, access and tenant boundaries hold on every path the change reaches.",
+    applies_when: "Changed code or contracts reach an identity, session, authorization or tenant boundary",
+    evidence: &[Evidence::new(
+        "identity-paths",
+        "identity, entrypoints, principal/resource/action, policy and guards on every relevant path",
+    )],
+    finding: &[FindingCondition {
+        condition: V1_FINDING,
+        requires: &["identity-paths"],
+    }],
+    invalidation: &[
+        "identity symbols",
+        "entrypoints",
+        "policy and guard definitions",
+    ],
+};
+
+const SECURITY_INJECTION: V1Group = V1Group {
+    lens: "security",
+    purpose: "Untrusted input cannot reach a dangerous sink on any relevant path.",
+    applies_when: "Changed code handles untrusted input, transforms data, or reaches a sink",
+    evidence: &[Evidence::new(
+        "source-to-sink",
+        "source-to-sink trace, data transformations, control and sanitization, contextual defenses",
+    )],
+    finding: &[FindingCondition {
+        condition: V1_FINDING,
+        requires: &["source-to-sink"],
+    }],
+    invalidation: &[
+        "source and sink symbols",
+        "data transformations",
+        "sanitization and guard definitions",
+    ],
+};
+
+const SECURITY_DATA: V1Group = V1Group {
+    lens: "security",
+    purpose: "Sensitive assets, configuration and dependencies are not exposed or misused.",
+    applies_when: "Changed code or configuration touches secrets, sensitive data, versions, quotas or a tool/agent boundary",
+    evidence: &[Evidence::new(
+        "assets-and-config",
+        "sensitive assets, exposure points, config, versions, quotas, tool/agent boundaries where relevant",
+    )],
+    finding: &[FindingCondition {
+        condition: V1_FINDING,
+        requires: &["assets-and-config"],
+    }],
+    invalidation: &[
+        "sensitive assets",
+        "configuration and dependency versions",
+        "tool and agent boundaries",
+    ],
+};
+
+const CORRECTNESS: V1Group = V1Group {
+    lens: "correctness",
+    purpose: "Reachable behavior satisfies the expected contract, invariants and state transitions.",
+    applies_when: "Changed code or contracts alter behavior, inputs, caller contracts, state or assertions",
+    evidence: &[Evidence::new(
+        "intended-vs-observed",
+        "intended vs observed behavior, input conditions, caller contracts, state transitions, constraints and assertions",
+    )],
+    finding: &[FindingCondition {
+        condition: V1_FINDING,
+        requires: &["intended-vs-observed"],
+    }],
+    invalidation: &[
+        "behavior symbols and contracts",
+        "state transitions",
+        "callers and assertions",
+    ],
+};
+
+const RESILIENCE: V1Group = V1Group {
+    lens: "resilience",
+    purpose: "The system stays safe and recoverable under the failure paths the change reaches.",
+    applies_when: "Changed code or contracts affect dependency failures, fault paths, cancellation or recovery",
+    evidence: &[Evidence::new(
+        "failure-paths",
+        "dependency failure and fault paths, cleanup and cancellation, bounded recovery, logs/metrics and failure assertions",
+    )],
+    finding: &[FindingCondition {
+        condition: V1_FINDING,
+        requires: &["failure-paths"],
+    }],
+    invalidation: &[
+        "failure-path symbols",
+        "cleanup and cancellation paths",
+        "recovery and observability definitions",
+    ],
+};
+
+const MAINTAINABILITY: V1Group = V1Group {
+    lens: "maintainability",
+    purpose: "The change introduces no material design or maintenance cost beyond the existing conventions.",
+    applies_when: "Changed code alters module boundaries, callers, conventions or maintenance consequences",
+    evidence: &[Evidence::new(
+        "structure",
+        "module graph, existing conventions, concrete affected callers, maintenance consequences",
+    )],
+    finding: &[FindingCondition {
+        condition: V1_FINDING,
+        requires: &["structure"],
+    }],
+    invalidation: &[
+        "module graph",
+        "affected callers",
+        "conventions and documentation",
+    ],
+};
+
+const PERFORMANCE: V1Group = V1Group {
+    lens: "performance",
+    purpose: "The change introduces no meaningful resource, latency or scalability regression.",
+    applies_when: "Changed code or contracts reach workload-sensitive loops, queries, allocation, caches or call frequency",
+    evidence: &[Evidence::new(
+        "workload",
+        "workload and cardinality assumptions, loops/queries, allocation, call frequency, measurements if available",
+    )],
+    finding: &[FindingCondition {
+        condition: V1_FINDING,
+        requires: &["workload"],
+    }],
+    invalidation: &[
+        "hot path symbols",
+        "workload assumptions",
+        "benchmark artifacts",
+    ],
+};
+
+const TEST_IMPLEMENTATION_COUPLING: CheckRecord = CheckRecord {
+    id: "correctness/test_implementation_coupling",
+    version: CATALOG_VERSION,
+    lens: "correctness",
+    purpose: "Do the tests assert behavior, or private structure that can change without changing behavior?",
+    applies_when: "Changed or added tests, or changed code with tests bound to internal shape",
+    evidence_required: &[
+        Evidence::new("test-source", "test source"),
+        Evidence::new("assertions", "the assertions in it"),
+        Evidence::new("production-symbols", "the production symbols they reach"),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "An assertion that breaks under a behavior-preserving refactor, shown against the concrete internal symbol",
+        requires: &["assertions", "production-symbols"],
+    }],
+    outcomes: OutcomeRules::standard(),
+    invalidation: &[
+        "test file symbols",
+        "the production symbols asserted on",
+        "their signatures",
+    ],
+};
+
+const TEST_DETERMINISM: CheckRecord = CheckRecord {
+    id: "correctness/test_determinism",
+    version: CATALOG_VERSION,
+    lens: "correctness",
+    purpose: "Can the test produce different results across runs or environments?",
+    applies_when: "Tests touching time, randomness, network, filesystem, concurrency, ordering or shared state",
+    evidence_required: &[
+        Evidence::new("test-source", "test source"),
+        Evidence::new("uncontrolled-inputs", "the uncontrolled inputs"),
+        Evidence::new("seeding-isolation", "any seeding or isolation in place"),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "An uncontrolled input that reaches an assertion, or an assertion on a non-deterministic order",
+        requires: &["test-source", "uncontrolled-inputs"],
+    }],
+    outcomes: OutcomeRules::standard(),
+    invalidation: &[
+        "test file symbols",
+        "the external inputs they touch",
+        "fixtures and setup",
+    ],
+};
+
+const TEST_SCOPE_COST: CheckRecord = CheckRecord {
+    id: "maintainability/test_scope_cost",
+    version: CATALOG_VERSION,
+    lens: "maintainability",
+    purpose: "Is an end-to-end test standing in for cheaper coverage with no added risk coverage?",
+    applies_when: "Added or changed E2E tests, or E2E suites reached by the change",
+    evidence_required: &[
+        Evidence::new("e2e-test", "the E2E test"),
+        Evidence::new("cheaper-coverage", "the cheaper existing coverage"),
+        Evidence::new("unique-risk", "the risk only E2E can cover"),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "No unique risk covered while equivalent narrower coverage exists",
+        requires: &["e2e-test", "cheaper-coverage", "unique-risk"],
+    }],
+    outcomes: OutcomeRules::standard(),
+    invalidation: &[
+        "test symbols",
+        "the flows the E2E exercises",
+        "the narrower suites present",
+    ],
+};
+
+const DEAD_CODE: CheckRecord = CheckRecord {
+    id: "maintainability/dead_code",
+    version: CATALOG_VERSION,
+    lens: "maintainability",
+    purpose: "Is code unreachable, unused, or superseded?",
+    applies_when: "Added or changed symbols, and symbols whose only caller was removed",
+    evidence_required: &[
+        Evidence::new("reachability", "reachability over the impact graph"),
+        Evidence::new("entrypoints-exports", "entrypoints and exports"),
+        Evidence::new("dynamic-dispatch", "dynamic dispatch limits"),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "No reachable path, no exported or registered use, and no reflection or dynamic-entry allowance",
+        requires: &["reachability", "entrypoints-exports", "dynamic-dispatch"],
+    }],
+    outcomes: OutcomeRules::standard(),
+    invalidation: &[
+        "symbol reachability",
+        "callers",
+        "exports",
+        "entrypoints",
+        "configuration references",
+    ],
+};
+
+const NAMING_CONTRACT: CheckRecord = CheckRecord {
+    id: "maintainability/naming_contract",
+    version: CATALOG_VERSION,
+    lens: "maintainability",
+    purpose: "Do names hide or contradict the intent of the entity?",
+    applies_when: "Added or renamed symbols, and changed signatures",
+    evidence_required: &[
+        Evidence::new("definition", "the definition"),
+        Evidence::new("callers", "its callers"),
+        Evidence::new(
+            "sibling-conventions",
+            "the sibling conventions in the same module",
+        ),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "The name states an action or contract the implementation contradicts, shown by the code path",
+        requires: &["definition", "callers"],
+    }],
+    outcomes: OutcomeRules::standard(),
+    invalidation: &[
+        "symbol signature",
+        "its callers",
+        "the module's existing conventions",
+    ],
+};
+
+const ROLLBACK_REVERSIBILITY: CheckRecord = CheckRecord {
+    id: "resilience/rollback_reversibility",
+    version: CATALOG_VERSION,
+    lens: "resilience",
+    purpose: "Can the change be undone or rolled back safely?",
+    applies_when: "Migrations, format changes, destructive writes, deploy-order-sensitive changes",
+    evidence_required: &[
+        Evidence::new("migration-write-path", "the migration or write path"),
+        Evidence::new("inverse", "its inverse or absence of one"),
+        Evidence::new("deployment-ordering", "the deployment ordering"),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "No viable inverse and no compensating path, with the affected durable state identified",
+        requires: &["migration-write-path", "inverse", "deployment-ordering"],
+    }],
+    outcomes: OutcomeRules::standard(),
+    invalidation: &[
+        "migration symbols",
+        "schema and format versions",
+        "deployment configuration",
+    ],
+};
+
+const SLO_COMPLIANCE: CheckRecord = CheckRecord {
+    id: "resilience/slo_compliance",
+    version: CATALOG_VERSION,
+    lens: "resilience",
+    purpose: "Does the change violate a defined SLO?",
+    applies_when: "An SLO is defined for the affected path and the change touches it",
+    evidence_required: &[
+        Evidence::new("slo-definition", "the SLO definition"),
+        Evidence::new("covered-path", "the path it covers"),
+        Evidence::new("measured-impact", "measured or derived impact"),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "A quantifiable breach traceable to the change, not an assumed one",
+        requires: &["slo-definition", "measured-impact"],
+    }],
+    outcomes: OutcomeRules {
+        passed: PASSED_RULE,
+        failed: FAILED_RULE,
+        not_applicable: "no SLO is defined for the affected path, so the check does not apply; this is not a pass",
+        inconclusive: INCONCLUSIVE_RULE,
+    },
+    invalidation: &[
+        "SLO definitions",
+        "the measured path",
+        "its instrumentation",
+    ],
+};
+
+const UNMEASURED_OPTIMIZATION: CheckRecord = CheckRecord {
+    id: "performance/unmeasured_optimization",
+    version: CATALOG_VERSION,
+    lens: "performance",
+    purpose: "Does the change claim a performance effect without evidence?",
+    applies_when: "Changed hot paths, added caches, batching, or algorithm changes",
+    evidence_required: &[
+        Evidence::new("change", "the change"),
+        Evidence::new(
+            "workload-assumptions",
+            "the workload and cardinality assumptions",
+        ),
+        Evidence::new(
+            "benchmark-measurement",
+            "any benchmark or measurement present",
+        ),
+    ],
+    finding_requires: &[FindingCondition {
+        condition: "A credible regression, or a claimed improvement presented as fact with no measurement and no way to verify it",
+        requires: &["change", "workload-assumptions", "benchmark-measurement"],
+    }],
+    outcomes: OutcomeRules {
+        passed: PASSED_RULE,
+        failed: "a credible regression, or a claimed improvement presented as fact with no measurement and no way to verify it; the absence of a benchmark is not by itself a regression",
+        not_applicable: NOT_APPLICABLE_RULE,
+        inconclusive: INCONCLUSIVE_RULE,
+    },
+    invalidation: &[
+        "benchmark artifacts",
+        "the hot path",
+        "workload assumptions",
+    ],
+};
+
+/// Every built-in check record, in catalog order.
+pub const CHECKS: &[CheckRecord] = &[
+    v1("security/authentication", &SECURITY_IDENTITY),
+    v1("security/session_security", &SECURITY_IDENTITY),
+    v1("security/authorization", &SECURITY_IDENTITY),
+    v1("security/tenant_isolation", &SECURITY_IDENTITY),
+    v1("security/sql_injection", &SECURITY_INJECTION),
+    v1("security/command_injection", &SECURITY_INJECTION),
+    v1("security/xss", &SECURITY_INJECTION),
+    v1("security/ssrf", &SECURITY_INJECTION),
+    v1("security/path_traversal", &SECURITY_INJECTION),
+    v1("security/unsafe_deserialization", &SECURITY_INJECTION),
+    v1("security/input_validation", &SECURITY_INJECTION),
+    v1("security/secret_exposure", &SECURITY_DATA),
+    v1("security/sensitive_data", &SECURITY_DATA),
+    v1("security/crypto", &SECURITY_DATA),
+    v1("security/security_configuration", &SECURITY_DATA),
+    v1("security/dependency_risk", &SECURITY_DATA),
+    v1("security/resource_abuse", &SECURITY_DATA),
+    v1("security/ai_trust_boundary", &SECURITY_DATA),
+    v1("correctness/behavior_contract", &CORRECTNESS),
+    v1("correctness/business_invariants", &CORRECTNESS),
+    v1("correctness/edge_cases", &CORRECTNESS),
+    v1("correctness/state_transitions", &CORRECTNESS),
+    v1("correctness/api_compatibility", &CORRECTNESS),
+    v1("correctness/data_integrity", &CORRECTNESS),
+    v1("correctness/transaction_semantics", &CORRECTNESS),
+    v1("correctness/ordering_idempotency", &CORRECTNESS),
+    v1("correctness/regression_tests", &CORRECTNESS),
+    TEST_IMPLEMENTATION_COUPLING,
+    TEST_DETERMINISM,
+    v1("resilience/error_propagation", &RESILIENCE),
+    v1("resilience/timeout_cancellation", &RESILIENCE),
+    v1("resilience/retry_backoff", &RESILIENCE),
+    v1("resilience/partial_failure", &RESILIENCE),
+    v1("resilience/recovery", &RESILIENCE),
+    v1("resilience/concurrency_safety", &RESILIENCE),
+    v1("resilience/resource_cleanup", &RESILIENCE),
+    v1("resilience/observability", &RESILIENCE),
+    v1("resilience/degradation", &RESILIENCE),
+    v1("resilience/failure_tests", &RESILIENCE),
+    ROLLBACK_REVERSIBILITY,
+    SLO_COMPLIANCE,
+    v1("maintainability/architecture_boundaries", &MAINTAINABILITY),
+    v1("maintainability/coupling_cohesion", &MAINTAINABILITY),
+    v1("maintainability/complexity", &MAINTAINABILITY),
+    v1("maintainability/duplication", &MAINTAINABILITY),
+    v1("maintainability/abstraction_fit", &MAINTAINABILITY),
+    v1("maintainability/interface_clarity", &MAINTAINABILITY),
+    v1("maintainability/testability", &MAINTAINABILITY),
+    v1("maintainability/documentation_contract", &MAINTAINABILITY),
+    TEST_SCOPE_COST,
+    DEAD_CODE,
+    NAMING_CONTRACT,
+    v1("performance/algorithmic_complexity", &PERFORMANCE),
+    v1("performance/query_efficiency", &PERFORMANCE),
+    v1("performance/io_roundtrips", &PERFORMANCE),
+    v1("performance/memory_allocation", &PERFORMANCE),
+    v1("performance/cache_behavior", &PERFORMANCE),
+    v1("performance/contention", &PERFORMANCE),
+    v1("performance/hot_path", &PERFORMANCE),
+    v1("performance/scaling", &PERFORMANCE),
+    v1("performance/benchmark_regression", &PERFORMANCE),
+    UNMEASURED_OPTIMIZATION,
+];

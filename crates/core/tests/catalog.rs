@@ -1,0 +1,343 @@
+//! The versioned check catalog of FR-28.
+//!
+//! The v1 identities of FR-05 must keep resolving exactly as before, while the
+//! eight v2 additions carry the question, applicability, required evidence,
+//! finding condition and invalidation dependencies their rows state. The
+//! outcome rules are explicit: `not_applicable` and `inconclusive` exist, and
+//! neither is a pass.
+
+use reviewgraph_core::catalog::{
+    self, CATALOG_VERSION, CHECKS, CheckRecord, Evidence, FindingCondition, Outcome,
+};
+use reviewgraph_core::contract::CHECK_OUTCOMES;
+
+/// The v1 catalog identities of FR-05, in the order the PRD lists them.
+const V1_CHECKS: &[&str] = &[
+    "security/authentication",
+    "security/session_security",
+    "security/authorization",
+    "security/tenant_isolation",
+    "security/sql_injection",
+    "security/command_injection",
+    "security/xss",
+    "security/ssrf",
+    "security/path_traversal",
+    "security/unsafe_deserialization",
+    "security/input_validation",
+    "security/secret_exposure",
+    "security/sensitive_data",
+    "security/crypto",
+    "security/security_configuration",
+    "security/dependency_risk",
+    "security/resource_abuse",
+    "security/ai_trust_boundary",
+    "correctness/behavior_contract",
+    "correctness/business_invariants",
+    "correctness/edge_cases",
+    "correctness/state_transitions",
+    "correctness/api_compatibility",
+    "correctness/data_integrity",
+    "correctness/transaction_semantics",
+    "correctness/ordering_idempotency",
+    "correctness/regression_tests",
+    "resilience/error_propagation",
+    "resilience/timeout_cancellation",
+    "resilience/retry_backoff",
+    "resilience/partial_failure",
+    "resilience/recovery",
+    "resilience/concurrency_safety",
+    "resilience/resource_cleanup",
+    "resilience/observability",
+    "resilience/degradation",
+    "resilience/failure_tests",
+    "maintainability/architecture_boundaries",
+    "maintainability/coupling_cohesion",
+    "maintainability/complexity",
+    "maintainability/duplication",
+    "maintainability/abstraction_fit",
+    "maintainability/interface_clarity",
+    "maintainability/testability",
+    "maintainability/documentation_contract",
+    "performance/algorithmic_complexity",
+    "performance/query_efficiency",
+    "performance/io_roundtrips",
+    "performance/memory_allocation",
+    "performance/cache_behavior",
+    "performance/contention",
+    "performance/hot_path",
+    "performance/scaling",
+    "performance/benchmark_regression",
+];
+
+/// The eight v2 rows of FR-05, with the exact purpose the table states.
+const V2_CHECKS: &[(&str, &str, &str)] = &[
+    (
+        "correctness/test_implementation_coupling",
+        "correctness",
+        "Do the tests assert behavior, or private structure that can change without changing behavior?",
+    ),
+    (
+        "correctness/test_determinism",
+        "correctness",
+        "Can the test produce different results across runs or environments?",
+    ),
+    (
+        "maintainability/test_scope_cost",
+        "maintainability",
+        "Is an end-to-end test standing in for cheaper coverage with no added risk coverage?",
+    ),
+    (
+        "maintainability/dead_code",
+        "maintainability",
+        "Is code unreachable, unused, or superseded?",
+    ),
+    (
+        "maintainability/naming_contract",
+        "maintainability",
+        "Do names hide or contradict the intent of the entity?",
+    ),
+    (
+        "resilience/rollback_reversibility",
+        "resilience",
+        "Can the change be undone or rolled back safely?",
+    ),
+    (
+        "resilience/slo_compliance",
+        "resilience",
+        "Does the change violate a defined SLO?",
+    ),
+    (
+        "performance/unmeasured_optimization",
+        "performance",
+        "Does the change claim a performance effect without evidence?",
+    ),
+];
+
+fn record(id: &str) -> &'static CheckRecord {
+    catalog::get(id).unwrap_or_else(|| panic!("the catalog defines `{id}`"))
+}
+
+#[test]
+fn every_v1_identifier_still_resolves() {
+    for id in V1_CHECKS {
+        assert!(catalog::known(id), "`{id}` still resolves");
+        let record = record(id);
+        assert_eq!(record.id, *id);
+        let lens = id.split('/').next().expect("a namespaced id");
+        assert_eq!(record.lens, lens, "`{id}` keeps its lens");
+    }
+
+    // The v1 identities are a subset, not the whole catalog.
+    assert_eq!(V1_CHECKS.len(), 54);
+}
+
+#[test]
+fn every_v2_check_carries_the_record_its_row_states() {
+    for (id, lens, purpose) in V2_CHECKS {
+        assert!(catalog::known(id), "`{id}` is in the catalog");
+        let record = record(id);
+
+        assert_eq!(record.id, *id);
+        assert_eq!(record.version, CATALOG_VERSION, "`{id}` is current");
+        assert_eq!(record.lens, *lens, "`{id}` belongs to `{lens}`");
+        assert_eq!(record.purpose, *purpose, "`{id}` keeps the table question");
+
+        assert!(
+            !record.applies_when.trim().is_empty(),
+            "`{id}` states when it applies"
+        );
+        assert!(
+            !record.evidence_required.is_empty(),
+            "`{id}` names required evidence"
+        );
+        for evidence in record.evidence_required {
+            assert!(
+                !evidence.id.trim().is_empty() && !evidence.description.trim().is_empty(),
+                "`{id}` names each evidence item"
+            );
+        }
+        assert!(
+            !record.finding_requires.is_empty(),
+            "`{id}` states when a finding is allowed"
+        );
+        for condition in record.finding_requires {
+            assert!(
+                !condition.condition.trim().is_empty(),
+                "`{id}` states the finding condition"
+            );
+            assert!(
+                !condition.requires.is_empty(),
+                "`{id}` requires named evidence before a finding"
+            );
+            for named in condition.requires {
+                assert!(
+                    record
+                        .evidence_required
+                        .iter()
+                        .any(|evidence| evidence.id == *named),
+                    "`{id}` finding evidence `{named}` is declared by the record"
+                );
+            }
+        }
+        assert!(
+            !record.invalidation.is_empty(),
+            "`{id}` declares the dependencies T4 invalidates"
+        );
+        for dependency in record.invalidation {
+            assert!(
+                !dependency.trim().is_empty(),
+                "`{id}` names each invalidation dependency"
+            );
+        }
+    }
+}
+
+#[test]
+fn slo_compliance_does_not_apply_without_an_slo() {
+    let slo = record("resilience/slo_compliance");
+    assert!(
+        slo.outcomes.not_applicable.contains("no SLO"),
+        "not_applicable names the missing SLO: {}",
+        slo.outcomes.not_applicable
+    );
+    assert!(
+        slo.applies_when.contains("SLO is defined"),
+        "applicability requires a defined SLO: {}",
+        slo.applies_when
+    );
+}
+
+#[test]
+fn a_missing_benchmark_is_not_by_itself_a_regression() {
+    let unmeasured = record("performance/unmeasured_optimization");
+    assert!(
+        unmeasured
+            .outcomes
+            .failed
+            .contains("absence of a benchmark is not by itself a regression"),
+        "the failed rule says so: {}",
+        unmeasured.outcomes.failed
+    );
+    assert!(
+        unmeasured
+            .evidence_required
+            .iter()
+            .any(|evidence| evidence.id == "benchmark-measurement"),
+        "the measurement is required evidence, not a finding on its own"
+    );
+}
+
+#[test]
+fn the_outcome_set_distinguishes_all_four_outcomes() {
+    assert_eq!(
+        Outcome::ALL
+            .iter()
+            .map(|outcome| outcome.as_str())
+            .collect::<Vec<_>>(),
+        CHECK_OUTCOMES
+    );
+
+    let distinct = Outcome::ALL
+        .iter()
+        .map(|outcome| outcome.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(distinct.len(), 4, "each outcome is its own state");
+
+    for outcome in Outcome::ALL {
+        assert_eq!(
+            outcome.is_pass(),
+            outcome == Outcome::Passed,
+            "only `passed` is a pass, not `{}`",
+            outcome.as_str()
+        );
+    }
+
+    // Every combination of outcomes is a pass only when `passed` is in it.
+    for mask in 0u8..16 {
+        let combination: Vec<Outcome> = Outcome::ALL
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| mask & (1 << index) != 0)
+            .map(|(_, outcome)| *outcome)
+            .collect();
+        assert_eq!(
+            catalog::is_pass(&combination),
+            combination.contains(&Outcome::Passed),
+            "{combination:?} is not a pass by itself"
+        );
+    }
+
+    for check in CHECKS {
+        assert!(!check.outcomes.passed.trim().is_empty());
+        assert!(!check.outcomes.failed.trim().is_empty());
+        assert!(!check.outcomes.not_applicable.trim().is_empty());
+        assert!(!check.outcomes.inconclusive.trim().is_empty());
+        assert!(
+            check.outcomes.not_applicable.contains("not a pass"),
+            "`{}` keeps not_applicable out of pass",
+            check.id
+        );
+        assert!(
+            check.outcomes.inconclusive.contains("not a pass"),
+            "`{}` keeps inconclusive out of pass",
+            check.id
+        );
+    }
+}
+
+#[test]
+fn a_record_without_evidence_or_a_finding_condition_is_rejected() {
+    let original = *record("correctness/test_determinism");
+
+    let without_evidence = CheckRecord {
+        evidence_required: &[],
+        ..original
+    };
+    assert!(
+        without_evidence.validate().is_err(),
+        "empty evidence is not a record"
+    );
+    assert!(catalog::validate(&[without_evidence]).is_err());
+
+    let without_finding = CheckRecord {
+        finding_requires: &[],
+        ..original
+    };
+    assert!(
+        without_finding.validate().is_err(),
+        "an empty finding condition is not a record"
+    );
+    assert!(catalog::validate(&[without_finding]).is_err());
+
+    // A finding may only rest on evidence the record names.
+    let unnamed_evidence = CheckRecord {
+        finding_requires: &[FindingCondition {
+            condition: "the defect is shown",
+            requires: &["evidence-the-record-does-not-name"],
+        }],
+        ..original
+    };
+    assert!(
+        unnamed_evidence.validate().is_err(),
+        "a finding cannot rest on unnamed evidence"
+    );
+
+    // A named but empty evidence item is not evidence either.
+    let empty_item = CheckRecord {
+        evidence_required: &[Evidence {
+            id: "test-source",
+            description: "",
+        }],
+        ..original
+    };
+    assert!(empty_item.validate().is_err());
+}
+
+#[test]
+fn the_catalog_version_is_exposed_and_stable() {
+    assert_eq!(CATALOG_VERSION, 2);
+    assert_eq!(catalog::version(), CATALOG_VERSION);
+    assert!(CHECKS.iter().all(|check| check.version == CATALOG_VERSION));
+    assert_eq!(CHECKS.len(), V1_CHECKS.len() + V2_CHECKS.len());
+    catalog::validate(CHECKS).expect("the built-in catalog validates");
+}
