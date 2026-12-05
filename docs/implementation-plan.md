@@ -34,6 +34,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Finding reconciliation operations and history | Implemented and verified | `job reconcile`, `job transitions`, schema 12 |
 | Check catalog v2 record | Implemented and verified | `CheckRecord`, 62 records, catalog version 2 |
 | Lens manifests and reviewer prompts | Implemented and verified | `catalog manifest`, `catalog prompt`, derived with declared ownership |
+| Router selection by applicability | Implemented and verified | `router submit` derives what the commit shows, `router refusals`; schema thirteen |
 | Candidate finalization report | Implemented and verified | `candidate close` reports pending, auto-resolved and elsewhere-recorded findings |
 
 ## Workstreams and dependencies

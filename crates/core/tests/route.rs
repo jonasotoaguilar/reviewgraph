@@ -1275,3 +1275,27 @@ fn a_move_to_a_definition_that_says_something_else_is_an_addition_too() {
         "dead_code is applicable to the addition"
     );
 }
+
+#[test]
+fn whitespace_comment_and_crlf_inside_a_move_keep_the_addition() {
+    let before = "export function normalize() {\n  return 1;\n}\n";
+    for after in [
+        "export function normalize() {\n  return 1;  \n}\n",
+        "export function normalize() {\n    return 1;\n}\n",
+        "export function normalize() {\n  // default\n  return 1;\n}\n",
+        "export function normalize() {\n  return 1;\r\n}\n",
+    ] {
+        let dir = tempfile::tempdir().expect("create fixture directory");
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "base"]);
+        write(repo, "billing.ts", before);
+        let base = commit(repo, "base");
+        std::fs::remove_file(repo.join("billing.ts")).expect("remove billing helper");
+        write(repo, "server.ts", after);
+        let head = commit(repo, "move");
+        let evidence = derived(repo, &base, &head);
+        assert!(evidence.observed(Observation::SymbolRenamed), "{after:?}");
+        assert!(evidence.observed(Observation::SymbolAdded), "{after:?}");
+        assert!(route::select(&evidence).selects("maintainability/dead_code"));
+    }
+}

@@ -28,7 +28,8 @@ W6 of the implementation plan: one record shape drives routing, review, invalida
 
 - T1 — delivered and verified.
 - T2 — delivered `6f23bea`, `8c479c7`, `72f9268`; rejected twice, once for a circular ownership guard and once for a prompt that ordered the work without saying history stays closed. Verified.
-- T3, T4, T5 — pending.
+- T3 — delivered `a58cfeb` to `6d77e15`; rejected five times. What each round found: the selection existed with no caller; a rename looked like an addition plus a lost caller; a trivial shared body paired unrelated definitions; the hand-written scanner read `//` in a regex and a comment after `return` as nothing; and a same-name replacement with different code still suppressed the addition. The final design deletes the body comparison entirely: a move is a same name and kind, and it suppresses the addition only when both texts are byte-identical. A rename across names is the router's to declare. Verified.
+- T4, T5 — pending.
 
 ## Named limits carried in
 
