@@ -11,6 +11,17 @@
 //! selection below is computed from the committed sources of the two pinned
 //! commits, never from the worktree or from whatever the caller supplies.
 //!
+//! Step 3 has the reviewer propose operations on that history through
+//! `rg_submit`. This module states them as the store matches on them: the seven
+//! operations, the finding an enrichment adds, and the two facts that make a
+//! proposal checkable — the fingerprint the claim was shown (bound to the finding
+//! and its revision, so a reviewer cannot compute it) and FR-27's evidence
+//! grammar, where a commit reference or `<pinned sha>:<path>` binds evidence to
+//! the pinned commit and anything else is an opaque identifier accepted only
+//! beside a reason. [`missing_symbols`] is the engine-verifiable half of
+//! `obsolete`: a symbol that is gone from the committed sources at the pinned
+//! commit, not a report that did not come back.
+//!
 //! Named limits of this slice, recorded rather than changed here:
 //!
 //! - The lease token a worker holds is stored in plain text in `jobs.lease_token`
@@ -30,6 +41,9 @@
 //! - FR-23's independent challenge before a created finding or a resolution is
 //!   published belongs to W7, so a created finding is stored `open` and is not
 //!   marked challenged.
+//! - The evidence grammar proves that evidence names the pinned commit and, for
+//!   `obsolete`, that a symbol is gone from it. It does not prove that a fix is
+//!   correct, and an opaque identifier proves nothing about the commit at all.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
@@ -58,12 +72,27 @@ pub const REVIEWER_ROLES: &[&str] = &["lens-reviewer", "rg-hunt"];
 pub const ANALYSIS_MISSING_REASON: &str = "analysis_not_recorded";
 
 /// The recorded reason an operation is refused because its target was not in the
-/// related set this claim was shown.
+/// snapshot this claim was shown.
 ///
-/// A reviewer may only operate on history the engine selected for it, so naming
-/// any other finding is the protocol breach FR-27 describes and is recorded as a
-/// violation instead of merely refused.
-pub const NOT_RELATED_REASON: &str = "finding_not_related";
+/// A reviewer may only operate on the history the engine sent it, so naming any
+/// other finding — including one recorded after its read — is the protocol breach
+/// FR-27 describes and is recorded as a violation instead of merely refused.
+pub const FINDING_NOT_SHOWN_REASON: &str = "finding_not_shown";
+
+/// The recorded reason an operation is refused because the fingerprint it echoed
+/// is not the one this claim was shown for that finding.
+///
+/// A fingerprint borrowed from another finding, or invented, would let a proposal
+/// describe state the reviewer never saw, so it is a protocol breach and is
+/// recorded as a violation.
+pub const FINGERPRINT_NOT_SHOWN_REASON: &str = "fingerprint_not_shown";
+
+/// The recorded reason an `obsolete` is refused because no symbol of the finding
+/// disappeared at the pinned commit.
+///
+/// Absence of a later report is not evidence that a behavior is gone; the symbol
+/// disappearing from the committed sources at the job's pinned commit is.
+pub const OBSOLESCENCE_NOT_EVIDENT_REASON: &str = "obsolescence_not_evident";
 
 /// The recorded reason an operation is refused because the finding moved on.
 ///
@@ -196,6 +225,21 @@ pub struct ProposedFinding {
     pub scope: String,
 }
 
+/// What an `enrich` adds to a finding beyond evidence.
+///
+/// FR-27 allows an enrichment to add detail, affected symbols, scope and impact.
+/// Scope and impact are stated as text; the symbols are `{file}#{name}` scopes the
+/// store merges into the finding's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Enrichment {
+    /// More detail to append to the finding's detail.
+    pub detail: Option<String>,
+    /// The impact the reviewer adds, appended with the detail.
+    pub impact: Option<String>,
+    /// The `{file}#{name}` scopes the enrichment adds.
+    pub symbols: Vec<String>,
+}
+
 /// One validated reconciliation operation, as the reviewer proposed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operation {
@@ -211,6 +255,8 @@ pub struct Operation {
     pub reason: Option<String>,
     /// The finding a `create` proposes; absent for every other operation.
     pub create: Option<ProposedFinding>,
+    /// What an `enrich` adds beyond evidence.
+    pub enrichment: Enrichment,
 }
 
 /// The canonical text and the validated operations of one `rg_submit` payload.
@@ -265,6 +311,11 @@ fn operation_of(item: &Document<'_>) -> Option<Operation> {
         evidence_ids: texts(fields, "evidence_ids"),
         reason: text(fields, "reason"),
         create,
+        enrichment: Enrichment {
+            detail: text(fields, "detail"),
+            impact: text(fields, "impact"),
+            symbols: texts(fields, "symbols"),
+        },
     })
 }
 
@@ -311,13 +362,20 @@ pub fn finding_scope(path: &str, symbol: &str) -> String {
     }
 }
 
-/// The evidence fingerprint an applied change leaves on its finding.
+/// The fingerprint a finding carries at one revision.
 ///
-/// A deterministic hash of the finding's prior fingerprint and the evidence the
-/// change attached, so two runs over the same history agree and a proposal that
-/// echoes an older fingerprint is recognized as stale instead of overwriting a
-/// newer reconciliation.
-pub fn evidence_fingerprint(prior: &str, evidence: &[String]) -> String {
+/// A deterministic hash of the finding it belongs to, that finding's revision, its
+/// state and the evidence attached to it. The value is therefore bound to one
+/// finding and moves on every applied change, including a state-only one, so two
+/// proposals that echo the same value cannot both apply and a value computed for
+/// another finding names nothing here. A reviewer cannot compute it: the revision
+/// and the finding identifier are the store's own state.
+pub fn finding_fingerprint(
+    finding_id: &str,
+    revision: i64,
+    state: &str,
+    evidence: &[String],
+) -> String {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET;
@@ -327,7 +385,11 @@ pub fn evidence_fingerprint(prior: &str, evidence: &[String]) -> String {
             hash = hash.wrapping_mul(PRIME);
         }
     };
-    feed(prior.as_bytes());
+    feed(finding_id.as_bytes());
+    feed(&[0]);
+    feed(revision.to_string().as_bytes());
+    feed(&[0]);
+    feed(state.as_bytes());
     for item in evidence {
         feed(&[0]);
         feed(item.as_bytes());
@@ -338,6 +400,70 @@ pub fn evidence_fingerprint(prior: &str, evidence: &[String]) -> String {
 /// The finding a `duplicate_of` refusal names, when the reason carries one.
 pub fn duplicate_of(reason: &str) -> Option<&str> {
     reason.strip_prefix(DUPLICATE_OF_PREFIX)
+}
+
+/// Whether one evidence identifier names a commit by (possibly abbreviated) id.
+///
+/// FR-27's evidence grammar has three forms, stated here once:
+///
+/// - **a commit reference**: 7 to 64 hex digits. The store resolves it through
+///   Git and requires it to be the job's pinned commit, so a short id of another
+///   commit is refused instead of accepted for its shape.
+/// - **`<full pinned sha>:<path>`**: a repository path at exactly the job's pinned
+///   commit, which is the only other form that binds evidence to that commit.
+/// - **any other identifier**: an opaque engine identifier. It is accepted only
+///   beside a non-empty reason, because nothing about it binds it to a commit.
+///
+/// What this proves: the evidence names the pinned commit and, for `obsolete`, the
+/// named symbol is gone from that commit. What it does not prove: that a fix is
+/// correct, or that an opaque identifier refers to anything at all.
+pub fn commit_reference(evidence_id: &str) -> bool {
+    (7..=64).contains(&evidence_id.len())
+        && evidence_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether one evidence identifier is `<full pinned sha>:<path>`.
+///
+/// The path is not looked up: the form is what binds the evidence to the pinned
+/// commit here, and a caller that needs the path checked reads the commit itself.
+pub fn commit_path(evidence_id: &str, commit: &str) -> bool {
+    match evidence_id.strip_prefix(commit) {
+        Some(rest) => match rest.strip_prefix(':') {
+            Some(path) => !path.trim().is_empty(),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The symbol scopes of `symbols` that `commit` no longer defines.
+///
+/// This is the engine-verifiable half of FR-27's `obsolete`: a behavior no longer
+/// exists when the symbol it lives in is gone from the committed sources at the
+/// job's pinned commit. The reading is the same symbol-granular one the related
+/// selection uses — a scope is `{file}#{name}` — so a file that merely changed, or
+/// a call that no longer appears, does not make its neighbors vanish. A commit Git
+/// cannot read is an error, never an empty answer.
+pub fn missing_symbols(
+    repo: &Path,
+    commit: &str,
+    symbols: &[String],
+) -> Result<Vec<String>, Error> {
+    if symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sources = read_committed_sources(repo, commit, SOURCE_EXTENSIONS)?;
+    let graph = StructuralGraph::from_sources(&sources)?;
+    let defined: BTreeSet<String> = graph
+        .definitions()
+        .iter()
+        .map(|definition| symbol_id(&definition.file, &definition.name))
+        .collect();
+    Ok(symbols
+        .iter()
+        .filter(|symbol| !defined.contains(*symbol))
+        .cloned()
+        .collect())
 }
 
 /// The stable identifier of one symbol's finding scope: `{file}#{name}`.

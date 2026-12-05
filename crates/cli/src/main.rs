@@ -495,13 +495,26 @@ struct JobReconcileArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(
+    clap::ArgGroup::new("selector")
+        .required(true)
+        .args(["finding", "job", "key"])
+))]
 struct JobTransitionsArgs {
     #[command(flatten)]
     target: JobTargetArgs,
 
     /// Finding whose history is listed, by identifier or deduplication key.
     #[arg(long, value_name = "ID|KEY")]
-    finding: String,
+    finding: Option<String>,
+
+    /// Every transition one job recorded, including the creates no finding owns.
+    #[arg(long, value_name = "ID")]
+    job: Option<String>,
+
+    /// History of the finding one deduplication key names.
+    #[arg(long, value_name = "KEY")]
+    key: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1419,20 +1432,38 @@ fn reconcile_job(args: &JobReconcileArgs) -> Result<ReconcileReport, Failure> {
     })
 }
 
-/// Report one finding's reconciliation history.
+/// Report one finding's or one job's reconciliation history.
 ///
-/// Every proposal that named the finding is listed, applied or not, so a refused
-/// or delayed one is as visible as the transition that took effect.
+/// Every proposal that named the selection is listed, applied or not, so a refused
+/// or delayed one is as visible as the transition that took effect. `--job` is the
+/// only selection that lists a refused `create`: it names no finding, so no
+/// finding's own history can hold it.
 fn job_transitions(args: &JobTransitionsArgs) -> Result<TransitionsReport, Failure> {
     worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
     let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
-    let transitions = database
-        .transitions(&args.finding)
-        .map_err(Failure::runtime)?;
+    let (selector, target, transitions) = match (&args.finding, &args.job, &args.key) {
+        (Some(finding), _, _) => (
+            "finding",
+            finding,
+            database.transitions(finding).map_err(Failure::runtime)?,
+        ),
+        (_, Some(job), _) => (
+            "job",
+            job,
+            database.job_transitions(job).map_err(Failure::runtime)?,
+        ),
+        (_, _, Some(key)) => (
+            "key",
+            key,
+            database.key_transitions(key).map_err(Failure::runtime)?,
+        ),
+        (None, None, None) => unreachable!("clap requires one selector"),
+    };
     Ok(TransitionsReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
-        finding: args.finding.clone(),
+        selector,
+        target: target.clone(),
         transitions: transitions
             .into_iter()
             .map(TransitionReport::from)
@@ -1445,6 +1476,8 @@ fn reconcile_failure(error: StorageError) -> Failure {
     match &error {
         StorageError::ReconcilePayload(_)
         | StorageError::ReconcileReplayMismatch { .. }
+        | StorageError::ReconcileMismatch { .. }
+        | StorageError::DuplicateReconcileOperation { .. }
         | StorageError::JobNotReviewer { .. } => Failure::invalid_usage(error.to_string()),
         StorageError::AnalysisNotRecorded { .. } => {
             Failure::runtime_kind(reconcile::ANALYSIS_MISSING_REASON, error.to_string())
@@ -2011,7 +2044,7 @@ fn print_job_reconcile_human(report: &ReconcileReport) {
 }
 
 fn print_job_transitions_human(report: &TransitionsReport) {
-    println!("finding {}", report.finding);
+    println!("{} {}", report.selector, report.target);
     for transition in &report.transitions {
         print_transition_human(transition);
     }
@@ -2974,6 +3007,11 @@ struct RelatedReport {
 }
 
 /// One finding as the related query reports it.
+///
+/// `fingerprint` is the only field this report gained for FR-27: it is the value a
+/// reconciliation operation echoes, and it repeats `evidence_fingerprint`, which is
+/// the same stored value. Every other field is exactly what the report always
+/// carried.
 #[derive(Serialize)]
 struct FindingReport {
     id: String,
@@ -3029,13 +3067,15 @@ struct TransitionCounts {
     stale: u64,
 }
 
-/// One finding's reconciliation history.
+/// One finding's or one job's reconciliation history.
 #[derive(Serialize)]
 struct TransitionsReport {
     repository: String,
     database: String,
+    /// Which selection produced it: `finding`, `key` or `job`.
+    selector: &'static str,
     /// The identifier exactly as the caller supplied it.
-    finding: String,
+    target: String,
     transitions: Vec<TransitionReport>,
 }
 
@@ -3045,6 +3085,8 @@ struct TransitionReport {
     operation: String,
     /// `applied`, `stale` or `refused`.
     outcome: &'static str,
+    /// The claim attempt that proposed it.
+    claim_attempt: i64,
     finding_id: Option<String>,
     from_state: Option<String>,
     to_state: Option<String>,
@@ -3072,6 +3114,7 @@ impl From<Transition> for TransitionReport {
         Self {
             operation: transition.operation,
             outcome,
+            claim_attempt: transition.attempt,
             finding_id: transition.finding_id,
             from_state: transition.from_state,
             to_state: transition.to_state,

@@ -604,6 +604,7 @@ fn a_schema_ten_store_keeps_every_row_when_it_is_migrated() {
                  DROP TABLE findings;
                  DROP TABLE analyses;
                  DROP TABLE protocol_violations;
+                 DROP TABLE related_shown;
                  DROP TABLE finding_evidence;
                  DROP TABLE finding_transitions;
                  DROP TABLE reconciliations;

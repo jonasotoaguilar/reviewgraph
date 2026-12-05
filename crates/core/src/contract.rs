@@ -423,15 +423,22 @@ const CHECK_FIELDS: &[Field] = &[
 /// elsewhere in this contract (they are repeated here because one object shape
 /// cannot be the union of two), plus the deduplication key that names it. Every
 /// other operation names its target with `finding` and echoes the `fingerprint`
-/// it was shown, so a delayed proposal is recognizable as stale. Which fields an
-/// operation must carry is decided by [`ToolContract::validate_rules`], because
-/// the requirement depends on the operation named in the same object.
+/// it was shown, so a delayed proposal is recognizable as stale. An `enrich` may
+/// also state the `detail`, the affected `symbols` and the `impact` it adds.
+/// Which fields an operation must carry is decided by
+/// [`ToolContract::validate_rules`], because the requirement depends on the
+/// operation named in the same object.
 const OPERATION_FIELDS: &[Field] = &[
     required("operation", Kind::Choice(OPERATIONS)),
     optional("finding", Kind::Text),
     optional("fingerprint", Kind::Text),
     optional("evidence_ids", Kind::Texts),
     optional("reason", Kind::Text),
+    // FR-27's `enrich` adds detail, affected symbols, scope and impact. They are
+    // accepted here for `enrich` alone; the rule below refuses them elsewhere.
+    optional("detail", Kind::Text),
+    optional("symbols", Kind::Texts),
+    optional("impact", Kind::Text),
     optional("deduplication_key", Kind::Text),
     optional("check_id", Kind::Text),
     optional("category", Kind::Text),
@@ -671,7 +678,50 @@ fn validate_operations(tool: &str, operations: Option<&Document<'_>>) -> Result<
                     ));
                 }
             }
+            for name in ENRICH_ONLY_FIELDS {
+                if present(name) {
+                    return Err(refuse(
+                        tool,
+                        format!(
+                            "field `{}` is not accepted for operation `create`",
+                            child(&path, name)
+                        ),
+                    ));
+                }
+            }
             continue;
+        }
+        // What `enrich` adds is the enrich operation's alone.
+        for name in ENRICH_ONLY_FIELDS {
+            if *operation != "enrich" && present(name) {
+                return Err(refuse(
+                    tool,
+                    format!(
+                        "field `{}` is not accepted for operation `{operation}`",
+                        child(&path, name)
+                    ),
+                ));
+            }
+        }
+        if *operation == "enrich"
+            && let Some(Document::Array(items)) = fields
+                .iter()
+                .find(|(name, _)| *name == "symbols")
+                .map(|(_, value)| value)
+        {
+            for (position, item) in items.iter().enumerate() {
+                if let Document::Text(text) = item
+                    && !symbol_scope(text)
+                {
+                    return Err(refuse(
+                        tool,
+                        format!(
+                            "field `{}` must be a `{{file}}#{{name}}` symbol scope",
+                            indexed(&child(&path, "symbols"), position)
+                        ),
+                    ));
+                }
+            }
         }
         for name in ["finding", "fingerprint"] {
             if !present(name) {
@@ -706,6 +756,58 @@ fn validate_operations(tool: &str, operations: Option<&Document<'_>>) -> Result<
                 ),
             ));
         }
+    }
+    unique_targets(tool, items)
+}
+
+/// The fields only an `enrich` may carry: what it adds beyond evidence.
+const ENRICH_ONLY_FIELDS: &[&str] = &["detail", "symbols", "impact"];
+
+/// Whether `text` is a `{file}#{name}` symbol scope with both halves present.
+fn symbol_scope(text: &str) -> bool {
+    match text.split_once('#') {
+        Some((file, name)) => !file.trim().is_empty() && !name.trim().is_empty(),
+        None => false,
+    }
+}
+
+/// Refuse a submission that proposes two operations for one target.
+///
+/// FR-27 has one operation per finding per submission: two would apply one after
+/// the other to state the reviewer never saw, and a second `create` for one
+/// deduplication key would propose the same finding twice. The whole submission is
+/// refused rather than one of them silently winning.
+fn unique_targets(tool: &str, items: &[Document<'_>]) -> Result<(), Error> {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Document::Object(fields) = item else {
+            continue;
+        };
+        let text = |name: &str| match fields
+            .iter()
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value)
+        {
+            Some(Document::Text(text)) => Some(*text),
+            _ => None,
+        };
+        let target = match text("operation") {
+            Some("create") => text("deduplication_key").map(|key| format!("create {key}")),
+            Some(_) => text("finding").map(|finding| format!("finding {finding}")),
+            None => None,
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        if let Some((_, earlier)) = seen.iter().find(|(candidate, _)| *candidate == target) {
+            return Err(refuse(
+                tool,
+                format!(
+                    "operations[{index}] names `{target}`, which operations[{earlier}] already names; one submission proposes at most one operation per finding"
+                ),
+            ));
+        }
+        seen.push((target, index));
     }
     Ok(())
 }

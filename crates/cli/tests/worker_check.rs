@@ -1029,16 +1029,20 @@ fn a_reviewer_result_may_carry_reconciliation_operations() {
               "operation": "enrich",
               "finding": "missing-ownership-check",
               "fingerprint": "fingerprint",
-              "evidence_ids": ["evidence-2"]
+              "evidence_ids": ["evidence-2"],
+              "reason": "the sink is reachable twice",
+              "detail": "the second call skips the guard",
+              "symbols": ["src/api.ts#target"],
+              "impact": "external callers only"
             },
-            {"operation": "retain", "finding": "f", "fingerprint": "fingerprint"},
-            {"operation": "resolve", "finding": "f", "fingerprint": "fingerprint",
+            {"operation": "retain", "finding": "f1", "fingerprint": "fingerprint"},
+            {"operation": "resolve", "finding": "f2", "fingerprint": "fingerprint",
              "evidence_ids": ["evidence-3"], "reason": "the guard is in place"},
-            {"operation": "obsolete", "finding": "f", "fingerprint": "fingerprint",
+            {"operation": "obsolete", "finding": "f3", "fingerprint": "fingerprint",
              "evidence_ids": ["evidence-4"], "reason": "the path is gone"},
-            {"operation": "reopen", "finding": "f", "fingerprint": "fingerprint",
+            {"operation": "reopen", "finding": "f4", "fingerprint": "fingerprint",
              "evidence_ids": ["evidence-5"]},
-            {"operation": "inconclusive", "finding": "f", "fingerprint": "fingerprint",
+            {"operation": "inconclusive", "finding": "f5", "fingerprint": "fingerprint",
              "reason": "the runtime evidence is missing"}
           ]
         }"#,
@@ -1111,4 +1115,70 @@ fn an_operation_that_names_no_target_or_fingerprint_is_refused() {
         assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
         assert_eq!(envelope(&output)["error"]["kind"], "invalid_usage");
     }
+}
+
+#[test]
+fn two_operations_for_one_finding_are_refused_by_name() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_submit",
+            "--role",
+            "lens-reviewer",
+            "--json",
+        ],
+        r#"{"verdict":"passed","operations":[
+            {"operation":"retain","finding":"shared-key","fingerprint":"fingerprint"},
+            {"operation":"enrich","finding":"shared-key","fingerprint":"fingerprint",
+             "evidence_ids":["evidence-1"],"reason":"more evidence"}
+        ]}"#,
+    );
+    refused(&output, "rg_submit", "shared-key");
+}
+
+#[test]
+fn enrichment_fields_belong_to_enrich_alone() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    for field in ["detail", "symbols", "impact"] {
+        let document = format!(
+            r#"{{"verdict":"passed","operations":[
+                {{"operation":"retain","finding":"f","fingerprint":"fingerprint",
+                  "{field}":"value"}}]}}"#
+        );
+        let output = check_stdin(
+            dir.path(),
+            &[
+                "worker",
+                "check",
+                "--tool",
+                "rg_submit",
+                "--role",
+                "lens-reviewer",
+                "--json",
+            ],
+            &document,
+        );
+        refused(&output, "rg_submit", field);
+    }
+
+    // A symbol scope the store could not intersect is refused too.
+    let output = check_stdin(
+        dir.path(),
+        &[
+            "worker",
+            "check",
+            "--tool",
+            "rg_submit",
+            "--role",
+            "lens-reviewer",
+            "--json",
+        ],
+        r#"{"verdict":"passed","operations":[{"operation":"enrich","finding":"f",
+            "fingerprint":"fingerprint","symbols":["src/api.ts"]}]}"#,
+    );
+    refused(&output, "rg_submit", "symbols");
 }

@@ -166,6 +166,20 @@ pub enum Error {
         /// The job whose stored reconciliation differs.
         id: String,
     },
+    /// The submission repeats a top-level field that disagrees with the claim.
+    ReconcileMismatch {
+        /// The payload field that disagreed: `job_id` or `commit`.
+        field: &'static str,
+        /// The value the payload carried.
+        payload: String,
+        /// The value the claim is bound to.
+        job: String,
+    },
+    /// One submission proposes two operations for the same finding or key.
+    DuplicateReconcileOperation {
+        /// The finding identifier or deduplication key named twice.
+        identifier: String,
+    },
     /// The claim has not read its related history, so reconciliation stays closed.
     RelatedNotRead {
         /// The job the refused reconciliation named.
@@ -329,6 +343,18 @@ impl fmt::Display for Error {
             Self::ReconcileReplayMismatch { id } => write!(
                 formatter,
                 "job `{id}` already reconciled a different payload for this claim attempt; a replay must repeat the stored payload exactly"
+            ),
+            Self::ReconcileMismatch {
+                field,
+                payload,
+                job,
+            } => write!(
+                formatter,
+                "submission field `{field}` is `{payload}`, but the claim is bound to `{job}`"
+            ),
+            Self::DuplicateReconcileOperation { identifier } => write!(
+                formatter,
+                "the submission proposes two operations for `{identifier}`; one submission proposes at most one operation per finding"
             ),
             Self::RelatedNotRead { id } => write!(
                 formatter,

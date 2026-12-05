@@ -12,7 +12,9 @@ use reviewgraph_core::contract::{
     OPERATIONS, REACHABILITY, RISK_LEVELS, SEVERITIES, TOOL_CONTRACTS, ToolContract, VERDICTS,
     VERIFICATION_DECISIONS, authorized_contract,
 };
-use reviewgraph_core::reconcile::{OperationKind, evidence_fingerprint};
+use reviewgraph_core::reconcile::{
+    OperationKind, commit_path, commit_reference, finding_fingerprint,
+};
 
 /// The contract for `tool`, read from the table the daemon and the CLI share.
 fn contract_of(tool: &str) -> &'static ToolContract {
@@ -343,6 +345,20 @@ fn rg_submit_accepts_the_seven_reconciliation_operations() {
         object_fields(object_fields(submit.fields(), "findings"), "security"),
         "a created finding's security payload is the finding's own shape"
     );
+    // FR-27's `enrich` adds detail, affected symbols, scope and impact, so the
+    // operation accepts them beside the evidence; the rule below allows them on
+    // `enrich` only.
+    assert_eq!(
+        shape(operations)
+            .iter()
+            .filter(|(name, _)| matches!(*name, "detail" | "symbols" | "impact"))
+            .map(|(name, required)| (*name, *required))
+            .collect::<Vec<_>>(),
+        [("detail", false), ("symbols", false), ("impact", false)]
+    );
+    assert_eq!(kind_of(operations, "detail"), Kind::Text);
+    assert_eq!(kind_of(operations, "symbols"), Kind::Texts);
+    assert_eq!(kind_of(operations, "impact"), Kind::Text);
     // Only `operation` is required at the shape level; the rule below decides
     // what each operation must carry.
     assert_eq!(
@@ -472,6 +488,153 @@ fn an_operation_is_refused_when_it_names_nothing_or_must_state_more() {
 }
 
 #[test]
+fn an_enrich_may_add_detail_symbols_and_impact_but_no_other_operation_may() {
+    let enrich = Document::Object(vec![
+        ("operation", Document::Text("enrich")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text("evidence-1")]),
+        ),
+        ("detail", Document::Text("the sink is reached twice")),
+        (
+            "symbols",
+            Document::Array(vec![Document::Text("src/api.ts#target")]),
+        ),
+        ("impact", Document::Text("external callers only")),
+    ]);
+    check("lens-reviewer", "rg_submit", &submit_with(vec![enrich]))
+        .expect("an enrich may state what it adds");
+
+    // Every other operation carries only evidence and its reason; a `create`
+    // states its finding instead, and none of them adds enrichment fields.
+    for operation in OPERATION_TABLE
+        .iter()
+        .filter(|name| !matches!(**name, "enrich" | "create"))
+    {
+        for field in ["detail", "symbols", "impact"] {
+            let mut proposal = vec![
+                ("operation", Document::Text(operation)),
+                ("finding", Document::Text("finding-key")),
+                ("fingerprint", Document::Text("fingerprint")),
+            ];
+            proposal.push((field, Document::Text("value")));
+            let refusal = check(
+                "lens-reviewer",
+                "rg_submit",
+                &submit_with(vec![Document::Object(proposal)]),
+            )
+            .expect_err("the field belongs to `enrich` alone");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains(&format!("operations[0].{field}")),
+                "{refusal}"
+            );
+        }
+    }
+
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push(("deduplication_key", Document::Text("deduplication-key")));
+    for field in ["detail", "symbols", "impact"] {
+        let mut proposal = create.clone();
+        proposal.push((field, Document::Text("value")));
+        let refusal = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![Document::Object(proposal)]),
+        )
+        .expect_err("a create states its finding, not an enrichment");
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("operations[0].{field}")),
+            "{refusal}"
+        );
+    }
+
+    // A symbol scope is `{file}#{name}`, the identifier the selection intersects.
+    let malformed = Document::Object(vec![
+        ("operation", Document::Text("enrich")),
+        ("finding", Document::Text("finding-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        (
+            "symbols",
+            Document::Array(vec![Document::Text("src/api.ts")]),
+        ),
+    ]);
+    let refusal = check("lens-reviewer", "rg_submit", &submit_with(vec![malformed]))
+        .expect_err("a symbol without its file is refused");
+    assert!(
+        refusal.to_string().contains("operations[0].symbols"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn one_submission_proposes_at_most_one_operation_per_finding() {
+    // AC-35: two operations on one finding would apply one after the other and
+    // describe state the reviewer never saw, so the whole submission is refused.
+    let first = Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("shared-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ]);
+    let second = Document::Object(vec![
+        ("operation", Document::Text("enrich")),
+        ("finding", Document::Text("shared-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text("evidence-1")]),
+        ),
+    ]);
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![first, second]),
+    )
+    .expect_err("two operations on one finding are refused");
+    let message = refusal.to_string();
+    assert!(message.contains("shared-key"), "{message}");
+
+    // Two creates for one deduplication key are the same new finding said twice.
+    let mut create = proposed_finding();
+    create.push(("operation", Document::Text("create")));
+    create.push(("deduplication_key", Document::Text("same-key")));
+    let refusal = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![
+            Document::Object(create.clone()),
+            Document::Object(create),
+        ]),
+    )
+    .expect_err("two creates for one key are refused");
+    assert!(refusal.to_string().contains("same-key"), "{refusal}");
+
+    // Distinct findings in one submission are exactly what reconciliation is for.
+    let other = Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("another-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ]);
+    let first = Document::Object(vec![
+        ("operation", Document::Text("retain")),
+        ("finding", Document::Text("shared-key")),
+        ("fingerprint", Document::Text("fingerprint")),
+    ]);
+    check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![first, other]),
+    )
+    .expect("one submission may reconcile several findings");
+}
+
+#[test]
 fn the_operation_names_round_trip_through_the_engine_enum() {
     for (index, name) in OPERATION_TABLE.iter().enumerate() {
         let kind = OperationKind::from_name(name)
@@ -483,27 +646,76 @@ fn the_operation_names_round_trip_through_the_engine_enum() {
 }
 
 #[test]
-fn the_fingerprint_changes_with_the_evidence_it_hashes() {
-    // A stale proposal is recognized by comparing this value, so it must depend
-    // on both the prior fingerprint and the evidence attached since.
-    let first = evidence_fingerprint("prior", &["evidence-1".to_owned()]);
+fn a_fingerprint_is_bound_to_its_finding_and_moves_on_every_change() {
+    // A stale proposal is recognized by comparing stored state, so the value must
+    // depend on the finding it belongs to, the revision of that finding, its state
+    // and the evidence chain attached to it.
+    let evidence = ["evidence-1".to_owned()];
+    let first = finding_fingerprint("finding-a", 0, "open", &evidence);
     assert_eq!(
         first,
-        evidence_fingerprint("prior", &["evidence-1".to_owned()])
+        finding_fingerprint("finding-a", 0, "open", &evidence),
+        "the same state hashes the same"
     );
     assert_ne!(
         first,
-        evidence_fingerprint("prior", &["evidence-2".to_owned()])
+        finding_fingerprint("finding-b", 0, "open", &evidence),
+        "a value computed for one finding never names another"
     );
     assert_ne!(
         first,
-        evidence_fingerprint("other", &["evidence-1".to_owned()])
+        finding_fingerprint("finding-a", 1, "open", &evidence),
+        "a revision moves the fingerprint even with no new evidence"
     );
     assert_ne!(
         first,
-        evidence_fingerprint("prior", &["evidence-1".to_owned(), "evidence-2".to_owned()])
+        finding_fingerprint("finding-a", 0, "resolved", &evidence),
+        "a state change moves the fingerprint"
+    );
+    assert_ne!(
+        first,
+        finding_fingerprint(
+            "finding-a",
+            0,
+            "open",
+            &["evidence-1".to_owned(), "evidence-2".to_owned()]
+        ),
+        "new evidence moves the fingerprint"
     );
     assert_eq!(first.len(), 16, "a fingerprint is a stable short hash");
+}
+
+#[test]
+fn evidence_is_classified_by_its_form() {
+    // FR-27's evidence grammar: a commit reference, a path at the pinned commit,
+    // or an opaque engine identifier. The first two bind evidence to one commit.
+    assert!(commit_reference("abc1234"));
+    assert!(commit_reference(&"a".repeat(64)));
+    assert!(
+        !commit_reference("abc123"),
+        "six hex digits is no commit id"
+    );
+    assert!(!commit_reference(&"a".repeat(65)));
+    assert!(
+        !commit_reference("evidence-1"),
+        "an engine id is not a commit"
+    );
+    assert!(!commit_reference("abc123g"), "a commit id is hex only");
+
+    let commit = "a".repeat(40);
+    assert!(commit_path(&format!("{commit}:src/api.ts"), &commit));
+    assert!(
+        !commit_path("evidence-1", &commit),
+        "an engine id names no commit path"
+    );
+    assert!(
+        !commit_path(&format!("{commit}:"), &commit),
+        "a commit path names a path"
+    );
+    assert!(
+        !commit_path(&format!("{}:src/api.ts", "b".repeat(40)), &commit),
+        "the path is bound to the job's pinned commit"
+    );
 }
 
 #[test]
