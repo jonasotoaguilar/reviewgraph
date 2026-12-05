@@ -97,6 +97,7 @@ const LOOSE: &str = "export function loose() { return 3; }\n";
 struct Fixture {
     dir: tempfile::TempDir,
     candidate: String,
+    base: String,
     commit: String,
     job: String,
     token: String,
@@ -149,6 +150,7 @@ fn fixture() -> Fixture {
     Fixture {
         dir,
         candidate,
+        base,
         commit: head,
         job,
         token,
@@ -342,7 +344,7 @@ fn findings(fixture: &Fixture, entries: &[(&str, &str, &str)]) {
                 candidate: &fixture.candidate,
                 deduplication_key: key,
                 state: "open",
-                first_seen_commit: &fixture.commit,
+                first_seen_commit: &fixture.base,
                 evidence_fingerprint: &fingerprint,
                 title: &title,
                 detail: &detail,
@@ -1120,7 +1122,7 @@ fn related_reports_every_field_it_reported_before_plus_the_fingerprint() {
     assert_eq!(finding["title"], "changed-target finding");
     assert_eq!(finding["detail"], "evidence for changed-target");
     assert_eq!(finding["symbols"], json!(["src/api.ts#target"]));
-    assert_eq!(finding["first_seen_commit"], fixture.commit);
+    assert_eq!(finding["first_seen_commit"], fixture.base);
     assert_eq!(
         finding["evidence_fingerprint"],
         "fingerprint-changed-target"
@@ -1242,5 +1244,65 @@ fn an_unshown_target_is_refused_without_revealing_the_finding() {
         !stdout(&human).contains(&hidden),
         "the human report does not name the finding either: {}",
         stdout(&human)
+    );
+}
+
+#[test]
+fn an_evidence_id_that_could_reach_a_command_line_is_invalid_usage() {
+    let fixture = fixture();
+    findings(&fixture, &[("changed-target", "src/api.ts", "target")]);
+    let read = read_history(&fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "changed-target");
+    let database = database_path(&fixture);
+
+    // 140000 characters and a NUL never reach the store, Git or `argv`: the
+    // contract refuses them, and nothing is written.
+    for evidence in [
+        "a".repeat(140000),
+        "a".repeat(257),
+        format!("{}{}", "a".repeat(8), '\0'),
+    ] {
+        let document = json!({
+            "verdict": "passed",
+            "operations": [{
+                "operation": "resolve",
+                "finding": "changed-target",
+                "fingerprint": shown,
+                "evidence_ids": [evidence],
+                "reason": "the guard is in place",
+            }],
+        });
+        let output = reconcile(&fixture, &fixture.token, &document);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        let body = envelope(&output);
+        assert_eq!(body["error"]["kind"], "invalid_usage");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains("evidence_ids[0]"),
+            "the refusal names the field: {message}"
+        );
+        assert_eq!(count(&database, "reconciliations"), 0);
+        assert_eq!(count(&database, "finding_transitions"), 0);
+    }
+
+    // A 256-byte id is a citation the contract accepts.
+    let output = reconcile(
+        &fixture,
+        &fixture.token,
+        &json!({
+            "verdict": "passed",
+            "operations": [{
+                "operation": "resolve",
+                "finding": "changed-target",
+                "fingerprint": shown,
+                "evidence_ids": ["a".repeat(256)],
+                "reason": "the guard is in place",
+            }],
+        }),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        envelope(&output)["data"]["operations"][0]["outcome"],
+        "applied"
     );
 }

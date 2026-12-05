@@ -722,6 +722,11 @@ fn evidence_is_classified_by_its_form() {
         None,
         "the path is bound to the job's pinned commit"
     );
+    assert_eq!(
+        commit_path(&format!("{}:src/api.ts", commit.to_uppercase()), &commit),
+        Some("src/api.ts"),
+        "the sha half is hex, so its case is not significant"
+    );
 }
 
 #[test]
@@ -905,5 +910,94 @@ fn rg_submit_refuses_an_unknown_verdict() {
     assert!(message.contains("verdict"), "{message}");
     for verdict in VERDICTS {
         assert!(message.contains(verdict), "`{message}` names {verdict}");
+    }
+}
+
+#[test]
+fn an_evidence_id_is_one_line_of_text() {
+    // A control character inside a citation is a second, hidden value: a NUL ends a
+    // C string and a newline splits one. An id that is nothing but whitespace is
+    // already refused as empty; an embedded control character is refused here.
+    let refused_for = |hidden: &'static str| {
+        let refused = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![Document::Object(vec![
+                ("operation", Document::Text("retain")),
+                ("finding", Document::Text("finding-key")),
+                ("fingerprint", Document::Text("fingerprint")),
+                (
+                    "evidence_ids",
+                    Document::Array(vec![Document::Text(hidden)]),
+                ),
+            ])]),
+        )
+        .expect_err("a control character is refused");
+        let message = refused.to_string();
+        assert!(
+            message.contains("operations[0].evidence_ids[0]"),
+            "the refusal names the field: {message}"
+        );
+        message
+    };
+
+    for hidden in ["\0", "a\0b", "a\nb", "a\tb", "a\rb"] {
+        let message = refused_for(hidden);
+        assert!(
+            message.contains("control characters"),
+            "an embedded control character is refused as one: {message}"
+        );
+    }
+    // A value that is only whitespace never reaches the rule: it is an empty one.
+    for blank in ["\n", "\t"] {
+        let message = refused_for(blank);
+        assert!(message.contains("empty string"), "{message}");
+    }
+}
+
+#[test]
+fn an_evidence_id_is_a_bounded_citation() {
+    // An evidence id reaches Git and the store, so the contract bounds its length
+    // before anything can hand it to a command line: 256 bytes is the limit.
+    let existing = |evidence: &'static str| {
+        Document::Object(vec![
+            ("operation", Document::Text("retain")),
+            ("finding", Document::Text("finding-key")),
+            ("fingerprint", Document::Text("fingerprint")),
+            (
+                "evidence_ids",
+                Document::Array(vec![Document::Text(evidence)]),
+            ),
+        ])
+    };
+    let exact = Box::leak("a".repeat(256).into_boxed_str());
+    check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![existing(exact)]),
+    )
+    .expect("256 bytes is an evidence id");
+
+    for (length, evidence) in [(257usize, 257usize), (140000, 140000)] {
+        let over = Box::leak("a".repeat(length).into_boxed_str());
+        let refused = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![existing(over)]),
+        )
+        .expect_err("an over-long evidence id is refused");
+        let message = refused.to_string();
+        assert!(
+            message.contains("operations[0].evidence_ids[0]"),
+            "the refusal names the field: {message}"
+        );
+        assert!(
+            message.contains("256"),
+            "{length} bytes is over the limit: {message}"
+        );
+        assert!(
+            !message.contains(&"a".repeat(evidence)),
+            "the refusal echoes no id"
+        );
     }
 }

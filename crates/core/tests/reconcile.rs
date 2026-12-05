@@ -10,8 +10,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use reviewgraph_core::reconcile::{commit_path, missing_symbols, plain_path, symbol_id};
-use reviewgraph_core::{commit_has_path, commit_objects};
+use reviewgraph_core::reconcile::{
+    commit_path, missing_symbols, plain_path, source_hash, symbol_id, symbol_sources,
+};
+use reviewgraph_core::{commit_has_path, commit_objects, is_ancestor};
 
 fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -191,4 +193,122 @@ fn a_symbol_scope_is_missing_when_the_pinned_commit_does_not_define_it() {
             .expect("read the pinned sources");
         assert_eq!(missing, vec![planted], "the pin does not define it");
     }
+}
+
+/// A repository whose pinned commit defines `src/api.ts#target` and a second file
+/// that defines a symbol twice (a module and a function of the same name).
+fn spanning_repository() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/api.ts",
+        "export function target() { return 1; }\nexport function other() { return 2; }\n",
+    );
+    write(
+        repo,
+        "src/loose.ts",
+        "export function loose() { return 3; }\n",
+    );
+    let pin = commit(repo, "pin");
+    (dir, pin)
+}
+
+#[test]
+fn a_symbol_source_is_the_span_its_commit_defines() {
+    let (dir, pin) = spanning_repository();
+    let repo = dir.path();
+    let sources = symbol_sources(repo, &pin).expect("read the pinned symbols");
+
+    assert_eq!(
+        sources.get(&symbol_id("src/api.ts", "target")),
+        Some(&"export function target() { return 1; }".to_owned()),
+        "a symbol's source is its own span, not the file around it"
+    );
+    // A scope the file only carries as its module falls back to the file text.
+    assert_eq!(
+        sources.get(&symbol_id("src/api.ts", "api")),
+        Some(
+            &"export function target() { return 1; }\nexport function other() { return 2; }\n"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        sources.get(&symbol_id("src/loose.ts", "loose")),
+        Some(&"export function loose() { return 3; }".to_owned()),
+        "the code definition wins over the module of the same name"
+    );
+    assert!(
+        !sources.contains_key(&symbol_id("src/api.ts", "ghost")),
+        "a symbol the commit does not define has no source"
+    );
+}
+
+#[test]
+fn a_source_hash_is_the_object_hash_git_reports() {
+    let (dir, pin) = spanning_repository();
+    let repo = dir.path();
+    let text = "export function target() { return 1; }";
+    let hashed = source_hash(repo, text).expect("hash the span");
+    let expected = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(text.as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("run git hash-object");
+    assert_eq!(
+        hashed.trim(),
+        String::from_utf8(expected.stdout)
+            .expect("hash is UTF-8")
+            .trim()
+    );
+    assert_eq!(hashed.trim().len(), 40, "the repository hashes in SHA-1");
+    assert_ne!(
+        source_hash(repo, "export function target() { return 2; }").expect("hash"),
+        hashed
+    );
+    let _ = pin;
+}
+
+#[test]
+fn an_ancestor_check_answers_by_reachability() {
+    let (dir, pin) = spanning_repository();
+    let repo = dir.path();
+    write(
+        repo,
+        "src/api.ts",
+        "export function target() { return 9; }\n",
+    );
+    let later = commit(repo, "later");
+    // A sibling line of history: neither commit reaches the other.
+    git(repo, &["checkout", "-q", "-b", "side", &pin]);
+    write(
+        repo,
+        "src/side.ts",
+        "export function side() { return 1; }\n",
+    );
+    let sibling = commit(repo, "sibling");
+
+    assert!(
+        is_ancestor(repo, &pin, &pin).expect("same commit"),
+        "a commit reaches itself"
+    );
+    assert!(is_ancestor(repo, &pin, &later).expect("earlier reaches later"));
+    assert!(!is_ancestor(repo, &later, &pin).expect("later does not reach earlier"));
+    assert!(
+        !is_ancestor(repo, &sibling, &pin).expect("sibling does not reach the pin"),
+        "a commit off the pin's history never reaches it"
+    );
 }

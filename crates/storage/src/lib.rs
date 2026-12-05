@@ -53,17 +53,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::{
-    ANALYSIS_MISSING_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
-    EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON,
+    ANALYSIS_MISSING_REASON, CODE_UNCHANGED_REASON, CONDITION_NOT_RETURNED_REASON,
+    DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON,
+    EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON,
     FINDING_OTHER_CANDIDATE_REASON, FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON,
-    MISSING_EVIDENCE_REASON, MISSING_REASON_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON, Operation,
-    OperationKind, RELATED_TOOL, STALE_REASON, SUBMIT_TOOL, SYMBOL_NOT_FOUND_REASON,
-    UNKNOWN_FINDING_REASON, commit_path, commit_reference, duplicate_of, finding_fingerprint,
-    missing_symbols, plain_path,
+    MISSING_EVIDENCE_REASON, MISSING_REASON_REASON, NO_BASELINE_REASON,
+    OBSOLESCENCE_NOT_EVIDENT_REASON, Operation, OperationKind, RELATED_TOOL,
+    RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL, SYMBOL_NOT_FOUND_REASON, commit_path,
+    commit_reference, duplicate_of, finding_fingerprint, missing_symbols, plain_path, scope_file,
+    source_hash, symbol_sources,
 };
 use reviewgraph_core::route::{RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
-use reviewgraph_core::{commit_has_path, commit_objects};
+use reviewgraph_core::{commit_has_path, commit_objects, is_ancestor};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -423,9 +425,10 @@ CREATE INDEX protocol_violations_by_job
 ///
 /// This version is still unmerged and is written in place. A store created by an
 /// earlier schema-12 build advertises version 12 without the columns and tables
-/// this one adds — `findings.revision`, `related_shown` (both `6b67c60` and
-/// `0841d6b`) and `finding_symbols.seen_commit` (`6b67c60`) — so it is not
-/// upgraded by this build and must be recreated.
+/// this one adds — `findings.revision` and `related_shown` (`6b67c60`),
+/// `finding_symbols.seen_commit` (`6b67c60`) and `finding_symbols.origin` with
+/// `finding_symbols.seen_hash` (`b9350e0`) — so it is not upgraded by this build
+/// and must be recreated.
 const MIGRATION_12: &str = "
 ALTER TABLE analyses ADD COLUMN related_at TEXT;
 
@@ -476,6 +479,16 @@ CREATE TABLE finding_evidence (
 
 ALTER TABLE finding_symbols ADD COLUMN seen_commit TEXT;
 
+ALTER TABLE finding_symbols
+    ADD COLUMN origin TEXT NOT NULL DEFAULT 'primary'
+        CHECK (origin IN ('primary', 'enriched'));
+
+ALTER TABLE finding_symbols ADD COLUMN seen_hash TEXT;
+
+-- The seeing commit is carried over as the finding's own record, but no source
+-- hash is inferred for a row this store never read: a legacy scope stays
+-- `no_baseline` on purpose until a verification writes one, because backfilling
+-- an existence claim is what let a never-defined scope justify a closure.
 UPDATE finding_symbols
    SET seen_commit = (
         SELECT first_seen_commit FROM findings
@@ -866,10 +879,11 @@ pub struct NewFinding<'a> {
     pub detail: &'a str,
     /// The symbol scopes the finding concerns, as `{file}#{name}` identifiers.
     ///
-    /// Each row records `first_seen_commit` as the commit the scope was seen at.
-    /// This seam is the producing slice's own record, so it is not re-read from
-    /// Git here; a `create` or an `enrich` states a scope the pinned commit was
-    /// verified to define and records that commit instead.
+    /// Each row records `first_seen_commit` as the commit the scope was seen at and,
+    /// when this store can read that commit's span for it, the source hash of what it
+    /// read. The scope is the finding's own code (`primary`), so a state change is
+    /// judged against it; a commit or span that cannot be read leaves the hash unset,
+    /// which makes the scope `no_baseline` rather than any kind of claim.
     pub symbols: &'a [&'a str],
 }
 
@@ -2100,7 +2114,16 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         candidate_generation(&transaction, repository_id, finding.candidate)?;
-        let recorded = insert_finding(&transaction, repository_id, finding)?;
+        // The seam records the scopes it was given against the commit it states,
+        // reading the committed spans it can and leaving the hash NULL otherwise:
+        // no baseline is inferred from a commit the store cannot read.
+        let symbols = seen_symbols(
+            self.repository.common_dir(),
+            finding.first_seen_commit,
+            finding.symbols,
+            SYMBOL_PRIMARY,
+        );
+        let recorded = insert_finding(&transaction, repository_id, finding, &symbols)?;
         transaction.commit()?;
         Ok(recorded)
     }
@@ -2758,6 +2781,7 @@ fn insert_finding(
     connection: &Connection,
     repository_id: i64,
     finding: &NewFinding<'_>,
+    symbols: &[SymbolRow],
 ) -> Result<Finding, Error> {
     let id = mint_uuid(connection)?;
     connection.execute(
@@ -2777,11 +2801,19 @@ fn insert_finding(
             finding.detail,
         ],
     )?;
-    for (position, symbol) in finding.symbols.iter().enumerate() {
+    for (position, row) in symbols.iter().enumerate() {
         connection.execute(
-            "INSERT INTO finding_symbols (finding_id, position, symbol_id, seen_commit)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![id, position as i64, symbol, finding.first_seen_commit],
+            "INSERT INTO finding_symbols
+                (finding_id, position, symbol_id, seen_commit, origin, seen_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                position as i64,
+                row.symbol,
+                row.seen_commit,
+                row.origin,
+                row.seen_hash
+            ],
         )?;
     }
     select_finding(connection, &id)?.ok_or_else(|| Error::FindingNotFound { id })
@@ -3014,6 +3046,31 @@ fn evidence_json(evidence: &[String]) -> String {
     Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()).canonical_json()
 }
 
+/// One scope row a finding records: what it is, where it was seen, and how.
+///
+/// `origin` separates the finding's own code from what an enrichment added, because
+/// only the finding's own code decides a state change. `seen_hash` is the git object
+/// hash of the scope's committed span at `seen_commit`, so two readings of the same
+/// symbol compare as code rather than as a commit.
+struct SymbolRow {
+    symbol: String,
+    seen_commit: String,
+    seen_hash: Option<String>,
+    origin: &'static str,
+}
+
+/// The two origins a scope row can have.
+const SYMBOL_PRIMARY: &str = "primary";
+const SYMBOL_ENRICHED: &str = "enriched";
+
+/// One scope row as the store read it back.
+struct SymbolScope {
+    symbol: String,
+    seen_commit: String,
+    seen_hash: Option<String>,
+    origin: String,
+}
+
 /// The finding `identifier` names, preferring the given candidate's own.
 ///
 /// A deduplication key belongs to one candidate, so this candidate's finding
@@ -3035,6 +3092,26 @@ fn find_finding(
         Some(id) => select_finding(connection, &id),
         None => Ok(None),
     }
+}
+
+/// The finding this claim was shown whose deduplication key is `key`.
+///
+/// The snapshot is what the reviewer read, so it is also what a `create` may
+/// deduplicate against: a key in it names the finding the reviewer already saw.
+fn shown_duplicate(
+    connection: &Connection,
+    shown: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<Finding>, Error> {
+    for id in shown.keys() {
+        let Some(finding) = select_finding(connection, id)? else {
+            continue;
+        };
+        if finding.deduplication_key == key {
+            return Ok(Some(finding));
+        }
+    }
+    Ok(None)
 }
 
 /// The finding of one candidate that a deduplication key names.
@@ -3166,14 +3243,20 @@ fn duplicate_operation(
 /// accepted only beside a non-empty reason. `resolve` and `reopen` additionally
 /// need at least one identifier that binds to the pinned commit, because a
 /// correction or a return has to be read at the commit it is claimed at.
+/// Why one evidence list cannot stand as a citation of this claim, if it cannot.
+///
+/// Evidence never decides a state change: it is required, stored and reported, and
+/// the finding's own code decides. What is still checked is that a citation points
+/// somewhere real — at the pinned commit, and inside the finding it is cited for.
+/// An opaque identifier is accepted only beside a reason, because nothing about it
+/// can be checked at all.
 fn evidence_refusal(
     repo: &Path,
     evidence: &[String],
     reason: Option<&str>,
     commit: &str,
-    kind: OperationKind,
+    scopes: &[String],
 ) -> Result<Option<&'static str>, Error> {
-    let mut bound = false;
     for evidence_id in evidence {
         if commit_reference(evidence_id) {
             // An object prefix, never a revision: a branch or tag whose name is
@@ -3183,7 +3266,6 @@ fn evidence_refusal(
             if commits.len() != 1 || commits[0] != commit {
                 return Ok(Some(EVIDENCE_NOT_AT_COMMIT_REASON));
             }
-            bound = true;
         } else if let Some(path) = commit_path(evidence_id, commit) {
             // The form says "this code, at this commit", so the pinned tree has to
             // carry the path — a plain repository-relative one, not an escape.
@@ -3192,13 +3274,15 @@ fn evidence_refusal(
             {
                 return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
             }
-            bound = true;
+            // A citation is about the finding it is attached to, so the file it
+            // names is one of the finding's own scopes — not merely a file the pin
+            // happens to have.
+            if !scopes.iter().any(|scope| scope_file(scope) == Some(path)) {
+                return Ok(Some(EVIDENCE_NOT_IN_SCOPE_REASON));
+            }
         } else if reason_missing(reason) {
             return Ok(Some(MISSING_REASON_REASON));
         }
-    }
-    if matches!(kind, OperationKind::Resolve | OperationKind::Reopen) && !bound {
-        return Ok(Some(EVIDENCE_NOT_AT_COMMIT_REASON));
     }
     Ok(None)
 }
@@ -3299,8 +3383,23 @@ fn apply_operation(
                 None,
             );
         }
-        // A key that names an existing finding of this candidate is the same
-        // finding said twice; the daemon reports it instead of writing a second.
+        // A key this claim was shown names a finding it already knows, of this
+        // candidate or another, so creating it again is the same finding said twice.
+        // A finding this claim was not shown cannot be deduplicated against: the
+        // reviewer never saw it, and refusing would disclose that it exists.
+        if let Some(existing) = shown_duplicate(connection, shown, &proposed.deduplication_key)? {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(format!("{DUPLICATE_OF_PREFIX}{}", existing.id)),
+                None,
+            );
+        }
+        // This candidate's own finding is the same finding said twice even when its
+        // scope kept it out of this claim's read, and the key is unique per
+        // candidate, so the store reports it instead of writing a second.
         if let Some(existing) = finding_by_key(
             connection,
             repository_id,
@@ -3326,12 +3425,13 @@ fn apply_operation(
                 None,
             );
         }
+        let scope = proposed.scope.clone();
         if let Some(rejection) = evidence_refusal(
             repo,
             &operation.evidence_ids,
             operation.reason.as_deref(),
             &job.commit,
-            operation.kind,
+            std::slice::from_ref(&scope),
         )? {
             return record(
                 None,
@@ -3345,7 +3445,6 @@ fn apply_operation(
         // A create names the symbol its finding lives in, so the pinned commit has
         // to define it: a finding scoped to a symbol that never existed describes
         // code nobody could have read.
-        let scope = proposed.scope.clone();
         if !missing_symbols(repo, &job.commit, std::slice::from_ref(&scope))
             .map_err(Error::CommittedTree)?
             .is_empty()
@@ -3359,6 +3458,7 @@ fn apply_operation(
                 None,
             );
         }
+        let symbols = seen_symbols(repo, &job.commit, &[scope.as_str()], SYMBOL_PRIMARY);
         let created = insert_finding(
             connection,
             repository_id,
@@ -3372,6 +3472,7 @@ fn apply_operation(
                 detail: &proposed.detail,
                 symbols: &[scope.as_str()],
             },
+            &symbols,
         )?;
         attach_evidence(connection, &created.id, &operation.evidence_ids)?;
         // The value is the store's own state, never a formula a reviewer could
@@ -3396,17 +3497,6 @@ fn apply_operation(
     // related read of this claim sent: history the engine did not send is not a
     // target, and naming it is the protocol breach FR-27 records.
     let identifier = operation.finding.as_deref().unwrap_or_default();
-    let Some(finding) = find_finding(connection, repository_id, &job.candidate_id, identifier)?
-    else {
-        return record(
-            None,
-            None,
-            None,
-            false,
-            Some(UNKNOWN_FINDING_REASON.to_owned()),
-            None,
-        );
-    };
     // A refusal for history the claim was not shown names only what the proposal
     // itself said: the identifier the reviewer wrote. The store's own state about
     // that finding — its identifier, its state, its fingerprint — is what the claim
@@ -3422,18 +3512,23 @@ fn apply_operation(
             None,
         )
     };
+    let Some(finding) = find_finding(connection, repository_id, &job.candidate_id, identifier)?
+    else {
+        // An identifier that names no finding is answered exactly as one this claim
+        // was not shown: the two refusals are one string, so a reviewer cannot use
+        // a proposal to learn whether a finding exists.
+        record_violation(connection, repository_id, &job.id, FINDING_NOT_SHOWN_REASON)?;
+        return unshown_refusal(FINDING_NOT_SHOWN_REASON);
+    };
     let Some(shown_fingerprint) = shown.get(&finding.id) else {
         record_violation(connection, repository_id, &job.id, FINDING_NOT_SHOWN_REASON)?;
         return unshown_refusal(FINDING_NOT_SHOWN_REASON);
     };
-    // Another candidate's finding is read-only context: bringing one candidate's
-    // finding into this one is W10's promotion, not this claim's reconciliation.
-    if finding.candidate_id != job.candidate_id {
-        return refuse(&finding, FINDING_OTHER_CANDIDATE_REASON);
-    }
     // The proposal describes the finding the claim was shown. A value shown for
-    // another finding, or invented, is a breach; a value that no longer matches
-    // the finding is a delayed result kept as history.
+    // another finding, or invented, is a breach; a value that no longer matches it
+    // is a delayed result kept as history. Both come before any judgement of which
+    // candidate the finding belongs to, so a refusal never reports newer state than
+    // the claim was given.
     let seen = operation.fingerprint.as_deref().unwrap_or_default();
     if seen != shown_fingerprint {
         record_violation(
@@ -3459,6 +3554,13 @@ fn apply_operation(
             // echoed: their difference is what the history reports as staleness.
             Some(finding.evidence_fingerprint.clone()),
         );
+    }
+    // Only now, with the finding proven to be the one this claim was shown and the
+    // fingerprint still the one it proposed, does another candidate's ownership
+    // decide the outcome. The finding is read-only context: bringing one candidate's
+    // finding into this one is W10's promotion, not this claim's reconciliation.
+    if finding.candidate_id != job.candidate_id {
+        return refuse(&finding, FINDING_OTHER_CANDIDATE_REASON);
     }
 
     let attached = attached_evidence(connection, &finding.id)?;
@@ -3506,7 +3608,7 @@ fn apply_operation(
         &operation.evidence_ids,
         operation.reason.as_deref(),
         &job.commit,
-        operation.kind,
+        &finding.symbols,
     )? {
         return refuse(&finding, rejection);
     }
@@ -3520,26 +3622,12 @@ fn apply_operation(
             return refuse(&finding, SYMBOL_NOT_FOUND_REASON);
         }
     }
-    // FR-27's `obsolete` is not an absence of a later report, and not an absence
-    // either. It needs a symbol this store recorded as existing — at the commit it
-    // was verified at, when the scope was written — that is gone from the pinned
-    // commit's committed sources. Nothing else here can prove a behavior is gone.
-    if operation.kind == OperationKind::Obsolete {
-        // Cheap by design: `seen_commit` carries the write-time verification, so
-        // only the pinned commit is read here.
-        let seen: Vec<String> = symbol_scopes(connection, &finding.id)?
-            .into_iter()
-            .filter(|(_, seen_commit)| seen_commit.is_some())
-            .map(|(symbol, _)| symbol)
-            .collect();
-        let gone = if seen.is_empty() {
-            Vec::new()
-        } else {
-            missing_symbols(repo, &job.commit, &seen).map_err(Error::CommittedTree)?
-        };
-        if gone.is_empty() {
-            return refuse(&finding, OBSOLESCENCE_NOT_EVIDENT_REASON);
-        }
+    // A state change is decided by the finding's own committed code, never by the
+    // evidence a reviewer attaches. What this shows is a necessary condition;
+    // whether the change is the right one is FR-23's independent challenge (W7).
+    if let Some(rejection) = code_refusal(connection, repo, &job.commit, &finding, operation.kind)?
+    {
+        return refuse(&finding, rejection);
     }
 
     attach_evidence(connection, &finding.id, &new_evidence)?;
@@ -3557,12 +3645,18 @@ fn apply_operation(
         {
             detail = format!("{detail}{DETAIL_SEPARATOR}{addition}");
         }
-        append_symbols(
-            connection,
-            &finding.id,
-            &operation.enrichment.symbols,
+        let rows = seen_symbols(
+            repo,
             &job.commit,
-        )?;
+            &operation
+                .enrichment
+                .symbols
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            SYMBOL_ENRICHED,
+        );
+        append_symbols(connection, &finding.id, &rows)?;
     }
     // Every applied transition grows the revision, so the recomputed fingerprint
     // moves even when the state and the evidence did not: two proposals echoing
@@ -3586,41 +3680,230 @@ fn apply_operation(
     )
 }
 
+/// Why the finding's own committed code refuses a state change, if it does.
+///
+/// A `resolve`, `obsolete` or `reopen` is decided here and nowhere else. The
+/// finding's PRIMARY scopes carry the git hash of the committed span they were seen
+/// with, and the pinned commit's spans are what those hashes are compared with, so
+/// the question is always "is the code this finding is about different at this
+/// pin?", never "does the citation look plausible?". An enriched scope takes no
+/// part, in either direction: what a reviewer noted as context is not the code the
+/// finding is about.
+///
+/// Every answer below is a refusal unless the finding's own code says otherwise, and
+/// none of them claims the change is right. Sufficiency — that the changed code is
+/// the correct fix — is FR-23's independent challenge (W7); this is a necessary
+/// condition only.
+fn code_refusal(
+    connection: &Connection,
+    repo: &Path,
+    pin: &str,
+    finding: &Finding,
+    kind: OperationKind,
+) -> Result<Option<&'static str>, Error> {
+    if !matches!(
+        kind,
+        OperationKind::Resolve | OperationKind::Obsolete | OperationKind::Reopen
+    ) {
+        return Ok(None);
+    }
+    let scopes = symbol_scopes(connection, &finding.id)?;
+    let primaries: Vec<&SymbolScope> = scopes
+        .iter()
+        .filter(|scope| scope.origin == SYMBOL_PRIMARY)
+        .collect();
+    match kind {
+        OperationKind::Resolve => {
+            // A scope whose committed span was never read carries no baseline, and
+            // nothing can be said about its code either way.
+            if !primaries.iter().any(|scope| scope.seen_hash.is_some()) {
+                return Ok(Some(NO_BASELINE_REASON));
+            }
+            let pinned = symbol_sources(repo, pin).map_err(Error::CommittedTree)?;
+            let mut changed = false;
+            let mut present = false;
+            let mut unbaselined = false;
+            for scope in &primaries {
+                let Some(text) = pinned.get(&scope.symbol) else {
+                    continue;
+                };
+                present = true;
+                match &scope.seen_hash {
+                    Some(seen) => {
+                        if source_hash(repo, text).map_err(Error::CommittedTree)? != *seen {
+                            changed = true;
+                        }
+                    }
+                    None => unbaselined = true,
+                }
+            }
+            Ok(if changed {
+                None
+            } else if !present {
+                Some(RESOLVE_TARGET_GONE_REASON)
+            } else if unbaselined {
+                Some(NO_BASELINE_REASON)
+            } else {
+                Some(CODE_UNCHANGED_REASON)
+            })
+        }
+        OperationKind::Obsolete => {
+            // Every primary symbol has to be gone from the pin, and its code has to
+            // be gone with it: a span that merely moved is a rename.
+            if primaries.is_empty() {
+                return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+            }
+            if primaries.iter().any(|scope| scope.seen_hash.is_none()) {
+                return Ok(Some(NO_BASELINE_REASON));
+            }
+            let pinned = symbol_sources(repo, pin).map_err(Error::CommittedTree)?;
+            if primaries
+                .iter()
+                .any(|scope| pinned.contains_key(&scope.symbol))
+            {
+                return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+            }
+            // One read per distinct seeing commit, and one hash per scope: the
+            // symbol's own committed text is compared with what the pin defines, so a
+            // span that reappears under another name is not a disappearance.
+            let mut seen_sources: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+            for scope in &primaries {
+                let seen = scope.seen_hash.clone().unwrap_or_default();
+                if !seen_sources.contains_key(&scope.seen_commit) {
+                    let Ok(sources) = symbol_sources(repo, &scope.seen_commit) else {
+                        // A seeing commit Git cannot read proves no disappearance.
+                        return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                    };
+                    seen_sources.insert(scope.seen_commit.clone(), sources);
+                }
+                let Some(text) = seen_sources
+                    .get(&scope.seen_commit)
+                    .and_then(|sources| sources.get(&scope.symbol))
+                else {
+                    return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                };
+                if source_hash(repo, text).map_err(Error::CommittedTree)? != seen {
+                    // The stored hash is not the hash of that commit's span, so the
+                    // row records no baseline this store can stand behind.
+                    return Ok(Some(NO_BASELINE_REASON));
+                }
+                if !matches!(is_ancestor(repo, &scope.seen_commit, pin), Ok(true)) {
+                    return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                }
+                if pinned.values().any(|other| other == text) {
+                    return Ok(Some(OBSOLESCENCE_NOT_EVIDENT_REASON));
+                }
+            }
+            Ok(None)
+        }
+        OperationKind::Reopen => {
+            // The original condition is back only when a primary span hashes to the
+            // value it was seen with, so a finding with no baseline at all is
+            // unknown rather than unchanged.
+            if !primaries.iter().any(|scope| scope.seen_hash.is_some()) {
+                return Ok(Some(NO_BASELINE_REASON));
+            }
+            let pinned = symbol_sources(repo, pin).map_err(Error::CommittedTree)?;
+            for scope in &primaries {
+                let (Some(seen), Some(text)) =
+                    (scope.seen_hash.as_ref(), pinned.get(&scope.symbol))
+                else {
+                    continue;
+                };
+                if source_hash(repo, text).map_err(Error::CommittedTree)? == *seen {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(CONDITION_NOT_RETURNED_REASON))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Add symbol scopes to a finding, keeping the ones it already carries.
 ///
-/// `seen_commit` is the pinned commit the caller verified each new scope against,
-/// so a later `obsolete` can rest on the symbol's earlier existence without
-/// reading Git again.
+/// A scope the finding already records is not written twice. The one exception is a
+/// row with no hash: an enrichment naming that scope verified it at the pinned
+/// commit, so the row gains its baseline there, which is how a migrated or
+/// unreadable row stops being `no_baseline`. A row that already has a baseline is
+/// never rewritten, so a reviewer cannot move the goalposts it is judged against.
 fn append_symbols(
     connection: &Connection,
     finding_id: &str,
-    symbols: &[String],
-    seen_commit: &str,
+    rows: &[SymbolRow],
 ) -> Result<(), Error> {
     let mut position: i64 = connection.query_row(
         "SELECT COALESCE(MAX(position), -1) + 1 FROM finding_symbols WHERE finding_id = ?1",
         [finding_id],
         |row| row.get(0),
     )?;
-    for symbol in symbols {
-        let present: Option<i64> = connection
+    for row in rows {
+        let present: Option<Option<String>> = connection
             .query_row(
-                "SELECT 1 FROM finding_symbols WHERE finding_id = ?1 AND symbol_id = ?2",
-                params![finding_id, symbol],
+                "SELECT seen_hash FROM finding_symbols WHERE finding_id = ?1 AND symbol_id = ?2",
+                params![finding_id, row.symbol],
                 |row| row.get(0),
             )
             .optional()?;
-        if present.is_some() {
-            continue;
+        match present {
+            Some(None) if row.seen_hash.is_some() => {
+                connection.execute(
+                    "UPDATE finding_symbols SET seen_commit = ?3, seen_hash = ?4
+                      WHERE finding_id = ?1 AND symbol_id = ?2",
+                    params![finding_id, row.symbol, row.seen_commit, row.seen_hash],
+                )?;
+            }
+            Some(_) => continue,
+            None => {
+                connection.execute(
+                    "INSERT INTO finding_symbols
+                        (finding_id, position, symbol_id, seen_commit, origin, seen_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        finding_id,
+                        position,
+                        row.symbol,
+                        row.seen_commit,
+                        row.origin,
+                        row.seen_hash
+                    ],
+                )?;
+                position += 1;
+            }
         }
-        connection.execute(
-            "INSERT INTO finding_symbols (finding_id, position, symbol_id, seen_commit)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![finding_id, position, symbol, seen_commit],
-        )?;
-        position += 1;
     }
     Ok(())
+}
+
+/// What this store verified about each scope at one commit.
+///
+/// The commit's committed sources are read once and each scope's own span is hashed
+/// with the repository's hash, so the row records code rather than a commit id. A
+/// commit or span that cannot be read leaves the hash NULL: the store never infers
+/// that a symbol existed somewhere it could not look.
+fn seen_symbols(
+    repo: &Path,
+    commit: &str,
+    symbols: &[&str],
+    origin: &'static str,
+) -> Vec<SymbolRow> {
+    let sources = reviewgraph_core::reconcile::symbol_sources(repo, commit).ok();
+    symbols
+        .iter()
+        .map(|symbol| {
+            let seen_hash = sources
+                .as_ref()
+                .and_then(|sources| sources.get(*symbol))
+                .and_then(|text| source_hash(repo, text).ok())
+                .filter(|hash| !hash.is_empty());
+            SymbolRow {
+                symbol: (*symbol).to_owned(),
+                seen_commit: commit.to_owned(),
+                seen_hash,
+                origin,
+            }
+        })
+        .collect()
 }
 
 /// The state one operation moves a finding to, or `None` when it keeps the state.
@@ -3702,15 +3985,19 @@ fn select_finding(connection: &Connection, id: &str) -> Result<Option<Finding>, 
 /// `create` or an `enrich` read it from, or the `record_finding` seam's
 /// `first_seen_commit`. `obsolete` rests on such a scope, so it changes a finding
 /// only when a symbol it recorded as existing has since disappeared.
-fn symbol_scopes(
-    connection: &Connection,
-    finding_id: &str,
-) -> Result<Vec<(String, Option<String>)>, Error> {
+fn symbol_scopes(connection: &Connection, finding_id: &str) -> Result<Vec<SymbolScope>, Error> {
     let mut statement = connection.prepare(
-        "SELECT symbol_id, seen_commit FROM finding_symbols
+        "SELECT symbol_id, seen_commit, seen_hash, origin FROM finding_symbols
           WHERE finding_id = ?1 ORDER BY position",
     )?;
-    let rows = statement.query_map([finding_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = statement.query_map([finding_id], |row| {
+        Ok(SymbolScope {
+            symbol: row.get(0)?,
+            seen_commit: row.get(1)?,
+            seen_hash: row.get(2)?,
+            origin: row.get(3)?,
+        })
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

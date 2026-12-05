@@ -1,8 +1,9 @@
 //! Committed-tree access: read exact blobs of one commit, never the worktree.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::Error;
 
@@ -309,6 +310,69 @@ pub fn commit_objects(repo: &Path, prefix: &str) -> Result<Vec<String>, Error> {
     }
     commits.sort();
     Ok(commits)
+}
+
+/// Whether `ancestor` is reachable from `descendant`; a commit reaches itself.
+///
+/// Asked of Git (`git merge-base --is-ancestor`), so the answer is one commit's
+/// position in this repository's history rather than a comparison of ids. A
+/// revision Git cannot read is an error, never a "no".
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            ancestor,
+            descendant,
+        ])
+        .output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Git {
+            command: format!("git merge-base --is-ancestor {ancestor} {descendant}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
+}
+
+/// The object hash Git gives `bytes` in this repository, without writing the object.
+///
+/// `git hash-object --stdin` is the repository's own hash algorithm, so this code
+/// carries no second hashing implementation and matches whatever object format the
+/// repository uses. The bytes travel on standard input, never on a command line.
+pub fn hash_object(repo: &Path, bytes: &[u8]) -> Result<String, Error> {
+    let mut child = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("standard input is piped")
+        .write_all(bytes)?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(Error::Git {
+            command: "git hash-object --stdin".to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    String::from_utf8(output.stdout)
+        .map(|hash| hash.trim().to_owned())
+        .map_err(|_| Error::Git {
+            command: "git hash-object --stdin".to_owned(),
+            stderr: "output is not valid UTF-8".to_owned(),
+        })
 }
 
 /// One `--name-status` record: how a path changed and the rename it came from.

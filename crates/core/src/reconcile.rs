@@ -53,13 +53,34 @@
 //!   operation on it is refused `finding_other_candidate`, and a `create` whose
 //!   key another candidate already uses makes this candidate's own finding. The
 //!   deduplication key is per candidate, so two candidates may carry one key.
+//! - A `create` deduplicates against what this claim was shown: a key naming a
+//!   shown finding, of this candidate or another, is refused `duplicate_of:<id>`,
+//!   while a key only a finding this claim never saw carries is allowed, because a
+//!   reviewer cannot deduplicate against what it was not shown and refusing would
+//!   disclose that the finding exists. Until W10, a candidate whose only match is
+//!   another candidate's finding owns no row of its own for it; the refused
+//!   create's transition keeps `duplicate_of` pointing at the foreign id, so the
+//!   T5 finalization can report it as already recorded in another candidate.
+//! - A state change is decided by the finding's own committed code, never by the
+//!   evidence a reviewer attaches: `resolve` needs a primary symbol whose
+//!   committed span at the pinned commit differs from the hash it was seen with,
+//!   `obsolete` needs every primary symbol gone and none of their spans present
+//!   under another name, and `reopen` needs a primary span back at its seen hash.
+//!   This is a **necessary** condition only. Whether a fix is actually correct —
+//!   that the changed code is the right change — is the independent challenge of
+//!   FR-23, which belongs to W7, and the engine never claims it. Evidence stays a
+//!   citation: required by the contract, stored with the transition, and unable to
+//!   move a finding by itself.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use crate::contract::{self, Document};
 use crate::worker::{Role, job_role};
-use crate::{ChangeImpact, Error, SOURCE_EXTENSIONS, StructuralGraph, read_committed_sources};
+use crate::{
+    ChangeImpact, Error, SOURCE_EXTENSIONS, StructuralGraph, is_query_target_kind,
+    read_committed_sources,
+};
 
 /// The tool a reviewer records its own analysis with.
 pub const ANALYSIS_TOOL: &str = "rg_analysis";
@@ -86,6 +107,13 @@ pub const ANALYSIS_MISSING_REASON: &str = "analysis_not_recorded";
 /// A reviewer may only operate on the history the engine sent it, so naming any
 /// other finding — including one recorded after its read — is the protocol breach
 /// FR-27 describes and is recorded as a violation instead of merely refused.
+/// Refusal: the proposal names a finding this claim was not shown.
+///
+/// A reviewer proposal is answered with this reason whether or not the finding
+/// exists: the refusal names the identifier the proposal wrote and nothing the store
+/// holds, so a proposal cannot be used to learn that a finding exists. The
+/// read paths outside reviewer tools — `job transitions` and its siblings — are
+/// where an identifier that names nothing is reported as such (`unknown_finding`).
 pub const FINDING_NOT_SHOWN_REASON: &str = "finding_not_shown";
 
 /// The recorded reason an operation is refused because the fingerprint it echoed
@@ -122,6 +150,28 @@ pub const MISSING_REASON_REASON: &str = "missing_reason";
 /// The recorded reason an operation is refused because its evidence names a
 /// commit other than the job's pinned one.
 pub const EVIDENCE_NOT_AT_COMMIT_REASON: &str = "evidence_not_at_commit";
+
+/// Refusal: the finding's own code is unchanged at the pinned commit.
+pub const CODE_UNCHANGED_REASON: &str = "code_unchanged";
+
+/// Refusal: every primary symbol of the finding is gone from the pinned commit.
+///
+/// The reviewer's next step is `obsolete`, not `resolve`: there is no changed code
+/// to resolve because there is no code left at the pin.
+pub const RESOLVE_TARGET_GONE_REASON: &str = "resolve_target_gone";
+
+/// Refusal: no primary symbol records the source it was seen with.
+///
+/// A row whose committed span the store could not read — a legacy row carried over
+/// by the migration, or a seam row recorded against an unreadable commit — has no
+/// baseline, so nothing about its code can be said either way.
+pub const NO_BASELINE_REASON: &str = "no_baseline";
+
+/// Refusal: the condition a `reopen` claims returned is not the code at the pin.
+pub const CONDITION_NOT_RETURNED_REASON: &str = "condition_not_returned";
+
+/// Refusal: a `<pinned sha>:<path>` evidence id names a file outside the finding.
+pub const EVIDENCE_NOT_IN_SCOPE_REASON: &str = "evidence_not_in_scope";
 
 /// Refusal: a `<pinned sha>:<path>` evidence id cites a path the pin does not have.
 pub const EVIDENCE_PATH_NOT_FOUND_REASON: &str = "evidence_path_not_found";
@@ -418,6 +468,14 @@ pub fn finding_fingerprint(
     format!("{hash:016x}")
 }
 
+/// The file half of one `{file}#{name}` scope.
+pub fn scope_file(scope: &str) -> Option<&str> {
+    scope
+        .split_once('#')
+        .map(|(file, _)| file)
+        .filter(|file| !file.is_empty())
+}
+
 /// The finding a `duplicate_of` refusal names, when the reason carries one.
 pub fn duplicate_of(reason: &str) -> Option<&str> {
     reason.strip_prefix(DUPLICATE_OF_PREFIX)
@@ -454,9 +512,13 @@ pub fn commit_reference(evidence_id: &str) -> bool {
 /// ([`reviewgraph_core::commit_has_path`]), because evidence that cites a file the
 /// pin does not have cites nothing.
 pub fn commit_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
-    let rest = evidence_id.strip_prefix(commit)?;
-    let path = rest.strip_prefix(':')?;
-    (!path.trim().is_empty()).then_some(path)
+    // The sha half is hex, so its case is not significant: an uppercase spelling
+    // names the same commit a bare uppercase id already does.
+    let (sha, path) = evidence_id.split_once(':')?;
+    if !sha.eq_ignore_ascii_case(commit) || path.trim().is_empty() {
+        return None;
+    }
+    Some(path)
 }
 
 /// Whether `path` is a plain repository-relative path.
@@ -473,6 +535,75 @@ pub fn plain_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// The committed source text of every symbol one commit defines.
+///
+/// The text is the exact span the extractor reports for the definition, read from
+/// the commit's own blobs, so it is the code the symbol stands for rather than the
+/// file around it. A scope a file only carries as its module falls back to that
+/// module's span, and a scope several code definitions share is their spans in
+/// order: one scope therefore has one source, whatever the commit's shape.
+/// [`source_hash`] is the git object hash of this text, so two commits agree on a
+/// symbol exactly when its committed code is the same.
+pub fn symbol_sources(repo: &Path, commit: &str) -> Result<BTreeMap<String, String>, Error> {
+    let sources = read_committed_sources(repo, commit, SOURCE_EXTENSIONS)?;
+    let graph = StructuralGraph::from_sources(&sources)?;
+    let mut spans: BTreeMap<String, SymbolSpans> = BTreeMap::new();
+    for definition in graph.definitions() {
+        let Some(text) = sources.files().get(&definition.file) else {
+            continue;
+        };
+        let start = definition.span_start.min(text.len());
+        let end = definition.span_end.min(text.len());
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        let code = is_query_target_kind(&definition.kind);
+        spans
+            .entry(symbol_id(&definition.file, &definition.name))
+            .or_insert_with(|| (definition.file.clone(), Vec::new()))
+            .1
+            .push((start, end, code));
+    }
+    let mut symbol_sources = BTreeMap::new();
+    for (symbol, (file, pieces)) in spans {
+        let Some(text) = sources.files().get(&file) else {
+            continue;
+        };
+        // A module span covers the whole file, so a code definition of the same
+        // name is what the symbol means; only a module-only scope uses the file.
+        let has_code = pieces.iter().any(|(_, _, code)| *code);
+        let mut kept: Vec<(usize, usize)> = pieces
+            .iter()
+            .filter(|(_, _, code)| !has_code || *code)
+            .map(|(start, end, _)| (*start, *end))
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        let mut source = String::new();
+        for (index, (start, end)) in kept.iter().enumerate() {
+            if index > 0 {
+                source.push('\0');
+            }
+            source.push_str(&text[*start..*end]);
+        }
+        symbol_sources.insert(symbol, source);
+    }
+    Ok(symbol_sources)
+}
+
+/// One scope's committed spans: the file they live in and, for each definition,
+/// its byte range and whether it is code rather than the file's own module.
+type SymbolSpans = (String, Vec<(usize, usize, bool)>);
+
+/// The hash Git gives one piece of committed source in this repository.
+///
+/// The value comes from `git hash-object --stdin`, so it is the repository's own
+/// object hash rather than a second implementation of it, and the text travels on
+/// standard input instead of a command line.
+pub fn source_hash(repo: &Path, text: &str) -> Result<String, Error> {
+    crate::git::hash_object(repo, text.as_bytes())
 }
 
 /// The symbol scopes of `symbols` that `commit` no longer defines.

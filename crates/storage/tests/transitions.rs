@@ -15,11 +15,13 @@ use std::time::Duration;
 
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::{
-    DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON,
+    CODE_UNCHANGED_REASON, CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX,
+    EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_NOT_IN_SCOPE_REASON,
     EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON,
     FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON, MISSING_EVIDENCE_REASON,
-    MISSING_REASON_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON, STALE_REASON, SYMBOL_NOT_FOUND_REASON,
-    UNKNOWN_FINDING_REASON, finding_fingerprint, symbol_id,
+    MISSING_REASON_REASON, NO_BASELINE_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON,
+    RESOLVE_TARGET_GONE_REASON, STALE_REASON, SYMBOL_NOT_FOUND_REASON, finding_fingerprint,
+    symbol_id,
 };
 use reviewgraph_storage::{
     Candidate, Claim, Database, Error, Finding, Job, NewFinding, OpenCandidate, RelatedFindings,
@@ -283,7 +285,7 @@ fn finding(
     record_finding_at(
         database,
         &fixture.candidate.id,
-        &fixture.head,
+        &fixture.base,
         key,
         state,
         file,
@@ -301,7 +303,25 @@ fn record_finding_at(
     file: &str,
     name: &str,
 ) -> Finding {
-    let scope = symbol_id(file, name);
+    record_finding_with(
+        database,
+        candidate,
+        commit,
+        key,
+        state,
+        &[&symbol_id(file, name)],
+    )
+}
+
+/// Record one finding carrying exactly `scopes` at the given commit.
+fn record_finding_with(
+    database: &mut Database,
+    candidate: &str,
+    commit: &str,
+    key: &str,
+    state: &str,
+    scopes: &[&str],
+) -> Finding {
     let fingerprint = format!("fingerprint-{key}");
     let title = format!("{key} finding");
     let detail = format!("evidence for {key}");
@@ -314,7 +334,7 @@ fn record_finding_at(
             evidence_fingerprint: &fingerprint,
             title: &title,
             detail: &detail,
-            symbols: &[&scope],
+            symbols: scopes,
         })
         .expect("record the finding")
 }
@@ -1047,30 +1067,36 @@ fn resolve_and_obsolete_need_evidence_and_a_reason() {
 }
 
 #[test]
-fn evidence_must_name_the_pinned_commit() {
+fn evidence_is_a_citation_and_the_findings_own_code_decides() {
     let fixture = fixture();
     let mut database = fixture.database();
-    let target = finding(
+    // One finding whose code changed since it was seen, and one seen at the pin
+    // itself so its code is exactly what the pin holds.
+    let changed = finding(
         &mut database,
         &fixture,
-        "target",
+        "changed",
         "open",
         "src/api.ts",
         "target",
     );
+    let unchanged = record_finding_with(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.head,
+        "unchanged",
+        "open",
+        &[&symbol_id("src/api.ts", "target")],
+    );
     let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
-    let shown = fingerprint_of(&read, "target");
-    // A real commit of this repository that is not the one the job is judged at.
-    let other = read;
-    let other_commit = git(fixture.repo(), &["rev-parse", "HEAD~1"])
+    let changed_shown = fingerprint_of(&read, "changed");
+
+    // A commit reference that is not the pin is refused: it cites another commit.
+    let other = git(fixture.repo(), &["rev-parse", "HEAD~1"])
         .trim()
         .to_owned();
-    let abbreviated = other_commit[..8].to_owned();
-    assert_ne!(other_commit, fixture.head);
-    let _ = other;
-
-    // An abbreviated id of another commit is a commit reference, and it names the
-    // wrong commit even though its shape looks fine.
+    assert_ne!(other, fixture.head);
+    let abbreviated = other[..8].to_owned();
     let reconciliation = database
         .reconcile(
             fixture.repo(),
@@ -1078,25 +1104,24 @@ fn evidence_must_name_the_pinned_commit() {
             &fixture.token,
             &submission(vec![operation(
                 "resolve",
-                "target",
-                &shown,
+                "changed",
+                &changed_shown,
                 &[&abbreviated],
                 Some("the guard is in place now"),
             )]),
         )
         .expect("the refusal is data");
-    assert_eq!(reconciliation.refused, 1);
     assert_eq!(
         reconciliation.transitions[0].rejection_reason.as_deref(),
         Some(EVIDENCE_NOT_AT_COMMIT_REASON),
         "an abbreviated id of another commit is not the pinned commit"
     );
 
-    // Text-only evidence binds nothing to a commit, so a resolve resting on it is
-    // refused however plausible the reason reads.
+    // An opaque identifier beside a reason is a citation: it is accepted. The
+    // finding's own code still decides, and this finding's code is unchanged.
     let token = next_claim(&mut database, &fixture.job);
     let read = read_history(&mut database, &fixture, &fixture.job, &token);
-    let shown = fingerprint_of(&read, "target");
+    let shown = fingerprint_of(&read, "unchanged");
     let reconciliation = database
         .reconcile(
             fixture.repo(),
@@ -1104,24 +1129,24 @@ fn evidence_must_name_the_pinned_commit() {
             &token,
             &submission(vec![operation(
                 "resolve",
-                "target",
+                "unchanged",
                 &shown,
                 &["source-fragment-7"],
                 Some("the guard is in place now"),
             )]),
         )
         .expect("the refusal is data");
-    assert_eq!(reconciliation.refused, 1);
     assert_eq!(
         reconciliation.transitions[0].rejection_reason.as_deref(),
-        Some(EVIDENCE_NOT_AT_COMMIT_REASON),
-        "a resolve needs evidence bound to the pinned commit"
+        Some(CODE_UNCHANGED_REASON),
+        "the citation is accepted, and the unchanged code is what refuses"
     );
+    assert_eq!(finding_state(database.path(), &unchanged.id).0, "open");
 
-    // A path at the pinned commit is the other form that binds evidence there.
+    // A path at the pinned commit is the other form of citation that binds there.
     let token = next_claim(&mut database, &fixture.job);
     let read = read_history(&mut database, &fixture, &fixture.job, &token);
-    let shown = fingerprint_of(&read, "target");
+    let shown = fingerprint_of(&read, "changed");
     let path_at_commit = format!("{}:src/api.ts", fixture.head);
     let reconciliation = database
         .reconcile(
@@ -1130,15 +1155,15 @@ fn evidence_must_name_the_pinned_commit() {
             &token,
             &submission(vec![operation(
                 "resolve",
-                "target",
+                "changed",
                 &shown,
                 &[&path_at_commit],
                 Some("the guard is in place now"),
             )]),
         )
-        .expect("the path form binds the evidence to the commit");
+        .expect("a path the pin carries is a citation of this finding");
     assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
-    assert_eq!(finding_state(database.path(), &target.id).0, "resolved");
+    assert_eq!(finding_state(database.path(), &changed.id).0, "resolved");
 }
 
 #[test]
@@ -1432,79 +1457,144 @@ fn enrich_merges_detail_impact_and_symbols() {
 }
 
 #[test]
-fn reopen_from_open_is_refused_and_from_resolved_applies() {
-    let fixture = fixture();
-    let mut database = fixture.database();
-    let target = finding(
+fn a_reopen_needs_the_original_condition_back() {
+    // base: `target` returns 1 and `other` returns 2. First pin: `target` returns 9.
+    // Second pin: `target` returns 1 again while `other` moved on, so the finding is
+    // still read there and the code it is about is back.
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    write(repo, "src/loose.ts", LOOSE);
+    let base = commit(repo, "base");
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    // Both scopes move at the first pin, so the original condition cannot be read
+    // back from the one that stayed put.
+    write(
+        repo,
+        "src/api.ts",
+        "export function target() { return 9; }\nexport function other() { return 7; }\n",
+    );
+    let first = commit(repo, "first pin");
+    database
+        .submit_job(&candidate.id, &first, "review.security")
+        .expect("submit the first job");
+    let (job, token) = claim_of(&mut database);
+    let target = record_finding_with(
         &mut database,
-        &fixture,
+        &candidate.id,
+        &base,
         "target",
         "open",
-        "src/api.ts",
-        "target",
+        &[
+            &symbol_id("src/api.ts", "target"),
+            &symbol_id("src/api.ts", "other"),
+        ],
     );
-    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let read = read_history(&mut database, repo, &job, &token);
     let shown = fingerprint_of(&read, "target");
-    let open = database
+
+    let reconciliation = database
         .reconcile(
-            fixture.repo(),
-            &fixture.job.id,
-            &fixture.token,
-            &submission(vec![operation(
-                "reopen",
-                "target",
-                &shown,
-                &[&fixture.head],
-                None,
-            )]),
+            repo,
+            &job.id,
+            &token,
+            &submission(vec![operation("reopen", "target", &shown, &[&first], None)]),
         )
         .expect("a reopen from open is a refusal, not an error");
-    assert_eq!(open.refused, 1);
     assert_eq!(
-        open.transitions[0].rejection_reason.as_deref(),
+        reconciliation.transitions[0].rejection_reason.as_deref(),
         Some(INVALID_STATE_REASON)
     );
-    assert_eq!(finding_state(database.path(), &target.id).0, "open");
 
-    // Once the finding is resolved, the same operation is what the reviewer said
-    // it was: reactivation with evidence of the returned condition.
-    let token = next_claim(&mut database, &fixture.job);
-    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let token = next_claim(&mut database, &job);
+    let read = read_history(&mut database, repo, &job, &token);
     let shown = fingerprint_of(&read, "target");
-    database
+    let resolved = database
         .reconcile(
-            fixture.repo(),
-            &fixture.job.id,
+            repo,
+            &job.id,
             &token,
             &submission(vec![operation(
                 "resolve",
                 "target",
                 &shown,
-                &[&fixture.head],
+                &[&first],
                 Some("the guard is in place now"),
             )]),
         )
-        .expect("resolve the finding");
-    let resolved = finding_state(database.path(), &target.id).1;
+        .expect("resolve the changed code");
+    assert_eq!((resolved.applied, resolved.refused), (1, 0));
 
-    let token = next_claim(&mut database, &fixture.job);
-    let read = read_history(&mut database, &fixture, &fixture.job, &token);
-    assert_eq!(fingerprint_of(&read, "target"), resolved);
-    let reopened = database
+    // At the same pin the code is still the changed one, so the original condition
+    // has not returned and the reopen is refused.
+    let token = next_claim(&mut database, &job);
+    let read = read_history(&mut database, repo, &job, &token);
+    let current = fingerprint_of(&read, "target");
+    let reconciliation = database
         .reconcile(
-            fixture.repo(),
-            &fixture.job.id,
+            repo,
+            &job.id,
             &token,
             &submission(vec![operation(
                 "reopen",
                 "target",
-                &resolved,
-                &[&fixture.head],
+                &current,
+                &[&first],
+                Some("the guard was removed again"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(CONDITION_NOT_RETURNED_REASON)
+    );
+    assert_eq!(finding_state(database.path(), &target.id).0, "resolved");
+
+    // The next pin restores `target` while `other` stays where the first pin put
+    // it: the finding is still read there and the original condition is back.
+    write(
+        repo,
+        "src/api.ts",
+        "export function target() { return 1; }\nexport function other() { return 7; }\n",
+    );
+    let restored = commit(repo, "restore the original body");
+    database
+        .submit_job(&candidate.id, &restored, "review.correctness")
+        .expect("submit the job at the restored pin");
+    let (job, token) = claim_of(&mut database);
+    let read = read_history(&mut database, repo, &job, &token);
+    let current = fingerprint_of(&read, "target");
+    let reopened = database
+        .reconcile(
+            repo,
+            &job.id,
+            &token,
+            &submission(vec![operation(
+                "reopen",
+                "target",
+                &current,
+                &[&restored],
                 Some("the guard was removed again"),
             )]),
         )
         .expect("reopen the resolved finding");
-    assert_eq!((reopened.applied, reopened.refused), (1, 0));
+    assert_eq!(
+        (reopened.applied, reopened.refused),
+        (1, 0),
+        "{:#?}",
+        reopened.transitions
+    );
     assert_eq!(finding_state(database.path(), &target.id).0, "open");
     assert_eq!(
         reopened.transitions[0].from_state.as_deref(),
@@ -1552,19 +1642,38 @@ fn an_operation_on_a_finding_the_claim_was_not_shown_is_a_violation() {
         Some(format!("{FINDING_NOT_SHOWN_REASON}:outside").as_str()),
         "history the engine did not send may not be operated on, and its stored state is not read back"
     );
+    // An identifier that names nothing is refused exactly as a finding this claim
+    // was not shown: same string, same shape, so a proposal cannot be used to learn
+    // whether a finding exists.
     assert_eq!(
-        reconciliation.transitions[1].rejection_reason.as_deref(),
-        Some(UNKNOWN_FINDING_REASON),
-        "an identifier that names no finding is refused, not guessed at"
+        reconciliation.transitions[1].rejection_reason,
+        reconciliation.transitions[0]
+            .rejection_reason
+            .as_deref()
+            .map(|reason| reason.replace(":outside", ":no-such-finding")),
+        "the two refusals are byte-identical but for the identifier the proposal wrote"
     );
     assert_eq!(
+        reconciliation.transitions[1].rejection_reason.as_deref(),
+        Some(format!("{FINDING_NOT_SHOWN_REASON}:no-such-finding").as_str())
+    );
+    assert_eq!(reconciliation.transitions[1].finding_id, None);
+    assert_eq!(reconciliation.transitions[1].fingerprint_current, None);
+    assert_eq!(
         violation_rows(database.path()),
-        vec![(
-            fixture.job.id.clone(),
-            "rg_submit".to_owned(),
-            FINDING_NOT_SHOWN_REASON.to_owned()
-        )],
-        "the unshown finding is one protocol violation"
+        vec![
+            (
+                fixture.job.id.clone(),
+                "rg_submit".to_owned(),
+                FINDING_NOT_SHOWN_REASON.to_owned()
+            ),
+            (
+                fixture.job.id.clone(),
+                "rg_submit".to_owned(),
+                FINDING_NOT_SHOWN_REASON.to_owned()
+            )
+        ],
+        "naming an unshown finding, or one that does not exist, is one protocol violation each"
     );
     assert_eq!(finding_state(database.path(), &outside.id).0, "open");
 }
@@ -2288,20 +2397,9 @@ fn a_schema_eleven_store_migrates_with_every_row_intact() {
     );
     read_history(&mut database, &fixture, &fixture.job, &fixture.token);
     let path = database.path().to_path_buf();
+    rewind_to_schema_eleven(&path);
     let previous = {
         let connection = rusqlite::Connection::open(&path).expect("open the store directly");
-        connection
-            .execute_batch(
-                "DROP TABLE finding_transitions;
-                 DROP TABLE finding_evidence;
-                 DROP TABLE reconciliations;
-                 DROP TABLE related_shown;
-                 ALTER TABLE findings DROP COLUMN revision;
-                 ALTER TABLE finding_symbols DROP COLUMN seen_commit;
-                 ALTER TABLE analyses DROP COLUMN related_at;
-                 PRAGMA user_version = 11;",
-            )
-            .expect("rewind the schema to version eleven");
         legacy_rows(&connection)
     };
 
@@ -2343,21 +2441,48 @@ fn a_schema_eleven_store_migrates_with_every_row_intact() {
         [0],
         "an existing finding starts at revision zero, stated as its own state"
     );
-    let seen: Vec<(String, Option<String>)> = connection
-        .prepare("SELECT symbol_id, seen_commit FROM finding_symbols ORDER BY position")
-        .expect("prepare the seen-commit query")
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .expect("query the seen commits")
+    let seen: Vec<(String, Option<String>, Option<String>, String)> = connection
+        .prepare(
+            "SELECT symbol_id, seen_commit, seen_hash, origin FROM finding_symbols
+              ORDER BY position",
+        )
+        .expect("prepare the scope query")
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query the scopes")
         .collect::<rusqlite::Result<_>>()
-        .expect("collect the seen commits");
+        .expect("collect the scopes");
     assert_eq!(
         seen,
         [(
             symbol_id("src/api.ts", "target"),
-            Some(fixture.head.clone())
+            Some(fixture.base.clone()),
+            None,
+            "primary".to_owned()
         )],
-        "a migrated scope cites the commit its finding was first seen at"
+        "a migrated scope keeps the commit its finding was first seen at, carries no \
+         inferred source hash, and belongs to the finding itself"
     );
+}
+
+/// Rewind one store to the schema eleven shape, as a store created before this slice.
+fn rewind_to_schema_eleven(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "DROP TABLE finding_transitions;
+             DROP TABLE finding_evidence;
+             DROP TABLE reconciliations;
+             DROP TABLE related_shown;
+             ALTER TABLE findings DROP COLUMN revision;
+             ALTER TABLE finding_symbols DROP COLUMN seen_commit;
+             ALTER TABLE finding_symbols DROP COLUMN seen_hash;
+             ALTER TABLE finding_symbols DROP COLUMN origin;
+             ALTER TABLE analyses DROP COLUMN related_at;
+             PRAGMA user_version = 11;",
+        )
+        .expect("rewind the schema to version eleven");
 }
 
 /// How many rows every table of the schema-eleven store holds.
@@ -2446,15 +2571,17 @@ fn a_refused_payload_is_invalid_usage_and_writes_nothing() {
 }
 
 /// The commit each of one finding's symbols was last verified to exist at.
-fn seen_commits(path: &Path, finding_id: &str) -> Vec<(String, Option<String>)> {
+fn seen_commits(path: &Path, finding_id: &str) -> Vec<(String, Option<String>, Option<bool>)> {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
     connection
         .prepare(
-            "SELECT symbol_id, seen_commit FROM finding_symbols
+            "SELECT symbol_id, seen_commit, seen_hash IS NOT NULL FROM finding_symbols
               WHERE finding_id = ?1 ORDER BY position",
         )
         .expect("prepare the symbol query")
-        .query_map([finding_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([finding_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .expect("query the symbols")
         .collect::<rusqlite::Result<_>>()
         .expect("collect the symbols")
@@ -2817,23 +2944,22 @@ fn a_create_needs_a_symbol_the_pinned_commit_defines() {
         ),
         [(
             symbol_id("src/loose.ts", "loose"),
-            Some(fixture.head.clone())
+            Some(fixture.head.clone()),
+            Some(true)
         )],
-        "a created finding records the commit its symbol was verified at"
+        "a created finding records the commit and the source hash it verified"
     );
 }
 
 #[test]
-fn an_obsolete_needs_a_symbol_that_was_seen_then_gone() {
-    // `src/extra.ts#extra` exists at the first pin and is gone from the second: a
-    // symbol that was verified to exist and then disappeared, which is what
-    // obsolescence means.
+fn an_obsolete_needs_the_findings_own_code_gone_not_a_renamed_neighbour() {
+    // Two pins above the base. The first changes `target` and defines `helper`; the
+    // second renames `helper` and leaves `target` alone. The finding is about
+    // `target`, so nothing about `helper` — enriched or renamed — can close it.
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
     write(repo, "src/api.ts", API_BASE);
-    // The extractor also reports a file-stem symbol (`src/extra.ts#extra` would
-    // survive any content), so the symbol that disappears is a named one.
     write(
         repo,
         "src/extra.ts",
@@ -2857,85 +2983,116 @@ fn an_obsolete_needs_a_symbol_that_was_seen_then_gone() {
     database
         .submit_job(&candidate.id, &first, "review.security")
         .expect("submit the first job");
-    let (first_job, first_token) = claim_of(&mut database);
-    let target = record_finding_at(
+    let (job, token) = claim_of(&mut database);
+    let target = record_finding_with(
         &mut database,
         &candidate.id,
-        &first,
+        &base,
         "target",
         "open",
-        "src/api.ts",
-        "target",
+        &[
+            &symbol_id("src/api.ts", "target"),
+            &symbol_id("src/loose.ts", "loose"),
+        ],
     );
-    let read = read_history(&mut database, repo, &first_job, &first_token);
+    let read = read_history(&mut database, repo, &job, &token);
     let shown = fingerprint_of(&read, "target");
-    let extra = symbol_id("src/extra.ts", "helper");
-    let reconciliation = database
+    let helper = symbol_id("src/extra.ts", "helper");
+    let enriched = database
         .reconcile(
             repo,
-            &first_job.id,
-            &first_token,
+            &job.id,
+            &token,
             &submission(vec![enrichment(
                 "target",
                 &shown,
                 &["evidence-1"],
                 "extra reaches the sink",
-                &[&extra],
+                &[&helper],
                 "external callers only",
             )]),
         )
-        .expect("apply the enrichment");
-    assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
+        .expect("a symbol the pin defines can be enriched");
+    assert_eq!(
+        (enriched.applied, enriched.refused),
+        (1, 0),
+        "{:#?}",
+        enriched.transitions
+    );
     assert_eq!(
         seen_commits(database.path(), &target.id),
         [
-            (symbol_id("src/api.ts", "target"), Some(first.clone())),
-            (extra.clone(), Some(first.clone())),
+            (
+                symbol_id("src/api.ts", "target"),
+                Some(base.clone()),
+                Some(true)
+            ),
+            (
+                symbol_id("src/loose.ts", "loose"),
+                Some(base.clone()),
+                Some(true)
+            ),
+            (helper.clone(), Some(first.clone()), Some(true)),
         ],
-        "the enrichment records the commit it verified the symbol at"
+        "the enrichment records the pinned commit it verified the symbol at"
     );
 
-    // The second pin keeps the file but no longer defines the symbol.
-    write(repo, "src/extra.ts", "export const unrelated = 1;\n");
+    // The second pin renames the helper and leaves `target` alone.
+    write(
+        repo,
+        "src/extra.ts",
+        "export function helperRenamed() { return 5; }\n",
+    );
     let second = commit(repo, "second pin");
-    assert_ne!(first, second);
     database
         .submit_job(&candidate.id, &second, "review.correctness")
         .expect("submit the second job");
-    let (second_job, second_token) = claim_of(&mut database);
-    let read = read_history(&mut database, repo, &second_job, &second_token);
+    let (job, token) = claim_of(&mut database);
+    let read = read_history(&mut database, repo, &job, &token);
     let shown = fingerprint_of(&read, "target");
     let reconciliation = database
         .reconcile(
             repo,
-            &second_job.id,
-            &second_token,
+            &job.id,
+            &token,
             &submission(vec![operation(
                 "obsolete",
                 "target",
                 &shown,
                 &["source-fragment-7"],
-                Some("extra no longer exists at this commit"),
+                Some("helper no longer exists at this commit"),
             )]),
         )
-        .expect("a seen symbol that is gone justifies obsolescence");
+        .expect("the refusal is data");
     assert_eq!(
-        (reconciliation.applied, reconciliation.refused),
-        (1, 0),
-        "{:#?}",
-        reconciliation.transitions
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(OBSOLESCENCE_NOT_EVIDENT_REASON),
+        "an enriched symbol never justifies closing the finding it was added to"
     );
-    assert_eq!(finding_state(database.path(), &target.id).0, "obsolete");
-    assert_eq!(second_job.commit, second);
+    assert_eq!(finding_state(database.path(), &target.id).0, "open");
 }
 
 #[test]
-fn an_obsolete_needs_a_symbol_whose_seeing_commit_is_recorded() {
+fn an_obsolete_needs_a_seeing_commit_on_the_pins_history() {
     let fixture = removal_fixture();
+    let repo = fixture.repo();
+    // A sibling line of history: the symbol exists there, but that commit is not an
+    // ancestor of the pin, so it says nothing about what the pin lost.
+    git(repo, &["branch", "side", &fixture.base]);
+    git(repo, &["checkout", "-q", "side"]);
+    write(
+        repo,
+        "src/elsewhere.ts",
+        "export function elsewhere() { return 1; }\n",
+    );
+    let sibling = commit(repo, "sibling");
+    git(repo, &["checkout", "-q", "main"]);
+
     let mut database = fixture.database();
-    let gone = finding(
+    let gone = record_finding_at(
         &mut database,
-        &fixture,
+        &fixture.candidate.id,
+        &sibling,
         "gone",
         "open",
         "src/api.ts",
@@ -2943,17 +3100,6 @@ fn an_obsolete_needs_a_symbol_whose_seeing_commit_is_recorded() {
     );
     let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
     let shown = fingerprint_of(&read, "gone");
-    // A row whose seeing commit was never recorded witnesses nothing, so the same
-    // absence cannot justify the same transition.
-    {
-        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
-        connection
-            .execute(
-                "UPDATE finding_symbols SET seen_commit = NULL WHERE finding_id = ?1",
-                [&gone.id],
-            )
-            .expect("forget the seeing commit");
-    }
     let reconciliation = database
         .reconcile(
             fixture.repo(),
@@ -2970,20 +3116,60 @@ fn an_obsolete_needs_a_symbol_whose_seeing_commit_is_recorded() {
         .expect("the refusal is data");
     assert_eq!(
         reconciliation.transitions[0].rejection_reason.as_deref(),
-        Some(OBSOLESCENCE_NOT_EVIDENT_REASON)
+        Some(OBSOLESCENCE_NOT_EVIDENT_REASON),
+        "a commit off the pin's history proves no disappearance at the pin"
+    );
+    assert_eq!(finding_state(database.path(), &gone.id).0, "open");
+}
+
+#[test]
+fn a_scope_without_a_source_hash_has_no_baseline() {
+    let fixture = removal_fixture();
+    let mut database = fixture.database();
+    // The seam read an unreadable commit, so the scope records where it was seen but
+    // not what it was: nothing about its code can be said.
+    let gone = record_finding_at(
+        &mut database,
+        &fixture.candidate.id,
+        "0000000000000000000000000000000000000000",
+        "gone",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    assert_eq!(
+        seen_commits(database.path(), &gone.id),
+        [(
+            symbol_id("src/api.ts", "target"),
+            Some("0000000000000000000000000000000000000000".to_owned()),
+            Some(false)
+        )],
+        "an unreadable commit leaves the source hash unset"
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "gone");
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "obsolete",
+                "gone",
+                &shown,
+                &[&fixture.head],
+                Some("the symbol no longer exists at this commit"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(NO_BASELINE_REASON),
+        "a scope with no source hash is unknown, not absent"
     );
     assert_eq!(finding_state(database.path(), &gone.id).0, "open");
 
-    // With the commit it was seen at recorded, the same disappearance holds.
-    {
-        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
-        connection
-            .execute(
-                "UPDATE finding_symbols SET seen_commit = ?2 WHERE finding_id = ?1",
-                rusqlite::params![gone.id, fixture.head],
-            )
-            .expect("record the seeing commit");
-    }
+    // The same row refuses a resolve, whatever the pin holds.
     let token = next_claim(&mut database, &fixture.job);
     let read = read_history(&mut database, &fixture, &fixture.job, &token);
     let shown = fingerprint_of(&read, "gone");
@@ -2993,16 +3179,18 @@ fn an_obsolete_needs_a_symbol_whose_seeing_commit_is_recorded() {
             &fixture.job.id,
             &token,
             &submission(vec![operation(
-                "obsolete",
+                "resolve",
                 "gone",
                 &shown,
                 &[&fixture.head],
-                Some("the symbol no longer exists at this commit"),
+                Some("the guard is in place now"),
             )]),
         )
-        .expect("a recorded seeing commit carries the disappearance");
-    assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
-    assert_eq!(finding_state(database.path(), &gone.id).0, "obsolete");
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(NO_BASELINE_REASON)
+    );
 }
 
 #[test]
@@ -3163,7 +3351,7 @@ fn an_operation_on_another_candidates_finding_is_refused_but_not_a_violation() {
 }
 
 #[test]
-fn a_create_for_another_candidates_key_makes_this_candidates_finding() {
+fn a_create_deduplicates_against_what_the_claim_was_shown() {
     let fixture = fixture();
     let side = side_candidate(&fixture);
     let mut database = fixture.database();
@@ -3175,11 +3363,34 @@ fn a_create_for_another_candidates_key_makes_this_candidates_finding() {
         "src/api.ts",
         "target",
     );
-    let foreign = side_finding(&mut database, &fixture, &side, "side-key");
-    read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    // One finding of the other candidate shares this claim's scope, so the reviewer
+    // sees it; another is scoped to a file this claim's change never reaches.
+    let shown_foreign = side_finding(&mut database, &fixture, &side, "side-key");
+    let hidden_foreign = record_finding_at(
+        &mut database,
+        &side.id,
+        &fixture.head,
+        "hidden-key",
+        "open",
+        "src/loose.ts",
+        "loose",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    assert!(
+        read.findings
+            .iter()
+            .any(|candidate| candidate.id == shown_foreign.id),
+        "the foreign finding this claim shares a scope with is read as context"
+    );
+    assert!(
+        !read
+            .findings
+            .iter()
+            .any(|candidate| candidate.id == hidden_foreign.id),
+        "the foreign finding outside this claim's scope is not read"
+    );
 
-    // The deduplication key is per candidate: this candidate's own finding is what
-    // a create for its key duplicates.
+    // This candidate's own finding is what its key duplicates.
     let reconciliation = database
         .reconcile(
             fixture.repo(),
@@ -3198,8 +3409,9 @@ fn a_create_for_another_candidates_key_makes_this_candidates_finding() {
         Some(format!("{DUPLICATE_OF_PREFIX}{}", own.id).as_str())
     );
 
-    // Another candidate's key is not this candidate's duplicate, so the create
-    // makes this candidate's own finding with that key.
+    // A key this claim was shown names a finding the reviewer already knows, even
+    // when it belongs to another candidate: nothing is created, and the refusal
+    // points at the finding it names so the transition can cite it.
     let token = next_claim(&mut database, &fixture.job);
     read_history(&mut database, &fixture, &fixture.job, &token);
     let reconciliation = database
@@ -3214,12 +3426,60 @@ fn a_create_for_another_candidates_key_makes_this_candidates_finding() {
                 &[&fixture.head],
             )]),
         )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(format!("{DUPLICATE_OF_PREFIX}{}", shown_foreign.id).as_str()),
+        "a shown foreign key is refused against the finding it names"
+    );
+    assert_eq!(
+        count(database.path(), "findings"),
+        3,
+        "nothing was created for the key this claim was shown"
+    );
+    let keyed: i64 = {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .query_row(
+                "SELECT count(*) FROM findings WHERE deduplication_key = 'side-key'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count the key")
+    };
+    assert_eq!(
+        keyed, 1,
+        "exactly one finding carries the key this claim was shown"
+    );
+
+    // A foreign key this claim was never shown cannot be deduplicated against, so
+    // the create makes this candidate's own finding with that key.
+    let token = next_claim(&mut database, &fixture.job);
+    read_history(&mut database, &fixture, &fixture.job, &token);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![create_operation(
+                "hidden-key",
+                "src/loose.ts",
+                "loose",
+                &[&fixture.head],
+            )]),
+        )
         .expect("apply the create");
-    assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
     let connection = rusqlite::Connection::open(database.path()).expect("open the store");
     let candidates: Vec<String> = connection
         .prepare(
-            "SELECT candidate_id FROM findings WHERE deduplication_key = 'side-key' ORDER BY rowid",
+            "SELECT candidate_id FROM findings WHERE deduplication_key = 'hidden-key'
+              ORDER BY rowid",
         )
         .expect("prepare the candidate query")
         .query_map([], |row| row.get(0))
@@ -3228,46 +3488,556 @@ fn a_create_for_another_candidates_key_makes_this_candidates_finding() {
         .expect("collect the candidates");
     assert_eq!(
         candidates,
-        [foreign.candidate_id.clone(), fixture.candidate.id.clone()],
-        "one finding per candidate, the side one untouched"
+        [
+            hidden_foreign.candidate_id.clone(),
+            fixture.candidate.id.clone()
+        ],
+        "one finding per candidate, the foreign one untouched"
+    );
+}
+
+#[test]
+fn resolve_refuses_citations_that_are_not_the_findings_code() {
+    // The finding was seen at the pin's own body, so its code is unchanged whatever
+    // a citation points at. The five ways an attacker dressed up a citation before
+    // are all refused, and the finding stays open.
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    write(repo, "src/loose.ts", LOOSE);
+    let base = commit(repo, "base");
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    write(repo, "src/api.ts", API_HEAD);
+    // A directory, a gitlink and a dangling symlink all exist in the pin's tree.
+    let pin = commit(repo, "pin with a directory");
+    git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pin},vendor/sub"),
+        ],
+    );
+    std::os::unix::fs::symlink("missing-target.ts", repo.join("dangling.ts"))
+        .expect("create a dangling symlink");
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "pin with a gitlink and a symlink",
+        ],
+    );
+    let pin = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    database
+        .submit_job(&candidate.id, &pin, "review.security")
+        .expect("submit the job");
+    let (job, token) = claim_of(&mut database);
+    {
+        // One citation per claim attempt, so the job is allowed enough of them.
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let target = record_finding_with(
+        &mut database,
+        &candidate.id,
+        &pin,
+        "target",
+        "open",
+        &[&symbol_id("src/api.ts", "target")],
     );
 
-    // Now that this candidate has its own finding under that key, its claim
-    // reaches that one: a key is per candidate, and the older finding of the other
-    // candidate is not what this candidate's reviewer is operating on.
+    let cases = [
+        // Only the bare pin: it cites the commit and nothing about the finding.
+        (pin.clone(), CODE_UNCHANGED_REASON),
+        // An existing file the finding is not about.
+        (format!("{pin}:src/loose.ts"), EVIDENCE_NOT_IN_SCOPE_REASON),
+        // A directory.
+        (format!("{pin}:src"), EVIDENCE_NOT_IN_SCOPE_REASON),
+        // A gitlink: the pin's tree has the entry, the commit has no file there.
+        (format!("{pin}:vendor/sub"), EVIDENCE_PATH_NOT_FOUND_REASON),
+        // A dangling symlink.
+        (format!("{pin}:dangling.ts"), EVIDENCE_NOT_IN_SCOPE_REASON),
+        // The same citation with the sha in upper case is the same citation.
+        (
+            format!("{}:src/loose.ts", pin.to_uppercase()),
+            EVIDENCE_NOT_IN_SCOPE_REASON,
+        ),
+        (pin.to_uppercase(), CODE_UNCHANGED_REASON),
+    ];
+    for (index, (evidence, expected)) in cases.iter().enumerate() {
+        let (job, token) = if index == 0 {
+            (job.clone(), token.clone())
+        } else {
+            let token = next_claim(&mut database, &job);
+            (job.clone(), token)
+        };
+        let read = read_history(&mut database, repo, &job, &token);
+        let shown = fingerprint_of(&read, "target");
+        let reconciliation = database
+            .reconcile(
+                repo,
+                &job.id,
+                &token,
+                &submission(vec![operation(
+                    "resolve",
+                    "target",
+                    &shown,
+                    &[evidence],
+                    Some("the guard is in place now"),
+                )]),
+            )
+            .expect("the refusal is data");
+        assert_eq!(
+            reconciliation.transitions[0].rejection_reason.as_deref(),
+            Some(*expected),
+            "citation `{evidence}` is refused"
+        );
+        assert_eq!(
+            finding_state(database.path(), &target.id),
+            ("open".to_owned(), "fingerprint-target".to_owned(), 0),
+            "citation `{evidence}` changes nothing"
+        );
+    }
+}
+
+#[test]
+fn a_resolve_needs_the_code_to_exist() {
+    let fixture = removal_fixture();
+    let mut database = fixture.database();
+    let gone = finding(
+        &mut database,
+        &fixture,
+        "gone",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "gone");
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "resolve",
+                "gone",
+                &shown,
+                &[&fixture.head],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(RESOLVE_TARGET_GONE_REASON),
+        "there is no changed code to resolve when the code is gone"
+    );
+    assert_eq!(finding_state(database.path(), &gone.id).0, "open");
+}
+
+#[test]
+fn an_obsolete_needs_the_code_gone_not_renamed() {
+    // The pin renames the symbol and keeps its body: the code did not disappear, so
+    // the finding cannot be closed as obsolete.
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    write(repo, "src/loose.ts", LOOSE);
+    let base = commit(repo, "base");
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    write(
+        repo,
+        "src/api.ts",
+        "export function targetRenamed() { return 1; }\nexport function other() { return 2; }\n",
+    );
+    let pin = commit(repo, "rename the symbol");
+    database
+        .submit_job(&candidate.id, &pin, "review.security")
+        .expect("submit the job");
+    let (job, token) = claim_of(&mut database);
+    let target = record_finding_with(
+        &mut database,
+        &candidate.id,
+        &base,
+        "target",
+        "open",
+        &[
+            &symbol_id("src/api.ts", "target"),
+            &symbol_id("src/api.ts", "other"),
+        ],
+    );
+    let read = read_history(&mut database, repo, &job, &token);
+    let shown = fingerprint_of(&read, "target");
+    let reconciliation = database
+        .reconcile(
+            repo,
+            &job.id,
+            &token,
+            &submission(vec![operation(
+                "obsolete",
+                "target",
+                &shown,
+                &["source-fragment-7"],
+                Some("the symbol is gone from this commit"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(OBSOLESCENCE_NOT_EVIDENT_REASON),
+        "the same body under another name is a rename, not a disappearance"
+    );
+    assert_eq!(finding_state(database.path(), &target.id).0, "open");
+}
+
+#[test]
+fn a_foreign_finding_is_judged_by_fingerprint_before_ownership() {
+    let fixture = fixture();
+    let side = side_candidate(&fixture);
+    let mut database = fixture.database();
+    finding(
+        &mut database,
+        &fixture,
+        "own",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    let foreign = side_finding(&mut database, &fixture, &side, "foreign");
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "foreign");
+
+    // An invented fingerprint is a breach before ownership is considered, and the
+    // refusal hands back nothing the proposal did not write.
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "retain",
+                "foreign",
+                "not-a-shown-fingerprint",
+                &[],
+                None,
+            )]),
+        )
+        .expect("the refusal is data");
+    let refusal = &reconciliation.transitions[0];
+    assert_eq!(
+        refusal.rejection_reason.as_deref(),
+        Some(format!("{FINGERPRINT_NOT_SHOWN_REASON}:foreign").as_str())
+    );
+    assert_eq!(refusal.finding_id, None);
+    assert_eq!(refusal.from_state, None);
+    assert_eq!(refusal.fingerprint_current, None);
+    assert_eq!(
+        refusal.fingerprint_seen.as_deref(),
+        Some("not-a-shown-fingerprint")
+    );
+
+    // The other candidate moves its own finding on after this claim's read, so the
+    // delayed proposal holds a value the finding has passed: stale, not foreign.
+    let mut side_database = fixture.database();
+    side_database
+        .submit_job(&side.id, &fixture.head, "review.correctness")
+        .expect("submit the other candidate's job");
+    let (side_job, side_token) = claim_of(&mut side_database);
+    let side_read = read_history(&mut side_database, fixture.repo(), &side_job, &side_token);
+    let side_shown = {
+        let value = side_read
+            .findings
+            .iter()
+            .find(|candidate| candidate.id == foreign.id)
+            .expect("the foreign finding is read by its own candidate");
+        value.evidence_fingerprint.clone()
+    };
+    assert_eq!(side_shown, shown, "the same claim reads the same value");
+    let moved = side_database
+        .reconcile(
+            fixture.repo(),
+            &side_job.id,
+            &side_token,
+            &submission(vec![operation("retain", "foreign", &side_shown, &[], None)]),
+        )
+        .expect("apply the other candidate's retain");
+    assert_eq!((moved.applied, moved.refused), (1, 0));
+    let newer = finding_state(database.path(), &foreign.id).1;
+    assert_ne!(newer, shown);
+
+    // This claim reads the moved value, and then the other candidate moves its
+    // finding again before the proposal is validated.
     let token = next_claim(&mut database, &fixture.job);
     let read = read_history(&mut database, &fixture, &fixture.job, &token);
-    let own = read
-        .findings
-        .iter()
-        .find(|candidate| {
-            candidate.deduplication_key == "side-key"
-                && candidate.candidate_id == fixture.candidate.id
-        })
-        .expect("this candidate's own finding is in the read");
+    let delayed_shown = fingerprint_of(&read, "foreign");
+    assert_eq!(delayed_shown, newer);
+    let side_token = next_claim(&mut side_database, &side_job);
+    let side_read = read_history(&mut side_database, fixture.repo(), &side_job, &side_token);
+    let side_current = {
+        let value = side_read
+            .findings
+            .iter()
+            .find(|candidate| candidate.id == foreign.id)
+            .expect("the foreign finding is read by its own candidate");
+        value.evidence_fingerprint.clone()
+    };
+    let moved_again = side_database
+        .reconcile(
+            fixture.repo(),
+            &side_job.id,
+            &side_token,
+            &submission(vec![operation(
+                "retain",
+                "foreign",
+                &side_current,
+                &[],
+                None,
+            )]),
+        )
+        .expect("apply the second retain");
+    assert_eq!((moved_again.applied, moved_again.refused), (1, 0));
+    let newest = finding_state(database.path(), &foreign.id).1;
+    assert_ne!(newest, newer);
+    let shown = delayed_shown;
+    let newer = newest;
+
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![operation("retain", "foreign", &shown, &[], None)]),
+        )
+        .expect("the refusal is data");
+    let delayed = &reconciliation.transitions[0];
+    assert!(!delayed.applied);
+    assert_eq!(delayed.rejection_reason.as_deref(), Some(STALE_REASON));
+    assert_eq!(
+        delayed.fingerprint_seen.as_deref(),
+        Some(shown.as_str()),
+        "the proposal's own value is what the stale record keeps for it"
+    );
+    assert_eq!(delayed.fingerprint_current.as_deref(), Some(newer.as_str()));
+    assert_eq!(finding_state(database.path(), &foreign.id).1, newer);
+}
+
+#[test]
+fn a_migrated_scope_without_a_definition_is_still_unknown() {
+    // A legacy row whose scope no commit ever defined: the migration backfilled the
+    // seeing commit but has no source hash, so the store refuses to infer anything.
+    let fixture = removal_fixture();
+    let mut database = fixture.database();
+    let ghost = record_finding_with(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.head,
+        "ghost",
+        "open",
+        &[
+            &symbol_id("src/api.ts", "target"),
+            &symbol_id("src/api.ts", "ghost"),
+        ],
+    );
+    read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    rewind_to_schema_eleven(database.path());
+    let mut database = Database::open(fixture.repo()).expect("open the migrated store");
+    assert_eq!(
+        seen_commits(database.path(), &ghost.id),
+        [
+            (
+                symbol_id("src/api.ts", "target"),
+                Some(fixture.head.clone()),
+                Some(false)
+            ),
+            (
+                symbol_id("src/api.ts", "ghost"),
+                Some(fixture.head.clone()),
+                Some(false)
+            )
+        ],
+        "the migrated scopes carry the commit they were seen at and no source hash"
+    );
+    // `related_shown` is part of schema twelve, so the claim reads again.
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "ghost");
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "obsolete",
+                "ghost",
+                &shown,
+                &["source-fragment-7"],
+                Some("nothing defines it at this commit"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(NO_BASELINE_REASON),
+        "a migrated scope is unknown, never absent, whatever its seeing commit says"
+    );
+    assert_eq!(finding_state(database.path(), &ghost.id).0, "open");
+
+    // A reopen finds no original condition to compare with either, so it is
+    // unknown rather than not returned.
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let current = fingerprint_of(&read, "ghost");
+    {
+        // The state check is a different rule, so the finding is resolved first to
+        // reach the code rules at all.
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute(
+                "UPDATE findings SET state = 'resolved' WHERE id = ?1",
+                [&ghost.id],
+            )
+            .expect("mark the finding resolved");
+    }
     let reconciliation = database
         .reconcile(
             fixture.repo(),
             &fixture.job.id,
             &token,
             &submission(vec![operation(
-                "retain",
-                "side-key",
-                &own.evidence_fingerprint,
-                &[],
-                None,
+                "reopen",
+                "ghost",
+                &current,
+                &[&fixture.head],
+                Some("the condition came back"),
             )]),
         )
-        .expect("operate on this candidate's own finding");
-    assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
+        .expect("the refusal is data");
     assert_eq!(
-        reconciliation.transitions[0].finding_id.as_deref(),
-        Some(own.id.as_str()),
-        "the key names this candidate's finding, not the other candidate's"
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(NO_BASELINE_REASON)
     );
+}
+
+#[test]
+fn a_migrated_scope_is_conservative_until_it_is_verified_again() {
+    let fixture = fixture();
+    let mut database = fixture.database();
+    let target = finding(
+        &mut database,
+        &fixture,
+        "target",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    rewind_to_schema_eleven(database.path());
+    let mut database = Database::open(fixture.repo()).expect("open the migrated store");
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "target");
+
+    // The migrated row has no source hash, so the engine will not claim the code
+    // changed — nor that it stayed, nor that it is gone.
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "resolve",
+                "target",
+                &shown,
+                &[&fixture.head],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("the refusal is data");
     assert_eq!(
-        finding_state(database.path(), &foreign.id),
-        ("open".to_owned(), "fingerprint-side-key".to_owned(), 0),
-        "the other candidate's finding is untouched"
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(NO_BASELINE_REASON)
+    );
+
+    // An enrichment naming the scope verifies it at the pinned commit, which is the
+    // only way a legacy row gains a baseline; it then behaves like any other.
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let current = fingerprint_of(&read, "target");
+    let enriched = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![enrichment(
+                "target",
+                &current,
+                &["evidence-1"],
+                "the sink is reached twice",
+                &[&symbol_id("src/api.ts", "target")],
+                "external callers only",
+            )]),
+        )
+        .expect("apply the enrichment");
+    assert_eq!((enriched.applied, enriched.refused), (1, 0));
+    assert_eq!(
+        seen_commits(database.path(), &target.id),
+        [(
+            symbol_id("src/api.ts", "target"),
+            Some(fixture.head.clone()),
+            Some(true)
+        )],
+        "the verified scope records the commit and the hash of what it read"
+    );
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let current = fingerprint_of(&read, "target");
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![operation(
+                "resolve",
+                "target",
+                &current,
+                &[&fixture.head],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(CODE_UNCHANGED_REASON),
+        "a verified scope is judged against the code it recorded"
     );
 }

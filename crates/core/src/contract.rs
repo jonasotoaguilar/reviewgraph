@@ -646,6 +646,35 @@ fn validate_operations(tool: &str, operations: Option<&Document<'_>>) -> Result<
         };
         let path = indexed("operations", index);
         let present = |name: &str| fields.iter().any(|(field, _)| *field == name);
+        // Every evidence id is a citation that reaches the store's Git reads, so
+        // its length is bounded here, before any of it can travel as an argument.
+        if let Some(Document::Array(evidence)) = fields
+            .iter()
+            .find(|(name, _)| *name == "evidence_ids")
+            .map(|(_, value)| value)
+        {
+            for (position, entry) in evidence.iter().enumerate() {
+                let Document::Text(text) = entry else {
+                    continue;
+                };
+                let field = indexed(&child(&path, "evidence_ids"), position);
+                if text.len() > EVIDENCE_ID_LIMIT {
+                    return Err(refuse(
+                        tool,
+                        format!("field `{field}` must be at most {EVIDENCE_ID_LIMIT} bytes"),
+                    ));
+                }
+                // A citation is one line of text: a control character inside it is a
+                // second, hidden value (a NUL truncates a C string, a newline splits
+                // one), so the shape is refused here rather than stored.
+                if text.chars().any(char::is_control) {
+                    return Err(refuse(
+                        tool,
+                        format!("field `{field}` must not contain control characters"),
+                    ));
+                }
+            }
+        }
         if *operation == "create" {
             for field in FINDING_FIELDS {
                 if field.is_required() && !present(field.name()) {
@@ -759,6 +788,13 @@ fn validate_operations(tool: &str, operations: Option<&Document<'_>>) -> Result<
     }
     unique_targets(tool, items)
 }
+
+/// How many bytes one evidence identifier may carry.
+///
+/// An evidence id is a citation the store checks against Git, and the path form
+/// embeds a repository path. Bounding it here keeps a pathological path from ever
+/// reaching a command line, and 256 bytes is far more than any real blob path.
+const EVIDENCE_ID_LIMIT: usize = 256;
 
 /// The fields only an `enrich` may carry: what it adds beyond evidence.
 const ENRICH_ONLY_FIELDS: &[&str] = &["detail", "symbols", "impact"];
