@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -427,18 +427,56 @@ fn seed(fixture: &Fixture) -> Seeded {
 }
 
 fn close(fixture: &Fixture, json: bool) -> Output {
-    let mut arguments = vec![
-        "candidate",
-        "close",
-        "--candidate",
-        &fixture.candidate.id,
-        "--reason",
-        "ready for review",
-    ];
+    close_reason(fixture, Some("ready for review"), json)
+}
+
+fn close_reason(fixture: &Fixture, reason: Option<&str>, json: bool) -> Output {
+    let mut arguments = vec!["candidate", "close", "--candidate", &fixture.candidate.id];
+    if let Some(reason) = reason {
+        arguments.push("--reason");
+        arguments.push(reason);
+    }
     if json {
         arguments.push("--json");
     }
     run(fixture.repo(), &arguments)
+}
+
+fn close_branch(fixture: &Fixture, reason: Option<&str>, json: bool) -> Output {
+    let mut arguments = vec!["candidate", "close", "--branch", "main"];
+    if let Some(reason) = reason {
+        arguments.push("--reason");
+        arguments.push(reason);
+    }
+    if json {
+        arguments.push("--json");
+    }
+    run(fixture.repo(), &arguments)
+}
+
+/// Write one `rg_submit` payload beside the repository.
+fn payload_file(fixture: &Fixture, document: &Document<'_>) -> PathBuf {
+    let path = fixture.repo().join("submit.json");
+    fs::write(&path, document.canonical_json()).expect("write the submission payload");
+    path
+}
+
+fn reconcile(fixture: &Fixture, document: &Document<'_>) -> Output {
+    let path = payload_file(fixture, document);
+    run(
+        fixture.repo(),
+        &[
+            "job",
+            "reconcile",
+            "--job",
+            &fixture.job.id,
+            "--lease-token",
+            &fixture.token,
+            "--file",
+            path.to_str().expect("payload path is UTF-8"),
+            "--json",
+        ],
+    )
 }
 
 fn entry<'a>(report: &'a Value, section: &str, key: &str) -> &'a Value {
@@ -676,4 +714,223 @@ fn closing_twice_neither_duplicates_nor_changes_the_report() {
         2,
         "a repeated close writes no candidate"
     );
+}
+
+#[test]
+fn a_reconcile_after_close_is_refused_and_the_report_stays_final() {
+    let fixture = fixture();
+    let first = close_reason(&fixture, Some("finalizing"), true);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first = envelope(&first);
+    assert_eq!(first["data"]["findings"]["pending"], serde_json::json!([]));
+    assert_eq!(
+        first["data"]["findings"]["resolved_automatically"],
+        serde_json::json!([])
+    );
+
+    // A create that would otherwise record a late finding is refused because the
+    // candidate is closed, before the analysis gate would ever run.
+    let late = reconcile(
+        &fixture,
+        &submission(vec![create_operation("late", &[&fixture.head])]),
+    );
+    assert_eq!(late.status.code(), Some(0), "{}", stderr(&late));
+    assert!(!stdout(&late).contains(&fixture.token));
+    let late = envelope(&late);
+    assert_eq!(late["ok"], true);
+    assert_eq!(late["data"]["counts"]["applied"], 0);
+    assert_eq!(late["data"]["counts"]["refused"], 1);
+    assert_eq!(late["data"]["operations"][0]["operation"], "create");
+    assert_eq!(
+        late["data"]["operations"][0]["rejection_reason"],
+        "candidate_closed"
+    );
+
+    let transitions = run(
+        fixture.repo(),
+        &["job", "transitions", "--job", &fixture.job.id, "--json"],
+    );
+    assert_eq!(
+        transitions.status.code(),
+        Some(0),
+        "{}",
+        stderr(&transitions)
+    );
+    let transitions = envelope(&transitions);
+    assert_eq!(
+        transitions["data"]["transitions"]
+            .as_array()
+            .expect("transitions")
+            .len(),
+        1
+    );
+    assert_eq!(
+        transitions["data"]["transitions"][0]["rejection_reason"],
+        "candidate_closed"
+    );
+    assert_eq!(transitions["data"]["transitions"][0]["outcome"], "refused");
+
+    let second = close_reason(&fixture, Some("finalizing"), true);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert_eq!(
+        envelope(&second)["data"],
+        first["data"],
+        "a late reconcile changes neither the report nor the closed findings"
+    );
+    assert_eq!(
+        envelope(&second)["data"]["findings"]["pending"],
+        serde_json::json!([]),
+        "the late finding was never recorded"
+    );
+}
+
+#[test]
+fn a_repeat_close_with_a_different_reason_is_refused_by_id_and_branch() {
+    let fixture = fixture();
+    let first = close_reason(&fixture, Some("cancelled by operator"), true);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first = envelope(&first);
+
+    // The same reason and no reason are idempotent.
+    for reason in [Some("cancelled by operator"), None] {
+        let same = close_reason(&fixture, reason, true);
+        assert_eq!(same.status.code(), Some(0), "{}", stderr(&same));
+        assert_eq!(envelope(&same)["data"], first["data"]);
+    }
+
+    // A different reason is refused, names both reasons and writes nothing.
+    let conflict = close_reason(&fixture, Some("review completed"), true);
+    assert_eq!(conflict.status.code(), Some(5), "{}", stderr(&conflict));
+    let message = stderr(&conflict);
+    assert!(message.contains("cancelled by operator"), "{message}");
+    assert!(message.contains("review completed"), "{message}");
+    let body = envelope(&conflict);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["kind"], "runtime_failure");
+    assert_eq!(body["error"]["message"].as_str(), Some(message.trim_end()));
+
+    let after = close_reason(&fixture, None, true);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr(&after));
+    assert_eq!(
+        envelope(&after)["data"],
+        first["data"],
+        "a refused repeat writes nothing"
+    );
+
+    // The branch selector applies the same rule.
+    let branch_conflict = close_branch(&fixture, Some("review completed"), true);
+    assert_eq!(
+        branch_conflict.status.code(),
+        Some(5),
+        "{}",
+        stderr(&branch_conflict)
+    );
+    let branch_message = stderr(&branch_conflict);
+    assert!(
+        branch_message.contains("cancelled by operator"),
+        "{branch_message}"
+    );
+    assert!(
+        branch_message.contains("review completed"),
+        "{branch_message}"
+    );
+
+    let branch_same = close_branch(&fixture, Some("cancelled by operator"), true);
+    assert_eq!(
+        branch_same.status.code(),
+        Some(0),
+        "{}",
+        stderr(&branch_same)
+    );
+    assert_eq!(envelope(&branch_same)["data"], first["data"]);
+}
+
+#[test]
+fn a_local_unshown_key_that_matches_a_foreign_id_is_not_reported_elsewhere() {
+    let fixture = fixture();
+    let mut database = fixture.database();
+
+    git(fixture.repo(), &["branch", "side", &fixture.base]);
+    let side = database
+        .open_candidate(
+            fixture.repo(),
+            &OpenCandidate {
+                base: &fixture.base,
+                branch: Some("side"),
+                intent: None,
+            },
+        )
+        .expect("open the side candidate");
+    let foreign = record_finding(
+        &mut database,
+        &side.id,
+        &fixture.head,
+        "foreign-key",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    // The local finding's own key is exactly the foreign finding's id, but its
+    // scope is not part of this claim's change, so the claim never sees it.
+    let local = record_finding(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.head,
+        &foreign.id,
+        "resolved",
+        "src/loose.ts",
+        "loose",
+    );
+    database
+        .record_analysis(&fixture.job.id, &fixture.token, &analysis_payload())
+        .expect("record the analysis");
+    let related = database
+        .related_findings(fixture.repo(), &fixture.job.id, &fixture.token)
+        .expect("read the related history");
+    assert!(
+        related
+            .findings
+            .iter()
+            .any(|finding| finding.id == foreign.id),
+        "the foreign finding is shown as context"
+    );
+    assert!(
+        !related
+            .findings
+            .iter()
+            .any(|finding| finding.id == local.id),
+        "the local finding with the colliding key is not shown"
+    );
+
+    let refusal = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![create_operation(&foreign.id, &[&fixture.head])]),
+        )
+        .expect("a refusal is data");
+    assert_eq!((refusal.applied, refusal.refused), (0, 1));
+    assert_eq!(
+        refusal.transitions[0].rejection_reason,
+        Some(format!("duplicate_of:{}", foreign.id))
+    );
+
+    let output = close_reason(&fixture, Some("finalizing"), true);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = envelope(&output);
+    assert_eq!(
+        report["data"]["findings"]["already_recorded_elsewhere"],
+        serde_json::json!([]),
+        "a key that merely equals a foreign id is not a foreign finding"
+    );
+    let json = stdout(&output);
+    assert!(!json.contains(&side.id), "{json}");
+    assert!(!json.contains(&foreign.id), "{json}");
+
+    let human = close_reason(&fixture, Some("finalizing"), false);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(!text.contains(&side.id), "{text}");
+    assert!(!text.contains(&foreign.id), "{text}");
 }

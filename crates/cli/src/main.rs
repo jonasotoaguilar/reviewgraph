@@ -1203,18 +1203,24 @@ fn open_candidate(args: &CandidateOpenArgs) -> Result<OpenReport, Failure> {
 ///
 /// A candidate that is already closed reports the same finalization instead of
 /// failing: the record it closed is still what the orchestrator needs, and a repeat
-/// must neither duplicate the report nor rewrite the recorded reason.
+/// must neither duplicate the report nor rewrite the recorded reason. A repeat with
+/// no reason, or with exactly the recorded one, is idempotent. A different reason is
+/// refused before anything is written, because silently keeping the old reason would
+/// report a closure the caller did not ask for.
 fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
     let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
     let candidate = match &args.candidate {
         Some(id) => match database.close_candidate(id, args.reason.as_deref()) {
             Ok(candidate) => candidate,
-            Err(StorageError::CandidateAlreadyClosed { .. }) => database
-                .candidate(id)
-                .map_err(candidate_failure)?
-                .ok_or_else(|| {
-                    candidate_failure(StorageError::CandidateNotFound { id: id.clone() })
-                })?,
+            Err(StorageError::CandidateAlreadyClosed { .. }) => {
+                let candidate = database
+                    .candidate(id)
+                    .map_err(candidate_failure)?
+                    .ok_or_else(|| {
+                        candidate_failure(StorageError::CandidateNotFound { id: id.clone() })
+                    })?;
+                repeat_close(candidate, args.reason.as_deref())?
+            }
             Err(error) => return Err(candidate_failure(error)),
         },
         None => match database.close_active_candidate(
@@ -1228,7 +1234,9 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
                     .newest_candidate_on_branch(&args.repo, args.branch.as_deref())
                     .map_err(candidate_failure)?
                 {
-                    Some(candidate) if candidate.state == "closed" => candidate,
+                    Some(candidate) if candidate.state == "closed" => {
+                        repeat_close(candidate, args.reason.as_deref())?
+                    }
                     _ => return Err(candidate_failure(error)),
                 }
             }
@@ -1244,6 +1252,28 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
         candidate: CandidateReport::from(candidate),
         findings: FindingsReport::from(findings),
     })
+}
+
+/// Accept a repeat close only when it asks for the reason already recorded.
+///
+/// No reason on the repeat is idempotent whatever the stored reason. A requested
+/// reason must equal the stored one; anything else is a conflict that names both
+/// sides and writes nothing.
+fn repeat_close(candidate: Candidate, requested: Option<&str>) -> Result<Candidate, Failure> {
+    let Some(requested) = requested else {
+        return Ok(candidate);
+    };
+    if candidate.closed_reason.as_deref() == Some(requested) {
+        return Ok(candidate);
+    }
+    let recorded = match candidate.closed_reason.as_deref() {
+        Some(reason) => format!("reason `{reason}`"),
+        None => "no reason".to_owned(),
+    };
+    Err(Failure::runtime(format!(
+        "candidate `{}` is already closed with {recorded}; refusing to replace it with reason `{requested}`",
+        candidate.id
+    )))
 }
 
 /// Report every stored candidate, or exactly the one asked for.

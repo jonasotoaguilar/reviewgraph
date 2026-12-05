@@ -53,15 +53,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::{
-    ANALYSIS_MISSING_REASON, CODE_UNCHANGED_REASON, CONDITION_NOT_RETURNED_REASON,
-    DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON,
-    EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_NOT_VERIFIABLE_REASON, EVIDENCE_PATH_NOT_FOUND_REASON,
-    FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON, FINGERPRINT_NOT_SHOWN_REASON,
-    INVALID_STATE_REASON, MISSING_EVIDENCE_REASON, MISSING_REASON_REASON, NO_BASELINE_REASON,
-    OBSOLESCENCE_NOT_EVIDENT_REASON, Operation, OperationKind, RELATED_TOOL,
-    RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL, SYMBOL_NOT_FOUND_REASON,
-    commit_path_shape, commit_reference, duplicate_of, finding_fingerprint, missing_symbols,
-    plain_path, scope_file, source_hash, symbol_sources,
+    ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
+    CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
+    EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_NOT_VERIFIABLE_REASON,
+    EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON,
+    FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON, MISSING_EVIDENCE_REASON,
+    MISSING_REASON_REASON, NO_BASELINE_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON, Operation,
+    OperationKind, RELATED_TOOL, RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL,
+    SYMBOL_NOT_FOUND_REASON, commit_path_shape, commit_reference, duplicate_of,
+    finding_fingerprint, missing_symbols, plain_path, scope_file, source_hash, symbol_sources,
 };
 use reviewgraph_core::route::{RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
@@ -419,16 +419,21 @@ CREATE INDEX protocol_violations_by_job
 /// fingerprint it carried at that moment: reconciliation validates a proposal
 /// against what the claim was shown instead of recomputing history from live rows.
 /// A finding carries the revision its fingerprint is bound to, so every applied
-/// transition — including a state-only one — moves it. The analysis row gains the
+/// transition — including a state-only one — moves it. A transition that refuses a
+/// `create` as a duplicate keeps the shown finding's id in
+/// `duplicate_finding_id`, while a refusal against a key the claim was not shown
+/// leaves it NULL: finalization cites only a finding that was really shown instead
+/// of guessing from the reason text. The analysis row gains the
 /// moment its claim successfully read history, which is what gates reconciliation
 /// on the read the ordering requires.
 ///
 /// This version is still unmerged and is written in place. A store created by an
 /// earlier schema-12 build advertises version 12 without the columns and tables
 /// this one adds — `findings.revision` and `related_shown` (`6b67c60`),
-/// `finding_symbols.seen_commit` (`6b67c60`) and `finding_symbols.origin` with
-/// `finding_symbols.seen_hash` (`b9350e0`) — so it is not upgraded by this build
-/// and must be recreated.
+/// `finding_symbols.seen_commit` (`6b67c60`), `finding_symbols.origin` with
+/// `finding_symbols.seen_hash` (`b9350e0`) and
+/// `finding_transitions.duplicate_finding_id` (`0adbb51`) — so it is not upgraded
+/// by this build and must be recreated.
 const MIGRATION_12: &str = "
 ALTER TABLE analyses ADD COLUMN related_at TEXT;
 
@@ -457,6 +462,7 @@ CREATE TABLE finding_transitions (
     to_state TEXT,
     applied INTEGER NOT NULL CHECK (applied IN (0, 1)),
     rejection_reason TEXT,
+    duplicate_finding_id TEXT REFERENCES findings (id),
     evidence TEXT NOT NULL,
     reason TEXT,
     commit_sha TEXT NOT NULL,
@@ -923,6 +929,10 @@ pub struct Transition {
     /// id when this claim was shown that finding, and otherwise only the
     /// deduplication key the proposal wrote, which is all the reviewer ever held.
     pub duplicate_of: Option<String>,
+    /// The stored finding a refused `create` duplicated, but only when the claim was
+    /// shown it. A refusal against a local key leaves this unset, so a key that
+    /// happens to look like a finding id is never mistaken for one.
+    pub duplicate_finding_id: Option<String>,
     /// The evidence the proposal carried, as canonical JSON text.
     pub evidence: String,
     /// The reviewer's reason, when it gave one.
@@ -2092,6 +2102,13 @@ impl Database {
     /// anything is written, because a submission that disagrees with its claim is
     /// not a reconciliation of it.
     ///
+    /// Closing a candidate freezes its findings for reporting. A job of a closed
+    /// candidate may still be claimed, but reconciliation refuses every proposal with
+    /// [`CANDIDATE_CLOSED_REASON`] and records one refused transition per proposal;
+    /// no finding, evidence, reconciliation or analysis row is written. The refusal
+    /// happens here, at reconcile time, not at claim time, so a queued job never
+    /// fails merely because its candidate closed while it waited.
+    ///
     /// Named limits of this slice, recorded rather than built here:
     ///
     /// - The `passed` check outcome a `resolve` should unlock belongs to the
@@ -2124,6 +2141,11 @@ impl Database {
         let job = reviewer_job(&transaction, repository_id, id, token)?;
         pinned_commit(&job)?;
         let attempt = job.attempts;
+        if candidate_closed(&transaction, repository_id, &job.candidate_id)? {
+            let reconciliation = refuse_closed_candidate(&transaction, &job, attempt, &operations)?;
+            transaction.commit()?;
+            return Ok(reconciliation);
+        }
         if stored_analysis_payload(&transaction, id, attempt)?.is_none() {
             return Err(Error::AnalysisNotRecorded { id: id.to_owned() });
         }
@@ -2295,7 +2317,10 @@ impl Database {
     /// A job is due when it has never been claimed or when its lease has ended.
     /// The whole choice and update is one immediate transaction, so two claimants
     /// never receive the same job. A due job that reached its attempt limit is
-    /// reported as exhausted instead of being handed out again.
+    /// reported as exhausted instead of being handed out again. A job whose candidate
+    /// is already closed is still handed out: the closure is judged at reconcile
+    /// time, not here, so a queued job never fails merely because its candidate
+    /// closed while it waited.
     pub fn claim_job(&mut self, lease: Duration) -> Result<Claim, Error> {
         let repository_id = self.repository.id;
         let transaction = self
@@ -3080,8 +3105,8 @@ fn select_finding_transitions(
 
 /// The columns every transition read selects, in [`transition_row`]'s order.
 const TRANSITION_SELECT: &str = "SELECT id, job_id, finding_id, operation, claim_attempt,
-        from_state, to_state, applied, rejection_reason, evidence, reason, commit_sha,
-        fingerprint_seen, fingerprint_current, recorded_at
+        from_state, to_state, applied, rejection_reason, duplicate_finding_id, evidence,
+        reason, commit_sha, fingerprint_seen, fingerprint_current, recorded_at
    FROM finding_transitions";
 
 /// One transition row as the store reports it.
@@ -3101,12 +3126,13 @@ fn transition_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Transition> {
             .and_then(duplicate_of)
             .map(str::to_owned),
         rejection_reason,
-        evidence: row.get(9)?,
-        reason: row.get(10)?,
-        commit: row.get(11)?,
-        fingerprint_seen: row.get(12)?,
-        fingerprint_current: row.get(13)?,
-        recorded_at: row.get(14)?,
+        duplicate_finding_id: row.get(9)?,
+        evidence: row.get(10)?,
+        reason: row.get(11)?,
+        commit: row.get(12)?,
+        fingerprint_seen: row.get(13)?,
+        fingerprint_current: row.get(14)?,
+        recorded_at: row.get(15)?,
     })
 }
 
@@ -3153,6 +3179,20 @@ fn record_transition(connection: &Connection, transition: &NewTransition) -> Res
             transition.fingerprint_seen,
             transition.fingerprint_current,
         ],
+    )?;
+    Ok(())
+}
+
+/// Mark the transition just recorded as refusing a `create` against a finding the
+/// claim was shown.
+///
+/// The id is the provenance finalization reads. A refusal against a key the claim
+/// was not shown leaves the column NULL and never reaches this function, so the
+/// key text can never be mistaken for a foreign finding id.
+fn mark_duplicate_finding(connection: &Connection, finding_id: &str) -> Result<(), Error> {
+    connection.execute(
+        "UPDATE finding_transitions SET duplicate_finding_id = ?1 WHERE id = ?2",
+        params![finding_id, connection.last_insert_rowid()],
     )?;
     Ok(())
 }
@@ -3491,6 +3531,59 @@ struct EvidenceCheck {
 /// the detail it adds.
 const DETAIL_SEPARATOR: &str = "\n\n";
 
+/// Refuse every proposal of a closed candidate, recording each as a transition.
+///
+/// The finding set is deliberately untouched: a closed candidate's finalization
+/// reads the same state on every close. Only the refusal rows are written, so the
+/// job's own history still shows what the claim proposed and why it could not land.
+fn refuse_closed_candidate(
+    connection: &Connection,
+    job: &Job,
+    attempt: i64,
+    operations: &[Operation],
+) -> Result<Reconciliation, Error> {
+    let mut transitions = Vec::new();
+    for operation in operations {
+        record_transition(
+            connection,
+            &NewTransition {
+                finding_id: None,
+                job_id: job.id.clone(),
+                attempt,
+                operation: operation.kind.name().to_owned(),
+                from_state: None,
+                to_state: None,
+                applied: false,
+                rejection_reason: Some(CANDIDATE_CLOSED_REASON.to_owned()),
+                evidence: evidence_json(&operation.evidence_ids),
+                reason: operation.reason.clone(),
+                commit: job.commit.clone(),
+                fingerprint_seen: operation.fingerprint.clone(),
+                fingerprint_current: None,
+            },
+        )?;
+        if let Some(transition) = select_transition(connection, connection.last_insert_rowid())? {
+            transitions.push(transition);
+        }
+    }
+    let recorded_at = match transitions.first() {
+        Some(transition) => transition.recorded_at.clone(),
+        None => connection.query_row("SELECT datetime('now')", [], |row| row.get(0))?,
+    };
+    Ok(Reconciliation {
+        job_id: job.id.clone(),
+        commit: job.commit.clone(),
+        attempt,
+        generation: job.generation,
+        recorded_at,
+        duplicate: false,
+        refused: operations.len() as u64,
+        applied: 0,
+        stale: 0,
+        transitions,
+    })
+}
+
 /// The claim one proposal is validated for.
 struct ProposalContext<'a> {
     /// Repository the pinned commit is read from.
@@ -3589,14 +3682,19 @@ fn apply_operation(
         // what the reviewer already holds, and the finalization needs it to cite a
         // finding recorded in another candidate.
         if let Some(existing) = shown_duplicate(connection, shown, &proposed.deduplication_key)? {
-            return record(
+            record(
                 None,
                 None,
                 Some("open".to_owned()),
                 false,
                 Some(format!("{DUPLICATE_OF_PREFIX}{}", existing.id)),
                 None,
-            );
+            )?;
+            // The refusal names the finding this claim was shown, so the store also
+            // records that finding as the duplicate's provenance. A refusal against a
+            // key below never sets it, even when the key text looks like an id.
+            mark_duplicate_finding(connection, &existing.id)?;
+            return Ok(());
         }
         // This candidate's own finding is the same finding said twice even when its
         // scope kept it out of this claim's read, and the key is unique per
@@ -4320,21 +4418,26 @@ fn key_order(left: &Finding, right: &Finding) -> std::cmp::Ordering {
 
 /// Creates one candidate's claims refused because another candidate records the
 /// finding they proposed.
+///
+/// Only a refusal recorded against a shown finding has `duplicate_finding_id`, and
+/// only that provenance is read here. The refusal's reason text is never parsed as
+/// an id: a local key the claim was not shown may happen to read like a foreign
+/// finding's id, and it must not disclose that candidate, id or key.
 fn candidate_duplicates(
     connection: &Connection,
     repository_id: i64,
     candidate: &str,
 ) -> Result<Vec<DuplicateElsewhere>, Error> {
-    let pattern = format!("{DUPLICATE_OF_PREFIX}*");
     let mut statement = connection.prepare(
         "SELECT t.id FROM finding_transitions t
            JOIN jobs j ON j.id = t.job_id
+           JOIN findings f ON f.id = t.duplicate_finding_id
           WHERE j.repository_id = ?1 AND j.candidate_id = ?2
             AND t.operation = 'create' AND t.applied = 0
-            AND t.rejection_reason GLOB ?3
+            AND f.candidate_id <> ?2
           ORDER BY t.id",
     )?;
-    let ids = statement.query_map(params![repository_id, candidate, pattern], |row| {
+    let ids = statement.query_map(params![repository_id, candidate], |row| {
         row.get::<_, i64>(0)
     })?;
     let mut duplicates = Vec::new();
@@ -4342,12 +4445,10 @@ fn candidate_duplicates(
         let Some(transition) = select_transition(connection, id?)? else {
             continue;
         };
-        // A shown duplicate names the stored finding's id; a finding this claim was
-        // never shown is named only by its key and is this candidate's own row.
-        let Some(duplicate_of) = transition.duplicate_of.as_deref() else {
+        let Some(duplicate_finding_id) = transition.duplicate_finding_id.as_deref() else {
             continue;
         };
-        let Some(target) = select_finding(connection, duplicate_of)? else {
+        let Some(target) = select_finding(connection, duplicate_finding_id)? else {
             continue;
         };
         if target.candidate_id == candidate {
@@ -4804,6 +4905,20 @@ fn candidate_generation(
         .ok_or_else(|| Error::CandidateNotFound {
             id: candidate_id.to_owned(),
         })
+}
+
+/// Whether one candidate's review is closed.
+fn candidate_closed(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+) -> Result<bool, Error> {
+    let state: String = connection.query_row(
+        "SELECT state FROM candidates WHERE repository_id = ?1 AND id = ?2",
+        params![repository_id, candidate_id],
+        |row| row.get(0),
+    )?;
+    Ok(state == "closed")
 }
 
 /// Insert one queued job for `generation`, or report the job that identity has.

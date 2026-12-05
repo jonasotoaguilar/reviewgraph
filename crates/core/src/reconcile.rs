@@ -169,6 +169,14 @@ pub const OBSOLESCENCE_NOT_EVIDENT_REASON: &str = "obsolescence_not_evident";
 /// holds. It stays in the history and is never applied.
 pub const STALE_REASON: &str = "stale";
 
+/// The recorded reason an operation is refused because the candidate is closed.
+///
+/// Closing a candidate freezes its findings for reporting: reconciliation may not
+/// add a finding or change one afterwards, so a closed candidate's finalization is
+/// the same on every read. Claiming such a job is still allowed; the refusal happens
+/// here, when the claim proposes operations.
+pub const CANDIDATE_CLOSED_REASON: &str = "candidate_closed";
+
 /// The prefix a refused `create` records with what it duplicated.
 ///
 /// The payload is the stored finding's id when this claim was shown that finding — the
