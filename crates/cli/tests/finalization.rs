@@ -1,0 +1,679 @@
+//! End-to-end behaviour of the finalization report `reviewgraph candidate close`
+//! carries: the findings that remain pending, the findings a reconciliation closed
+//! automatically with the evidence of that transition, and a create a claim refused
+//! because another candidate already records it.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use reviewgraph_core::contract::Document;
+use reviewgraph_core::reconcile::symbol_id;
+use reviewgraph_storage::{Candidate, Claim, Database, Finding, Job, NewFinding, OpenCandidate};
+use serde_json::Value;
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git is available");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+}
+
+fn commit(repo: &Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn write(repo: &Path, path: &str, contents: &str) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+fn run(repo: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("reviewgraph binary runs")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+fn envelope(output: &Output) -> Value {
+    serde_json::from_str(&stdout(output)).expect("stdout is one JSON object")
+}
+
+fn keys(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_object()
+        .expect("value is an object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The base revision: `target` changes at the head, `gone` disappears from it.
+const API_BASE: &str =
+    "export function target() { return 1; }\nexport function other() { return 2; }\n";
+/// The reviewed head: only `target`'s own definition text changes.
+const API_HEAD: &str =
+    "export function target() { return 9; }\nexport function other() { return 2; }\n";
+/// A definition the head removes while keeping the file.
+const GONE: &str = "export function gone() { return 3; }\n";
+/// The replacement that keeps the file but not the symbol.
+const REPLACEMENT: &str = "export function replacement() { return 3; }\n";
+/// A definition no changed symbol reaches.
+const LOOSE: &str = "export function loose() { return 4; }\n";
+
+/// A repository with a candidate, a claimed reviewer job and its two revisions.
+struct Fixture {
+    dir: tempfile::TempDir,
+    candidate: Candidate,
+    base: String,
+    head: String,
+    job: Job,
+    token: String,
+}
+
+impl Fixture {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn database(&self) -> Database {
+        Database::open(self.repo()).expect("open store")
+    }
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    write(repo, "src/obsolete.ts", GONE);
+    write(repo, "src/loose.ts", LOOSE);
+    let base = commit(repo, "base");
+
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    write(repo, "src/api.ts", API_HEAD);
+    write(repo, "src/obsolete.ts", REPLACEMENT);
+    let head = commit(repo, "head");
+    let submitted = database
+        .submit_job(&candidate.id, &head, "review.security")
+        .expect("submit the job");
+    let (job, token) = match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the job")
+    {
+        Claim::Claimed { job, token } => {
+            assert_eq!(job.id, submitted.job.id);
+            (job, token)
+        }
+        other => panic!("expected a claimed job, got {other:?}"),
+    };
+    Fixture {
+        dir,
+        candidate,
+        base,
+        head,
+        job,
+        token,
+    }
+}
+
+/// A repository with one open candidate and no job or finding at all.
+fn empty_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    let base = commit(repo, "base");
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    Fixture {
+        dir,
+        candidate,
+        base,
+        head: String::new(),
+        job: Job {
+            id: String::new(),
+            candidate_id: String::new(),
+            commit: String::new(),
+            generation: 0,
+            kind: String::new(),
+            state: String::new(),
+            attempts: 0,
+            max_attempts: 0,
+            lease_expires_at: None,
+            failure_reason: None,
+            created_at: String::new(),
+        },
+        token: String::new(),
+    }
+}
+
+/// A validated `rg_analysis` payload.
+fn analysis_payload() -> Document<'static> {
+    Document::Object(vec![
+        (
+            "checks",
+            Document::Array(vec![Document::Object(vec![
+                ("id", Document::Text("security/authorization")),
+                ("status", Document::Text("passed")),
+            ])]),
+        ),
+        ("findings", Document::Array(Vec::new())),
+    ])
+}
+
+/// One `resolve` or `obsolete` on an existing finding.
+fn operation<'a>(
+    kind: &'a str,
+    target: &'a str,
+    fingerprint: &'a str,
+    evidence: &[&'a str],
+    reason: &'a str,
+) -> Document<'a> {
+    Document::Object(vec![
+        ("operation", Document::Text(kind)),
+        ("finding", Document::Text(target)),
+        ("fingerprint", Document::Text(fingerprint)),
+        (
+            "evidence_ids",
+            Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()),
+        ),
+        ("reason", Document::Text(reason)),
+    ])
+}
+
+/// One `create` that names the finding it proposes.
+fn create_operation<'a>(key: &'a str, evidence: &[&'a str]) -> Document<'a> {
+    Document::Object(vec![
+        ("operation", Document::Text("create")),
+        ("deduplication_key", Document::Text(key)),
+        ("check_id", Document::Text("security/authorization")),
+        ("category", Document::Text("authorization")),
+        ("severity", Document::Text("high")),
+        ("confidence", Document::Text("high")),
+        ("symbol_id", Document::Text("target")),
+        ("path", Document::Text("src/api.ts")),
+        ("line_start", Document::Number(1.0)),
+        ("line_end", Document::Number(2.0)),
+        ("title", Document::Text("Missing ownership check")),
+        (
+            "evidence_ids",
+            Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()),
+        ),
+        ("causal_explanation", Document::Text("The sink runs first")),
+        ("suggestion", Document::Text("Validate ownership")),
+    ])
+}
+
+/// An `rg_submit` payload carrying exactly `operations`.
+fn submission<'a>(operations: Vec<Document<'a>>) -> Document<'a> {
+    Document::Object(vec![
+        ("verdict", Document::Text("passed")),
+        ("operations", Document::Array(operations)),
+    ])
+}
+
+fn record_finding(
+    database: &mut Database,
+    candidate: &str,
+    commit: &str,
+    key: &str,
+    state: &str,
+    file: &str,
+    name: &str,
+) -> Finding {
+    let scope = symbol_id(file, name);
+    let fingerprint = format!("fingerprint-{key}");
+    let title = format!("{key} finding");
+    let detail = format!("evidence for {key}");
+    database
+        .record_finding(&NewFinding {
+            candidate,
+            deduplication_key: key,
+            state,
+            first_seen_commit: commit,
+            evidence_fingerprint: &fingerprint,
+            title: &title,
+            detail: &detail,
+            symbols: &[&scope],
+        })
+        .expect("record the finding")
+}
+
+/// The fingerprint one related report showed for the finding keyed `key`.
+fn fingerprint_of(related: &reviewgraph_storage::RelatedFindings, key: &str) -> String {
+    related
+        .findings
+        .iter()
+        .find(|finding| finding.deduplication_key == key)
+        .unwrap_or_else(|| panic!("no related finding keyed `{key}`"))
+        .evidence_fingerprint
+        .clone()
+}
+
+/// The identifiers the fixture seeds, so a test can name what it expects.
+struct Seeded {
+    side: Candidate,
+    foreign: Finding,
+}
+
+/// Seed two pending findings, two whose closures reconcile, and one refused create
+/// that duplicates another candidate's finding.
+fn seed(fixture: &Fixture) -> Seeded {
+    let mut database = fixture.database();
+    record_finding(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.base,
+        "alpha",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    record_finding(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.base,
+        "beta",
+        "needs_revalidation",
+        "src/loose.ts",
+        "loose",
+    );
+    record_finding(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.base,
+        "gamma",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    record_finding(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.base,
+        "delta",
+        "open",
+        "src/obsolete.ts",
+        "gone",
+    );
+    // A closure this store cannot attribute to a reconciliation is not automatic:
+    // there is no human-action seam yet, so this direct seam row models one and the
+    // report omits it from both sections instead of counting it as resolved.
+    record_finding(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.base,
+        "epsilon",
+        "resolved",
+        "src/loose.ts",
+        "loose",
+    );
+
+    git(fixture.repo(), &["branch", "side", &fixture.base]);
+    let side = database
+        .open_candidate(
+            fixture.repo(),
+            &OpenCandidate {
+                base: &fixture.base,
+                branch: Some("side"),
+                intent: None,
+            },
+        )
+        .expect("open the side candidate");
+    let foreign = record_finding(
+        &mut database,
+        &side.id,
+        &fixture.head,
+        "side-key",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+
+    database
+        .record_analysis(&fixture.job.id, &fixture.token, &analysis_payload())
+        .expect("record the analysis");
+    let related = database
+        .related_findings(fixture.repo(), &fixture.job.id, &fixture.token)
+        .expect("read the related history");
+    let gamma = fingerprint_of(&related, "gamma");
+    let delta = fingerprint_of(&related, "delta");
+    let resolve_evidence = format!("{}:src/api.ts", fixture.head);
+    let obsolete_evidence = format!("{}:src/obsolete.ts", fixture.head);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![
+                operation(
+                    "resolve",
+                    "gamma",
+                    &gamma,
+                    &[&resolve_evidence],
+                    "the guard is in place now",
+                ),
+                operation(
+                    "obsolete",
+                    "delta",
+                    &delta,
+                    &[&obsolete_evidence],
+                    "the behavior no longer exists",
+                ),
+                create_operation("side-key", &[&fixture.head]),
+            ]),
+        )
+        .expect("a refused create is data, not an error");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (2, 1),
+        "both closures apply and the duplicate create is refused: {:?}",
+        reconciliation.transitions
+    );
+    Seeded { side, foreign }
+}
+
+fn close(fixture: &Fixture, json: bool) -> Output {
+    let mut arguments = vec![
+        "candidate",
+        "close",
+        "--candidate",
+        &fixture.candidate.id,
+        "--reason",
+        "ready for review",
+    ];
+    if json {
+        arguments.push("--json");
+    }
+    run(fixture.repo(), &arguments)
+}
+
+fn entry<'a>(report: &'a Value, section: &str, key: &str) -> &'a Value {
+    report["data"]["findings"][section]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {section} section"))
+        .iter()
+        .find(|entry| entry["deduplication_key"] == key)
+        .unwrap_or_else(|| panic!("no {key} entry in {section}"))
+}
+
+fn keys_of(report: &Value, section: &str) -> Vec<String> {
+    report["data"]["findings"][section]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {section} section"))
+        .iter()
+        .map(|entry| {
+            entry["deduplication_key"]
+                .as_str()
+                .expect("deduplication key")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn close_reports_pending_and_automatically_resolved_findings_with_evidence() {
+    let fixture = fixture();
+    let seeded = seed(&fixture);
+    let output = close(&fixture, true);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    assert!(!stdout(&output).contains(&fixture.token));
+    let report = envelope(&output);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["data"]["candidate"]["state"], "closed");
+    assert_eq!(
+        keys(&report["data"]["findings"]),
+        BTreeSet::from([
+            "already_recorded_elsewhere",
+            "pending",
+            "resolved_automatically",
+        ])
+    );
+
+    assert_eq!(
+        keys_of(&report, "pending"),
+        ["alpha", "beta"],
+        "pending findings are ordered by deduplication key"
+    );
+    let alpha = entry(&report, "pending", "alpha");
+    assert_eq!(
+        keys(alpha),
+        BTreeSet::from([
+            "attempt",
+            "commit",
+            "deduplication_key",
+            "evidence_ids",
+            "finding_id",
+            "operation",
+            "reason",
+            "state",
+            "symbols",
+            "title",
+        ])
+    );
+    assert_eq!(alpha["state"], "open");
+    assert_eq!(alpha["symbols"], serde_json::json!(["src/api.ts#target"]));
+    assert_eq!(alpha["operation"], Value::Null);
+    assert_eq!(alpha["evidence_ids"], serde_json::json!([]));
+    let beta = entry(&report, "pending", "beta");
+    assert_eq!(beta["state"], "needs_revalidation");
+    assert_eq!(beta["symbols"], serde_json::json!(["src/loose.ts#loose"]));
+
+    assert_eq!(
+        keys_of(&report, "resolved_automatically"),
+        ["delta", "gamma"],
+        "automatically resolved findings are ordered by deduplication key"
+    );
+    assert!(
+        !keys_of(&report, "pending").contains(&"epsilon".to_owned())
+            && !keys_of(&report, "resolved_automatically").contains(&"epsilon".to_owned()),
+        "a closure with no reconciliation behind it is in neither section"
+    );
+    let delta = entry(&report, "resolved_automatically", "delta");
+    assert_eq!(delta["state"], "obsolete");
+    assert_eq!(delta["operation"], "obsolete");
+    assert_eq!(
+        delta["evidence_ids"],
+        serde_json::json!([format!("{}:src/obsolete.ts", fixture.head)])
+    );
+    assert_eq!(delta["reason"], "the behavior no longer exists");
+    assert_eq!(delta["commit"], fixture.head);
+    assert_eq!(delta["attempt"], 1);
+    assert_eq!(
+        delta["symbols"],
+        serde_json::json!(["src/obsolete.ts#gone"])
+    );
+    let gamma = entry(&report, "resolved_automatically", "gamma");
+    assert_eq!(gamma["state"], "resolved");
+    assert_eq!(gamma["operation"], "resolve");
+    assert_eq!(
+        gamma["evidence_ids"],
+        serde_json::json!([format!("{}:src/api.ts", fixture.head)])
+    );
+    assert_eq!(gamma["reason"], "the guard is in place now");
+    assert_eq!(gamma["commit"], fixture.head);
+    assert_eq!(gamma["attempt"], 1);
+    assert_eq!(gamma["symbols"], serde_json::json!(["src/api.ts#target"]));
+
+    let duplicates = report["data"]["findings"]["already_recorded_elsewhere"]
+        .as_array()
+        .expect("duplicates");
+    assert_eq!(duplicates.len(), 1);
+    assert_eq!(duplicates[0]["deduplication_key"], "side-key");
+    assert_eq!(duplicates[0]["candidate_id"], seeded.side.id);
+    assert_eq!(duplicates[0]["finding_id"], seeded.foreign.id);
+    assert_eq!(duplicates[0]["operation"], "create");
+    assert_eq!(
+        duplicates[0]["evidence_ids"],
+        serde_json::json!([fixture.head])
+    );
+    assert_eq!(duplicates[0]["commit"], fixture.head);
+    assert_eq!(duplicates[0]["attempt"], 1);
+
+    let human = close(&fixture, false);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(!text.contains(&fixture.token), "{text}");
+    assert!(
+        text.starts_with(&format!("candidate {}\n", fixture.candidate.id)),
+        "the close report still opens with the candidate record: {text}"
+    );
+    assert!(text.contains("state closed"), "{text}");
+    assert!(text.contains("reason ready for review"), "{text}");
+    for line in [
+        "pending 2",
+        "  alpha",
+        "  beta",
+        "resolved automatically 2",
+        "  delta",
+        "  gamma",
+        "already recorded elsewhere 1",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+    assert!(
+        text.contains(&format!(
+            "side-key candidate {} finding {}",
+            seeded.side.id, seeded.foreign.id
+        )),
+        "{text}"
+    );
+
+    let again = close(&fixture, true);
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert_eq!(
+        envelope(&again)["data"],
+        report["data"],
+        "a closed candidate's report is stable across runs"
+    );
+    assert!(!stdout(&again).contains(&fixture.token));
+}
+
+#[test]
+fn a_candidate_without_findings_reports_empty_sections_and_exits_zero() {
+    let fixture = empty_fixture();
+    let output = close(&fixture, true);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = envelope(&output);
+    assert_eq!(report["data"]["findings"]["pending"], serde_json::json!([]));
+    assert_eq!(
+        report["data"]["findings"]["resolved_automatically"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        report["data"]["findings"]["already_recorded_elsewhere"],
+        serde_json::json!([])
+    );
+
+    let human = close(&fixture, false);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        "pending 0",
+        "resolved automatically 0",
+        "already recorded elsewhere 0",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+}
+
+#[test]
+fn closing_twice_neither_duplicates_nor_changes_the_report() {
+    let fixture = fixture();
+    seed(&fixture);
+    let first = close(&fixture, true);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let database = fixture.database();
+    let transitions_before = database
+        .job_transitions(&fixture.job.id)
+        .expect("read the transitions")
+        .len();
+
+    for _ in 0..2 {
+        let repeated = close(&fixture, true);
+        assert_eq!(repeated.status.code(), Some(0), "{}", stderr(&repeated));
+        assert_eq!(
+            envelope(&repeated)["data"],
+            envelope(&first)["data"],
+            "closing again reports exactly the stored finalization"
+        );
+    }
+
+    // The branch selector finds the same closed record when no id is given.
+    let by_branch = run(fixture.repo(), &["candidate", "close", "--json"]);
+    assert_eq!(by_branch.status.code(), Some(0), "{}", stderr(&by_branch));
+    assert_eq!(
+        envelope(&by_branch)["data"],
+        envelope(&first)["data"],
+        "the branch selector reports the record it already closed"
+    );
+
+    let database = fixture.database();
+    assert_eq!(
+        database
+            .job_transitions(&fixture.job.id)
+            .expect("read the transitions")
+            .len(),
+        transitions_before,
+        "a repeated close writes no transition"
+    );
+    assert_eq!(
+        database.candidates().expect("list the candidates").len(),
+        2,
+        "a repeated close writes no candidate"
+    );
+}

@@ -24,8 +24,9 @@ use reviewgraph_core::{
 use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
-    Candidate, Claim, Database, Error as StorageError, Finding, Job, OpenCandidate, RecordedEvent,
-    ResultOutcome, RetentionPreview, Transition,
+    Candidate, CandidateFinalization, Claim, Database, DuplicateElsewhere, Error as StorageError,
+    FinalizationEntry, Finding, Job, OpenCandidate, RecordedEvent, ResultOutcome, RetentionPreview,
+    Transition,
 };
 use serde::Serialize;
 
@@ -1199,20 +1200,49 @@ fn open_candidate(args: &CandidateOpenArgs) -> Result<OpenReport, Failure> {
 }
 
 /// Close a candidate by identifier, or the active one of a branch.
-fn close_candidate(args: &CandidateCloseArgs) -> Result<OpenReport, Failure> {
+///
+/// A candidate that is already closed reports the same finalization instead of
+/// failing: the record it closed is still what the orchestrator needs, and a repeat
+/// must neither duplicate the report nor rewrite the recorded reason.
+fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
     let mut database = Database::open(&args.repo).map_err(candidate_failure)?;
     let candidate = match &args.candidate {
-        Some(id) => database
-            .close_candidate(id, args.reason.as_deref())
-            .map_err(candidate_failure)?,
-        None => database
-            .close_active_candidate(&args.repo, args.branch.as_deref(), args.reason.as_deref())
-            .map_err(candidate_failure)?,
+        Some(id) => match database.close_candidate(id, args.reason.as_deref()) {
+            Ok(candidate) => candidate,
+            Err(StorageError::CandidateAlreadyClosed { .. }) => database
+                .candidate(id)
+                .map_err(candidate_failure)?
+                .ok_or_else(|| {
+                    candidate_failure(StorageError::CandidateNotFound { id: id.clone() })
+                })?,
+            Err(error) => return Err(candidate_failure(error)),
+        },
+        None => match database.close_active_candidate(
+            &args.repo,
+            args.branch.as_deref(),
+            args.reason.as_deref(),
+        ) {
+            Ok(candidate) => candidate,
+            Err(error @ StorageError::CandidateNotFound { .. }) => {
+                match database
+                    .newest_candidate_on_branch(&args.repo, args.branch.as_deref())
+                    .map_err(candidate_failure)?
+                {
+                    Some(candidate) if candidate.state == "closed" => candidate,
+                    _ => return Err(candidate_failure(error)),
+                }
+            }
+            Err(error) => return Err(candidate_failure(error)),
+        },
     };
+    let findings = database
+        .finalization(&candidate.id)
+        .map_err(candidate_failure)?;
 
-    Ok(OpenReport {
+    Ok(CloseReport {
         repository: path_text(database.repository().common_dir()),
         candidate: CandidateReport::from(candidate),
+        findings: FindingsReport::from(findings),
     })
 }
 
@@ -1881,21 +1911,51 @@ fn retention_cutoff(days: i64) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
-fn print_close_human(report: &OpenReport) {
-    print_open_human(report);
+fn print_close_human(report: &CloseReport) {
+    print_candidate_human(&report.candidate);
     if let Some(reason) = &report.candidate.closed_reason {
         println!("reason {reason}");
     }
+    print_findings_human(&report.findings);
 }
 
 fn print_open_human(report: &OpenReport) {
-    let candidate = &report.candidate;
+    print_candidate_human(&report.candidate);
+}
+
+fn print_candidate_human(candidate: &CandidateReport) {
     println!("candidate {}", candidate.id);
     println!("branch {}", candidate.branch_ref);
     println!("base {}", candidate.base_commit);
     println!("head {}", candidate.head_commit);
     println!("generation {}", candidate.generation);
     println!("state {}", candidate.state);
+}
+
+/// The finalization report in readable form: how many findings each section holds,
+/// with the deduplication keys that identify them.
+fn print_findings_human(report: &FindingsReport) {
+    println!("pending {}", report.pending.len());
+    for entry in &report.pending {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!(
+        "resolved automatically {}",
+        report.resolved_automatically.len()
+    );
+    for entry in &report.resolved_automatically {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!(
+        "already recorded elsewhere {}",
+        report.already_recorded_elsewhere.len()
+    );
+    for duplicate in &report.already_recorded_elsewhere {
+        println!(
+            "  {} candidate {} finding {}",
+            duplicate.deduplication_key, duplicate.candidate_id, duplicate.finding_id
+        );
+    }
 }
 
 fn print_status_human(report: &StatusReport) {
@@ -2725,6 +2785,124 @@ struct GapRow {
 struct OpenReport {
     repository: String,
     candidate: CandidateReport,
+}
+
+/// One closed candidate and the findings its finalization reports.
+#[derive(Serialize)]
+struct CloseReport {
+    repository: String,
+    candidate: CandidateReport,
+    findings: FindingsReport,
+}
+
+/// The findings that remain pending and the ones reconciliation closed by itself.
+#[derive(Serialize)]
+struct FindingsReport {
+    pending: Vec<FinalizationEntryReport>,
+    resolved_automatically: Vec<FinalizationEntryReport>,
+    already_recorded_elsewhere: Vec<DuplicateElsewhereReport>,
+}
+
+impl From<CandidateFinalization> for FindingsReport {
+    fn from(finalization: CandidateFinalization) -> Self {
+        Self {
+            pending: finalization
+                .pending
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            resolved_automatically: finalization
+                .resolved
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            already_recorded_elsewhere: finalization
+                .duplicates
+                .into_iter()
+                .map(DuplicateElsewhereReport::from)
+                .collect(),
+        }
+    }
+}
+
+/// One finding of the finalization report.
+///
+/// The transition fields are null for a pending finding nothing was applied to. A
+/// finding that has one reports the operation, evidence, reason, commit and claim
+/// attempt of its latest applied transition; for a resolved or obsolete finding that
+/// transition is the one that closed it.
+#[derive(Serialize)]
+struct FinalizationEntryReport {
+    finding_id: String,
+    deduplication_key: String,
+    state: String,
+    title: String,
+    symbols: Vec<String>,
+    operation: Option<String>,
+    evidence_ids: Vec<String>,
+    reason: Option<String>,
+    commit: Option<String>,
+    attempt: Option<i64>,
+}
+
+impl From<FinalizationEntry> for FinalizationEntryReport {
+    fn from(entry: FinalizationEntry) -> Self {
+        let (operation, evidence_ids, reason, commit, attempt) = match entry.transition {
+            Some(transition) => (
+                Some(transition.operation),
+                evidence_ids(&transition.evidence),
+                transition.reason,
+                Some(transition.commit),
+                Some(transition.attempt),
+            ),
+            None => (None, Vec::new(), None, None, None),
+        };
+        Self {
+            finding_id: entry.finding.id,
+            deduplication_key: entry.finding.deduplication_key,
+            state: entry.finding.state,
+            title: entry.finding.title,
+            symbols: entry.finding.symbols,
+            operation,
+            evidence_ids,
+            reason,
+            commit,
+            attempt,
+        }
+    }
+}
+
+/// A refused `create` naming a finding another candidate already records.
+#[derive(Serialize)]
+struct DuplicateElsewhereReport {
+    candidate_id: String,
+    finding_id: String,
+    deduplication_key: String,
+    operation: String,
+    evidence_ids: Vec<String>,
+    reason: Option<String>,
+    commit: String,
+    attempt: i64,
+}
+
+impl From<DuplicateElsewhere> for DuplicateElsewhereReport {
+    fn from(duplicate: DuplicateElsewhere) -> Self {
+        Self {
+            candidate_id: duplicate.candidate_id,
+            finding_id: duplicate.finding_id,
+            deduplication_key: duplicate.deduplication_key,
+            operation: duplicate.transition.operation,
+            evidence_ids: evidence_ids(&duplicate.transition.evidence),
+            reason: duplicate.transition.reason,
+            commit: duplicate.transition.commit,
+            attempt: duplicate.transition.attempt,
+        }
+    }
+}
+
+/// The evidence identifiers a transition stored as canonical JSON text.
+fn evidence_ids(evidence: &str) -> Vec<String> {
+    serde_json::from_str(evidence).unwrap_or_default()
 }
 
 #[derive(Serialize)]

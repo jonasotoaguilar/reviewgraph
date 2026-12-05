@@ -902,6 +902,8 @@ pub const RECONCILIATION_SKIPPED: &str = "skipped";
 pub struct Transition {
     /// Row identifier, which is also the order the proposals were submitted in.
     pub id: i64,
+    /// The reviewer job whose claim recorded the proposal.
+    pub job_id: String,
     /// The finding the proposal concerned; `None` for a refused `create`.
     pub finding_id: Option<String>,
     /// The operation exactly as the reviewer proposed it.
@@ -967,6 +969,53 @@ pub struct RelatedFindings {
     pub reconciliation: &'static str,
     /// The intersecting findings, oldest first.
     pub findings: Vec<Finding>,
+}
+
+/// The finalization report one candidate's close carries.
+///
+/// The report states what the engine recorded, not that a finding was challenged:
+/// publication and the independent challenge of resolved findings (FR-23) belong to
+/// W7. This store has no human-action closure seam; every applied transition is
+/// written by a reviewer claim's reconciliation. A finding whose latest applied
+/// closure has no reconciliation row behind it is therefore omitted from both
+/// sections, and a seam added later must give it its own section here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateFinalization {
+    /// Findings in `open` or `needs_revalidation`, ordered by deduplication key.
+    pub pending: Vec<FinalizationEntry>,
+    /// Findings whose latest applied transition was an automatic `resolve` or
+    /// `obsolete`, ordered by deduplication key.
+    pub resolved: Vec<FinalizationEntry>,
+    /// Creates refused because another candidate already records the finding, in
+    /// deduplication-key order.
+    pub duplicates: Vec<DuplicateElsewhere>,
+}
+
+/// One finding of a finalization report, with the latest applied transition that
+/// decided its section when it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizationEntry {
+    /// The finding exactly as the store holds it, including its symbols.
+    pub finding: Finding,
+    /// The finding's latest applied transition; `None` before anything was applied.
+    pub transition: Option<Transition>,
+}
+
+/// A refused `create` that duplicates a finding of another candidate.
+///
+/// The refused transition names the other finding by id because the claim was
+/// shown it. A refusal that names only a deduplication key is this candidate's own
+/// finding, so it is not another candidate's record and is not reported here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateElsewhere {
+    /// The refused `create` transition, with its evidence, reason and attempt.
+    pub transition: Transition,
+    /// The candidate that already records the finding.
+    pub candidate_id: String,
+    /// The other candidate's finding the proposal duplicated.
+    pub finding_id: String,
+    /// That finding's deduplication key.
+    pub deduplication_key: String,
 }
 
 /// One recorded refusal of a reviewer protocol rule.
@@ -1298,6 +1347,40 @@ impl Database {
             })?
             .id;
         self.close_candidate(&id, reason)
+    }
+
+    /// The newest candidate bound to `branch`, closed or not.
+    ///
+    /// `branch` follows [`Self::close_active_candidate`]'s rules: a full ref name,
+    /// a short branch name, or the current branch of `worktree` when `None`. A
+    /// repeated close reads this record instead of failing on a candidate it already
+    /// closed, so the same finalization report can be printed again without writing
+    /// anything.
+    pub fn newest_candidate_on_branch(
+        &self,
+        worktree: &Path,
+        branch: Option<&str>,
+    ) -> Result<Option<Candidate>, Error> {
+        let branch_ref = match branch {
+            Some(branch) => full_branch_ref(branch),
+            None => match git::current_branch(worktree)? {
+                Some(branch) => full_branch_ref(&branch),
+                None => return Ok(None),
+            },
+        };
+        let statement = format!(
+            "{CANDIDATE_SELECT}
+             WHERE c.repository_id = ?1 AND c.branch_ref = ?2
+             ORDER BY c.rowid DESC LIMIT 1"
+        );
+        Ok(self
+            .connection
+            .query_row(
+                &statement,
+                params![self.repository.id, branch_ref],
+                candidate_row,
+            )
+            .optional()?)
     }
 
     /// Close the candidate with `id`, recording why.
@@ -1927,6 +2010,61 @@ impl Database {
         )?;
         transaction.commit()?;
         Ok(related)
+    }
+
+    /// The finalization report of one candidate: what remains pending and what a
+    /// reconciliation closed automatically, each with the transition behind it.
+    ///
+    /// Pending means the finding is `open` or `needs_revalidation`. Automatically
+    /// resolved means its latest applied transition was `resolve` or `obsolete` and
+    /// that transition belongs to a reviewer claim's recorded reconciliation. A
+    /// refused `create` that names another candidate's finding is reported beside
+    /// them, because that candidate owns no row here and the orchestrator still has
+    /// to know the problem is tracked elsewhere.
+    ///
+    /// The report states what the engine recorded, not that a finding was
+    /// challenged: publication and the independent challenge of resolved findings
+    /// (FR-23) belong to W7. There is no human-action closure seam in this store, so
+    /// a finding closed by anything other than a reconciliation is omitted from both
+    /// sections; a later seam must give it its own section rather than counting it
+    /// as automatic.
+    pub fn finalization(&self, candidate: &str) -> Result<CandidateFinalization, Error> {
+        let repository_id = self.repository.id;
+        candidate_generation(&self.connection, repository_id, candidate)?;
+        let mut pending = Vec::new();
+        let mut resolved = Vec::new();
+        for finding in candidate_findings(&self.connection, repository_id, candidate)? {
+            let transition = latest_applied_transition(&self.connection, &finding.id)?;
+            let automatic = match &transition {
+                Some(transition) => reconciliation_recorded(
+                    &self.connection,
+                    &transition.job_id,
+                    transition.attempt,
+                )?,
+                None => false,
+            };
+            let closed = transition.as_ref().is_some_and(|transition| {
+                matches!(transition.operation.as_str(), "resolve" | "obsolete")
+            });
+            if closed && automatic {
+                resolved.push(FinalizationEntry {
+                    finding,
+                    transition,
+                });
+            } else if matches!(finding.state.as_str(), "open" | "needs_revalidation") {
+                pending.push(FinalizationEntry {
+                    finding,
+                    transition,
+                });
+            }
+        }
+        pending.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        resolved.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        Ok(CandidateFinalization {
+            pending,
+            resolved,
+            duplicates: candidate_duplicates(&self.connection, repository_id, candidate)?,
+        })
     }
 
     /// Validate a reviewer's proposals and apply the ones that hold.
@@ -2941,33 +3079,34 @@ fn select_finding_transitions(
 }
 
 /// The columns every transition read selects, in [`transition_row`]'s order.
-const TRANSITION_SELECT: &str = "SELECT id, finding_id, operation, claim_attempt, from_state,
-        to_state, applied, rejection_reason, evidence, reason, commit_sha,
+const TRANSITION_SELECT: &str = "SELECT id, job_id, finding_id, operation, claim_attempt,
+        from_state, to_state, applied, rejection_reason, evidence, reason, commit_sha,
         fingerprint_seen, fingerprint_current, recorded_at
    FROM finding_transitions";
 
 /// One transition row as the store reports it.
 fn transition_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Transition> {
-    let rejection_reason: Option<String> = row.get(7)?;
+    let rejection_reason: Option<String> = row.get(8)?;
     Ok(Transition {
         id: row.get(0)?,
-        finding_id: row.get(1)?,
-        operation: row.get(2)?,
-        attempt: row.get(3)?,
-        from_state: row.get(4)?,
-        to_state: row.get(5)?,
-        applied: row.get(6)?,
+        job_id: row.get(1)?,
+        finding_id: row.get(2)?,
+        operation: row.get(3)?,
+        attempt: row.get(4)?,
+        from_state: row.get(5)?,
+        to_state: row.get(6)?,
+        applied: row.get(7)?,
         duplicate_of: rejection_reason
             .as_deref()
             .and_then(duplicate_of)
             .map(str::to_owned),
         rejection_reason,
-        evidence: row.get(8)?,
-        reason: row.get(9)?,
-        commit: row.get(10)?,
-        fingerprint_seen: row.get(11)?,
-        fingerprint_current: row.get(12)?,
-        recorded_at: row.get(13)?,
+        evidence: row.get(9)?,
+        reason: row.get(10)?,
+        commit: row.get(11)?,
+        fingerprint_seen: row.get(12)?,
+        fingerprint_current: row.get(13)?,
+        recorded_at: row.get(14)?,
     })
 }
 
@@ -4098,6 +4237,135 @@ fn finding_symbols(connection: &Connection, finding_id: &str) -> Result<Vec<Stri
         .prepare("SELECT symbol_id FROM finding_symbols WHERE finding_id = ?1 ORDER BY position")?;
     let rows = statement.query_map([finding_id], |row| row.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every finding of one candidate, ordered by deduplication key.
+fn candidate_findings(
+    connection: &Connection,
+    repository_id: i64,
+    candidate: &str,
+) -> Result<Vec<Finding>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM findings
+          WHERE repository_id = ?1 AND candidate_id = ?2
+          ORDER BY deduplication_key, id",
+    )?;
+    let ids = statement.query_map(params![repository_id, candidate], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut findings = Vec::new();
+    for id in ids {
+        let id = id?;
+        if let Some(finding) = select_finding(connection, &id)? {
+            findings.push(finding);
+        }
+    }
+    Ok(findings)
+}
+
+/// The latest applied transition of one finding, if anything was ever applied.
+fn latest_applied_transition(
+    connection: &Connection,
+    finding_id: &str,
+) -> Result<Option<Transition>, Error> {
+    let id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM finding_transitions
+              WHERE finding_id = ?1 AND applied = 1
+              ORDER BY id DESC LIMIT 1",
+            [finding_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => select_transition(connection, id),
+        None => Ok(None),
+    }
+}
+
+/// One transition row by its identifier.
+fn select_transition(connection: &Connection, id: i64) -> Result<Option<Transition>, Error> {
+    let statement = format!("{TRANSITION_SELECT} WHERE id = ?1");
+    Ok(connection
+        .query_row(&statement, [id], transition_row)
+        .optional()?)
+}
+
+/// Whether a recorded reconciliation produced the transition's claim attempt.
+///
+/// Every transition this store writes today is written here, so the answer is yes
+/// for every row. The check is what would keep a finding closed by another path out
+/// of the automatically-resolved summary if such a path is added.
+fn reconciliation_recorded(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+) -> Result<bool, Error> {
+    let recorded: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM reconciliations WHERE job_id = ?1 AND attempt = ?2",
+            params![job_id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(recorded.is_some())
+}
+
+/// The order findings are reported in: deduplication key, then identifier.
+fn key_order(left: &Finding, right: &Finding) -> std::cmp::Ordering {
+    left.deduplication_key
+        .cmp(&right.deduplication_key)
+        .then_with(|| left.id.cmp(&right.id))
+}
+
+/// Creates one candidate's claims refused because another candidate records the
+/// finding they proposed.
+fn candidate_duplicates(
+    connection: &Connection,
+    repository_id: i64,
+    candidate: &str,
+) -> Result<Vec<DuplicateElsewhere>, Error> {
+    let pattern = format!("{DUPLICATE_OF_PREFIX}*");
+    let mut statement = connection.prepare(
+        "SELECT t.id FROM finding_transitions t
+           JOIN jobs j ON j.id = t.job_id
+          WHERE j.repository_id = ?1 AND j.candidate_id = ?2
+            AND t.operation = 'create' AND t.applied = 0
+            AND t.rejection_reason GLOB ?3
+          ORDER BY t.id",
+    )?;
+    let ids = statement.query_map(params![repository_id, candidate, pattern], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    let mut duplicates = Vec::new();
+    for id in ids {
+        let Some(transition) = select_transition(connection, id?)? else {
+            continue;
+        };
+        // A shown duplicate names the stored finding's id; a finding this claim was
+        // never shown is named only by its key and is this candidate's own row.
+        let Some(duplicate_of) = transition.duplicate_of.as_deref() else {
+            continue;
+        };
+        let Some(target) = select_finding(connection, duplicate_of)? else {
+            continue;
+        };
+        if target.candidate_id == candidate {
+            continue;
+        }
+        duplicates.push(DuplicateElsewhere {
+            transition,
+            candidate_id: target.candidate_id,
+            finding_id: target.id,
+            deduplication_key: target.deduplication_key,
+        });
+    }
+    duplicates.sort_by(|left, right| {
+        left.deduplication_key
+            .cmp(&right.deduplication_key)
+            .then_with(|| left.transition.id.cmp(&right.transition.id))
+    });
+    Ok(duplicates)
 }
 
 /// The selection `rg_related` answers for one reviewer job.
