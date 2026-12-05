@@ -55,9 +55,9 @@ use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::{
     ANALYSIS_MISSING_REASON, CODE_UNCHANGED_REASON, CONDITION_NOT_RETURNED_REASON,
     DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON,
-    EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON,
-    FINDING_OTHER_CANDIDATE_REASON, FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON,
-    MISSING_EVIDENCE_REASON, MISSING_REASON_REASON, NO_BASELINE_REASON,
+    EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_NOT_VERIFIABLE_REASON, EVIDENCE_PATH_NOT_FOUND_REASON,
+    FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON, FINGERPRINT_NOT_SHOWN_REASON,
+    INVALID_STATE_REASON, MISSING_EVIDENCE_REASON, MISSING_REASON_REASON, NO_BASELINE_REASON,
     OBSOLESCENCE_NOT_EVIDENT_REASON, Operation, OperationKind, RELATED_TOOL,
     RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL, SYMBOL_NOT_FOUND_REASON,
     commit_path_shape, commit_reference, duplicate_of, finding_fingerprint, missing_symbols,
@@ -3251,34 +3251,39 @@ fn duplicate_operation(
 /// the finding's own code decides. What is still checked is that a citation points
 /// somewhere real — at the pinned commit, and inside the finding it is cited for.
 /// An opaque identifier is accepted only beside a reason, because nothing about it
-/// can be checked at all.
-fn evidence_refusal(
+/// can be checked at all, and it never counts as the citation a closure needs.
+fn evidence_check(
     repo: &Path,
     evidence: &[String],
     reason: Option<&str>,
     commit: &str,
     scopes: &[String],
-) -> Result<Option<&'static str>, Error> {
+) -> Result<EvidenceCheck, Error> {
+    let mut check = EvidenceCheck::default();
     for evidence_id in evidence {
-        // A bare hex id is a commit citation, and `<hex>:<rest>` is a commit-path
-        // citation whatever the rest is: neither may fall through to opaque text,
-        // because that is how an id naming the wrong commit used to be accepted.
+        // The shape decides first and exhaustively: an id with a colon is a
+        // commit-path citation, an id that is only hex digits is a commit citation,
+        // and anything else is opaque engine text. None of the first two may fall
+        // back to "an identifier beside a reason", which is how a citation that
+        // names nothing used to be accepted.
         let (sha, path) = match commit_path_shape(evidence_id) {
             Some((sha, path)) => (sha, Some(path)),
             None if commit_reference(evidence_id) => (evidence_id.as_str(), None),
             None => {
                 if reason_missing(reason) {
-                    return Ok(Some(MISSING_REASON_REASON));
+                    check.refusal.get_or_insert(MISSING_REASON_REASON);
                 }
                 continue;
             }
         };
         // An object prefix, never a revision: a branch or tag whose name is hex
         // digits is not an object id, and a prefix that also matches another object
-        // only binds when the one commit it names is this pin.
+        // only binds when the one commit it names is this pin. An empty or malformed
+        // commit half names no commit at all.
         let commits = commit_objects(repo, sha).map_err(Error::CommittedTree)?;
         if commits.len() != 1 || commits[0] != commit {
-            return Ok(Some(EVIDENCE_NOT_AT_COMMIT_REASON));
+            check.refusal.get_or_insert(EVIDENCE_NOT_AT_COMMIT_REASON);
+            continue;
         }
         let Some(path) = path else {
             continue;
@@ -3288,19 +3293,32 @@ fn evidence_refusal(
         // An empty path, a directory, a gitlink and a symlink name no such file; a
         // symlink is a link target and is never followed to pretend it is one.
         if !plain_path(path) {
-            return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
+            check.refusal.get_or_insert(EVIDENCE_PATH_NOT_FOUND_REASON);
+            continue;
         }
         let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
         if !entry.is_some_and(|entry| entry.path == path && entry.is_regular_file()) {
-            return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
+            check.refusal.get_or_insert(EVIDENCE_PATH_NOT_FOUND_REASON);
+            continue;
         }
         // A citation is about the finding it is attached to, so the file it names is
         // one of the finding's own scopes — not merely a file the pin happens to have.
         if !scopes.iter().any(|scope| scope_file(scope) == Some(path)) {
-            return Ok(Some(EVIDENCE_NOT_IN_SCOPE_REASON));
+            check.refusal.get_or_insert(EVIDENCE_NOT_IN_SCOPE_REASON);
+            continue;
         }
+        check.cited = true;
     }
-    Ok(None)
+    Ok(check)
+}
+
+/// What one evidence list says about a claim.
+#[derive(Debug, Default)]
+struct EvidenceCheck {
+    /// The first refusal an evidence id earned, in submission order.
+    refusal: Option<&'static str>,
+    /// Whether one id is a commit-path citation of this finding at the pinned commit.
+    cited: bool,
 }
 
 /// The separator an `enrich` puts between the detail a finding already has and
@@ -3450,13 +3468,16 @@ fn apply_operation(
             );
         }
         let scope = proposed.scope.clone();
-        if let Some(rejection) = evidence_refusal(
+        // A create proposes a finding rather than closing one, so it needs no
+        // citation; a malformed citation is still malformed for every operation.
+        let checked = evidence_check(
             repo,
             &operation.evidence_ids,
             operation.reason.as_deref(),
             &job.commit,
             std::slice::from_ref(&scope),
-        )? {
+        )?;
+        if let Some(rejection) = checked.refusal {
             return record(
                 None,
                 None,
@@ -3627,14 +3648,25 @@ fn apply_operation(
     if let Some(rejection) = rejection {
         return refuse(&finding, rejection);
     }
-    if let Some(rejection) = evidence_refusal(
+    let evidence = evidence_check(
         repo,
         &operation.evidence_ids,
         operation.reason.as_deref(),
         &job.commit,
         &finding.symbols,
-    )? {
+    )?;
+    if let Some(rejection) = evidence.refusal {
         return refuse(&finding, rejection);
+    }
+    // Closing a finding needs evidence the engine can check: `resolve` and `obsolete`
+    // are closures, so an opaque identifier — however well reasoned — may accompany a
+    // citation but never stand as the only one.
+    if matches!(
+        operation.kind,
+        OperationKind::Resolve | OperationKind::Obsolete
+    ) && !evidence.cited
+    {
+        return refuse(&finding, EVIDENCE_NOT_VERIFIABLE_REASON);
     }
     // What an enrichment adds is a scope the pinned commit defines. Otherwise the
     // finding would carry a symbol that never existed, and a later claim could

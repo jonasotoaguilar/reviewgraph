@@ -71,6 +71,17 @@
 //!   create is refused, but with `duplicate_of:<deduplication key>` instead of its id.
 //!   A stored id, state, fingerprint or symbol of a finding this claim never read is
 //!   exactly the disclosure the unshown refusals exist to prevent.
+//! - Evidence is a citation, and the shape rule is exhaustive: any evidence id that
+//!   contains a colon is a commit-path citation and never opaque text. It must be
+//!   `<hex>:<non-empty path>` — 7 to 64 hex digits naming exactly the pinned commit —
+//!   and the path must be a plain repository path of a regular file at that commit,
+//!   inside the finding's scope. `:<path>`, `:`, `<pinned sha>:` and `<hex>:` are all
+//!   refused, each for its own stable reason.
+//! - A closure needs verifiable evidence: `resolve` and `obsolete` are refused
+//!   `evidence_not_verifiable` unless one of their evidence ids is such a citation.
+//!   An opaque identifier with a reason is still accepted beside one, and remains the
+//!   only evidence `retain`, `enrich`, `inconclusive` and `reopen` need, because none
+//!   of them closes a finding.
 //! - A state change is decided by the finding's own committed code, never by the
 //!   evidence a reviewer attaches: `resolve` needs a primary symbol whose
 //!   committed span at the pinned commit differs from the hash it was seen with,
@@ -187,6 +198,15 @@ pub const CONDITION_NOT_RETURNED_REASON: &str = "condition_not_returned";
 
 /// Refusal: a `<pinned sha>:<path>` evidence id names a file outside the finding.
 pub const EVIDENCE_NOT_IN_SCOPE_REASON: &str = "evidence_not_in_scope";
+
+/// Refusal: a closure carries no citation the engine can verify.
+///
+/// A `resolve` or an `obsolete` is a closure, so it needs at least one evidence id
+/// that is a commit-path citation of this finding at the pin. An opaque engine
+/// identifier beside a reason stays an accepted *accompanying* citation — it is
+/// required, stored and reported — but it can never be the only evidence for
+/// closing a finding, because nothing about it can be checked.
+pub const EVIDENCE_NOT_VERIFIABLE_REASON: &str = "evidence_not_verifiable";
 
 /// Refusal: a `<pinned sha>:<path>` evidence id cites a path the pin does not have.
 pub const EVIDENCE_PATH_NOT_FOUND_REASON: &str = "evidence_path_not_found";
@@ -537,19 +557,19 @@ pub fn commit_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
     // as it was written, empty included: an empty path is a citation that names no
     // file, which the caller refuses as such instead of reading it as opaque text.
     let (sha, path) = commit_path_shape(evidence_id)?;
-    sha.eq_ignore_ascii_case(commit).then_some(path)
+    (commit_reference(sha) && sha.eq_ignore_ascii_case(commit)).then_some(path)
 }
 
-/// The two halves of the `<hex>:<rest>` shape, whatever `rest` is.
+/// The two halves of the `<commit>:<path>` shape: any id that contains a colon.
 ///
-/// A commit id of 7 to 64 hex digits followed by a colon is **always** a commit-path
-/// citation and never opaque engine text. Treating a mistyped or stale id as opaque
-/// would let `evidence:…` fall through to "any identifier beside a reason", so the
-/// shape decides first and the sha half is then resolved like any other reference —
-/// as an object prefix that must name exactly the job's pinned commit.
+/// The shape is **exhaustive**: an evidence id with a colon anywhere is a commit-path
+/// citation and never opaque engine text. Treating a mistyped, empty or stale commit
+/// half as opaque would let `:<path>`, `:` or an old commit id fall through to "any
+/// identifier beside a reason", so the shape decides first; the caller then requires
+/// the commit half to be 7 to 64 hex digits naming exactly the job's pinned commit,
+/// and the path half to be a plain path of a regular file inside the finding's scope.
 pub fn commit_path_shape(evidence_id: &str) -> Option<(&str, &str)> {
-    let (sha, rest) = evidence_id.split_once(':')?;
-    commit_reference(sha).then_some((sha, rest))
+    evidence_id.split_once(':')
 }
 
 /// Whether `path` is a plain repository-relative path.

@@ -17,11 +17,11 @@ use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::{
     CODE_UNCHANGED_REASON, CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX,
     EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_NOT_IN_SCOPE_REASON,
-    EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON,
-    FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON, MISSING_EVIDENCE_REASON,
-    MISSING_REASON_REASON, NO_BASELINE_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON,
-    RESOLVE_TARGET_GONE_REASON, STALE_REASON, SYMBOL_NOT_FOUND_REASON, finding_fingerprint,
-    symbol_id,
+    EVIDENCE_NOT_VERIFIABLE_REASON, EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON,
+    FINDING_OTHER_CANDIDATE_REASON, FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON,
+    MISSING_EVIDENCE_REASON, MISSING_REASON_REASON, NO_BASELINE_REASON,
+    OBSOLESCENCE_NOT_EVIDENT_REASON, RESOLVE_TARGET_GONE_REASON, STALE_REASON,
+    SYMBOL_NOT_FOUND_REASON, finding_fingerprint, symbol_id,
 };
 use reviewgraph_storage::{
     Candidate, Claim, Database, Error, Finding, Job, NewFinding, OpenCandidate, RelatedFindings,
@@ -263,6 +263,26 @@ fn create_operation<'a>(
         ("causal_explanation", Document::Text("The sink runs first")),
         ("suggestion", Document::Text("Validate ownership")),
     ])
+}
+
+/// A commit-path citation of `path` at `commit`: the only form a closure accepts.
+fn citation(commit: &str, path: &str) -> String {
+    format!("{commit}:{path}")
+}
+
+/// A `create` that also gives a reason, which an opaque evidence id needs.
+fn create_operation_with_reason<'a>(
+    key: &'a str,
+    path: &'a str,
+    symbol: &'a str,
+    evidence: &[&'a str],
+    reason: &'a str,
+) -> Document<'a> {
+    let mut operation = create_operation(key, path, symbol, evidence);
+    if let Document::Object(fields) = &mut operation {
+        fields.push(("reason", Document::Text(reason)));
+    }
+    operation
 }
 
 /// An `rg_submit` payload carrying exactly `operations`.
@@ -744,7 +764,7 @@ fn a_delayed_result_with_an_old_fingerprint_is_stale_and_overwrites_nothing() {
                 "resolve",
                 "target",
                 &shown,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -787,7 +807,7 @@ fn a_delayed_result_with_an_old_fingerprint_is_stale_and_overwrites_nothing() {
                 "resolve",
                 "target",
                 &current,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -1117,8 +1137,9 @@ fn evidence_is_a_citation_and_the_findings_own_code_decides() {
         "an abbreviated id of another commit is not the pinned commit"
     );
 
-    // An opaque identifier beside a reason is a citation: it is accepted. The
-    // finding's own code still decides, and this finding's code is unchanged.
+    // An opaque identifier beside a reason is a citation, and here a verifiable one
+    // accompanies it. The finding's own code still decides, and this finding's code
+    // is unchanged.
     let token = next_claim(&mut database, &fixture.job);
     let read = read_history(&mut database, &fixture, &fixture.job, &token);
     let shown = fingerprint_of(&read, "unchanged");
@@ -1131,7 +1152,7 @@ fn evidence_is_a_citation_and_the_findings_own_code_decides() {
                 "resolve",
                 "unchanged",
                 &shown,
-                &["source-fragment-7"],
+                &[&citation(&fixture.head, "src/api.ts"), "source-fragment-7"],
                 Some("the guard is in place now"),
             )]),
         )
@@ -1241,14 +1262,14 @@ fn obsolete_needs_a_symbol_that_disappeared_at_the_pinned_commit() {
                     "obsolete",
                     "gone",
                     &gone_shown,
-                    &[&fixture.head],
+                    &[&citation(&fixture.head, "src/api.ts")],
                     Some("the symbol no longer exists at this commit"),
                 ),
                 operation(
                     "obsolete",
                     "kept",
                     &kept_shown,
-                    &[&fixture.head],
+                    &[&citation(&fixture.head, "src/loose.ts")],
                     Some("nothing calls it any more"),
                 ),
             ]),
@@ -1529,7 +1550,7 @@ fn a_reopen_needs_the_original_condition_back() {
                 "resolve",
                 "target",
                 &shown,
-                &[&first],
+                &[&citation(&first, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -1837,7 +1858,7 @@ fn a_newer_candidate_generation_makes_the_proposal_stale() {
                 "resolve",
                 "target",
                 &shown,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -1993,7 +2014,7 @@ fn the_whole_submission_is_atomic_when_an_operation_fails_midway() {
                     "resolve",
                     "target",
                     &shown,
-                    &[&fixture.head],
+                    &[&citation(&fixture.head, "src/api.ts")],
                     Some("the guard is in place now"),
                 ),
             ]),
@@ -2800,7 +2821,7 @@ fn a_branch_or_tag_named_like_the_pin_is_not_a_commit_reference() {
                 "resolve",
                 "target",
                 &shown,
-                &[&mixed_case],
+                &[&format!("{mixed_case}:src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -2877,7 +2898,7 @@ fn an_enrichment_cannot_plant_a_symbol_the_pin_never_defined() {
                 "obsolete",
                 "target",
                 &shown,
-                &["source-fragment-7"],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the behavior no longer exists"),
             )]),
         )
@@ -3059,7 +3080,7 @@ fn an_obsolete_needs_the_findings_own_code_gone_not_a_renamed_neighbour() {
                 "obsolete",
                 "target",
                 &shown,
-                &["source-fragment-7"],
+                &[&citation(&second, "src/api.ts")],
                 Some("helper no longer exists at this commit"),
             )]),
         )
@@ -3109,7 +3130,7 @@ fn an_obsolete_needs_a_seeing_commit_on_the_pins_history() {
                 "obsolete",
                 "gone",
                 &shown,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the symbol no longer exists at this commit"),
             )]),
         )
@@ -3157,7 +3178,7 @@ fn a_scope_without_a_source_hash_has_no_baseline() {
                 "obsolete",
                 "gone",
                 &shown,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the symbol no longer exists at this commit"),
             )]),
         )
@@ -3182,7 +3203,7 @@ fn a_scope_without_a_source_hash_has_no_baseline() {
                 "resolve",
                 "gone",
                 &shown,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -3623,8 +3644,9 @@ fn resolve_refuses_citations_that_are_not_the_findings_code() {
     );
 
     let cases = [
-        // Only the bare pin: it cites the commit and nothing about the finding.
-        (pin.clone(), CODE_UNCHANGED_REASON),
+        // Only the bare pin: a commit citation, but it names no path, so it cannot
+        // stand as the evidence a closure needs.
+        (pin.clone(), EVIDENCE_NOT_VERIFIABLE_REASON),
         // An existing file the finding is not about.
         (format!("{pin}:src/loose.ts"), EVIDENCE_NOT_IN_SCOPE_REASON),
         // A directory: the entry is a tree, not the file a citation names.
@@ -3638,7 +3660,7 @@ fn resolve_refuses_citations_that_are_not_the_findings_code() {
             format!("{}:src/loose.ts", pin.to_uppercase()),
             EVIDENCE_NOT_IN_SCOPE_REASON,
         ),
-        (pin.to_uppercase(), CODE_UNCHANGED_REASON),
+        (pin.to_uppercase(), EVIDENCE_NOT_VERIFIABLE_REASON),
     ];
     for (index, (evidence, expected)) in cases.iter().enumerate() {
         let (job, token) = if index == 0 {
@@ -3699,7 +3721,7 @@ fn a_resolve_needs_the_code_to_exist() {
                 "resolve",
                 "gone",
                 &shown,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -3765,7 +3787,7 @@ fn an_obsolete_needs_the_code_gone_not_renamed() {
                 "obsolete",
                 "target",
                 &shown,
-                &["source-fragment-7"],
+                &[&citation(&pin, "src/api.ts")],
                 Some("the symbol is gone from this commit"),
             )]),
         )
@@ -3957,7 +3979,7 @@ fn a_migrated_scope_without_a_definition_is_still_unknown() {
                 "obsolete",
                 "ghost",
                 &shown,
-                &["source-fragment-7"],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("nothing defines it at this commit"),
             )]),
         )
@@ -4034,7 +4056,7 @@ fn a_migrated_scope_is_conservative_until_it_is_verified_again() {
                 "resolve",
                 "target",
                 &shown,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -4086,7 +4108,7 @@ fn a_migrated_scope_is_conservative_until_it_is_verified_again() {
                 "resolve",
                 "target",
                 &current,
-                &[&fixture.head],
+                &[&citation(&fixture.head, "src/api.ts")],
                 Some("the guard is in place now"),
             )]),
         )
@@ -4268,4 +4290,359 @@ fn an_evidence_citation_always_names_the_pin_and_a_regular_file() {
     }
     assert_eq!(finding_state(database.path(), &target.id).0, "resolved");
     assert_eq!(finding_state(database.path(), &unchanged.id).0, "open");
+}
+
+/// Every row of the reconciliation tables and the stored finding, for a before/after
+/// comparison around one refusal.
+fn refusal_baseline(path: &Path, finding_id: &str) -> (String, String, i64, i64, i64, i64) {
+    let state = finding_state(path, finding_id);
+    (
+        state.0,
+        state.1,
+        state.2,
+        count(path, "finding_transitions"),
+        count(path, "finding_evidence"),
+        count(path, "reconciliations"),
+    )
+}
+
+#[test]
+fn an_evidence_id_with_a_colon_is_always_a_commit_path_citation() {
+    let fixture = fixture();
+    let mut database = fixture.database();
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let target = finding(
+        &mut database,
+        &fixture,
+        "target",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let first_shown = fingerprint_of(&read, "target");
+    let cases = [
+        // The sha half names no commit at all.
+        (":src/api.ts".to_owned(), EVIDENCE_NOT_AT_COMMIT_REASON),
+        (":".to_owned(), EVIDENCE_NOT_AT_COMMIT_REASON),
+        // The pin, and nothing to cite at it.
+        (format!("{}:", fixture.head), EVIDENCE_PATH_NOT_FOUND_REASON),
+        // Another commit, and nothing to cite at it.
+        (format!("{}:", fixture.base), EVIDENCE_NOT_AT_COMMIT_REASON),
+    ];
+    for (index, (evidence, expected)) in cases.iter().enumerate() {
+        let (token, shown) = if index == 0 {
+            (fixture.token.clone(), first_shown.clone())
+        } else {
+            let token = next_claim(&mut database, &fixture.job);
+            let read = read_history(&mut database, &fixture, &fixture.job, &token);
+            let shown = fingerprint_of(&read, "target");
+            (token, shown)
+        };
+        let before = refusal_baseline(database.path(), &target.id);
+        let reconciliation = database
+            .reconcile(
+                fixture.repo(),
+                &fixture.job.id,
+                &token,
+                &submission(vec![operation(
+                    "resolve",
+                    "target",
+                    &shown,
+                    &[evidence],
+                    Some("the guard is in place now"),
+                )]),
+            )
+            .expect("the refusal is data");
+        assert_eq!(
+            reconciliation.transitions[0].rejection_reason.as_deref(),
+            Some(*expected),
+            "`{evidence}` is a citation that names no usable commit and path"
+        );
+        let (state, fingerprint, revision, transitions, evidence_rows, reconciliations) =
+            refusal_baseline(database.path(), &target.id);
+        assert_eq!(
+            (state.as_str(), fingerprint.as_str(), revision),
+            (before.0.as_str(), before.1.as_str(), before.2),
+            "`{evidence}` changes nothing about the finding"
+        );
+        assert_eq!(
+            (transitions, evidence_rows, reconciliations),
+            (before.3 + 1, before.4, before.5 + 1),
+            "`{evidence}` leaves only its own refusal history"
+        );
+    }
+}
+
+#[test]
+fn an_obsolete_needs_a_citation_that_names_a_commit_and_path() {
+    let fixture = removal_fixture();
+    let mut database = fixture.database();
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let gone = finding(
+        &mut database,
+        &fixture,
+        "gone",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let first_shown = fingerprint_of(&read, "gone");
+    let cases = [
+        (":src/api.ts".to_owned(), EVIDENCE_NOT_AT_COMMIT_REASON),
+        (":".to_owned(), EVIDENCE_NOT_AT_COMMIT_REASON),
+        (format!("{}:", fixture.head), EVIDENCE_PATH_NOT_FOUND_REASON),
+        (format!("{}:", fixture.base), EVIDENCE_NOT_AT_COMMIT_REASON),
+    ];
+    for (index, (evidence, expected)) in cases.iter().enumerate() {
+        let (token, shown) = if index == 0 {
+            (fixture.token.clone(), first_shown.clone())
+        } else {
+            let token = next_claim(&mut database, &fixture.job);
+            let read = read_history(&mut database, &fixture, &fixture.job, &token);
+            let shown = fingerprint_of(&read, "gone");
+            (token, shown)
+        };
+        let before = refusal_baseline(database.path(), &gone.id);
+        let reconciliation = database
+            .reconcile(
+                fixture.repo(),
+                &fixture.job.id,
+                &token,
+                &submission(vec![operation(
+                    "obsolete",
+                    "gone",
+                    &shown,
+                    &[evidence],
+                    Some("the symbol no longer exists at this commit"),
+                )]),
+            )
+            .expect("the refusal is data");
+        assert_eq!(
+            reconciliation.transitions[0].rejection_reason.as_deref(),
+            Some(*expected),
+            "`{evidence}` is a citation that names no usable commit and path"
+        );
+        let (state, fingerprint, revision, transitions, evidence_rows, reconciliations) =
+            refusal_baseline(database.path(), &gone.id);
+        assert_eq!(
+            (state.as_str(), fingerprint.as_str(), revision),
+            (before.0.as_str(), before.1.as_str(), before.2)
+        );
+        assert_eq!(
+            (transitions, evidence_rows, reconciliations),
+            (before.3 + 1, before.4, before.5 + 1)
+        );
+    }
+}
+
+#[test]
+fn a_closure_needs_a_citation_the_engine_can_verify() {
+    let fixture = fixture();
+    let mut database = fixture.database();
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let target = finding(
+        &mut database,
+        &fixture,
+        "target",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "target");
+
+    // An opaque identifier beside a reason is a citation, but it can never be the
+    // only evidence for closing a finding.
+    let before = refusal_baseline(database.path(), &target.id);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "resolve",
+                "target",
+                &shown,
+                &["source-fragment-7"],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(EVIDENCE_NOT_VERIFIABLE_REASON),
+        "an opaque citation alone cannot close a finding"
+    );
+    assert_eq!(
+        refusal_baseline(database.path(), &target.id),
+        (
+            before.0,
+            before.1,
+            before.2,
+            before.3 + 1,
+            before.4,
+            before.5 + 1
+        )
+    );
+
+    // Beside a verifiable citation it is accepted, and the code rule decides.
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let shown = fingerprint_of(&read, "target");
+    let citation = format!("{}:src/api.ts", fixture.head);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![operation(
+                "resolve",
+                "target",
+                &shown,
+                &[&citation, "source-fragment-7"],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("a verifiable citation beside an opaque one is accepted");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    assert_eq!(finding_state(database.path(), &target.id).0, "resolved");
+
+    // A create needs no citation: an opaque identifier with a reason is enough, while
+    // a malformed citation is still a malformed citation for every operation.
+    let token = next_claim(&mut database, &fixture.job);
+    read_history(&mut database, &fixture, &fixture.job, &token);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![create_operation_with_reason(
+                "opaque-key",
+                "src/api.ts",
+                "target",
+                &["source-fragment-7"],
+                "the sink runs before the check in this new code",
+            )]),
+        )
+        .expect("a create needs no citation");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    let created = stored_finding(database.path(), "opaque-key");
+    assert_eq!(finding_state(database.path(), &created.id).0, "open");
+
+    let token = next_claim(&mut database, &fixture.job);
+    read_history(&mut database, &fixture, &fixture.job, &token);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![create_operation(
+                "malformed-citation",
+                "src/api.ts",
+                "target",
+                &[":src/api.ts"],
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(EVIDENCE_NOT_AT_COMMIT_REASON),
+        "a colon makes a citation, and this one names no commit"
+    );
+}
+
+#[test]
+fn an_obsolete_without_a_verifiable_citation_is_refused() {
+    let fixture = removal_fixture();
+    let mut database = fixture.database();
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let gone = finding(
+        &mut database,
+        &fixture,
+        "gone",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "gone");
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "obsolete",
+                "gone",
+                &shown,
+                &["source-fragment-7"],
+                Some("the symbol no longer exists at this commit"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(EVIDENCE_NOT_VERIFIABLE_REASON)
+    );
+    assert_eq!(finding_state(database.path(), &gone.id).0, "open");
+
+    // With a verifiable citation of its own scope file the code rule decides, and the
+    // symbol really is gone from this pin.
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let shown = fingerprint_of(&read, "gone");
+    let citation = format!("{}:src/api.ts", fixture.head);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![operation(
+                "obsolete",
+                "gone",
+                &shown,
+                &[&citation],
+                Some("the symbol no longer exists at this commit"),
+            )]),
+        )
+        .expect("a verifiable citation is what a closure needs");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    assert_eq!(finding_state(database.path(), &gone.id).0, "obsolete");
 }

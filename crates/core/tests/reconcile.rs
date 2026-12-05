@@ -104,17 +104,25 @@ fn a_path_evidence_names_a_plain_repository_relative_path() {
         commit_path_shape(&format!("{}:", "b".repeat(40))),
         Some(("b".repeat(40).as_str(), ""))
     );
+    // The shape is exhaustive: any colon makes it a citation, however wrong the
+    // commit half is, so nothing with a colon can fall through to opaque text.
     assert_eq!(
         commit_path_shape("0123456:src/api.ts"),
         Some(("0123456", "src/api.ts"))
     );
-    assert_eq!(commit_path_shape("evidence-1"), None);
     assert_eq!(
         commit_path_shape("abc123:src/api.ts"),
-        None,
-        "six digits is no commit"
+        Some(("abc123", "src/api.ts")),
+        "six digits is no commit, but the shape still says it is a citation"
     );
+    assert_eq!(commit_path_shape(":src/api.ts"), Some(("", "src/api.ts")));
+    assert_eq!(commit_path_shape(":"), Some(("", "")));
+    assert_eq!(commit_path_shape("evidence-1"), None);
     assert_eq!(commit_path_shape("src/api.ts"), None);
+    // Only a hex commit half can be bound to the pin, so the others never match.
+    assert_eq!(commit_path(":src/api.ts", pin), None);
+    assert_eq!(commit_path(":", pin), None);
+    assert_eq!(commit_path("abc123:src/api.ts", pin), None);
     // Another commit's full id is not this pin, so its path binds nothing here.
     let other = "89abcdef0123456789abcdef0123456789abcdef";
     assert_eq!(commit_path(&format!("{other}:src/api.ts"), pin), None);

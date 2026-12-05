@@ -1007,7 +1007,7 @@ fn a_reconciled_proposal_changes_the_finding_history_reports() {
                 "resolve",
                 "changed-target",
                 &fingerprint,
-                &[&fixture.commit],
+                &[&format!("{}:src/api.ts", fixture.commit)],
                 Some("the guard is in place at this commit"),
             )],
         }),
@@ -1023,7 +1023,7 @@ fn a_reconciled_proposal_changes_the_finding_history_reports() {
     assert_eq!(body["data"]["operations"][0]["to_state"], "resolved");
     assert_eq!(
         body["data"]["operations"][0]["evidence_ids"],
-        json!([fixture.commit])
+        json!([format!("{}:src/api.ts", fixture.commit)])
     );
 }
 
@@ -1285,7 +1285,9 @@ fn an_evidence_id_that_could_reach_a_command_line_is_invalid_usage() {
         assert_eq!(count(&database, "finding_transitions"), 0);
     }
 
-    // A 256-byte id is a citation the contract accepts.
+    // A 256-byte id is a citation the contract accepts; closing a finding still
+    // needs one the engine can verify, so the operation is refused for that reason
+    // rather than for its length.
     let output = reconcile(
         &fixture,
         &fixture.token,
@@ -1301,9 +1303,11 @@ fn an_evidence_id_that_could_reach_a_command_line_is_invalid_usage() {
         }),
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["data"]["operations"][0]["outcome"], "refused");
     assert_eq!(
-        envelope(&output)["data"]["operations"][0]["outcome"],
-        "applied"
+        body["data"]["operations"][0]["rejection_reason"],
+        "evidence_not_verifiable"
     );
 }
 
