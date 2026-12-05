@@ -14,7 +14,7 @@ use reviewgraph_core::reconcile::{
     commit_path, commit_path_shape, missing_symbols, plain_path, source_hash, symbol_id,
     symbol_sources,
 };
-use reviewgraph_core::{commit_entry, commit_objects, is_ancestor};
+use reviewgraph_core::{commit_entry, is_ancestor, objects};
 
 fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -50,6 +50,20 @@ fn commit(repo: &Path, message: &str) -> String {
         .args(["rev-parse", "HEAD"])
         .output()
         .expect("git is available");
+    String::from_utf8(output.stdout)
+        .expect("git stdout is UTF-8")
+        .trim()
+        .to_owned()
+}
+
+fn rev_parse(repo: &Path, name: &str) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", name])
+        .output()
+        .expect("git is available");
+    assert!(output.status.success(), "git rev-parse {name} failed");
     String::from_utf8(output.stdout)
         .expect("git stdout is UTF-8")
         .trim()
@@ -185,7 +199,7 @@ fn a_hex_evidence_id_names_an_object_prefix_and_never_a_ref() {
     git(repo, &["branch", "deadbee", &pin]);
     git(repo, &["tag", "deadbee", &pin]);
     assert_eq!(
-        commit_objects(repo, "deadbee").expect("list the object prefix"),
+        objects(repo, "deadbee").expect("list the object prefix"),
         Vec::<String>::new(),
         "a ref named like a hex prefix is not an object prefix"
     );
@@ -193,17 +207,26 @@ fn a_hex_evidence_id_names_an_object_prefix_and_never_a_ref() {
     // The pin's own abbreviation names exactly the pin, in either case.
     let abbreviated = pin[..7].to_owned();
     assert_eq!(
-        commit_objects(repo, &abbreviated).expect("list the object prefix"),
+        objects(repo, &abbreviated).expect("list the object prefix"),
         vec![pin.clone()]
     );
     assert_eq!(
-        commit_objects(repo, &abbreviated.to_uppercase()).expect("list the object prefix"),
+        objects(repo, &abbreviated.to_uppercase()).expect("list the object prefix"),
         vec![pin.clone()],
         "hex digits are case-insensitive"
     );
     assert_eq!(
-        commit_objects(repo, &pin).expect("list the object prefix"),
+        objects(repo, &pin).expect("list the object prefix"),
         vec![pin.clone()]
+    );
+
+    // Every object kind counts, so an abridgement names whatever it matches: a ref
+    // named like a prefix names nothing, while a blob's own id names the blob.
+    let blob = rev_parse(repo, "HEAD:src/api.ts");
+    assert_eq!(
+        objects(repo, &blob).expect("list the object prefix"),
+        vec![blob],
+        "a blob is an object this prefix names"
     );
 
     // A prefix of another commit names that commit, not the pin.
@@ -215,7 +238,7 @@ fn a_hex_evidence_id_names_an_object_prefix_and_never_a_ref() {
     let later = commit(repo, "later");
     assert_ne!(later, pin);
     assert_eq!(
-        commit_objects(repo, &later[..7]).expect("list the object prefix"),
+        objects(repo, &later[..7]).expect("list the object prefix"),
         vec![later]
     );
 }

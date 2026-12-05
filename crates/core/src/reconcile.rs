@@ -73,10 +73,15 @@
 //!   exactly the disclosure the unshown refusals exist to prevent.
 //! - Evidence is a citation, and the shape rule is exhaustive: any evidence id that
 //!   contains a colon is a commit-path citation and never opaque text. It must be
-//!   `<hex>:<non-empty path>` — 7 to 64 hex digits naming exactly the pinned commit —
-//!   and the path must be a plain repository path of a regular file at that commit,
-//!   inside the finding's scope. `:<path>`, `:`, `<pinned sha>:` and `<hex>:` are all
-//!   refused, each for its own stable reason.
+//!   `<hex>:<non-empty path>` — 7 to 64 hex digits naming exactly one object, which
+//!   must be the pinned commit, so a prefix a blob or a tree also matches is
+//!   ambiguous and names none — and the path must be a plain repository path of a
+//!   regular file at that commit, inside the finding's scope. `:<path>`, `:`,
+//!   `<pinned sha>:` and `<hex>:` are all refused, each for its own stable reason.
+//!   An `obsolete` may also cite the file that held its scope at that scope's seen
+//!   commit when the pin carries nothing at that path: the file's absence at the pin
+//!   is the claim being made, so the citation names the code the finding was written
+//!   about. A `resolve` keeps needing a regular file at the pin.
 //! - A closure needs verifiable evidence: `resolve` and `obsolete` are refused
 //!   `evidence_not_verifiable` unless one of their evidence ids is such a citation.
 //!   An opaque identifier with a reason is still accepted beside one, and remains the
@@ -524,19 +529,23 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
 /// FR-27's evidence grammar has three forms, stated here once:
 ///
 /// - **a commit reference**: 7 to 64 hex digits, resolved as an *object prefix*, not
-///   as a revision. A branch or tag whose name is hex digits is not an object id,
-///   so it names nothing here, and the prefix must name exactly one commit object:
-///   the job's pinned commit.
+///   as a revision. A branch or tag whose name is hex digits is not an object id, so
+///   it names nothing here, and the prefix must name exactly one object of any kind
+///   and that object must be the job's pinned commit: a prefix a blob, a tree or a
+///   second commit also matches is ambiguous in the repository and names no single
+///   object, however many of its matches happen to be commits. A full-length id is
+///   compared with the pin directly, in either case.
 /// - **`<full pinned sha>:<path>`**: a plain repository-relative path that the
 ///   pinned commit's tree really carries, which is the only other form that binds
 ///   evidence to that commit.
 /// - **any other identifier**: an opaque engine identifier. It is accepted only
 ///   beside a non-empty reason, because nothing about it binds it to a commit.
 ///
-/// What this proves: the evidence names the pinned commit, and a cited path is a
-/// regular file the pin's tree carries — so the reviewer looked at code that is
-/// really there at the pin. A directory, a gitlink and a symlink are not that file:
-/// a symlink is a link target, and this slice never follows one to claim otherwise.
+/// What this proves: the evidence names the pinned commit unambiguously, and a cited
+/// path is a regular file the pin's tree carries — so the reviewer looked at code
+/// that is really there at the pin. A directory, a gitlink and a symlink are not that
+/// file: a symlink is a link target, and this slice never follows one to claim
+/// otherwise.
 /// What it does not prove: that the fix is right. A file existing at the pin says
 /// where the reviewer looked, not that what the reviewer says about it holds, and an
 /// opaque identifier proves nothing about the commit at all.

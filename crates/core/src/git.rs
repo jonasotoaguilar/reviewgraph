@@ -352,27 +352,38 @@ pub fn commit_entry(repo: &Path, commit: &str, path: &str) -> Result<Option<Tree
     Ok(None)
 }
 
-/// The full object ids of the commits one hex object prefix names.
+/// The full ids of every object one hex prefix names, whatever its kind.
 ///
 /// The prefix is resolved as an object prefix (`git rev-parse --disambiguate`),
 /// never as a revision: a branch or tag whose name happens to be hex digits is not
-/// an object id and names nothing here. Only commit objects are returned, so a
-/// prefix that also matches a blob or a tree still names the one commit it
-/// matches. Hex digits are case-insensitive, as they are to Git itself.
-pub fn commit_objects(repo: &Path, prefix: &str) -> Result<Vec<String>, Error> {
-    let listing = git_text(repo, &["rev-parse", &format!("--disambiguate={prefix}")])?;
-    let mut commits = Vec::new();
-    for id in listing
+/// an object id and names nothing here. Every object kind is listed, so a prefix
+/// shared by a commit and a blob names two objects and not one; a caller that needs
+/// an unambiguous id must therefore require exactly one entry here, not one entry of
+/// the kind it hoped for. A prefix Git cannot read names no object at all. Hex
+/// digits are case-insensitive, as they are to Git itself.
+pub fn objects(repo: &Path, prefix: &str) -> Result<Vec<String>, Error> {
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", &format!("--disambiguate={prefix}")])
+        .output()?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let listing = String::from_utf8(output.stdout).map_err(|_| Error::Git {
+        command: format!("git rev-parse --disambiguate={prefix}"),
+        stderr: "output is not valid UTF-8".to_owned(),
+    })?;
+    let mut ids: Vec<String> = listing
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-    {
-        if git_text(repo, &["cat-file", "-t", id])?.trim() == "commit" {
-            commits.push(id.to_owned());
-        }
-    }
-    commits.sort();
-    Ok(commits)
+        .map(str::to_owned)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// Whether `ancestor` is reachable from `descendant`; a commit reaches itself.

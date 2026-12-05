@@ -65,7 +65,7 @@ use reviewgraph_core::reconcile::{
 };
 use reviewgraph_core::route::{RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
-use reviewgraph_core::{commit_entry, commit_objects, is_ancestor};
+use reviewgraph_core::{commit_entry, is_ancestor, objects};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -3257,7 +3257,8 @@ fn evidence_check(
     evidence: &[String],
     reason: Option<&str>,
     commit: &str,
-    scopes: &[String],
+    scopes: &[SymbolScope],
+    kind: OperationKind,
 ) -> Result<EvidenceCheck, Error> {
     let mut check = EvidenceCheck::default();
     for evidence_id in evidence {
@@ -3276,12 +3277,7 @@ fn evidence_check(
                 continue;
             }
         };
-        // An object prefix, never a revision: a branch or tag whose name is hex
-        // digits is not an object id, and a prefix that also matches another object
-        // only binds when the one commit it names is this pin. An empty or malformed
-        // commit half names no commit at all.
-        let commits = commit_objects(repo, sha).map_err(Error::CommittedTree)?;
-        if commits.len() != 1 || commits[0] != commit {
+        if !bound_to_pin(repo, sha, commit)? {
             check.refusal.get_or_insert(EVIDENCE_NOT_AT_COMMIT_REASON);
             continue;
         }
@@ -3297,19 +3293,50 @@ fn evidence_check(
             continue;
         }
         let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
-        if !entry.is_some_and(|entry| entry.path == path && entry.is_regular_file()) {
-            check.refusal.get_or_insert(EVIDENCE_PATH_NOT_FOUND_REASON);
+        let scope = scopes
+            .iter()
+            .find(|scope| scope_file(&scope.symbol) == Some(path));
+        if entry.is_some_and(|entry| entry.path == path && entry.is_regular_file()) {
+            // A citation is about the finding it is attached to, so the file it names
+            // is one of the finding's own scopes — not merely a file the pin has.
+            match scope {
+                Some(_) => check.cited = true,
+                None => {
+                    check.refusal.get_or_insert(EVIDENCE_NOT_IN_SCOPE_REASON);
+                }
+            }
             continue;
         }
-        // A citation is about the finding it is attached to, so the file it names is
-        // one of the finding's own scopes — not merely a file the pin happens to have.
-        if !scopes.iter().any(|scope| scope_file(scope) == Some(path)) {
-            check.refusal.get_or_insert(EVIDENCE_NOT_IN_SCOPE_REASON);
-            continue;
+        // An absence at the pin is the claim an `obsolete` makes, so it may cite the
+        // file that held its scope before it disappeared: the path has to be one of
+        // the finding's own scopes and a regular file at the commit that scope was
+        // seen at, and the pin has to carry nothing there at all.
+        if let Some(scope) = scope.filter(|_| kind == OperationKind::Obsolete) {
+            let seen =
+                commit_entry(repo, &scope.seen_commit, path).map_err(Error::CommittedTree)?;
+            if seen.is_some_and(|seen| seen.path == path && seen.is_regular_file()) {
+                check.cited = true;
+                continue;
+            }
         }
-        check.cited = true;
+        check.refusal.get_or_insert(EVIDENCE_PATH_NOT_FOUND_REASON);
     }
     Ok(check)
+}
+
+/// Whether one hex evidence id names exactly the pinned commit, unambiguously.
+///
+/// A full-length id is compared with the pin directly, in either case. An
+/// abbreviation is resolved as an object prefix and must name exactly one object,
+/// and that object must be the pin: a prefix that also matches a blob, a tree or
+/// another commit is ambiguous in the repository and names no single object, however
+/// many of its matches happen to be commits.
+fn bound_to_pin(repo: &Path, sha: &str, commit: &str) -> Result<bool, Error> {
+    if commit_reference(sha) && sha.len() >= commit.len() && sha.eq_ignore_ascii_case(commit) {
+        return Ok(true);
+    }
+    let named = objects(repo, sha).map_err(Error::CommittedTree)?;
+    Ok(named.len() == 1 && named[0] == commit)
 }
 
 /// What one evidence list says about a claim.
@@ -3470,12 +3497,19 @@ fn apply_operation(
         let scope = proposed.scope.clone();
         // A create proposes a finding rather than closing one, so it needs no
         // citation; a malformed citation is still malformed for every operation.
+        let created = SymbolScope {
+            symbol: scope.clone(),
+            seen_commit: job.commit.clone(),
+            seen_hash: None,
+            origin: SYMBOL_PRIMARY.to_owned(),
+        };
         let checked = evidence_check(
             repo,
             &operation.evidence_ids,
             operation.reason.as_deref(),
             &job.commit,
-            std::slice::from_ref(&scope),
+            std::slice::from_ref(&created),
+            OperationKind::Create,
         )?;
         if let Some(rejection) = checked.refusal {
             return record(
@@ -3653,7 +3687,8 @@ fn apply_operation(
         &operation.evidence_ids,
         operation.reason.as_deref(),
         &job.commit,
-        &finding.symbols,
+        &symbol_scopes(connection, &finding.id)?,
+        operation.kind,
     )?;
     if let Some(rejection) = evidence.refusal {
         return refuse(&finding, rejection);

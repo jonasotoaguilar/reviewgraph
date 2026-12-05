@@ -4646,3 +4646,380 @@ fn an_obsolete_without_a_verifiable_citation_is_refused() {
     );
     assert_eq!(finding_state(database.path(), &gone.id).0, "obsolete");
 }
+
+/// Import blobs into this repository in one `git fast-import` stream, so a large
+/// batch costs one process.
+fn import_blobs(repo: &Path, from: usize, count: usize) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut stream = String::new();
+    for index in from..from + count {
+        let content = format!("rg-collision-{index}");
+        stream.push_str(&format!("blob\ndata {}\n{}\n", content.len(), content));
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start git fast-import");
+    child
+        .stdin
+        .as_mut()
+        .expect("the import stream")
+        .write_all(stream.as_bytes())
+        .expect("write the import stream");
+    let status = child.wait().expect("finish git fast-import");
+    assert!(status.success(), "git fast-import failed");
+}
+
+/// The id of a blob in this repository that shares `prefix` with another object.
+///
+/// Git resolves an object prefix of four or more hex digits, so a four-digit prefix
+/// of the pin that a blob also matches makes the prefix ambiguous across object
+/// kinds — the case a commit-only listing answered as if it were unique. Blobs are
+/// imported in batches until one shares the prefix; each batch is one process.
+fn blob_sharing(repo: &Path, prefix: &str) -> String {
+    let mut imported = 0usize;
+    for _ in 0..8 {
+        import_blobs(repo, imported, 1 << 16);
+        imported += 1 << 16;
+        let listing = git(repo, &["cat-file", "--batch-all-objects", "--batch-check"]);
+        for line in listing.lines() {
+            let mut fields = line.split(' ');
+            let (Some(id), Some(kind)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if kind == "blob" && id.starts_with(prefix) {
+                return id.to_owned();
+            }
+        }
+    }
+    panic!("no blob shares `{prefix}` after eight batches");
+}
+
+#[test]
+fn an_abbreviated_id_shared_by_the_pin_and_a_blob_names_no_single_object() {
+    // `loose` changes too, so a finding seen at the pin for it is shown and its code
+    // is unchanged.
+    let fixture = build_fixture(API_HEAD, LOOSE_CHANGED);
+    let mut database = fixture.database();
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let prefix = fixture.head[..4].to_owned();
+    let blob = blob_sharing(fixture.repo(), &prefix);
+    let named = git(
+        fixture.repo(),
+        &["rev-parse", &format!("--disambiguate={prefix}")],
+    );
+    assert!(
+        named.lines().any(|line| line.trim() == fixture.head),
+        "the prefix names the pin: {named}"
+    );
+    assert!(
+        named.lines().any(|line| line.trim() == blob),
+        "the prefix names a blob too: {named}"
+    );
+
+    let target = finding(
+        &mut database,
+        &fixture,
+        "target",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    // Seen at the pin, so its code is exactly what the pin holds.
+    let steady = record_finding_at(
+        &mut database,
+        &fixture.candidate.id,
+        &fixture.head,
+        "steady",
+        "open",
+        "src/loose.ts",
+        "loose",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "target");
+    let ambiguous = format!("{prefix}:src/api.ts");
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "resolve",
+                "target",
+                &shown,
+                &[&ambiguous],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(EVIDENCE_NOT_AT_COMMIT_REASON),
+        "a prefix a blob also matches names no single object"
+    );
+    assert_eq!(finding_state(database.path(), &target.id).0, "open");
+
+    // A prefix that names only the pin is still a citation, and so is the full id.
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let shown = fingerprint_of(&read, "target");
+    let unique = format!("{}:src/api.ts", &fixture.head[..9]);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![operation(
+                "resolve",
+                "target",
+                &shown,
+                &[&unique],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("a unique prefix is a citation");
+    assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
+
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let shown = fingerprint_of(&read, "steady");
+    let full = format!("{}:src/loose.ts", fixture.head);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![operation(
+                "resolve",
+                "steady",
+                &shown,
+                &[&full],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("the full id is a citation");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(CODE_UNCHANGED_REASON),
+        "the full pin id is accepted, and the unchanged code is what refuses"
+    );
+    assert_eq!(finding_state(database.path(), &steady.id).0, "open");
+}
+
+#[test]
+fn an_obsolete_does_not_close_on_an_ambiguous_citation() {
+    let fixture = removal_fixture();
+    let mut database = fixture.database();
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let prefix = fixture.head[..4].to_owned();
+    let blob = blob_sharing(fixture.repo(), &prefix);
+    assert_ne!(blob, fixture.head);
+    let gone = finding(
+        &mut database,
+        &fixture,
+        "gone",
+        "open",
+        "src/api.ts",
+        "target",
+    );
+    let read = read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    let shown = fingerprint_of(&read, "gone");
+    let ambiguous = format!("{prefix}:src/api.ts");
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![operation(
+                "obsolete",
+                "gone",
+                &shown,
+                &[&ambiguous],
+                Some("the symbol no longer exists at this commit"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(EVIDENCE_NOT_AT_COMMIT_REASON),
+        "a citation that names no single object cannot close a finding"
+    );
+    assert_eq!(finding_state(database.path(), &gone.id).0, "open");
+
+    // The same pin, cited by a prefix that names only it, still closes the finding.
+    let token = next_claim(&mut database, &fixture.job);
+    let read = read_history(&mut database, &fixture, &fixture.job, &token);
+    let shown = fingerprint_of(&read, "gone");
+    let unique = format!("{}:src/api.ts", &fixture.head[..9]);
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &token,
+            &submission(vec![operation(
+                "obsolete",
+                "gone",
+                &shown,
+                &[&unique],
+                Some("the symbol no longer exists at this commit"),
+            )]),
+        )
+        .expect("an unambiguous citation is what a closure needs");
+    assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
+    assert_eq!(finding_state(database.path(), &gone.id).0, "obsolete");
+}
+
+#[test]
+fn an_obsolete_may_cite_the_file_that_held_its_scope_before_it_disappeared() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", API_BASE);
+    write(repo, "src/loose.ts", LOOSE);
+    write(repo, "src/odd.ts/inner.ts", "export const inner = 1;\n");
+    let base = commit(repo, "base");
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    // The pin deletes the files that held the scopes, which is exactly the change an
+    // obsolete reports.
+    fs::remove_file(repo.join("src/api.ts")).expect("delete the file");
+    fs::remove_file(repo.join("src/odd.ts/inner.ts")).expect("delete the directory entry");
+    write(repo, "src/loose.ts", LOOSE_CHANGED);
+    let head = commit(repo, "delete the files the scopes were seen in");
+    database
+        .submit_job(&candidate.id, &head, "review.security")
+        .expect("submit the job");
+    let (job, token) = claim_of(&mut database);
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute("UPDATE jobs SET max_attempts = 1000", [])
+            .expect("widen the attempt limit");
+    }
+    let gone = record_finding_with(
+        &mut database,
+        &candidate.id,
+        &base,
+        "gone",
+        "open",
+        &[&symbol_id("src/api.ts", "target")],
+    );
+    let ghostly = record_finding_with(
+        &mut database,
+        &candidate.id,
+        &base,
+        "ghostly",
+        "open",
+        &[
+            &symbol_id("src/ghost.ts", "ghost"),
+            &symbol_id("src/odd.ts", "ghost"),
+            // One scope this change reaches, so the read shows the finding at all.
+            &symbol_id("src/loose.ts", "loose"),
+        ],
+    );
+    let citation = format!("{head}:src/api.ts");
+
+    // A resolve has to read the code at the pin, so a file the pin no longer has is
+    // no citation for it.
+    let read = read_history(&mut database, repo, &job, &token);
+    let shown = fingerprint_of(&read, "gone");
+    let reconciliation = database
+        .reconcile(
+            repo,
+            &job.id,
+            &token,
+            &submission(vec![operation(
+                "resolve",
+                "gone",
+                &shown,
+                &[&citation],
+                Some("the guard is in place now"),
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        reconciliation.transitions[0].rejection_reason.as_deref(),
+        Some(EVIDENCE_PATH_NOT_FOUND_REASON),
+        "a resolve needs a regular file at the pin"
+    );
+    assert_eq!(finding_state(database.path(), &gone.id).0, "open");
+
+    // An obsolete claims the absence, so it may cite the file as it was seen, and the
+    // disappearing code is what closes the finding.
+    let token = next_claim(&mut database, &job);
+    let read = read_history(&mut database, repo, &job, &token);
+    let shown = fingerprint_of(&read, "gone");
+    let reconciliation = database
+        .reconcile(
+            repo,
+            &job.id,
+            &token,
+            &submission(vec![operation(
+                "obsolete",
+                "gone",
+                &shown,
+                &[&citation],
+                Some("the symbol no longer exists at this commit"),
+            )]),
+        )
+        .expect("the file that held the scope is a citation for an obsolete");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    assert_eq!(finding_state(database.path(), &gone.id).0, "obsolete");
+
+    // A path no commit ever carried as a regular file is no citation, and neither is
+    // a path that was a directory when the scope was seen.
+    for path in ["src/ghost.ts", "src/odd.ts"] {
+        let token = next_claim(&mut database, &job);
+        let read = read_history(&mut database, repo, &job, &token);
+        let shown = fingerprint_of(&read, "ghostly");
+        let absent = format!("{head}:{path}");
+        let reconciliation = database
+            .reconcile(
+                repo,
+                &job.id,
+                &token,
+                &submission(vec![operation(
+                    "obsolete",
+                    "ghostly",
+                    &shown,
+                    &[&absent],
+                    Some("the symbol no longer exists at this commit"),
+                )]),
+            )
+            .expect("the refusal is data");
+        assert_eq!(
+            reconciliation.transitions[0].rejection_reason.as_deref(),
+            Some(EVIDENCE_PATH_NOT_FOUND_REASON),
+            "`{path}` was never a regular file at the commit that saw the scope"
+        );
+        assert_eq!(finding_state(database.path(), &ghostly.id).0, "open");
+    }
+}
