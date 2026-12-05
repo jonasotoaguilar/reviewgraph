@@ -1885,7 +1885,7 @@ fn record_coverage(args: &CoverageRecordArgs) -> Result<CoverageRecordReport, Fa
             .judgement
             .outcome
             .map(reviewgraph_core::catalog::Outcome::as_str),
-        catalog_version: recorded.judgement.catalog_version,
+        check_version: recorded.judgement.check_version,
         judged_commit: recorded.judgement.judged_commit,
         evidence: recorded.judgement.evidence,
         symbols: recorded.judgement.symbols,
@@ -2439,11 +2439,11 @@ fn print_coverage_human(report: &CoverageReport) {
     println!("candidate {}", report.candidate_id);
     for unit in &report.units {
         println!(
-            "unit {} {} judged {} catalog {} state {}",
+            "unit {} {} judged {} version {} state {}",
             unit.check,
             unit.outcome.unwrap_or("unreviewed"),
             unit.judged_commit,
-            unit.catalog_version,
+            unit.check_version,
             unit.state
         );
         if let Some(reason) = &unit.stale_reason {
@@ -3660,7 +3660,7 @@ struct CoverageUnitReport {
     /// The recorded outcome; `None` is an unreviewed unit, never a pass.
     outcome: Option<&'static str>,
     judged_commit: String,
-    catalog_version: u32,
+    check_version: String,
     state: &'static str,
     stale_reason: Option<String>,
     evidence: Vec<String>,
@@ -3678,7 +3678,7 @@ impl From<reviewgraph_storage::CoverageUnit> for CoverageUnitReport {
                 .outcome
                 .map(reviewgraph_core::catalog::Outcome::as_str),
             judged_commit: unit.judgement.judged_commit,
-            catalog_version: unit.judgement.catalog_version,
+            check_version: unit.judgement.check_version,
             state: unit.state.name(),
             stale_reason: unit.staleness.as_ref().map(Staleness::message),
             evidence: unit.judgement.evidence,
@@ -3697,7 +3697,7 @@ struct CoverageRecordReport {
     candidate_id: String,
     check: String,
     outcome: Option<&'static str>,
-    catalog_version: u32,
+    check_version: String,
     judged_commit: String,
     evidence: Vec<String>,
     symbols: Vec<String>,

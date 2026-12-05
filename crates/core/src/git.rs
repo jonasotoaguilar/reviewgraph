@@ -1,6 +1,6 @@
 //! Committed-tree access: read exact blobs of one commit, never the worktree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -77,6 +77,45 @@ pub fn read_committed_sources(
     }
 
     Ok(CommittedSources { commit, files })
+}
+
+/// Every path in one commit's tree, as committed.
+///
+/// The listing comes from `git ls-tree`, so staged, unstaged and untracked worktree
+/// state never takes part. A path that is not valid UTF-8 cannot be named by a source
+/// literal, so it is skipped instead of failing the listing.
+pub fn committed_paths(repo: &Path, rev: &str) -> Result<BTreeSet<String>, Error> {
+    let commit = resolve_commit(repo, rev)?;
+    let listing = git_output(
+        repo,
+        &["ls-tree", "--full-tree", "-r", "--name-only", "-z", &commit],
+    )?;
+    Ok(listing
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The exact committed text of one tracked file, or `None` when the commit has no
+/// such file or its blob is not UTF-8.
+///
+/// The text is the committed blob, never the worktree file: a dependency read is a
+/// fact about the judged commit alone.
+pub fn committed_text(repo: &Path, rev: &str, path: &str) -> Result<Option<String>, Error> {
+    let commit = resolve_commit(repo, rev)?;
+    let spec = format!("{commit}:{path}");
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "blob", &spec])
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(output.stdout).ok())
 }
 
 /// How one path changed between two commits, as Git reports it.

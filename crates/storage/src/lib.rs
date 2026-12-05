@@ -41,11 +41,12 @@
 //! never transitioned.
 //!
 //! Coverage is tracked per check and candidate: one current unit per pair, with the
-//! catalog version, judged commit, outcome, evidence and the dependencies the
-//! check's `invalidation` field declares at judging time. The state a read reports
-//! is derived, never written: a unit is stale when the check's catalog version moved
-//! or a recorded dependency changed between the judged commit and the candidate's
-//! head, and a superseded judgement is kept in history instead of being overwritten.
+//! check's own version (the digest of its definition), judged commit, outcome,
+//! evidence and the dependencies the check's `invalidation` field declares at judging
+//! time. The state a read reports is derived, never written: a unit is stale when the
+//! check's definition version moved or a recorded dependency changed between the
+//! judged commit and the candidate's head, and a superseded judgement is kept in
+//! history instead of being overwritten.
 //! The router refuses a plan that names a stale check, because an old verdict is not
 //! a current one.
 //!
@@ -67,6 +68,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
+use reviewgraph_core::paths::{PathKind, literal_strings, path_kinds, resolve_read};
 use reviewgraph_core::reconcile::{
     ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
     CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
@@ -81,7 +83,9 @@ use reviewgraph_core::reconcile::{
 };
 use reviewgraph_core::route::{self, ChangeEvidence, RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
-use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects};
+use reviewgraph_core::{
+    ChangeImpact, commit_entry, committed_paths, committed_text, is_ancestor, objects,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -568,14 +572,21 @@ CREATE INDEX routing_refusals_by_job
 
 /// Schema version fourteen: the coverage units of FR-28 and their invalidation.
 ///
-/// A unit row is one current judgement of one check for one candidate: the catalog
-/// version it was judged under, the commit it was judged at, its outcome and the
-/// evidence it rests on. The outcome is nullable because a unit can exist before it
-/// is judged; a NULL is `unreviewed`, never a pass. A dependency row is one symbol
-/// identity (`{file}#{name}`) or one repository-relative path the judgement rests on,
-/// recorded from what the check's `invalidation` field declares at judging time. The
-/// state a read reports — current, stale or unreviewed — is derived from those rows
-/// and the pinned commits; no read rewrites a unit.
+/// A unit row is one current judgement of one check for one candidate: the check's
+/// own version it was judged under, the commit it was judged at, its outcome and the
+/// evidence it rests on. The version is the digest of that check's definition
+/// (`CheckRecord::version`), not a catalog-wide constant, so editing one check
+/// invalidates only the units that depend on it. The outcome is nullable because a
+/// unit can exist before it is judged; a NULL is `unreviewed`, never a pass. A
+/// dependency row is one symbol identity (`{file}#{name}`) or one repository-relative
+/// path the judgement rests on, selected from what the check's `invalidation` field
+/// declares at judging time, including the paths a selected file reads. The state a
+/// read reports — current, stale or unreviewed — is derived from those rows and the
+/// pinned commits; no read rewrites a unit.
+///
+/// This version is still unmerged and is written in place: a store created by the
+/// earlier schema-14 build of this slice stores `catalog_version` instead of
+/// `check_version` and must be recreated.
 ///
 /// The history tables keep every superseded judgement with the dependencies and
 /// evidence it rested on, so replacing a verdict never erases what was believed
@@ -587,7 +598,7 @@ CREATE TABLE coverage_units (
     repository_id INTEGER NOT NULL REFERENCES repositories (id),
     candidate_id TEXT NOT NULL REFERENCES candidates (id),
     check_id TEXT NOT NULL,
-    catalog_version INTEGER NOT NULL,
+    check_version TEXT NOT NULL,
     judged_commit TEXT NOT NULL,
     outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
     recorded_at TEXT NOT NULL,
@@ -614,7 +625,7 @@ CREATE TABLE coverage_history (
     repository_id INTEGER NOT NULL REFERENCES repositories (id),
     candidate_id TEXT NOT NULL,
     check_id TEXT NOT NULL,
-    catalog_version INTEGER NOT NULL,
+    check_version TEXT NOT NULL,
     judged_commit TEXT NOT NULL,
     outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
     recorded_at TEXT NOT NULL,
@@ -1010,7 +1021,7 @@ pub enum CoverageState {
     Unreviewed,
     /// The judgement was made at the current head from current dependencies.
     Current,
-    /// A dependency or the check's catalog version moved after the judgement.
+    /// A dependency or the check's definition version moved after the judgement.
     Stale,
 }
 
@@ -1028,12 +1039,17 @@ impl CoverageState {
 /// Why a recorded judgement no longer describes the pinned head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Staleness {
-    /// The check's record carries a version other than the one it was judged under.
-    CatalogVersion {
-        /// The version recorded with the judgement.
-        judged: u32,
-        /// The version the installed record carries now.
-        installed: u32,
+    /// The check's definition changed since the judgement.
+    CheckVersion {
+        /// The digest recorded with the judgement.
+        judged: String,
+        /// The digest the installed check carries now.
+        installed: String,
+    },
+    /// The check the judgement was made under is no longer installed.
+    Retired {
+        /// The digest recorded with the judgement.
+        judged: String,
     },
     /// A symbol identity the judgement depended on changed after it was judged.
     Symbol {
@@ -1051,8 +1067,11 @@ impl Staleness {
     /// The stable reason this staleness reports, naming what moved.
     pub fn message(&self) -> String {
         match self {
-            Staleness::CatalogVersion { judged, installed } => format!(
-                "catalog version {judged} was installed when it was judged, but version {installed} is installed now"
+            Staleness::CheckVersion { judged, installed } => format!(
+                "the check's definition changed: version {installed} is installed, {judged} was judged"
+            ),
+            Staleness::Retired { judged } => format!(
+                "the check is no longer installed; the judgement was made under version {judged}"
             ),
             Staleness::Symbol { id } => format!("`{id}` changed after the judgement"),
             Staleness::File { path } => format!("`{path}` changed after the judgement"),
@@ -1064,17 +1083,17 @@ impl Staleness {
 ///
 /// The outcome is `None` for a unit that exists but was never judged; that is
 /// `unreviewed`, and it is never a pass. `symbols` and `files` are the concrete
-/// dependencies of the change at the scope the check's `invalidation` field
-/// declares at judging time, so `not_applicable` and `inconclusive` rest on the
-/// same evidence a `passed` would.
+/// dependencies of the reviewed change at the scope the check's `invalidation`
+/// field declares at judging time, plus the paths a selected file reads, so
+/// `not_applicable` and `inconclusive` rest on the same evidence a `passed` would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageJudgement {
     /// Candidate the judgement belongs to.
     pub candidate_id: String,
     /// The check whose unit this is.
     pub check: String,
-    /// The catalog version of that check when the judgement was recorded.
-    pub catalog_version: u32,
+    /// The check's own version (the digest of its definition) when it was judged.
+    pub check_version: String,
     /// The commit the unit was judged at.
     pub judged_commit: String,
     /// The recorded outcome; `None` is an unreviewed unit.
@@ -3075,11 +3094,12 @@ impl Database {
             });
         }
         let surface = change_surface(self.repository.common_dir(), &stored.base_commit, commit)?;
-        let (symbols, files) = declared_dependencies(record, &surface);
+        let (symbols, files) =
+            declared_dependencies(self.repository.common_dir(), commit, record, &surface)?;
         let mut judgement = CoverageJudgement {
             candidate_id: candidate.to_owned(),
             check: check.to_owned(),
-            catalog_version: record.version,
+            check_version: record.version(),
             judged_commit: commit.to_owned(),
             outcome: Some(outcome),
             evidence: evidence.iter().map(|id| (*id).to_owned()).collect(),
@@ -3101,14 +3121,14 @@ impl Database {
         }
         if duplicate_of.is_none() && historical {
             // A repeated historical submission is the same judgement, so it does
-            // not grow the history either.
-            if let Some(stored_history) =
-                latest_coverage_history(&transaction, repository_id, candidate, check)?
-            {
-                if same_judgement(&stored_history, &judgement) {
-                    duplicate_of = Some(stored_history);
-                }
-            }
+            // not grow the history either, whichever judgement superseded it.
+            duplicate_of = matching_coverage_history(
+                &transaction,
+                repository_id,
+                candidate,
+                check,
+                &judgement,
+            )?;
         }
         if let Some(stored) = duplicate_of {
             transaction.commit()?;
@@ -3122,11 +3142,11 @@ impl Database {
             insert_coverage_history(&transaction, repository_id, Some(unit_id), &previous)?;
             transaction.execute(
                 "UPDATE coverage_units
-                    SET catalog_version = ?1, judged_commit = ?2, outcome = ?3,
+                    SET check_version = ?1, judged_commit = ?2, outcome = ?3,
                         recorded_at = ?4
                   WHERE id = ?5",
                 params![
-                    judgement.catalog_version,
+                    judgement.check_version,
                     judgement.judged_commit,
                     judgement.outcome.map(Outcome::as_str),
                     judgement.recorded_at,
@@ -3137,14 +3157,14 @@ impl Database {
         } else {
             transaction.execute(
                 "INSERT INTO coverage_units
-                    (repository_id, candidate_id, check_id, catalog_version, judged_commit,
+                    (repository_id, candidate_id, check_id, check_version, judged_commit,
                      outcome, recorded_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     repository_id,
                     judgement.candidate_id,
                     judgement.check,
-                    judgement.catalog_version,
+                    judgement.check_version,
                     judgement.judged_commit,
                     judgement.outcome.map(Outcome::as_str),
                     judgement.recorded_at
@@ -5800,17 +5820,28 @@ fn change_surface(repo: &Path, from: &str, to: &str) -> Result<ChangeSurface, Er
     })
 }
 
-/// The dependencies a judgement records: the change surface at the scope the
+/// The dependencies a judgement records: the reviewed change at the scope the
 /// check's `invalidation` field declares.
 ///
-/// A check that declares symbol scopes depends on the changed symbols and not on
-/// the files that held them; one that declares file scopes depends on the paths and
-/// not on the symbols. Either list can be empty when the change shows nothing at
-/// that scope, and an empty list depends on nothing there.
+/// Each declared dependency selects from the change the judgement was made on, never
+/// from the whole repository: a changed definition is a dependency when its file
+/// shows a path kind the check names, and a changed path is one when it shows that
+/// kind. So a test check depends on the tests and fixtures the change touched, a
+/// rollback check on its migrations and format definitions, and neither on an
+/// unrelated note that also happened to change.
+///
+/// A selected file that reads a path makes that path a dependency too, because
+/// editing the fixture a test reads invalidates the test's judgement even though the
+/// fixture itself was not part of the change. The rule is one hop and deliberately
+/// generous: every quoted run is a candidate, and one that resolves to a tracked file
+/// at the judged commit is recorded. Over-reporting a dependency costs one re-review;
+/// missing one leaves a stale verdict looking current.
 fn declared_dependencies(
+    repo: &Path,
+    commit: &str,
     record: &catalog::CheckRecord,
     surface: &ChangeSurface,
-) -> (Vec<String>, Vec<String>) {
+) -> Result<(Vec<String>, Vec<String>), Error> {
     let kinds: BTreeSet<DependencyKind> = record
         .invalidation
         .iter()
@@ -5818,22 +5849,77 @@ fn declared_dependencies(
         .flatten()
         .copied()
         .collect();
-    let symbols = if kinds.contains(&DependencyKind::Symbol) {
-        surface.symbols.clone()
-    } else {
-        Vec::new()
-    };
-    let files = if kinds.contains(&DependencyKind::File) {
-        surface.files.clone()
-    } else {
-        Vec::new()
-    };
-    (symbols, files)
+    let symbols: Vec<String> = surface
+        .symbols
+        .iter()
+        .filter(|id| symbol_selected(&kinds, id))
+        .cloned()
+        .collect();
+    let mut files: BTreeSet<String> = surface
+        .files
+        .iter()
+        .filter(|path| file_selected(&kinds, path))
+        .cloned()
+        .collect();
+    if kinds.iter().any(|kind| kind.selects_files()) && !files.is_empty() {
+        let tracked = committed_paths(repo, commit).map_err(Error::CommittedTree)?;
+        let readers: Vec<String> = files.iter().cloned().collect();
+        for reader in readers {
+            let Some(text) = committed_text(repo, commit, &reader).map_err(Error::CommittedTree)?
+            else {
+                continue;
+            };
+            for literal in literal_strings(&text) {
+                if let Some(path) = resolve_read(&reader, literal, &tracked) {
+                    files.insert(path);
+                }
+            }
+        }
+    }
+    Ok((symbols, files.into_iter().collect()))
+}
+
+/// Whether one changed definition identity is a dependency of `kinds`.
+fn symbol_selected(kinds: &BTreeSet<DependencyKind>, id: &str) -> bool {
+    let file = id.rsplit_once('#').map(|(file, _)| file).unwrap_or(id);
+    let kinds_of_file = path_kinds(file);
+    kinds.iter().any(|kind| match kind {
+        DependencyKind::Symbols => true,
+        DependencyKind::TestSymbols => kinds_of_file.contains(&PathKind::Test),
+        DependencyKind::SourceSymbols => {
+            !kinds_of_file.contains(&PathKind::Test)
+                && !kinds_of_file.contains(&PathKind::Migration)
+                && !kinds_of_file.contains(&PathKind::Format)
+        }
+        DependencyKind::FormatSymbols => {
+            kinds_of_file.contains(&PathKind::Migration)
+                || kinds_of_file.contains(&PathKind::Format)
+        }
+        _ => false,
+    })
+}
+
+/// Whether one changed path is a dependency of `kinds`.
+fn file_selected(kinds: &BTreeSet<DependencyKind>, path: &str) -> bool {
+    let kinds_of_file = path_kinds(path);
+    kinds.iter().any(|kind| match kind {
+        DependencyKind::TestFiles => kinds_of_file.contains(&PathKind::Test),
+        DependencyKind::FormatFiles => {
+            kinds_of_file.contains(&PathKind::Migration)
+                || kinds_of_file.contains(&PathKind::Format)
+        }
+        DependencyKind::ConfigurationFiles => kinds_of_file.contains(&PathKind::Configuration),
+        DependencyKind::DocumentationFiles => kinds_of_file.contains(&PathKind::Documentation),
+        DependencyKind::FixtureFiles => kinds_of_file.contains(&PathKind::Fixture),
+        DependencyKind::BenchmarkFiles => kinds_of_file.contains(&PathKind::Benchmark),
+        DependencyKind::SloFiles => kinds_of_file.contains(&PathKind::Slo),
+        _ => false,
+    })
 }
 
 /// Whether two judgements record the same thing, so a repeat writes nothing.
 fn same_judgement(stored: &CoverageJudgement, submitted: &CoverageJudgement) -> bool {
-    stored.catalog_version == submitted.catalog_version
+    stored.check_version == submitted.check_version
         && stored.judged_commit == submitted.judged_commit
         && stored.outcome == submitted.outcome
         && stored.evidence == submitted.evidence
@@ -5848,7 +5934,7 @@ fn select_coverage_judgements(
     candidate_id: &str,
 ) -> Result<Vec<(i64, CoverageJudgement)>, Error> {
     let mut statement = connection.prepare(
-        "SELECT id, check_id, catalog_version, judged_commit, outcome, recorded_at
+        "SELECT id, check_id, check_version, judged_commit, outcome, recorded_at
            FROM coverage_units
           WHERE repository_id = ?1 AND candidate_id = ?2
           ORDER BY check_id",
@@ -5858,7 +5944,7 @@ fn select_coverage_judgements(
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
+                row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
@@ -5866,7 +5952,7 @@ fn select_coverage_judgements(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut judgements = Vec::with_capacity(rows.len());
-    for (unit_id, check, catalog_version, judged_commit, outcome, recorded_at) in rows {
+    for (unit_id, check, check_version, judged_commit, outcome, recorded_at) in rows {
         let symbols = stored_coverage_dependencies(connection, unit_id)?;
         let files = stored_coverage_files(connection, unit_id)?;
         let evidence = stored_coverage_evidence(connection, "coverage_evidence", unit_id)?;
@@ -5875,8 +5961,7 @@ fn select_coverage_judgements(
             CoverageJudgement {
                 candidate_id: candidate_id.to_owned(),
                 check,
-                catalog_version: u32::try_from(catalog_version)
-                    .expect("a stored catalog version is a u32"),
+                check_version,
                 judged_commit,
                 outcome: stored_outcome(outcome),
                 evidence,
@@ -5910,48 +5995,66 @@ fn stored_outcome(outcome: Option<String>) -> Option<Outcome> {
     })
 }
 
-/// The newest judgement kept in the history tables for one unit.
-fn latest_coverage_history(
+/// Any judgement kept in the history tables for one unit that records `submitted`.
+///
+/// Every history row is compared, not merely the newest one: a judgement the unit
+/// already holds is idempotent however many other judgements superseded it since, so
+/// a retry cannot grow the history with a copy of what is already there.
+fn matching_coverage_history(
     connection: &Connection,
     repository_id: i64,
     candidate_id: &str,
     check: &str,
+    submitted: &CoverageJudgement,
 ) -> Result<Option<CoverageJudgement>, Error> {
-    let row: Option<(i64, i64, String, Option<String>, String)> = connection
-        .query_row(
-            "SELECT id, catalog_version, judged_commit, outcome, recorded_at
-               FROM coverage_history
-              WHERE repository_id = ?1 AND candidate_id = ?2 AND check_id = ?3
-              ORDER BY id DESC LIMIT 1",
-            params![repository_id, candidate_id, check],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((history_id, catalog_version, judged_commit, outcome, recorded_at)) = row else {
-        return Ok(None);
-    };
-    let symbols = stored_coverage_dependencies(connection, history_id)?;
-    let files = stored_coverage_history_files(connection, history_id)?;
-    let evidence = stored_coverage_evidence(connection, "coverage_history_evidence", history_id)?;
-    Ok(Some(CoverageJudgement {
-        candidate_id: candidate_id.to_owned(),
-        check: check.to_owned(),
-        catalog_version: u32::try_from(catalog_version).expect("a stored catalog version is a u32"),
-        judged_commit,
-        outcome: stored_outcome(outcome),
-        evidence,
-        symbols,
-        files,
-        recorded_at,
-    }))
+    let mut statement = connection.prepare(
+        "SELECT id, check_version, judged_commit, outcome, recorded_at
+           FROM coverage_history
+          WHERE repository_id = ?1 AND candidate_id = ?2 AND check_id = ?3
+          ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map(params![repository_id, candidate_id, check], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (history_id, check_version, judged_commit, outcome, recorded_at) in rows {
+        let outcome = stored_outcome(outcome);
+        if check_version != submitted.check_version
+            || judged_commit != submitted.judged_commit
+            || outcome != submitted.outcome
+        {
+            continue;
+        }
+        let symbols = stored_coverage_dependencies(connection, history_id)?;
+        let files = stored_coverage_history_files(connection, history_id)?;
+        let evidence =
+            stored_coverage_evidence(connection, "coverage_history_evidence", history_id)?;
+        if symbols != submitted.symbols
+            || files != submitted.files
+            || evidence != submitted.evidence
+        {
+            continue;
+        }
+        return Ok(Some(CoverageJudgement {
+            candidate_id: candidate_id.to_owned(),
+            check: check.to_owned(),
+            check_version,
+            judged_commit,
+            outcome,
+            evidence,
+            symbols,
+            files,
+            recorded_at,
+        }));
+    }
+    Ok(None)
 }
 
 /// The symbol dependencies recorded for one coverage row.
@@ -6032,7 +6135,7 @@ fn insert_coverage_history(
 ) -> Result<i64, Error> {
     connection.execute(
         "INSERT INTO coverage_history
-            (repository_id, candidate_id, check_id, catalog_version, judged_commit, outcome,
+            (repository_id, candidate_id, check_id, check_version, judged_commit, outcome,
              recorded_at, superseded_by, superseded_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                  CASE WHEN ?8 IS NULL THEN NULL ELSE datetime('now') END)",
@@ -6040,7 +6143,7 @@ fn insert_coverage_history(
             repository_id,
             judgement.candidate_id,
             judgement.check,
-            judgement.catalog_version,
+            judgement.check_version,
             judgement.judged_commit,
             judgement.outcome.map(Outcome::as_str),
             judgement.recorded_at,
@@ -6119,8 +6222,9 @@ fn insert_coverage_children(
 
 /// Why a recorded judgement no longer describes `head`, if it no longer does.
 ///
-/// An unreviewed unit has nothing to invalidate. A judged one is stale when its
-/// check's catalog version moved, or when a recorded dependency changed between the
+/// An unreviewed unit has nothing to invalidate. A judged one is stale when the
+/// check's own definition version moved (the digest of what it asks, so editing one
+/// check moves only its units), or when a recorded dependency changed between the
 /// commit it was judged at and `head`; the first dependency that moved is named, so
 /// the reason is stable between reads.
 fn coverage_staleness(
@@ -6134,15 +6238,14 @@ fn coverage_staleness(
     }
     let Some(record) = catalog::get(&judgement.check) else {
         // A check this build no longer installs cannot judge anything current.
-        return Ok(Some(Staleness::CatalogVersion {
-            judged: judgement.catalog_version,
-            installed: catalog::version(),
+        return Ok(Some(Staleness::Retired {
+            judged: judgement.check_version.clone(),
         }));
     };
-    if record.version != judgement.catalog_version {
-        return Ok(Some(Staleness::CatalogVersion {
-            judged: judgement.catalog_version,
-            installed: record.version,
+    if record.version() != judgement.check_version {
+        return Ok(Some(Staleness::CheckVersion {
+            judged: judgement.check_version.clone(),
+            installed: record.version(),
         }));
     }
     if judgement.judged_commit == head {

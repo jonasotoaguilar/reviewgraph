@@ -15,11 +15,14 @@
 
 use crate::contract::LENSES;
 
-/// The catalog version. The whole catalog is versioned as one unit for now, so
-/// every record carries this version.
+/// The catalog's own label, reported by the lens manifests and prompts.
+///
+/// This is not a check's version. A check is versioned by the digest of its own
+/// definition ([`CheckRecord::version`]), so editing one check moves only that
+/// check's version, and a real catalog-wide upgrade is simply every digest moving.
 pub const CATALOG_VERSION: u32 = 2;
 
-/// The current catalog version.
+/// The catalog's label, as the manifests report it.
 pub fn version() -> u32 {
     CATALOG_VERSION
 }
@@ -385,19 +388,61 @@ impl AppliesWhen {
     }
 }
 
-/// What part of a change one declared invalidation dependency reads.
+/// What part of the reviewed change one declared invalidation dependency reads.
 ///
 /// The prose of [`CheckRecord::invalidation`] is FR-05's wording for a reader;
 /// invalidation needs the read. [`dependency_kinds`] states it once per declared
 /// dependency, and [`CheckRecord::validate`] refuses a record whose entry states
 /// none, so editing a dependency's prose cannot silently lose the read.
+///
+/// A kind selects from the *reviewed scope* — the symbols and files the change
+/// showed between the candidate's base and the commit the judgement was made at —
+/// so a check depends on the part of the change it names and on nothing else. A
+/// symbol kind selects definition identities whose file shows the named path kinds;
+/// a file kind selects changed paths of that kind. `Symbols` is the one kind that
+/// selects every changed definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DependencyKind {
-    /// A symbol identity, `{file}#{name}`, from the symbol diff between the two
-    /// commits.
-    Symbol,
-    /// A repository-relative path from the file diff between the two commits.
-    File,
+    /// Any changed definition identity, `{file}#{name}`.
+    Symbols,
+    /// A changed definition in a test file.
+    TestSymbols,
+    /// A changed definition outside tests, migrations and format definitions.
+    SourceSymbols,
+    /// A changed definition in a migration or format definition.
+    FormatSymbols,
+    /// A changed test file.
+    TestFiles,
+    /// A changed migration or format definition.
+    FormatFiles,
+    /// A changed configuration, deployment or dependency path.
+    ConfigurationFiles,
+    /// A changed documentation path.
+    DocumentationFiles,
+    /// A changed fixture path.
+    FixtureFiles,
+    /// A changed benchmark path.
+    BenchmarkFiles,
+    /// A changed service-level objective definition or its instrumentation.
+    SloFiles,
+}
+
+impl DependencyKind {
+    /// Whether the kind selects changed definition identities.
+    pub const fn selects_symbols(self) -> bool {
+        matches!(
+            self,
+            DependencyKind::Symbols
+                | DependencyKind::TestSymbols
+                | DependencyKind::SourceSymbols
+                | DependencyKind::FormatSymbols
+        )
+    }
+
+    /// Whether the kind selects changed paths.
+    pub const fn selects_files(self) -> bool {
+        !self.selects_symbols()
+    }
 }
 
 /// The kinds one declared invalidation dependency reads, or `None` when no record
@@ -405,7 +450,7 @@ pub enum DependencyKind {
 ///
 /// The table below is the whole vocabulary: a record's dependency is one of its
 /// entries, and a coverage judgement records the concrete symbols and files of the
-/// change at the scope the entry states.
+/// reviewed change at the scope the entry states.
 pub fn dependency_kinds(dependency: &str) -> Option<&'static [DependencyKind]> {
     DEPENDENCY_KINDS
         .iter()
@@ -413,10 +458,30 @@ pub fn dependency_kinds(dependency: &str) -> Option<&'static [DependencyKind]> {
         .map(|(_, kinds)| *kinds)
 }
 
-const SYMBOLS: &[DependencyKind] = &[DependencyKind::Symbol];
-const FILES: &[DependencyKind] = &[DependencyKind::File];
+const SYMBOLS: &[DependencyKind] = &[DependencyKind::Symbols];
+const TEST_FILES: &[DependencyKind] = &[DependencyKind::TestFiles];
+const TEST_SYMBOLS: &[DependencyKind] = &[DependencyKind::TestSymbols];
+const TEST_SYMBOLS_AND_FILES: &[DependencyKind] =
+    &[DependencyKind::TestSymbols, DependencyKind::TestFiles];
+const SOURCE_SYMBOLS: &[DependencyKind] = &[DependencyKind::SourceSymbols];
+const FORMAT_FILES: &[DependencyKind] = &[DependencyKind::FormatFiles];
+const FORMAT_SYMBOLS: &[DependencyKind] = &[DependencyKind::FormatSymbols];
+const CONFIGURATION_FILES: &[DependencyKind] = &[DependencyKind::ConfigurationFiles];
+const DOCUMENTATION_FILES: &[DependencyKind] = &[DependencyKind::DocumentationFiles];
+const FIXTURE_FILES: &[DependencyKind] = &[DependencyKind::FixtureFiles];
+const BENCHMARK_FILES: &[DependencyKind] = &[DependencyKind::BenchmarkFiles];
+/// An SLO judgement rests on the SLO definition and on the deployment and
+/// instrumentation configuration that carries it, so both scopes select.
+const SLO_SCOPE: &[DependencyKind] =
+    &[DependencyKind::SloFiles, DependencyKind::ConfigurationFiles];
 
 /// Every declared invalidation dependency and what it reads.
+///
+/// The scope is the reviewed change only, so `identity symbols` means the changed
+/// definitions a reader would judge under that check, not every definition in the
+/// repository. A test check names tests and the paths they read, a rollback check
+/// names migrations and format definitions, an SLO check names SLO and
+/// instrumentation paths, and a note is none of them.
 const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
     // security identity
     ("identity symbols", SYMBOLS),
@@ -427,9 +492,9 @@ const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
     ("data transformations", SYMBOLS),
     ("sanitization and guard definitions", SYMBOLS),
     // security data
-    ("sensitive assets", FILES),
-    ("configuration and dependency versions", FILES),
-    ("tool and agent boundaries", FILES),
+    ("sensitive assets", CONFIGURATION_FILES),
+    ("configuration and dependency versions", CONFIGURATION_FILES),
+    ("tool and agent boundaries", CONFIGURATION_FILES),
     // correctness
     ("behavior symbols and contracts", SYMBOLS),
     ("state transitions", SYMBOLS),
@@ -441,39 +506,39 @@ const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
     // maintainability
     ("module graph", SYMBOLS),
     ("affected callers", SYMBOLS),
-    ("conventions and documentation", FILES),
+    ("conventions and documentation", DOCUMENTATION_FILES),
     // performance
     ("hot path symbols", SYMBOLS),
     ("workload assumptions", SYMBOLS),
-    ("benchmark artifacts", FILES),
+    ("benchmark artifacts", BENCHMARK_FILES),
     // correctness/test_implementation_coupling
-    ("test file symbols", SYMBOLS),
-    ("the production symbols asserted on", SYMBOLS),
-    ("their signatures", SYMBOLS),
+    ("test file symbols", TEST_SYMBOLS_AND_FILES),
+    ("the production symbols asserted on", SOURCE_SYMBOLS),
+    ("their signatures", SOURCE_SYMBOLS),
     // correctness/test_determinism
-    ("the external inputs they touch", SYMBOLS),
-    ("fixtures and setup", FILES),
+    ("the external inputs they touch", TEST_FILES),
+    ("fixtures and setup", FIXTURE_FILES),
     // maintainability/test_scope_cost
-    ("test symbols", SYMBOLS),
-    ("the flows the E2E exercises", SYMBOLS),
-    ("the narrower suites present", FILES),
+    ("test symbols", TEST_SYMBOLS_AND_FILES),
+    ("the flows the E2E exercises", SOURCE_SYMBOLS),
+    ("the narrower suites present", TEST_FILES),
     // maintainability/dead_code
     ("symbol reachability", SYMBOLS),
     ("callers", SYMBOLS),
     ("exports", SYMBOLS),
-    ("configuration references", FILES),
+    ("configuration references", CONFIGURATION_FILES),
     // maintainability/naming_contract
     ("symbol signature", SYMBOLS),
     ("its callers", SYMBOLS),
-    ("the module's existing conventions", FILES),
+    ("the module's existing conventions", DOCUMENTATION_FILES),
     // resilience/rollback_reversibility
-    ("migration symbols", SYMBOLS),
-    ("schema and format versions", FILES),
-    ("deployment configuration", FILES),
+    ("migration symbols", FORMAT_SYMBOLS),
+    ("schema and format versions", FORMAT_FILES),
+    ("deployment configuration", CONFIGURATION_FILES),
     // resilience/slo_compliance
-    ("SLO definitions", FILES),
-    ("the measured path", SYMBOLS),
-    ("its instrumentation", FILES),
+    ("SLO definitions", SLO_SCOPE),
+    ("the measured path", SOURCE_SYMBOLS),
+    ("its instrumentation", SLO_SCOPE),
     // performance/unmeasured_optimization
     ("the hot path", SYMBOLS),
 ];
@@ -483,8 +548,6 @@ const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
 pub struct CheckRecord {
     /// The stable namespaced identifier, `<lens>/<check>`.
     pub id: &'static str,
-    /// The catalog version this record belongs to.
-    pub version: u32,
     /// The lens that owns the check.
     pub lens: &'static str,
     /// The property the check evaluates, in one sentence.
@@ -519,11 +582,6 @@ pub enum CatalogError {
         field: &'static str,
         /// The item's position.
         index: usize,
-    },
-    /// The record's version is zero.
-    ZeroVersion {
-        /// The check being validated.
-        check: &'static str,
     },
     /// The identifier names a lens other than the record's own.
     LensMismatch {
@@ -571,7 +629,77 @@ pub enum CatalogError {
     },
 }
 
+/// The 64-bit FNV-1a offset basis the check version digest starts from.
+const DIGEST_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The 64-bit FNV-1a prime.
+const DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// One 64-bit FNV-1a digest step over `bytes`.
+///
+/// FNV-1a is used because it is defined by its arithmetic alone: the version is a
+/// function of the definition's text, not of a hasher's seeding or of the build.
+fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+    let mut hash = state;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(DIGEST_PRIME);
+    }
+    hash
+}
+
 impl CheckRecord {
+    /// This check's version: the digest of the definition that decides its behaviour.
+    ///
+    /// The fields are the ones FR-28 says a check is defined by and that decide what
+    /// it asks and when it can be judged: purpose, applicability, required evidence,
+    /// finding conditions, outcome rules and invalidation dependencies. The
+    /// identifier and the lens are identity, not behaviour, so renaming or moving a
+    /// check does not move its version.
+    ///
+    /// The digest is the version, so there is no catalog-wide constant to bump: edit
+    /// one check and only its units become stale, and a real catalog-wide upgrade is
+    /// every digest changing at once. Two records with identical definitions share a
+    /// version, which is correct — they ask the same question.
+    pub fn digest(&self) -> u64 {
+        let mut hash = DIGEST_OFFSET;
+        let field = |hash: &mut u64, bytes: &[u8]| {
+            *hash = fnv1a(*hash, bytes);
+            // A separator keeps `ab` + `c` from hashing like `a` + `bc`.
+            *hash = fnv1a(*hash, &[0xff]);
+        };
+        field(&mut hash, self.purpose.as_bytes());
+        field(&mut hash, self.applies_when.text().as_bytes());
+        for observation in self.applies_when.observations() {
+            field(&mut hash, observation.name().as_bytes());
+        }
+        for evidence in self.evidence_required {
+            field(&mut hash, evidence.id.as_bytes());
+            field(&mut hash, evidence.description.as_bytes());
+        }
+        for condition in self.finding_requires {
+            field(&mut hash, condition.condition.as_bytes());
+            for required in condition.requires {
+                field(&mut hash, required.as_bytes());
+            }
+        }
+        for outcome in Outcome::ALL {
+            field(&mut hash, self.outcomes.rule(outcome).as_bytes());
+        }
+        for dependency in self.invalidation {
+            field(&mut hash, dependency.as_bytes());
+        }
+        hash
+    }
+
+    /// The version a coverage unit stores and compares: the digest as hex text.
+    ///
+    /// Text keeps a leading zero of the digest visible, so two versions are never
+    /// equal by accident of formatting.
+    pub fn version(&self) -> String {
+        format!("{:016x}", self.digest())
+    }
+
     /// Validate one record, including that every finding rests on evidence the
     /// record names and that no field a reader depends on is empty.
     pub fn validate(&self) -> Result<(), CatalogError> {
@@ -580,9 +708,6 @@ impl CheckRecord {
                 check: self.id,
                 field: "id",
             });
-        }
-        if self.version == 0 {
-            return Err(CatalogError::ZeroVersion { check: self.id });
         }
         if self.lens.trim().is_empty() {
             return Err(CatalogError::EmptyField {
@@ -779,7 +904,6 @@ struct V1Group {
 const fn v1(id: &'static str, group: &'static V1Group) -> CheckRecord {
     CheckRecord {
         id,
-        version: CATALOG_VERSION,
         lens: group.lens,
         purpose: group.purpose,
         applies_when: AppliesWhen::new(group.applies_when, group.observations),
@@ -932,7 +1056,6 @@ const PERFORMANCE: V1Group = V1Group {
 
 const TEST_IMPLEMENTATION_COUPLING: CheckRecord = CheckRecord {
     id: "correctness/test_implementation_coupling",
-    version: CATALOG_VERSION,
     lens: "correctness",
     purpose: "Do the tests assert behavior, or private structure that can change without changing behavior?",
     applies_when: AppliesWhen::new(
@@ -958,7 +1081,6 @@ const TEST_IMPLEMENTATION_COUPLING: CheckRecord = CheckRecord {
 
 const TEST_DETERMINISM: CheckRecord = CheckRecord {
     id: "correctness/test_determinism",
-    version: CATALOG_VERSION,
     lens: "correctness",
     purpose: "Can the test produce different results across runs or environments?",
     applies_when: AppliesWhen::new(
@@ -984,7 +1106,6 @@ const TEST_DETERMINISM: CheckRecord = CheckRecord {
 
 const TEST_SCOPE_COST: CheckRecord = CheckRecord {
     id: "maintainability/test_scope_cost",
-    version: CATALOG_VERSION,
     lens: "maintainability",
     purpose: "Is an end-to-end test standing in for cheaper coverage with no added risk coverage?",
     applies_when: AppliesWhen::new(
@@ -1010,7 +1131,6 @@ const TEST_SCOPE_COST: CheckRecord = CheckRecord {
 
 const DEAD_CODE: CheckRecord = CheckRecord {
     id: "maintainability/dead_code",
-    version: CATALOG_VERSION,
     lens: "maintainability",
     purpose: "Is code unreachable, unused, or superseded?",
     applies_when: AppliesWhen::new(
@@ -1042,7 +1162,6 @@ const DEAD_CODE: CheckRecord = CheckRecord {
 
 const NAMING_CONTRACT: CheckRecord = CheckRecord {
     id: "maintainability/naming_contract",
-    version: CATALOG_VERSION,
     lens: "maintainability",
     purpose: "Do names hide or contradict the intent of the entity?",
     applies_when: AppliesWhen::new(
@@ -1075,7 +1194,6 @@ const NAMING_CONTRACT: CheckRecord = CheckRecord {
 
 const ROLLBACK_REVERSIBILITY: CheckRecord = CheckRecord {
     id: "resilience/rollback_reversibility",
-    version: CATALOG_VERSION,
     lens: "resilience",
     purpose: "Can the change be undone or rolled back safely?",
     applies_when: AppliesWhen::new(
@@ -1106,7 +1224,6 @@ const ROLLBACK_REVERSIBILITY: CheckRecord = CheckRecord {
 
 const SLO_COMPLIANCE: CheckRecord = CheckRecord {
     id: "resilience/slo_compliance",
-    version: CATALOG_VERSION,
     lens: "resilience",
     purpose: "Does the change violate a defined SLO?",
     applies_when: AppliesWhen::new(
@@ -1137,7 +1254,6 @@ const SLO_COMPLIANCE: CheckRecord = CheckRecord {
 
 const UNMEASURED_OPTIMIZATION: CheckRecord = CheckRecord {
     id: "performance/unmeasured_optimization",
-    version: CATALOG_VERSION,
     lens: "performance",
     purpose: "Does the change claim a performance effect without evidence?",
     applies_when: AppliesWhen::new(

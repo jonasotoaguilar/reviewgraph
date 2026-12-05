@@ -166,7 +166,15 @@ fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
     assert_eq!(data["historical"], false);
     assert_eq!(data["evidence"], json!(["intended-vs-observed"]));
     assert_eq!(data["symbols"], json!(["lib.ts#value"]));
-    assert_eq!(data["catalog_version"], json!(2));
+    assert_eq!(
+        data["check_version"],
+        json!(
+            reviewgraph_core::catalog::get("correctness/behavior_contract")
+                .expect("the record resolves")
+                .version()
+        ),
+        "the unit carries the check's own version"
+    );
 
     let listed = list(&fixture);
     let units = listed["data"]["units"]
@@ -177,7 +185,7 @@ fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
         "check",
         "outcome",
         "judged_commit",
-        "catalog_version",
+        "check_version",
         "state",
         "stale_reason",
         "evidence",

@@ -94,10 +94,10 @@ fn dependency_rows(path: &Path) -> Vec<(String, String)> {
 }
 
 /// The check, its unit's stored outcome and its stored catalog version.
-fn unit_rows(path: &Path) -> Vec<(String, Option<String>, i64)> {
+fn unit_rows(path: &Path) -> Vec<(String, Option<String>, String)> {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
     connection
-        .prepare("SELECT check_id, outcome, catalog_version FROM coverage_units ORDER BY check_id")
+        .prepare("SELECT check_id, outcome, check_version FROM coverage_units ORDER BY check_id")
         .expect("prepare the unit query")
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .expect("query the units")
@@ -123,12 +123,14 @@ fn fixture() -> Fixture {
         "export function value() { return 1; }\nexport function helper() { return 2; }\n",
     );
     write(repo, "util.ts", "export function utility() { return 0; }\n");
+    write(repo, "ops/deploy.yaml", "replicas: 1\n");
     let base = commit(repo, "base");
     write(
         repo,
         "lib.ts",
         "export function value() { return 3; }\nexport function helper() { return 2; }\n",
     );
+    write(repo, "ops/deploy.yaml", "replicas: 2\n");
     let head = commit(repo, "change value");
     let candidate = {
         let mut database = Database::open(repo).expect("open store");
@@ -251,7 +253,12 @@ fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
     );
     assert_eq!(symbol_scoped.judgement.outcome, Some(Outcome::Passed));
     assert_eq!(symbol_scoped.judgement.judged_commit, fixture.head);
-    assert_eq!(symbol_scoped.judgement.catalog_version, catalog::version());
+    assert_eq!(
+        symbol_scoped.judgement.check_version,
+        catalog::get("correctness/behavior_contract")
+            .expect("the record resolves")
+            .version()
+    );
     assert_eq!(
         symbol_scoped.judgement.evidence,
         ["intended-vs-observed"],
@@ -280,7 +287,11 @@ fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
     )
     .expect("record a second judgement");
     assert_eq!(file_scoped.judgement.outcome, Some(Outcome::NotApplicable));
-    assert_eq!(file_scoped.judgement.files, ["lib.ts"]);
+    assert_eq!(
+        file_scoped.judgement.files,
+        ["ops/deploy.yaml"],
+        "only the configuration path the check declares is a dependency"
+    );
     assert_eq!(file_scoped.judgement.symbols, Vec::<String>::new());
 
     // Both units are current at the head they were judged at.
@@ -297,7 +308,7 @@ fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
         dependency_rows(database.path()),
         vec![
             ("symbol".to_owned(), "lib.ts#value".to_owned()),
-            ("file".to_owned(), "lib.ts".to_owned()),
+            ("file".to_owned(), "ops/deploy.yaml".to_owned()),
         ]
     );
     assert_eq!(count(database.path(), "coverage_evidence"), 1);
@@ -456,7 +467,7 @@ fn a_change_outside_the_judged_surface_keeps_the_unit_current() {
 }
 
 #[test]
-fn a_new_symbol_in_a_judged_file_moves_file_coverage_and_leaves_symbol_coverage() {
+fn a_file_dependency_moves_file_coverage_and_leaves_symbol_coverage() {
     let fixture = fixture();
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
@@ -481,15 +492,30 @@ fn a_new_symbol_in_a_judged_file_moves_file_coverage_and_leaves_symbol_coverage(
     )
     .expect("record a file-scoped judgement");
 
-    // The judged file moves, but the symbol the symbol-scoped check recorded is
-    // untouched; the new definition is uncovered scope, not a stale dependency.
+    // A new definition in the judged source file is uncovered scope, not a stale
+    // dependency: the symbol the check recorded did not move, and a source file is
+    // not a configuration path the file-scoped check declares.
     write(
         repo,
         "lib.ts",
         "export function value() { return 3; }\nexport function helper() { return 2; }\nexport function extra() { return 9; }\n",
     );
     commit(repo, "add extra");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the candidate's coverage");
+    for check in ["correctness/behavior_contract", "security/crypto"] {
+        assert_eq!(
+            state_of(&units, check).state,
+            CoverageState::Current,
+            "`{check}` keeps its state"
+        );
+    }
 
+    // The configuration path the file-scoped check declared moves it, and leaves
+    // the symbol-scoped check alone.
+    write(repo, "ops/deploy.yaml", "replicas: 3\n");
+    commit(repo, "change deploy");
     let units = database
         .coverage_state(&fixture.candidate.id)
         .expect("read the candidate's coverage");
@@ -498,7 +524,7 @@ fn a_new_symbol_in_a_judged_file_moves_file_coverage_and_leaves_symbol_coverage(
     assert_eq!(
         files.staleness,
         Some(Staleness::File {
-            path: "lib.ts".to_owned()
+            path: "ops/deploy.yaml".to_owned()
         })
     );
     let symbols = state_of(&units, "correctness/behavior_contract");
@@ -506,7 +532,7 @@ fn a_new_symbol_in_a_judged_file_moves_file_coverage_and_leaves_symbol_coverage(
 }
 
 #[test]
-fn a_catalog_version_change_stales_only_the_units_whose_check_version_moved() {
+fn a_check_definition_change_stales_only_the_units_whose_check_changed() {
     let fixture = fixture();
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
@@ -531,17 +557,18 @@ fn a_catalog_version_change_stales_only_the_units_whose_check_version_moved() {
     )
     .expect("record the second unit");
 
-    // A store written by an earlier catalog judged `security/crypto` under
-    // version 1 while the installed record is version 2.
+    // A store whose judgement of `security/crypto` was recorded under an earlier
+    // definition of that check, with no catalog-wide bump involved.
+    let older = "0000000000000001";
     {
         let connection =
             rusqlite::Connection::open(database.path()).expect("open the store directly");
         connection
             .execute(
-                "UPDATE coverage_units SET catalog_version = ?1 WHERE check_id = 'security/crypto'",
-                [catalog::version() - 1],
+                "UPDATE coverage_units SET check_version = ?1 WHERE check_id = 'security/crypto'",
+                [older],
             )
-            .expect("simulate a judgement recorded by an earlier catalog");
+            .expect("simulate a judgement recorded under an earlier definition");
     }
 
     let units = database
@@ -551,9 +578,11 @@ fn a_catalog_version_change_stales_only_the_units_whose_check_version_moved() {
     assert_eq!(moved.state, CoverageState::Stale);
     assert_eq!(
         moved.staleness,
-        Some(Staleness::CatalogVersion {
-            judged: catalog::version() - 1,
-            installed: catalog::version(),
+        Some(Staleness::CheckVersion {
+            judged: older.to_owned(),
+            installed: catalog::get("security/crypto")
+                .expect("the record resolves")
+                .version(),
         })
     );
     let kept = state_of(&units, "correctness/behavior_contract");
@@ -570,10 +599,10 @@ fn a_catalog_version_change_stales_only_the_units_whose_check_version_moved() {
     );
     let error = database
         .submit_route(repo, &router.id, &token, &stale_plan)
-        .expect_err("the installed catalog changed under the judgement");
+        .expect_err("the check's definition changed under the judgement");
     let message = error.to_string();
     assert!(message.contains("security/crypto"), "{message}");
-    assert!(message.contains("catalog version"), "{message}");
+    assert!(message.contains("definition changed"), "{message}");
 
     // The unrelated unit is routable on the same claim, so only dependent
     // coverage was invalidated.
@@ -903,7 +932,9 @@ fn recording_the_same_judgement_twice_is_idempotent_and_a_different_one_supersed
         vec![(
             "security/crypto".to_owned(),
             Some("failed".to_owned()),
-            i64::from(catalog::version())
+            catalog::get("security/crypto")
+                .expect("the record resolves")
+                .version()
         )]
     );
     // A repeat of a judgement that is already history is that judgement, so it
@@ -985,4 +1016,340 @@ fn an_unknown_outcome_or_check_is_refused_and_nothing_is_written() {
 
     // The store is the same store the fixture describes.
     assert_eq!(database_path(repo).expect("database path"), database.path());
+}
+
+/// A repository whose judged change touched a source file, a test, a migration,
+/// a deploy file and an SLO file, so every declared dependency scope has a member.
+fn fixture_with_paths() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    write(
+        repo,
+        "tests/value.test.ts",
+        "import { readFileSync } from 'node:fs';\nreadFileSync('tests/fixtures/seed.txt');\n",
+    );
+    write(repo, "tests/fixtures/seed.txt", "seed one\n");
+    write(
+        repo,
+        "db/migrations/001_add.sql",
+        "alter table thing add column extra int;\n",
+    );
+    write(repo, "ops/deploy.yaml", "replicas: 1\n");
+    write(repo, "ops/slo.yaml", "target: 99.9\n");
+    write(repo, "notes/lunch.md", "lunch: soup\n");
+    let base = commit(repo, "base");
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    write(
+        repo,
+        "tests/value.test.ts",
+        "import { readFileSync } from 'node:fs';\nreadFileSync('tests/fixtures/seed.txt');\ntest('value', () => {});\n",
+    );
+    write(
+        repo,
+        "db/migrations/001_add.sql",
+        "alter table thing add column extra bigint;\n",
+    );
+    write(repo, "ops/deploy.yaml", "replicas: 2\n");
+    write(repo, "ops/slo.yaml", "target: 99.95\n");
+    let head = commit(repo, "judged change");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
+    let fixture = fixture_with_paths();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+        &["test-source"],
+        false,
+    )
+    .expect("record the test judgement");
+
+    // The judged change touched `lib.ts`, but a determinism check reads tests and
+    // the paths they read, not source files.
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(
+        unit.judgement.files,
+        ["tests/fixtures/seed.txt", "tests/value.test.ts"],
+        "only the test and the path it reads are dependencies"
+    );
+    assert_eq!(unit.judgement.symbols, Vec::<String>::new());
+
+    write(repo, "lib.ts", "export function value() { return 4; }\n");
+    commit(repo, "change lib again");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage again");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(
+        unit.state,
+        CoverageState::Current,
+        "an undeclared file moving does not stale the check: {:?}",
+        unit.staleness
+    );
+}
+
+#[test]
+fn a_fixture_read_by_a_changed_test_stales_it_and_the_router_refuses_it() {
+    let fixture = fixture_with_paths();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+        &["test-source"],
+        false,
+    )
+    .expect("record the test judgement");
+
+    // The changed test reads the fixture, so editing the fixture invalidates the
+    // judgement even though the fixture itself was not part of the change.
+    write(repo, "tests/fixtures/seed.txt", "seed two\n");
+    let moved = commit(repo, "change the seed");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::File {
+            path: "tests/fixtures/seed.txt".to_owned()
+        })
+    );
+
+    let (router, token) = claimed_router_job(&mut database, &fixture, &moved);
+    let error = database
+        .submit_route(
+            repo,
+            &router.id,
+            &token,
+            &plan(
+                &fixture,
+                &moved,
+                "correctness",
+                &["correctness/test_determinism"],
+                Observation::UncontrolledTestInput,
+            ),
+        )
+        .expect_err("the fixture the judgement rested on moved");
+    assert!(
+        matches!(&error, Error::RouteCoverageStale { check, .. } if check == "correctness/test_determinism"),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("tests/fixtures/seed.txt"),
+        "{error}"
+    );
+}
+
+#[test]
+fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
+    let fixture = fixture_with_paths();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    for check in [
+        "correctness/test_determinism",
+        "resilience/rollback_reversibility",
+        "resilience/slo_compliance",
+    ] {
+        record(
+            &mut database,
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source"],
+            false,
+        )
+        .expect("record a judgement");
+    }
+
+    // A note is documentation: it is not a test, a migration, a format, a
+    // configuration or an SLO path, so none of the three declares it.
+    write(repo, "notes/lunch.md", "lunch: noodles\n");
+    commit(repo, "change the note");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    for check in [
+        "correctness/test_determinism",
+        "resilience/rollback_reversibility",
+        "resilience/slo_compliance",
+    ] {
+        let unit = state_of(&units, check);
+        assert_eq!(
+            unit.state,
+            CoverageState::Current,
+            "`{check}` keeps its state: {:?}",
+            unit.staleness
+        );
+    }
+
+    // The kinds each check declares still move it: a migration moves rollback,
+    // and an SLO path moves SLO compliance.
+    write(
+        repo,
+        "db/migrations/001_add.sql",
+        "alter table thing add column extra text;\n",
+    );
+    commit(repo, "change the migration");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    assert_eq!(
+        state_of(&units, "resilience/rollback_reversibility").state,
+        CoverageState::Stale,
+        "a migration is rollback's dependency"
+    );
+    assert_eq!(
+        state_of(&units, "resilience/slo_compliance").state,
+        CoverageState::Current,
+        "a migration is not an SLO or deploy path"
+    );
+    assert_eq!(
+        state_of(&units, "correctness/test_determinism").state,
+        CoverageState::Current
+    );
+
+    // A deploy path carries the SLO, so it moves SLO compliance too.
+    write(repo, "ops/deploy.yaml", "replicas: 3\n");
+    commit(repo, "change the deploy");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    assert_eq!(
+        state_of(&units, "resilience/slo_compliance").state,
+        CoverageState::Stale,
+        "an SLO or deploy path moves SLO compliance"
+    );
+
+    write(repo, "ops/slo.yaml", "target: 99.99\n");
+    commit(repo, "change the slo");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    assert_eq!(
+        state_of(&units, "resilience/slo_compliance").state,
+        CoverageState::Stale
+    );
+    assert_eq!(
+        state_of(&units, "correctness/test_determinism").state,
+        CoverageState::Current
+    );
+}
+
+#[test]
+fn a_historical_retry_after_another_judgement_is_idempotent() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    // A, then B and C supersede it, so A is no longer the newest history row.
+    for (outcome, evidence) in [
+        ("passed", "intended-vs-observed"),
+        ("failed", "intended-vs-observed"),
+        ("inconclusive", "intended-vs-observed"),
+    ] {
+        record(
+            &mut database,
+            &fixture,
+            "correctness/behavior_contract",
+            &fixture.head,
+            outcome,
+            &[evidence],
+            false,
+        )
+        .expect("record a judgement");
+    }
+    assert_eq!(count(database.path(), "coverage_history"), 2);
+
+    let retry = record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        true,
+    )
+    .expect("a historical retry is accepted");
+    assert!(
+        retry.duplicate,
+        "the judgement is already a record of this unit"
+    );
+    assert_eq!(
+        count(database.path(), "coverage_history"),
+        2,
+        "no third copy of a judgement the unit already holds"
+    );
+    assert_eq!(
+        unit_rows(database.path())[0].1,
+        Some("inconclusive".to_owned()),
+        "the current judgement is untouched by the retry"
+    );
+}
+
+#[test]
+fn two_handles_recording_one_unit_keep_both_judgements() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut first = Database::open(repo).expect("open the first handle");
+    let mut second = Database::open(repo).expect("open the second handle");
+    record(
+        &mut first,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record from the first handle");
+    record(
+        &mut second,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "failed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record from the second handle");
+
+    // One current judgement, one superseded: neither handle lost the other's.
+    assert_eq!(count(first.path(), "coverage_units"), 1);
+    assert_eq!(count(first.path(), "coverage_history"), 1);
+    assert_eq!(unit_rows(first.path())[0].1, Some("failed".to_owned()));
+    assert_eq!(history_rows(first.path())[0].1, Some("passed".to_owned()));
 }

@@ -310,74 +310,23 @@ pub fn derive(
     Ok(evidence)
 }
 
-/// The directories whose files are tests.
-const TEST_DIRECTORIES: &[&str] = &["test", "tests", "__tests__", "spec", "specs"];
-
-/// The file-name shapes that make a file a test.
-const TEST_NAMES: &[&str] = &[".test.", ".spec.", "_test.", "_spec."];
-
-/// The words a migration path is named with, case-insensitively.
-const MIGRATION_WORDS: &[&str] = &["migration", "migrate"];
-
-/// The words a persisted format or schema path is named with.
-const FORMAT_WORDS: &[&str] = &["schema", "ddl"];
-
-/// The kind of file `path` names, by the conventions this build recognizes.
+/// The kind of file `path` names, by the conventions [`crate::paths::path_kinds`]
+/// states.
 ///
-/// The exact list, all case-insensitive on the path:
-///
-/// - **test**: under a `test`, `tests`, `__tests__`, `spec` or `specs` directory,
-///   or named `*.test.*`, `*.spec.*`, `*_test.*` or `*_spec.*`.
-/// - **migration**: naming `migration` or `migrate` as a word, so
-///   `db/migrations/001_add.sql` and `migrate/thing.ts` are migrations.
-/// - **format**: a `.sql` file, a name with `schema` or `ddl` as a word, so
-///   `db/schema.sql`, `schema/v2.ddl` and `db/002_add.sql` are format changes.
-/// - **source**: everything else, which contributes no observation by itself.
-///
-/// A word starts and ends at a non-alphanumeric character, and a plural or a
-/// continuation suffix ends it too: `migrations` names `migration`, while
-/// `middle` does not name `ddl`.
+/// A kind contributes its observations, so the precedence picks the one the change
+/// reports most: a test file is a test even under a migrations directory, and a
+/// migration is a migration even when it carries a format extension.
 fn file_kind(path: &str) -> FileKind {
-    let lower = path.to_ascii_lowercase();
-    let mut parts: Vec<&str> = lower.split('/').collect();
-    let name = parts.pop().unwrap_or_default();
-    let under = |directories: &[&str]| parts.iter().any(|part| directories.contains(part));
-    if under(TEST_DIRECTORIES) || TEST_NAMES.iter().any(|shape| name.contains(shape)) {
-        return FileKind::Test;
+    let kinds = crate::paths::path_kinds(path);
+    if kinds.contains(&crate::paths::PathKind::Test) {
+        FileKind::Test
+    } else if kinds.contains(&crate::paths::PathKind::Migration) {
+        FileKind::Migration
+    } else if kinds.contains(&crate::paths::PathKind::Format) {
+        FileKind::Format
+    } else {
+        FileKind::Source
     }
-    if MIGRATION_WORDS.iter().any(|word| mentions(&lower, word)) {
-        return FileKind::Migration;
-    }
-    if name.ends_with(".sql") || FORMAT_WORDS.iter().any(|word| mentions(&lower, word)) {
-        return FileKind::Format;
-    }
-    FileKind::Source
-}
-
-/// Whether `path` names `word` as a whole word, the path already lowercased.
-fn mentions(path: &str, word: &str) -> bool {
-    let mut from = 0;
-    while let Some(index) = path[from..].find(word) {
-        let start = from + index;
-        let end = start + word.len();
-        let starts_a_word = !path[..start]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let rest = &path[end..];
-        let ends_a_word = match rest.chars().next() {
-            None => true,
-            Some(character) if !character.is_alphanumeric() => true,
-            // A plural or continuation suffix closes the word too.
-            Some('s') => !rest[1..].chars().next().is_some_and(char::is_alphanumeric),
-            Some(_) => false,
-        };
-        if starts_a_word && ends_a_word {
-            return true;
-        }
-        from = end;
-    }
-    false
 }
 
 /// One lens the change makes applicable, with the checks it assigns.

@@ -7,8 +7,8 @@
 //! neither is a pass.
 
 use reviewgraph_core::catalog::{
-    self, CATALOG_VERSION, CHECKS, CatalogError, CheckRecord, Evidence, FindingCondition,
-    Observation, Outcome, OutcomeRules,
+    self, AppliesWhen, CATALOG_VERSION, CHECKS, CatalogError, CheckRecord, Evidence,
+    FindingCondition, Observation, Outcome, OutcomeRules,
 };
 use reviewgraph_core::contract::CHECK_OUTCOMES;
 
@@ -139,7 +139,11 @@ fn every_v2_check_carries_the_record_its_row_states() {
         let record = record(id);
 
         assert_eq!(record.id, *id);
-        assert_eq!(record.version, CATALOG_VERSION, "`{id}` is current");
+        assert_eq!(
+            record.version(),
+            format!("{:016x}", record.digest()),
+            "`{id}` carries the digest of its own definition as its version"
+        );
         assert_eq!(record.lens, *lens, "`{id}` belongs to `{lens}`");
         assert_eq!(record.purpose, *purpose, "`{id}` keeps the table question");
 
@@ -565,7 +569,12 @@ fn a_word_merely_containing_an_outcome_is_not_a_name() {
 fn the_catalog_version_is_exposed_and_stable() {
     assert_eq!(CATALOG_VERSION, 2);
     assert_eq!(catalog::version(), CATALOG_VERSION);
-    assert!(CHECKS.iter().all(|check| check.version == CATALOG_VERSION));
+    assert!(
+        CHECKS
+            .iter()
+            .all(|check| check.version() == format!("{:016x}", check.digest())),
+        "every record carries its own digest, not the catalog's label"
+    );
     assert_eq!(CHECKS.len(), V1_CHECKS.len() + V2_CHECKS.len());
     catalog::validate(CHECKS).expect("the built-in catalog validates");
 }
@@ -702,5 +711,81 @@ fn every_invalidation_dependency_states_the_part_of_the_change_it_reads() {
             check: "correctness/behavior_contract",
             dependency: "a dependency no record declares",
         })
+    );
+}
+
+const DIFFERENT_CRITERIA: AppliesWhen =
+    AppliesWhen::new("a different criterion", &[Observation::TestChange]);
+const DIFFERENT_EVIDENCE: &[Evidence] = &[Evidence::new("test-source", "different evidence")];
+const DIFFERENT_FINDING: &[FindingCondition] = &[FindingCondition {
+    condition: "a different finding",
+    requires: &["test-source"],
+}];
+const DIFFERENT_INVALIDATION: &[&str] = &["callers"];
+
+#[test]
+fn a_checks_version_is_the_digest_of_its_own_definition() {
+    let record = *catalog::get("correctness/test_determinism").expect("the record resolves");
+    assert_eq!(record.version(), format!("{:016x}", record.digest()));
+    assert_eq!(record.version().len(), 16, "the version is a 64-bit digest");
+    assert_eq!(
+        record.version(),
+        catalog::get("correctness/test_determinism")
+            .expect("the record resolves")
+            .version(),
+        "the same definition has the same version"
+    );
+    assert_ne!(
+        record.version(),
+        catalog::get("correctness/test_implementation_coupling")
+            .expect("the record resolves")
+            .version(),
+        "two definitions with different behaviour are different versions"
+    );
+
+    // Every field that decides behaviour moves the version.
+    let mut edited = record;
+    edited.purpose = "a different purpose";
+    assert_ne!(edited.version(), record.version(), "purpose decides");
+
+    let mut edited = record;
+    edited.applies_when = DIFFERENT_CRITERIA;
+    assert_ne!(edited.version(), record.version(), "applicability decides");
+
+    let mut edited = record;
+    edited.evidence_required = DIFFERENT_EVIDENCE;
+    assert_ne!(edited.version(), record.version(), "evidence decides");
+
+    let mut edited = record;
+    edited.finding_requires = DIFFERENT_FINDING;
+    assert_ne!(
+        edited.version(),
+        record.version(),
+        "finding conditions decide"
+    );
+
+    let mut edited = record;
+    edited.outcomes = OutcomeRules {
+        passed: "a different pass",
+        ..OutcomeRules::standard()
+    };
+    assert_ne!(edited.version(), record.version(), "outcome rules decide");
+
+    let mut edited = record;
+    edited.invalidation = DIFFERENT_INVALIDATION;
+    assert_ne!(
+        edited.version(),
+        record.version(),
+        "editing the invalidation list moves the version"
+    );
+
+    // Identity is not behaviour: a renamed or moved check keeps its version.
+    let mut renamed = record;
+    renamed.id = "correctness/another_check";
+    renamed.lens = "maintainability";
+    assert_eq!(
+        renamed.version(),
+        record.version(),
+        "the identifier and lens are identity, not behaviour"
     );
 }
