@@ -565,3 +565,21 @@ fn the_catalog_version_is_exposed_and_stable() {
     assert_eq!(CHECKS.len(), V1_CHECKS.len() + V2_CHECKS.len());
     catalog::validate(CHECKS).expect("the built-in catalog validates");
 }
+
+#[test]
+fn unicode_boundaries_do_not_hide_a_standalone_outcome() {
+    let mut check = *record("security/authentication");
+    for prose in ["Record \u{200b}PASSED", "Record PASSED\u{a0}"] {
+        check.outcomes.failed = prose;
+        assert_eq!(
+            check.validate(),
+            Err(CatalogError::ContradictoryOutcome {
+                check: check.id,
+                outcome: "failed",
+                names: "passed",
+            })
+        );
+    }
+    check.outcomes.failed = "Record éPASSEDβ";
+    assert_eq!(check.validate(), Ok(()));
+}
