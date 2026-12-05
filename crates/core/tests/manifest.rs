@@ -11,7 +11,7 @@ use reviewgraph_core::catalog::{
     self, CATALOG_VERSION, CHECKS, CheckRecord, Evidence, FindingCondition, Outcome, OutcomeRules,
 };
 use reviewgraph_core::contract::LENSES;
-use reviewgraph_core::manifest::{ManifestError, lens_manifest, manifest_of};
+use reviewgraph_core::manifest::{ManifestError, lens_manifest, manifest_of, validate_ownership};
 
 /// The evidence and finding condition the drift test substitutes.
 const CHANGED_EVIDENCE: &[Evidence] = &[Evidence::new(
@@ -151,40 +151,178 @@ fn the_prompt_states_every_field_of_every_check_the_lens_owns() {
 }
 
 #[test]
-fn the_prompt_carries_the_ordering_and_no_pass_rules() {
-    let prompt = lens_manifest("security")
-        .expect("the security lens has a manifest")
-        .prompt();
+fn the_prompt_carries_the_full_fr27_sequence_and_no_pass_rules() {
+    for lens in LENSES {
+        let prompt = lens_manifest(lens)
+            .unwrap_or_else(|error| panic!("`{lens}`: {error}"))
+            .prompt();
 
-    let analysis = prompt
-        .text
-        .find("rg_analysis")
-        .expect("the ordering rule names rg_analysis");
-    let related = prompt
-        .text
-        .find("rg_related")
-        .expect("the ordering rule names rg_related");
-    assert!(
-        analysis < related,
-        "the analysis is recorded before related findings are asked for: {}",
-        prompt.text
-    );
-
-    for rule in [
-        "never passes by inheritance",
-        "not_applicable",
-        "inconclusive",
-        "neither is a pass",
-        "style preference",
-        "pattern",
-        "metric",
-    ] {
+        let analysis = prompt
+            .text
+            .find("rg_analysis")
+            .expect("the sequence names rg_analysis");
+        let related = prompt
+            .text
+            .find("rg_related")
+            .expect("the sequence names rg_related");
+        let submit = prompt
+            .text
+            .find("rg_submit")
+            .expect("the sequence names rg_submit");
         assert!(
-            prompt.text.contains(rule),
-            "the prompt states `{rule}`: {}",
+            analysis < related && related < submit,
+            "FR-27's steps run in order for `{lens}`: {}",
             prompt.text
         );
+
+        // The four instructions the reviewer needs before it judges anything.
+        for instruction in [
+            "independent",
+            "current evidence",
+            "compare",
+            "reconciliation is skipped",
+            "the engine, not the reviewer, chooses the related set",
+        ] {
+            assert!(
+                prompt.text.contains(instruction),
+                "the `{lens}` prompt carries `{instruction}`: {}",
+                prompt.text
+            );
+        }
+
+        for rule in [
+            "never passes by inheritance",
+            "not_applicable",
+            "inconclusive",
+            "neither is a pass",
+            "style preference",
+            "pattern",
+            "metric",
+        ] {
+            assert!(
+                prompt.text.contains(rule),
+                "the `{lens}` prompt states `{rule}`: {}",
+                prompt.text
+            );
+        }
     }
+}
+
+#[test]
+fn the_ownership_declaration_covers_the_whole_catalog() {
+    assert_eq!(
+        catalog::LENS_CHECKS.len(),
+        LENSES.len(),
+        "one declaration entry per registered lens"
+    );
+
+    let mut declared: Vec<&str> = Vec::new();
+    for lens in LENSES {
+        let (name, ids) = catalog::LENS_CHECKS
+            .iter()
+            .find(|(name, _)| name == lens)
+            .unwrap_or_else(|| panic!("the declaration names `{lens}`"));
+        assert_eq!(name, lens);
+        assert!(!ids.is_empty(), "`{lens}` owns checks");
+        for id in *ids {
+            assert!(
+                id.starts_with(&format!("{lens}/")),
+                "`{id}` is declared for its own lens"
+            );
+        }
+        declared.extend(*ids);
+    }
+
+    assert_eq!(declared.len(), 62, "the declaration names all 62 checks");
+    assert_eq!(
+        declared.len(),
+        CHECKS.len(),
+        "the declaration names exactly what the catalog defines"
+    );
+    let unique: BTreeSet<&str> = declared.iter().copied().collect();
+    assert_eq!(unique.len(), declared.len(), "no check is declared twice");
+
+    // The installed records satisfy the declaration that guards them.
+    validate_ownership(CHECKS).expect("the built-in records match the declaration");
+}
+
+#[test]
+fn a_declared_check_with_no_record_is_refused_instead_of_omitted() {
+    let mut records = CHECKS.to_vec();
+    records.retain(|record| record.id != "resilience/rollback_reversibility");
+    let error = validate_ownership(&records)
+        .expect_err("a declared check with no record is an error, never a silent gap");
+    assert!(
+        matches!(error, ManifestError::MissingRecord { .. }),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("resilience/rollback_reversibility"),
+        "the refusal names the check: {message}"
+    );
+    assert!(message.contains("resilience"), "{message}");
+
+    // The declaration does not read the record list, so losing any single
+    // record is caught by name rather than shrinking every manifest.
+    for removed in CHECKS {
+        let mut records = CHECKS.to_vec();
+        records.retain(|record| record.id != removed.id);
+        let error =
+            validate_ownership(&records).expect_err("a record removed from the catalog is caught");
+        assert!(
+            error.to_string().contains(removed.id),
+            "the refusal names `{}`: {error}",
+            removed.id
+        );
+    }
+}
+
+#[test]
+fn a_record_the_declaration_does_not_name_is_refused() {
+    let added = CheckRecord {
+        id: "correctness/behavior_contract_v2",
+        ..*catalog::get("correctness/behavior_contract").expect("the catalog defines the check")
+    };
+    let mut records = CHECKS.to_vec();
+    records.push(added);
+
+    let error = validate_ownership(&records)
+        .expect_err("a check added without its declaration is an error");
+    assert!(
+        matches!(error, ManifestError::UndeclaredRecord { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("correctness/behavior_contract_v2"),
+        "the refusal names the undeclared check: {error}"
+    );
+}
+
+#[test]
+fn a_record_whose_lens_disagrees_with_the_declaration_is_refused() {
+    let mut records = CHECKS.to_vec();
+    let position = records
+        .iter()
+        .position(|record| record.id == "resilience/rollback_reversibility")
+        .expect("the catalog defines the check");
+    records[position].lens = "correctness";
+
+    let error = validate_ownership(&records)
+        .expect_err("a record may not claim another lens than the declaration names");
+    assert!(
+        matches!(error, ManifestError::MisdeclaredRecord { .. }),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("resilience/rollback_reversibility"),
+        "{message}"
+    );
+    assert!(message.contains("resilience"), "{message}");
+    assert!(message.contains("correctness"), "{message}");
 }
 
 #[test]

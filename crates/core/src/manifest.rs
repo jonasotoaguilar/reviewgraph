@@ -7,6 +7,14 @@
 //! renders the reviewer prompt from that manifest, so editing a record changes
 //! both by construction rather than by remembering to edit a second copy.
 //!
+//! Ownership is the one thing a record cannot be trusted to describe itself:
+//! deriving "the checks this lens owns" from the records would make a check
+//! that went missing remove its own expectation. [`catalog::LENS_CHECKS`]
+//! declares the expected ownership independently, [`validate_ownership`] holds
+//! the installed records against it in both directions, and [`lens_manifest`]
+//! builds every manifest from the declaration rather than from a scan of the
+//! records.
+//!
 //! The manifest and the prompt share one rendering of a check record, so the
 //! purpose, applicability, required evidence, finding condition and outcome
 //! rules a reviewer reads are the fields the record carries. Both carry the
@@ -37,6 +45,27 @@ pub enum ManifestError {
         /// The check identifier of another lens.
         check: String,
     },
+    /// A record claims a lens other than the one it is declared for.
+    MisdeclaredRecord {
+        /// The record identifier.
+        check: &'static str,
+        /// The lens the ownership declaration names.
+        declared: &'static str,
+        /// The lens the record itself claims.
+        actual: &'static str,
+    },
+    /// The catalog defines a check the ownership declaration does not name.
+    UndeclaredRecord {
+        /// The lens the record claims.
+        lens: &'static str,
+        /// The record identifier.
+        check: &'static str,
+    },
+    /// The ownership declaration names no checks for a registered lens.
+    UndeclaredLens {
+        /// The lens with no declaration.
+        lens: &'static str,
+    },
 }
 
 impl std::fmt::Display for ManifestError {
@@ -54,6 +83,22 @@ impl std::fmt::Display for ManifestError {
             ManifestError::ForeignCheck { lens, check } => {
                 write!(formatter, "`{check}` belongs to another lens, not `{lens}`")
             }
+            ManifestError::MisdeclaredRecord {
+                check,
+                declared,
+                actual,
+            } => write!(
+                formatter,
+                "`{check}` is declared for lens `{declared}`, but its record claims lens `{actual}`"
+            ),
+            ManifestError::UndeclaredRecord { lens, check } => write!(
+                formatter,
+                "the catalog defines `{check}` for lens `{lens}`, but the ownership declaration does not name it"
+            ),
+            ManifestError::UndeclaredLens { lens } => write!(
+                formatter,
+                "the ownership declaration names no checks for the registered lens `{lens}`"
+            ),
         }
     }
 }
@@ -101,7 +146,7 @@ impl LensManifest<'_> {
             "Reviewer prompt for lens {} (catalog version {}).\n\n",
             self.lens, self.catalog_version
         );
-        text.push_str(ORDER_RULE);
+        text.push_str(ORDER_RULES);
         text.push('\n');
         text.push_str(NO_INHERITED_PASS_RULE);
         text.push('\n');
@@ -124,8 +169,11 @@ impl LensManifest<'_> {
     }
 }
 
-/// FR-27: the analysis is recorded before related history is asked for.
-const ORDER_RULE: &str = "Order of work: record the analysis with rg_analysis before asking for related findings with rg_related.";
+/// FR-27 steps 1 to 3 and the empty-related-set rule, in the PRD's order: the
+/// reviewer judges on the current evidence first, the engine chooses what it may
+/// compare against, and only then may it submit.
+const ORDER_RULES: &str = "Order of work (FR-27):
+1. Judge the change on the current evidence first and keep the analysis independent: record the checks you evaluated, their outcomes and your own findings with their evidence through rg_analysis.\n2. Then call rg_related; the engine, not the reviewer, chooses the related set, and only findings whose scope intersects this commit come back.\n3. Then compare both and submit your new findings and any proposed operations on existing ones together through rg_submit.\n4. When no related finding exists the related set is empty, reconciliation is skipped, and the analysis still stands as recorded.";
 
 /// FR-28's S3: a check is judged at the revision under review or not at all.
 const NO_INHERITED_PASS_RULE: &str = "A check never passes by inheritance: a new or changed check starts unreviewed until it is evaluated at the current revision.";
@@ -166,14 +214,68 @@ fn render_check(text: &mut String, check: &CheckRecord) {
 }
 
 /// The manifest of one registered lens, derived from the built-in catalog.
+///
+/// The installed records are held against [`catalog::LENS_CHECKS`] first, so a
+/// check that went missing or changed lens is refused by name instead of
+/// silently leaving the manifest.
 pub fn lens_manifest(lens: &str) -> Result<LensManifest<'static>, ManifestError> {
     let lens = registered(lens)?;
-    let owned: Vec<&str> = catalog::CHECKS
+    validate_ownership(catalog::CHECKS)?;
+    let declared = declared_checks(lens).ok_or(ManifestError::UndeclaredLens { lens })?;
+    manifest_of(lens, declared, catalog::CHECKS)
+}
+
+/// Hold the installed records against the ownership declaration in both
+/// directions.
+///
+/// A declared check with no record, a record that claims a different lens than
+/// the declaration names, a record the declaration does not name and a
+/// registered lens with no declaration are each refused; nothing installed is
+/// dropped from a manifest to make the catalog look complete.
+pub fn validate_ownership(checks: &[CheckRecord]) -> Result<(), ManifestError> {
+    for lens in contract::LENSES {
+        if declared_checks(lens).is_none() {
+            return Err(ManifestError::UndeclaredLens { lens });
+        }
+    }
+    for (lens, declared) in catalog::LENS_CHECKS {
+        for id in *declared {
+            let record = checks
+                .iter()
+                .find(|record| record.id == *id)
+                .ok_or_else(|| ManifestError::MissingRecord {
+                    lens,
+                    check: (*id).to_owned(),
+                })?;
+            if record.lens != *lens {
+                return Err(ManifestError::MisdeclaredRecord {
+                    check: record.id,
+                    declared: lens,
+                    actual: record.lens,
+                });
+            }
+        }
+    }
+    for record in checks {
+        if !catalog::LENS_CHECKS
+            .iter()
+            .any(|(_, declared)| declared.contains(&record.id))
+        {
+            return Err(ManifestError::UndeclaredRecord {
+                lens: record.lens,
+                check: record.id,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The check ids the ownership declaration requires for `lens`.
+fn declared_checks(lens: &str) -> Option<&'static [&'static str]> {
+    catalog::LENS_CHECKS
         .iter()
-        .filter(|record| record.lens == lens)
-        .map(|record| record.id)
-        .collect();
-    manifest_of(lens, &owned, catalog::CHECKS)
+        .find(|(name, _)| *name == lens)
+        .map(|(_, declared)| *declared)
 }
 
 /// The manifest of `lens` from `checks`, requiring a record for every id the
@@ -182,6 +284,8 @@ pub fn lens_manifest(lens: &str) -> Result<LensManifest<'static>, ManifestError>
 /// `owns` is the caller's statement of the checks this lens must judge, so a
 /// check the lens owns without a record is refused instead of silently left out
 /// of the prompt, and a check of another lens is refused instead of judged here.
+/// The built-in catalog does not take its ownership from here: [`lens_manifest`]
+/// reads the independent declaration in [`catalog::LENS_CHECKS`].
 pub fn manifest_of<'a>(
     lens: &str,
     owns: &[&str],

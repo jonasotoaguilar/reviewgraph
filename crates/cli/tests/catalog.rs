@@ -189,15 +189,26 @@ fn the_prompt_carries_every_field_of_every_check_and_the_catalog_version() {
             }
         }
 
-        // The ordering rule of FR-27 and the rules that keep an unjudged check
-        // out of the passing set.
-        let analysis = text.find("rg_analysis").expect("the ordering rule");
-        let related = text.find("rg_related").expect("the ordering rule");
+        // The FR-27 sequence runs in the order the PRD states it.
+        let analysis = text
+            .find("rg_analysis")
+            .expect("the sequence names rg_analysis");
+        let related = text
+            .find("rg_related")
+            .expect("the sequence names rg_related");
+        let submit = text
+            .find("rg_submit")
+            .expect("the sequence names rg_submit");
         assert!(
-            analysis < related,
-            "the analysis comes before related findings"
+            analysis < related && related < submit,
+            "FR-27's steps run in order for `{lens}`"
         );
         for rule in [
+            "independent",
+            "current evidence",
+            "compare",
+            "reconciliation is skipped",
+            "the engine, not the reviewer, chooses the related set",
             "never passes by inheritance",
             "not_applicable",
             "inconclusive",
@@ -220,6 +231,68 @@ fn the_prompt_carries_every_field_of_every_check_and_the_catalog_version() {
                 !ids.contains(&other.id.to_owned()),
                 "the {lens} manifest does not list `{}`",
                 other.id
+            );
+        }
+    }
+}
+
+#[test]
+fn the_builtin_resilience_manifest_lists_rollback_reversibility_or_fails_naming_it() {
+    // A manifest that quietly dropped a declared check would let a reviewer
+    // judge less than the router selected, so a built-in invocation either
+    // lists the check or refuses with its name.
+    for invocation in [
+        vec!["catalog", "manifest", "--lens", "resilience"],
+        vec!["catalog", "manifest", "--lens", "resilience", "--json"],
+    ] {
+        let output = run(&invocation);
+        let text = stdout(&output);
+        if output.status.code() == Some(0) {
+            assert!(
+                text.contains("resilience/rollback_reversibility"),
+                "a successful manifest lists the check instead of omitting it: {text}"
+            );
+        } else {
+            let message = stderr(&output);
+            assert!(
+                message.contains("resilience/rollback_reversibility"),
+                "a refused manifest names the missing check: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_lens_prompt_carries_the_fr27_sequence_in_order() {
+    for lens in LENSES {
+        let prompt = prompt_json(lens);
+        let text = prompt["text"].as_str().expect("the prompt is text");
+
+        let analysis = text
+            .find("rg_analysis")
+            .expect("the sequence names rg_analysis");
+        let related = text
+            .find("rg_related")
+            .expect("the sequence names rg_related");
+        let submit = text
+            .find("rg_submit")
+            .expect("the sequence names rg_submit");
+        assert!(
+            analysis < related && related < submit,
+            "FR-27's steps run in order for `{lens}`: {text}"
+        );
+
+        // The four instructions that keep the analysis unbiased.
+        for instruction in [
+            "independent",
+            "current evidence",
+            "compare",
+            "reconciliation is skipped",
+            "the engine, not the reviewer, chooses the related set",
+        ] {
+            assert!(
+                text.contains(instruction),
+                "the `{lens}` prompt carries `{instruction}`: {text}"
             );
         }
     }

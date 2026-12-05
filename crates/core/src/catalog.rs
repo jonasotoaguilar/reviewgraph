@@ -770,6 +770,109 @@ const UNMEASURED_OPTIMIZATION: CheckRecord = CheckRecord {
     ],
 };
 
+/// The checks each registered lens must own, declared independently of the
+/// records.
+///
+/// Reading ownership back out of [`CHECKS`] would make this guard circular: a
+/// record that disappeared would take its own expectation with it, and a lens
+/// would silently judge less than the router selected. So the expected
+/// ownership is stated here, and [`crate::manifest::validate_ownership`] holds
+/// the installed records against it in both directions — a declared check with
+/// no record is refused by name, and a record that claims a different lens, or
+/// none at all, is refused too.
+///
+/// Adding, removing, renaming or moving a check updates this table in the same
+/// change; a check the table does not name cannot reach a manifest or prompt.
+pub const LENS_CHECKS: &[(&str, &[&str])] = &[
+    (
+        "security",
+        &[
+            "security/authentication",
+            "security/session_security",
+            "security/authorization",
+            "security/tenant_isolation",
+            "security/sql_injection",
+            "security/command_injection",
+            "security/xss",
+            "security/ssrf",
+            "security/path_traversal",
+            "security/unsafe_deserialization",
+            "security/input_validation",
+            "security/secret_exposure",
+            "security/sensitive_data",
+            "security/crypto",
+            "security/security_configuration",
+            "security/dependency_risk",
+            "security/resource_abuse",
+            "security/ai_trust_boundary",
+        ],
+    ),
+    (
+        "correctness",
+        &[
+            "correctness/behavior_contract",
+            "correctness/business_invariants",
+            "correctness/edge_cases",
+            "correctness/state_transitions",
+            "correctness/api_compatibility",
+            "correctness/data_integrity",
+            "correctness/transaction_semantics",
+            "correctness/ordering_idempotency",
+            "correctness/regression_tests",
+            "correctness/test_implementation_coupling",
+            "correctness/test_determinism",
+        ],
+    ),
+    (
+        "resilience",
+        &[
+            "resilience/error_propagation",
+            "resilience/timeout_cancellation",
+            "resilience/retry_backoff",
+            "resilience/partial_failure",
+            "resilience/recovery",
+            "resilience/concurrency_safety",
+            "resilience/resource_cleanup",
+            "resilience/observability",
+            "resilience/degradation",
+            "resilience/failure_tests",
+            "resilience/rollback_reversibility",
+            "resilience/slo_compliance",
+        ],
+    ),
+    (
+        "maintainability",
+        &[
+            "maintainability/architecture_boundaries",
+            "maintainability/coupling_cohesion",
+            "maintainability/complexity",
+            "maintainability/duplication",
+            "maintainability/abstraction_fit",
+            "maintainability/interface_clarity",
+            "maintainability/testability",
+            "maintainability/documentation_contract",
+            "maintainability/test_scope_cost",
+            "maintainability/dead_code",
+            "maintainability/naming_contract",
+        ],
+    ),
+    (
+        "performance",
+        &[
+            "performance/algorithmic_complexity",
+            "performance/query_efficiency",
+            "performance/io_roundtrips",
+            "performance/memory_allocation",
+            "performance/cache_behavior",
+            "performance/contention",
+            "performance/hot_path",
+            "performance/scaling",
+            "performance/benchmark_regression",
+            "performance/unmeasured_optimization",
+        ],
+    ),
+];
+
 /// Every built-in check record, in catalog order.
 pub const CHECKS: &[CheckRecord] = &[
     v1("security/authentication", &SECURITY_IDENTITY),
