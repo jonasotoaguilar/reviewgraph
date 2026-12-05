@@ -27,7 +27,7 @@ use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, Database, DuplicateElsewhere, Error as StorageError,
     FinalizationEntry, Finding, Job, OpenCandidate, RecordedEvent, ResultOutcome, RetentionPreview,
-    Transition,
+    RouteObservation, RouteRefusal, Transition,
 };
 use serde::Serialize;
 
@@ -541,6 +541,14 @@ struct RouterArgs {
 enum RouterAction {
     /// Accept a router's plan and enqueue one review job per selected lens.
     Submit(RouterSubmitArgs),
+    /// Report the plans this repository's engine refused to route, oldest first.
+    Refusals(RouterRefusalsArgs),
+}
+
+#[derive(Debug, Args)]
+struct RouterRefusalsArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
 }
 
 #[derive(Debug, Args)]
@@ -948,6 +956,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_router_submit_human(&report);
+                }
+                Ok(())
+            }
+            RouterAction::Refusals(args) => {
+                let report = route_refusals(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_router_refusals_human(&report);
                 }
                 Ok(())
             }
@@ -1673,8 +1690,10 @@ fn submit_route(args: &RouterSubmitArgs) -> Result<RouterSubmitReport, Failure> 
     let plan = route::plan(&document_of(&parsed))
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    // The engine reads what the pinned commits show, so the plan is held to the
+    // checks the change makes applicable before any work is enqueued.
     let routed = database
-        .submit_route(&args.job, &args.lease_token, &plan)
+        .submit_route(&args.target.repo, &args.job, &args.lease_token, &plan)
         .map_err(route_failure)?;
 
     Ok(RouterSubmitReport {
@@ -1706,6 +1725,27 @@ fn submit_route(args: &RouterSubmitArgs) -> Result<RouterSubmitReport, Failure> 
                 reason: entry.reason,
             })
             .collect(),
+        observations: routed
+            .observations
+            .into_iter()
+            .map(RouteObservationReport::from)
+            .collect(),
+    })
+}
+
+/// Report the routing refusals this repository recorded, oldest first.
+fn route_refusals(args: &RouterRefusalsArgs) -> Result<RouteRefusalsReport, Failure> {
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let refusals = database
+        .route_refusals()
+        .map_err(Failure::runtime)?
+        .into_iter()
+        .map(RouteRefusalReport::from)
+        .collect();
+    Ok(RouteRefusalsReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        refusals,
     })
 }
 
@@ -1715,9 +1755,8 @@ fn route_failure(error: StorageError) -> Failure {
     match error {
         StorageError::JobNotRoutable { .. }
         | StorageError::RoutePlanMismatch { .. }
-        | StorageError::RouteGenerationSuperseded { .. } => {
-            Failure::invalid_usage(error.to_string())
-        }
+        | StorageError::RouteGenerationSuperseded { .. }
+        | StorageError::RouteNotApplicable(_) => Failure::invalid_usage(error.to_string()),
         other => Failure::runtime(other),
     }
 }
@@ -2234,6 +2273,17 @@ fn print_job_violations_human(report: &ViolationsReport) {
         );
     }
     println!("violations {}", report.violations.len());
+}
+
+fn print_router_refusals_human(report: &RouteRefusalsReport) {
+    println!("repository {}", report.repository);
+    for refusal in &report.refusals {
+        println!(
+            "refused {} {} at {} recorded {}",
+            refusal.job_id, refusal.check, refusal.commit, refusal.recorded_at
+        );
+    }
+    println!("refusals {}", report.refusals.len());
 }
 
 fn print_router_submit_human(report: &RouterSubmitReport) {
@@ -3431,6 +3481,60 @@ struct RouterSubmitReport {
     job_ids: Vec<String>,
     reviews: Vec<RoutedReviewReport>,
     skipped: Vec<RoutingSkipReport>,
+    observations: Vec<RouteObservationReport>,
+}
+
+/// One property of the change the decision rests on, and where it came from.
+#[derive(Serialize)]
+struct RouteObservationReport {
+    observation: String,
+    source: &'static str,
+    reason: Option<String>,
+}
+
+impl From<RouteObservation> for RouteObservationReport {
+    fn from(observation: RouteObservation) -> Self {
+        Self {
+            observation: observation.observation,
+            source: observation.source.name(),
+            reason: observation.reason,
+        }
+    }
+}
+
+/// The routing refusals this repository recorded, oldest first.
+#[derive(Serialize)]
+struct RouteRefusalsReport {
+    repository: String,
+    database: String,
+    refusals: Vec<RouteRefusalReport>,
+}
+
+/// One refused plan: the job, what it named and why it was not routed.
+#[derive(Serialize)]
+struct RouteRefusalReport {
+    job_id: String,
+    candidate_id: String,
+    commit: String,
+    generation: i64,
+    /// The check the plan named that the change does not make applicable.
+    check: String,
+    reason: String,
+    recorded_at: String,
+}
+
+impl From<RouteRefusal> for RouteRefusalReport {
+    fn from(refusal: RouteRefusal) -> Self {
+        Self {
+            check: refusal.check,
+            job_id: refusal.job_id,
+            candidate_id: refusal.candidate_id,
+            commit: refusal.commit,
+            generation: refusal.generation,
+            reason: refusal.reason,
+            recorded_at: refusal.recorded_at,
+        }
+    }
 }
 
 /// One lens the plan selected and the review job that carries it.

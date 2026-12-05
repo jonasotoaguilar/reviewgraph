@@ -223,6 +223,107 @@ pub enum Observation {
     BenchmarkPresent,
 }
 
+impl Observation {
+    /// Every observation, in declaration order.
+    pub const ALL: &'static [Observation] = &[
+        Observation::IdentityBoundary,
+        Observation::UntrustedInputPath,
+        Observation::DangerousSink,
+        Observation::SensitiveAsset,
+        Observation::BehaviorChange,
+        Observation::FailurePath,
+        Observation::StructureChange,
+        Observation::WorkloadSensitive,
+        Observation::TestChange,
+        Observation::InternalShapeCoupling,
+        Observation::UncontrolledTestInput,
+        Observation::E2eTest,
+        Observation::SymbolAdded,
+        Observation::SymbolChanged,
+        Observation::SymbolRenamed,
+        Observation::SignatureChanged,
+        Observation::SoleCallerRemoved,
+        Observation::Migration,
+        Observation::FormatChange,
+        Observation::DestructiveWrite,
+        Observation::DeployOrderSensitive,
+        Observation::SloDefined,
+        Observation::HotPath,
+        Observation::CacheAdded,
+        Observation::Batching,
+        Observation::AlgorithmChange,
+        Observation::BenchmarkPresent,
+    ];
+
+    /// The observation's stable contract spelling, used in a router's plan.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Observation::IdentityBoundary => "identity_boundary",
+            Observation::UntrustedInputPath => "untrusted_input_path",
+            Observation::DangerousSink => "dangerous_sink",
+            Observation::SensitiveAsset => "sensitive_asset",
+            Observation::BehaviorChange => "behavior_change",
+            Observation::FailurePath => "failure_path",
+            Observation::StructureChange => "structure_change",
+            Observation::WorkloadSensitive => "workload_sensitive",
+            Observation::TestChange => "test_change",
+            Observation::InternalShapeCoupling => "internal_shape_coupling",
+            Observation::UncontrolledTestInput => "uncontrolled_test_input",
+            Observation::E2eTest => "e2e_test",
+            Observation::SymbolAdded => "symbol_added",
+            Observation::SymbolChanged => "symbol_changed",
+            Observation::SymbolRenamed => "symbol_renamed",
+            Observation::SignatureChanged => "signature_changed",
+            Observation::SoleCallerRemoved => "sole_caller_removed",
+            Observation::Migration => "migration",
+            Observation::FormatChange => "format_change",
+            Observation::DestructiveWrite => "destructive_write",
+            Observation::DeployOrderSensitive => "deploy_order_sensitive",
+            Observation::SloDefined => "slo_defined",
+            Observation::HotPath => "hot_path",
+            Observation::CacheAdded => "cache_added",
+            Observation::Batching => "batching",
+            Observation::AlgorithmChange => "algorithm_change",
+            Observation::BenchmarkPresent => "benchmark_present",
+        }
+    }
+
+    /// The observation `name` spells, or `None` when it names none.
+    pub fn from_name(name: &str) -> Option<Observation> {
+        Observation::ALL
+            .iter()
+            .copied()
+            .find(|observation| observation.name() == name)
+    }
+
+    /// Every observation's stable spelling, in declaration order.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Observation::ALL
+            .iter()
+            .map(|observation| observation.name())
+    }
+
+    /// Whether the engine derives this observation from the pinned change.
+    ///
+    /// A derived observation is one the committed diff answers by itself: a
+    /// changed test file, a migration, a schema version, a definition added or
+    /// changed, a caller the change removed. Everything else is a property of
+    /// the change the engine cannot read structurally, so a router declares it
+    /// and a declaration of a derived one is ignored in favour of the read.
+    pub const fn derived(self) -> bool {
+        matches!(
+            self,
+            Observation::TestChange
+                | Observation::Migration
+                | Observation::FormatChange
+                | Observation::SymbolAdded
+                | Observation::SymbolChanged
+                | Observation::SoleCallerRemoved
+                | Observation::StructureChange
+        )
+    }
+}
+
 /// A check's applicability: the criteria the router evaluates.
 ///
 /// The text is FR-05's applicability column verbatim, so a reader of the

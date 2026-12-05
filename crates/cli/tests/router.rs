@@ -110,12 +110,14 @@ fn fixture() -> Fixture {
     }
 }
 
-/// FR-19's plan shape: one entry per selected lens, plus any set aside.
+/// FR-19's plan shape: one entry per selected lens, plus any set aside and the
+/// observations the router declares because the engine cannot read them.
 fn plan(
     candidate: &str,
     commit: &str,
     reviews: &[(&str, &[&str])],
     skipped: &[(&str, &str)],
+    declared: &[(&str, &str)],
 ) -> String {
     json!({
         "candidate_id": candidate,
@@ -134,8 +136,22 @@ fn plan(
             .iter()
             .map(|(lens, reason)| json!({ "lens": lens, "reason": reason }))
             .collect::<Vec<_>>(),
+        "declared": declared
+            .iter()
+            .map(|(observation, reason)| json!({
+                "observation": observation,
+                "reason": reason,
+            }))
+            .collect::<Vec<_>>(),
     })
     .to_string()
+}
+
+/// The routing refusals this repository's history records.
+fn refusals(repo: &Path) -> Value {
+    let listed = run(repo, &["router", "refusals", "--json"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    envelope(&listed)
 }
 
 /// Write one plan document and return its path.
@@ -241,6 +257,10 @@ fn submits_a_plan_and_enqueues_one_review_job_per_review() {
                 ("correctness", &["correctness/behavior_contract"]),
             ],
             &[("maintainability", "no structural impact")],
+            &[
+                ("identity_boundary", "the session contract changed"),
+                ("behavior_change", "the refresh path changed"),
+            ],
         ),
     );
 
@@ -275,6 +295,7 @@ fn submits_a_plan_and_enqueues_one_review_job_per_review() {
             "job_ids",
             "reviews",
             "skipped",
+            "observations",
         ])
     );
     assert_eq!(data["duplicate"], false);
@@ -359,6 +380,7 @@ fn a_duplicate_submission_returns_the_same_job_ids_and_changes_nothing() {
             &fixture.commit,
             &[("resilience", &["resilience/recovery"])],
             &[("performance", "no hot path changed")],
+            &[("failure_path", "the retry path changed")],
         ),
     );
     let first = submit(&fixture, &job, &token, &document);
@@ -406,6 +428,7 @@ fn an_empty_plan_records_that_no_lens_applies() {
             &fixture.commit,
             &[],
             &[("maintainability", "no lens applies")],
+            &[],
         ),
     );
 
@@ -455,6 +478,7 @@ fn a_plan_for_another_commit_is_refused_and_writes_nothing() {
             &other,
             &[("security", &["security/authorization"])],
             &[],
+            &[("identity_boundary", "the session contract changed")],
         ),
     );
     let database = database_path(&fixture);
@@ -492,6 +516,7 @@ fn an_unknown_lens_or_check_is_refused_before_the_store_is_touched() {
             &fixture.commit,
             &[("securty", &["security/authorization"])],
             &[],
+            &[],
         ),
     );
     let output = submit(&fixture, &job, &token, &unknown_lens);
@@ -506,6 +531,7 @@ fn an_unknown_lens_or_check_is_refused_before_the_store_is_touched() {
             &fixture.candidate,
             &fixture.commit,
             &[("security", &["security/authorization", "security/magic"])],
+            &[],
             &[],
         ),
     );
@@ -569,6 +595,7 @@ fn a_router_at_its_attempt_limit_is_recorded_incomplete_and_never_approved() {
             &fixture.commit,
             &[("security", &["security/authorization"])],
             &[],
+            &[],
         ),
     );
     let late = submit(&fixture, &job, &token, &document);
@@ -598,6 +625,10 @@ fn nothing_here_starts_a_review_or_touches_a_graph_revision() {
             &fixture.commit,
             &[("performance", &["performance/hot_path"])],
             &[],
+            &[(
+                "workload_sensitive",
+                "the loop the change reaches runs per request",
+            )],
         ),
     );
     let output = submit(&fixture, &job, &token, &document);
@@ -629,6 +660,7 @@ fn prints_a_human_report_for_an_accepted_and_a_repeated_plan() {
             &fixture.commit,
             &[("security", &["security/authorization"])],
             &[("performance", "no hot path changed")],
+            &[("identity_boundary", "the session contract changed")],
         ),
     );
     let args = [
@@ -672,7 +704,13 @@ fn a_changed_binding_is_not_an_idempotent_replay() {
     let reviews = [("correctness", &["correctness/data_integrity"][..])];
     let document = plan_file(
         &fixture,
-        &plan(&fixture.candidate, &fixture.commit, &reviews, &[]),
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &reviews,
+            &[],
+            &[("behavior_change", "the invariant changed")],
+        ),
     );
     let first = submit(&fixture, &job, &token, &document);
     assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
@@ -681,7 +719,13 @@ fn a_changed_binding_is_not_an_idempotent_replay() {
     let before = fs::read(&database).expect("read the store");
     let changed = plan_file(
         &fixture,
-        &plan("another-candidate", &fixture.commit, &reviews, &[]),
+        &plan(
+            "another-candidate",
+            &fixture.commit,
+            &reviews,
+            &[],
+            &[("behavior_change", "the invariant changed")],
+        ),
     );
     let rejected = submit(&fixture, &job, &token, &changed);
     assert_eq!(rejected.status.code(), Some(2), "{}", stdout(&rejected));
@@ -742,7 +786,13 @@ fn a_review_that_already_finished_is_not_reported_as_queued() {
     let (job, router_token) = claimed_router_job(&fixture);
     let document = plan_file(
         &fixture,
-        &plan(&fixture.candidate, &fixture.commit, &reviews, &[]),
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &reviews,
+            &[],
+            &[("behavior_change", "the invariant changed")],
+        ),
     );
     let refused = submit(&fixture, &job, &router_token, &document);
     assert_eq!(refused.status.code(), Some(5), "{}", stdout(&refused));
@@ -761,6 +811,7 @@ fn a_check_can_only_be_judged_by_the_lens_that_owns_it() {
             &fixture.commit,
             &[("performance", &["correctness/data_integrity"])],
             &[],
+            &[("behavior_change", "the invariant changed")],
         ),
     );
     let refused = submit(&fixture, &job, &token, &document);
@@ -779,6 +830,7 @@ fn a_different_plan_for_the_same_job_is_not_a_replay() {
             &fixture.commit,
             &[("correctness", &["correctness/data_integrity"])],
             &[],
+            &[("behavior_change", "the invariant changed")],
         ),
     );
     let accepted = submit(&fixture, &job, &token, &first);
@@ -794,10 +846,325 @@ fn a_different_plan_for_the_same_job_is_not_a_replay() {
             &fixture.commit,
             &[("performance", &["performance/scaling"])],
             &[],
+            &[("workload_sensitive", "the fan-out changed")],
         ),
     );
     let refused = submit(&fixture, &job, &token, &second);
     assert_eq!(refused.status.code(), Some(5), "{}", stdout(&refused));
     assert!(stderr(&refused).contains("already routed a different plan"));
     assert_eq!(fs::read(&database).expect("read the store"), before);
+}
+
+/// A repository whose candidate reviews one commit that changed a test file.
+///
+/// The test file is what the engine reads by itself: no plan has to declare it.
+fn fixture_with_a_test_change() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "tests/value.test.ts",
+        "import { value } from '../lib';\ntest('value', () => value());\n",
+    );
+    let head = commit(repo, "add a test");
+
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let opened = envelope(&opened);
+    Fixture {
+        dir,
+        candidate: opened["data"]["candidate"]["id"]
+            .as_str()
+            .expect("candidate id")
+            .to_owned(),
+        commit: head,
+    }
+}
+
+#[test]
+fn a_plan_naming_a_check_the_change_does_not_make_applicable_is_refused_and_kept() {
+    let fixture = fixture();
+    let (job, token) = claimed_router_job(&fixture);
+    let database = database_path(&fixture);
+    let document = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("correctness", &["correctness/test_determinism"])],
+            &[("performance", "no hot path changed")],
+            &[],
+        ),
+    );
+
+    let output = submit(&fixture, &job, &token, &document);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("correctness/test_determinism"),
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            "Tests touching time, randomness, network, filesystem, concurrency, ordering or shared state"
+        ),
+        "the refusal says why the check does not apply: {message}"
+    );
+
+    // A refusal approves nothing and invents no work.
+    assert_eq!(count(&database, "routing_decisions"), 0);
+    assert_eq!(count(&database, "routing_reviews"), 0);
+    assert_eq!(count(&database, "jobs"), 1, "no review work is invented");
+
+    // It stays in the history a reader can list.
+    let listed = refusals(fixture.dir.path());
+    let entries = listed["data"]["refusals"]
+        .as_array()
+        .expect("refusals are an array");
+    assert_eq!(entries.len(), 1, "{listed}");
+    assert_eq!(entries[0]["job_id"], job.as_str());
+    assert_eq!(entries[0]["candidate_id"], fixture.candidate.as_str());
+    assert_eq!(entries[0]["commit"], fixture.commit.as_str());
+    assert!(
+        entries[0]["reason"]
+            .as_str()
+            .expect("a recorded reason")
+            .contains("correctness/test_determinism"),
+        "{listed}"
+    );
+    assert_eq!(entries[0]["check"], "correctness/test_determinism");
+
+    let human = run(fixture.dir.path(), &["router", "refusals"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let human = stdout(&human);
+    assert!(
+        human.contains(&format!("refused {job} correctness/test_determinism")),
+        "{human}"
+    );
+    assert!(human.contains("refusals 1"), "{human}");
+}
+
+#[test]
+fn the_same_plan_routes_once_the_router_declares_the_observation() {
+    let fixture = fixture();
+    let (job, token) = claimed_router_job(&fixture);
+    let reviews = [("correctness", &["correctness/test_determinism"][..])];
+
+    // Nothing in the committed change says the test touches a clock, so the plan
+    // that needs that fact is refused first.
+    let undeclared = plan_file(
+        &fixture,
+        &plan(&fixture.candidate, &fixture.commit, &reviews, &[], &[]),
+    );
+    let refused = submit(&fixture, &job, &token, &undeclared);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("correctness/test_determinism"));
+
+    // On the same claim, declaring the fact the engine cannot see routes it.
+    let declared = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &reviews,
+            &[],
+            &[("uncontrolled_test_input", "the test asserts on a timestamp")],
+        ),
+    );
+    let accepted = submit(&fixture, &job, &token, &declared);
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+    let body = envelope(&accepted);
+    assert_eq!(body["data"]["accepted"], true);
+    assert_eq!(body["data"]["job"]["state"], "finished");
+    assert_eq!(
+        body["data"]["job_ids"].as_array().expect("job ids").len(),
+        1
+    );
+    let observations = body["data"]["observations"]
+        .as_array()
+        .expect("observations are an array");
+    assert!(
+        observations
+            .iter()
+            .any(|entry| entry["observation"] == "uncontrolled_test_input"
+                && entry["source"] == "declared"
+                && entry["reason"] == "the test asserts on a timestamp"),
+        "{body}"
+    );
+
+    // The accepted decision keeps what the router claimed beside the refusal that
+    // preceded it.
+    let database = database_path(&fixture);
+    assert_eq!(count(&database, "routing_decisions"), 1);
+    assert_eq!(count(&database, "routing_refusals"), 1);
+    let connection = rusqlite::Connection::open(&database).expect("open the store directly");
+    let (observation, source, reason): (String, String, String) = connection
+        .query_row(
+            "SELECT observation, source, reason FROM routing_observations
+              WHERE source = 'declared'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read the declared observation");
+    assert_eq!(observation, "uncontrolled_test_input");
+    assert_eq!(source, "declared");
+    assert_eq!(reason, "the test asserts on a timestamp");
+}
+
+#[test]
+fn a_declared_test_change_is_ignored_when_no_test_changed() {
+    let fixture = fixture();
+    let (job, token) = claimed_router_job(&fixture);
+    let database = database_path(&fixture);
+    let document = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("correctness", &["correctness/test_implementation_coupling"])],
+            &[],
+            &[("test_change", "the router believes a test changed")],
+        ),
+    );
+
+    // The engine read the pinned change and no test changed, so the declaration is
+    // ignored rather than believed: the check the plan names does not apply.
+    let refused = submit(&fixture, &job, &token, &document);
+    assert_eq!(refused.status.code(), Some(2), "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("correctness/test_implementation_coupling"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(count(&database, "routing_decisions"), 0);
+    assert_eq!(count(&database, "routing_refusals"), 1);
+}
+
+#[test]
+fn a_plan_naming_only_applicable_checks_routes_as_it_did_before() {
+    let fixture = fixture_with_a_test_change();
+    let (job, token) = claimed_router_job(&fixture);
+    let document = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("correctness", &["correctness/test_implementation_coupling"])],
+            &[("performance", "no hot path changed")],
+            &[],
+        ),
+    );
+
+    // The changed test file is derived from the pinned commit, so no declaration
+    // is needed and the plan routes exactly as an accepted plan always has.
+    let output = submit(&fixture, &job, &token, &document);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let body = envelope(&output);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["error"], Value::Null);
+    let data = &body["data"];
+    assert_eq!(data["accepted"], true);
+    assert_eq!(data["status"], "queued");
+    assert_eq!(data["duplicate"], false);
+    assert_eq!(data["job"]["id"], job.as_str());
+    assert_eq!(data["job"]["kind"], "route");
+    assert_eq!(data["job"]["state"], "finished");
+    assert_eq!(data["job_ids"].as_array().expect("job ids").len(), 1);
+    assert_eq!(data["reviews"][0]["lens"], "correctness");
+    assert_eq!(
+        data["skipped"],
+        json!([{ "lens": "performance", "reason": "no hot path changed" }])
+    );
+    assert!(
+        data["observations"]
+            .as_array()
+            .expect("observations")
+            .iter()
+            .any(|entry| entry["observation"] == "test_change" && entry["source"] == "derived"),
+        "{body}"
+    );
+
+    let database = database_path(&fixture);
+    assert_eq!(count(&database, "routing_decisions"), 1);
+    assert_eq!(count(&database, "routing_reviews"), 1);
+    assert_eq!(count(&database, "routing_checks"), 1);
+    assert_eq!(count(&database, "routing_skipped"), 1);
+    assert_eq!(count(&database, "routing_refusals"), 0);
+    assert_eq!(
+        job_rows(&database)
+            .iter()
+            .map(|(kind, state, _)| (kind.as_str(), state.as_str()))
+            .collect::<Vec<_>>(),
+        [("route", "finished"), ("review.correctness", "queued")]
+    );
+}
+
+#[test]
+fn the_engine_reads_the_pinned_commit_after_head_moves() {
+    let fixture = fixture_with_a_test_change();
+    let repo = fixture.dir.path();
+    let (job, token) = claimed_router_job(&fixture);
+
+    // HEAD moves past the pinned commit and the test file goes away with it.
+    fs::remove_file(repo.join("tests/value.test.ts")).expect("remove the test file");
+    let moved = commit(repo, "drop the test");
+    assert_ne!(moved, fixture.commit);
+
+    let document = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("correctness", &["correctness/test_implementation_coupling"])],
+            &[],
+            &[],
+        ),
+    );
+    let accepted = submit(&fixture, &job, &token, &document);
+    assert_eq!(
+        accepted.status.code(),
+        Some(0),
+        "the pinned commit still carries the test change: {}",
+        stderr(&accepted)
+    );
+    let body = envelope(&accepted);
+    assert!(
+        body["data"]["observations"]
+            .as_array()
+            .expect("observations")
+            .iter()
+            .any(|entry| entry["observation"] == "test_change"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_plan_declaring_an_unknown_observation_is_refused_before_the_store_is_touched() {
+    let fixture = fixture();
+    let (job, token) = claimed_router_job(&fixture);
+    let database = database_path(&fixture);
+    let before = fs::read(&database).expect("read the store");
+    let document = plan_file(
+        &fixture,
+        &plan(
+            &fixture.candidate,
+            &fixture.commit,
+            &[("correctness", &["correctness/behavior_contract"])],
+            &[],
+            &[("feels_risky", "it does")],
+        ),
+    );
+
+    let output = submit(&fixture, &job, &token, &document);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(message.contains("declared[0].observation"), "{message}");
+    assert!(message.contains("feels_risky"), "{message}");
+    assert_eq!(fs::read(&database).expect("read the store"), before);
+    assert_eq!(count(&database, "routing_decisions"), 0);
+    assert_eq!(count(&database, "routing_refusals"), 0);
 }

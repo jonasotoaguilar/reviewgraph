@@ -7,8 +7,8 @@
 //! neither is a pass.
 
 use reviewgraph_core::catalog::{
-    self, CATALOG_VERSION, CHECKS, CatalogError, CheckRecord, Evidence, FindingCondition, Outcome,
-    OutcomeRules,
+    self, CATALOG_VERSION, CHECKS, CatalogError, CheckRecord, Evidence, FindingCondition,
+    Observation, Outcome, OutcomeRules,
 };
 use reviewgraph_core::contract::CHECK_OUTCOMES;
 
@@ -586,4 +586,54 @@ fn unicode_boundaries_do_not_hide_a_standalone_outcome() {
     }
     check.outcomes.failed = "Record éPASSEDβ";
     assert_eq!(check.validate(), Ok(()));
+}
+
+#[test]
+fn every_observation_round_trips_through_its_contract_name() {
+    let names: Vec<&str> = Observation::names().collect();
+    assert_eq!(names.len(), 27, "every observation has a name");
+    let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "no two observations share a name"
+    );
+    for observation in Observation::ALL {
+        assert_eq!(
+            Observation::from_name(observation.name()),
+            Some(*observation),
+            "`{}` round-trips",
+            observation.name()
+        );
+    }
+    assert_eq!(Observation::from_name("feels_risky"), None);
+    assert_eq!(
+        Observation::from_name("TestChange"),
+        None,
+        "names are exact"
+    );
+}
+
+#[test]
+fn the_engine_reads_only_the_observations_the_committed_diff_answers() {
+    // What the pinned change answers by itself. Everything else is a property of
+    // the change the router has to declare, and a declaration of one of these is
+    // ignored in favour of the engine's own read.
+    let derived: Vec<&str> = Observation::ALL
+        .iter()
+        .filter(|observation| observation.derived())
+        .map(|observation| observation.name())
+        .collect();
+    assert_eq!(
+        derived,
+        [
+            "structure_change",
+            "test_change",
+            "symbol_added",
+            "symbol_changed",
+            "sole_caller_removed",
+            "migration",
+            "format_change",
+        ]
+    );
 }

@@ -465,6 +465,16 @@ const REVIEW_FIELDS: &[Field] = &[
 /// One lens the router set aside, with the justification that records it.
 const SKIPPED_FIELDS: &[Field] = &[required("lens", Kind::Lens), required("reason", Kind::Text)];
 
+/// One observation the router declares, because the engine cannot read it.
+///
+/// The observation is checked against the catalog's closed set by the router
+/// module, which owns those names; the contract settles the shape and that the
+/// claim is justified.
+const DECLARED_FIELDS: &[Field] = &[
+    required("observation", Kind::Text),
+    required("reason", Kind::Text),
+];
+
 /// FR-19: the router's whole state of evidence, or a justified empty plan.
 const START: ToolContract = ToolContract {
     tool: "rg_start",
@@ -474,6 +484,9 @@ const START: ToolContract = ToolContract {
         required("risk", Kind::Choice(RISK_LEVELS)),
         required("reviews", Kind::Objects(REVIEW_FIELDS)),
         optional("skipped", Kind::Objects(SKIPPED_FIELDS)),
+        // FR-28: the engine derives what the pinned change shows. What it cannot
+        // see, the router declares here instead of the engine guessing.
+        optional("declared", Kind::Objects(DECLARED_FIELDS)),
     ],
     // Scheduling is daemon-owned, so the tool answers before any lens runs.
     result: r#"{accepted, job_ids, status: "queued"}"#,

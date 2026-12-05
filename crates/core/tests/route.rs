@@ -429,13 +429,16 @@ fn a_plan_naming_a_check_the_change_does_not_make_applicable_is_refused() {
         vec![review("resilience", &["resilience/slo_compliance"])],
         Vec::new(),
     );
-    let error = route::plan_for(&document, &evidence(&[Observation::FailurePath]))
-        .expect_err("no SLO is defined, so the named check does not apply");
-    let message = error.to_string();
-    assert!(message.contains("rg_start"), "{message}");
-    assert!(message.contains("reviews[0].checks[0]"), "{message}");
-    assert!(message.contains("resilience/slo_compliance"), "{message}");
+    let plan = route::plan(&document).expect("the plan itself is valid routing work");
+    let derived = evidence(&[Observation::FailurePath]);
+    let unapplicable = route::find_unapplicable(&plan, &route::evidence_for(&plan, &derived))
+        .expect("no SLO is defined, so the named check does not apply");
+    assert_eq!(unapplicable.field, "reviews[0].checks[0]");
+    assert_eq!(unapplicable.check, "resilience/slo_compliance");
     let record = catalog::get("resilience/slo_compliance").expect("the catalog defines the check");
+    assert_eq!(unapplicable.applies_when, record.applies_when.text());
+    let message = unapplicable.message();
+    assert!(message.contains("resilience/slo_compliance"), "{message}");
     assert!(
         message.contains(record.applies_when.text()),
         "the refusal says why it does not apply: {message}"
@@ -448,10 +451,11 @@ fn a_plan_of_applicable_checks_is_routed_unchanged() {
         vec![review("correctness", &["correctness/behavior_contract"])],
         Vec::new(),
     );
+    let routed = route::plan(&document).expect("the plan is valid routing work");
     let observed = evidence(&[Observation::BehaviorChange]);
-    assert_eq!(
-        route::plan_for(&document, &observed).expect("the check applies"),
-        route::plan(&document).expect("the plan is valid routing work")
+    assert!(
+        route::find_unapplicable(&routed, &route::evidence_for(&routed, &observed)).is_none(),
+        "the named check applies"
     );
 
     // The existing empty-plan rule still answers on its own justification.
@@ -462,5 +466,255 @@ fn a_plan_of_applicable_checks_is_routed_unchanged() {
             ("reason", Document::Text("no lens applies")),
         ])],
     );
-    assert!(route::plan_for(&empty, &ChangeEvidence::new()).is_ok());
+    let empty = route::plan(&empty).expect("a justified empty plan is valid routing work");
+    assert!(
+        route::find_unapplicable(&empty, &route::evidence_for(&empty, &ChangeEvidence::new()))
+            .is_none()
+    );
+}
+
+/// One declared observation with the justification a plan carries.
+fn declared(observation: Observation, reason: &str) -> route::DeclaredObservation {
+    route::DeclaredObservation {
+        observation,
+        reason: reason.to_owned(),
+    }
+}
+
+#[test]
+fn a_declared_observation_selects_what_the_engine_cannot_derive() {
+    // The engine cannot see whether a test touches a clock, so the router says so.
+    let evidence = ChangeEvidence::new().declaring(&[declared(
+        Observation::UncontrolledTestInput,
+        "reads the clock",
+    )]);
+    let selection = route::select(&evidence);
+    assert!(
+        selection.selects("correctness/test_determinism"),
+        "{:?}",
+        selected(&selection)
+    );
+    assert!(!selection.selects("correctness/test_implementation_coupling"));
+}
+
+#[test]
+fn a_declared_derived_observation_is_ignored_in_favour_of_the_read() {
+    // Declaring a fact the engine reads itself never overrides the read: no test
+    // changed here, so a plan cannot claim one.
+    let evidence = ChangeEvidence::new().declaring(&[declared(
+        Observation::TestChange,
+        "the router says a test changed",
+    )]);
+    assert!(
+        !route::select(&evidence).selects("correctness/test_implementation_coupling"),
+        "the declaration of a derived observation is ignored"
+    );
+    assert!(route::select(&evidence).lenses().is_empty());
+}
+
+#[test]
+fn a_declared_observation_the_catalog_does_not_define_is_refused() {
+    let document = Document::Object(vec![
+        ("candidate_id", Document::Text("candidate-uuid")),
+        ("commit", Document::Text("full-git-sha")),
+        ("risk", Document::Text("high")),
+        (
+            "reviews",
+            Document::Array(vec![review("security", &["security/authorization"])]),
+        ),
+        ("skipped", Document::Array(Vec::new())),
+        (
+            "declared",
+            Document::Array(vec![Document::Object(vec![
+                ("observation", Document::Text("feels_risky")),
+                ("reason", Document::Text("it does")),
+            ])]),
+        ),
+    ]);
+    let error = route::plan(&document).expect_err("an invented observation is refused");
+    let message = error.to_string();
+    assert!(message.contains("declared[0].observation"), "{message}");
+    assert!(message.contains("feels_risky"), "{message}");
+    assert!(
+        message.contains("test_change"),
+        "the refusal names the set: {message}"
+    );
+}
+
+#[test]
+fn a_plan_carries_the_observations_it_declared() {
+    let document = Document::Object(vec![
+        ("candidate_id", Document::Text("candidate-uuid")),
+        ("commit", Document::Text("full-git-sha")),
+        ("risk", Document::Text("high")),
+        (
+            "reviews",
+            Document::Array(vec![review("security", &["security/authorization"])]),
+        ),
+        ("skipped", Document::Array(Vec::new())),
+        (
+            "declared",
+            Document::Array(vec![Document::Object(vec![
+                ("observation", Document::Text("identity_boundary")),
+                ("reason", Document::Text("the session handler changed")),
+            ])]),
+        ),
+    ]);
+    let plan = route::plan(&document).expect("the plan is valid routing work");
+    assert_eq!(
+        plan.declared,
+        vec![declared(
+            Observation::IdentityBoundary,
+            "the session handler changed"
+        )]
+    );
+
+    // Selection merges it with what the engine derived.
+    let derived = ChangeEvidence::new();
+    assert!(route::select(&route::evidence_for(&plan, &derived)).selects("security/authorization"));
+}
+
+fn git(repo: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git is available");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+}
+
+fn commit(repo: &std::path::Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn write(repo: &std::path::Path, path: &str, contents: &str) {
+    let path = repo.join(path);
+    std::fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    std::fs::write(path, contents).expect("write fixture file");
+}
+
+/// The evidence the engine derives from the committed diff `base..head`.
+fn derived(repo: &std::path::Path, base: &str, head: &str) -> ChangeEvidence {
+    let delta = reviewgraph_core::read_commit_delta(repo, base, head).expect("read the delta");
+    let base_sources =
+        reviewgraph_core::read_committed_sources(repo, base, reviewgraph_core::SOURCE_EXTENSIONS)
+            .expect("read the base tree");
+    let head_sources =
+        reviewgraph_core::read_committed_sources(repo, head, reviewgraph_core::SOURCE_EXTENSIONS)
+            .expect("read the head tree");
+    route::derive(&delta, &base_sources, &head_sources, route::EVIDENCE_DEPTH)
+        .expect("derive the evidence")
+}
+
+#[test]
+fn the_engine_reads_a_changed_test_file_as_a_test_change() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "tests/value.test.ts",
+        "import { value } from '../lib';\ntest('value', () => value());\n",
+    );
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function other() { return 2; }\n",
+    );
+    let head = commit(repo, "add a test and a symbol");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(evidence.observed(Observation::TestChange));
+    assert!(evidence.observed(Observation::SymbolAdded));
+    let selection = route::select(&evidence);
+    assert!(
+        selection.selects("correctness/test_implementation_coupling"),
+        "{:?}",
+        selected(&selection)
+    );
+    assert!(
+        route::select(&evidence).selects("maintainability/dead_code"),
+        "the added symbol reaches the check that reads it"
+    );
+}
+
+#[test]
+fn the_engine_reads_migrations_and_schema_files_as_their_own_kinds() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "db/migrations/0002_add_table.sql",
+        "CREATE TABLE t (id);\n",
+    );
+    write(repo, "db/schema/orders.schema.sql", "id INTEGER\n");
+    let head = commit(repo, "migrate");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(evidence.observed(Observation::Migration));
+    assert!(evidence.observed(Observation::FormatChange));
+    assert!(!evidence.observed(Observation::TestChange));
+    let selection = route::select(&evidence);
+    assert!(
+        selection.selects("resilience/rollback_reversibility"),
+        "{:?}",
+        selected(&selection)
+    );
+}
+
+#[test]
+fn the_engine_reads_a_changed_definition_and_the_caller_it_lost() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function target() { return 1; }\nexport function caller() { return target(); }\n",
+    );
+    let base = commit(repo, "base");
+    // The only caller stops calling, and the callee's definition changes too.
+    write(
+        repo,
+        "lib.ts",
+        "export function target() { return 2; }\nexport function caller() { return 0; }\n",
+    );
+    let head = commit(repo, "change the callee");
+
+    let evidence = derived(repo, &base, &head);
+    assert!(evidence.observed(Observation::SymbolChanged));
+    assert!(
+        evidence.observed(Observation::StructureChange),
+        "a caller stopped calling"
+    );
+    let selection = route::select(&evidence);
+    assert!(
+        selection.selects("maintainability/dead_code"),
+        "a changed definition reaches the check that reads it: {:?}",
+        selected(&selection)
+    );
 }

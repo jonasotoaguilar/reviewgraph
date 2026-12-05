@@ -102,7 +102,8 @@ fn rg_start_matches_the_prd_plan() {
             ("commit", true),
             ("risk", true),
             ("reviews", true),
-            ("skipped", false)
+            ("skipped", false),
+            ("declared", false)
         ]
     );
     assert_eq!(kind_of(start.fields(), "commit"), Kind::Text);
@@ -137,6 +138,11 @@ fn rg_start_matches_the_prd_plan() {
     let skipped = object_fields(start.fields(), "skipped");
     assert_eq!(shape(skipped), [("lens", true), ("reason", true)]);
     assert_eq!(kind_of(skipped, "lens"), Kind::Lens);
+
+    // What the engine cannot derive, the router declares with a justification.
+    let declared = object_fields(start.fields(), "declared");
+    assert_eq!(shape(declared), [("observation", true), ("reason", true)]);
+    assert_eq!(kind_of(declared, "observation"), Kind::Text);
 
     // FR-19 returns immediately; scheduling is daemon-owned.
     assert_eq!(start.result(), r#"{accepted, job_ids, status: "queued"}"#);

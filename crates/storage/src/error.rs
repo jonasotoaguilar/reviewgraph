@@ -107,6 +107,12 @@ pub enum Error {
         /// The value the job is bound to.
         job: String,
     },
+    /// A plan named a check the change does not make applicable.
+    ///
+    /// The cause is the router's own refusal: it names the field, the check and
+    /// the applicability the record states, so a caller reports why the plan
+    /// could not be routed exactly as the engine decided it.
+    RouteNotApplicable(reviewgraph_core::route::Unapplicable),
     /// The router job belongs to a generation the candidate has superseded.
     RouteGenerationSuperseded {
         /// The identifier exactly as supplied by the caller.
@@ -305,6 +311,9 @@ impl fmt::Display for Error {
                 formatter,
                 "routing plan field `{field}` is `{plan}`, but the job is bound to `{job}`"
             ),
+            Self::RouteNotApplicable(unapplicable) => {
+                write!(formatter, "{}", unapplicable.message())
+            }
             Self::RouteGenerationSuperseded {
                 id,
                 job_generation,

@@ -63,7 +63,7 @@ use reviewgraph_core::reconcile::{
     SYMBOL_NOT_FOUND_REASON, commit_path_shape, commit_reference, duplicate_of,
     finding_fingerprint, missing_symbols, plain_path, scope_file, source_hash, symbol_sources,
 };
-use reviewgraph_core::route::{RoutingPlan, SkippedLens};
+use reviewgraph_core::route::{self, ChangeEvidence, RoutingPlan, SkippedLens};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
 use reviewgraph_core::{commit_entry, is_ancestor, objects};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -71,7 +71,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -512,6 +512,44 @@ CREATE TABLE related_shown (
 );
 ";
 
+/// Schema version thirteen: what a routing decision rests on, and what was
+/// refused.
+///
+/// An observation row is one property of the change a decision relied on, with
+/// the source it came from: `derived` when the engine read it from the pinned
+/// commit, `declared` when the router had to say it because the engine cannot.
+/// The `reason` is the router's justification and is NULL for a derived row, so a
+/// later reader can tell what the router claimed from what the engine observed.
+/// A refusal row is one plan the engine would not route, with the job, candidate,
+/// commit and generation it was written for and the refusal text: a refused plan
+/// therefore stays in history without becoming a decision, and the claim can
+/// still submit a corrected plan.
+const MIGRATION_13: &str = "
+CREATE TABLE routing_observations (
+    decision_id INTEGER NOT NULL REFERENCES routing_decisions (id),
+    position INTEGER NOT NULL,
+    observation TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('derived', 'declared')),
+    reason TEXT,
+    PRIMARY KEY (decision_id, position)
+);
+
+CREATE TABLE routing_refusals (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    candidate_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    check_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX routing_refusals_by_job
+    ON routing_refusals (job_id);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -526,6 +564,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_10,
     MIGRATION_11,
     MIGRATION_12,
+    MIGRATION_13,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -804,8 +843,68 @@ pub struct RoutedPlan {
     pub reviews: Vec<RoutedReview>,
     /// One entry per set-aside lens, in plan order.
     pub skipped: Vec<SkippedLens>,
+    /// What the decision rests on: the engine's reads and the router's claims.
+    pub observations: Vec<RouteObservation>,
     /// True when the decision was already stored, so nothing was written.
     pub duplicate: bool,
+}
+
+/// Where one observation of a routing decision came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationSource {
+    /// The engine read it from the pinned commit.
+    Derived,
+    /// The router declared it, because the engine cannot read it.
+    Declared,
+}
+
+impl ObservationSource {
+    /// The stable name reports and rows use.
+    pub fn name(self) -> &'static str {
+        match self {
+            ObservationSource::Derived => "derived",
+            ObservationSource::Declared => "declared",
+        }
+    }
+
+    /// The source `name` spells, or `None` when it names none.
+    fn parse(name: &str) -> Option<ObservationSource> {
+        match name {
+            "derived" => Some(ObservationSource::Derived),
+            "declared" => Some(ObservationSource::Declared),
+            _ => None,
+        }
+    }
+}
+
+/// One property of the change a routing decision rests on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteObservation {
+    /// The observation, in the catalog's spelling.
+    pub observation: String,
+    /// Whether the engine read it or the router declared it.
+    pub source: ObservationSource,
+    /// The router's justification, absent when the engine read the observation.
+    pub reason: Option<String>,
+}
+
+/// One plan the engine refused to route, kept as history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRefusal {
+    /// The router job whose plan was refused.
+    pub job_id: String,
+    /// Candidate the plan claimed to route.
+    pub candidate_id: String,
+    /// Commit the plan claimed to route.
+    pub commit: String,
+    /// Candidate generation the refusal was recorded for.
+    pub generation: i64,
+    /// The check the plan named that the change does not make applicable.
+    pub check: String,
+    /// Why the plan was not routed.
+    pub reason: String,
+    /// When the store recorded the refusal.
+    pub recorded_at: String,
 }
 
 /// The analysis one claim attempt recorded, as the store persisted it.
@@ -1076,6 +1175,9 @@ fn decision_matches(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.len() != plan.reviews.len() {
+        return Ok(false);
+    }
+    if stored_declarations(connection, decision_id)? != submitted_declarations(plan) {
         return Ok(false);
     }
     for ((position, lens, reason), review) in rows.iter().zip(&plan.reviews) {
@@ -2413,8 +2515,15 @@ impl Database {
     /// instead of being written twice. A plan that names another candidate or
     /// commit, a job that is not router work, and a router that decided for a
     /// superseded generation are refused before the first row is written.
+    ///
+    /// What the plan may route is read from `worktree`'s pinned commits — the
+    /// candidate's base and the job's own commit — and merged with what the plan
+    /// declared. A check the change does not make applicable is refused, and the
+    /// refusal is recorded as history: the claim keeps its lease and can submit a
+    /// corrected plan, and the refused plan never becomes a decision.
     pub fn submit_route(
         &mut self,
+        worktree: &Path,
         id: &str,
         token: &str,
         plan: &RoutingPlan,
@@ -2487,6 +2596,18 @@ impl Database {
             });
         }
 
+        // What the change makes applicable, read from the pinned commits and
+        // merged with what the plan declared: a plan cannot assign a reviewer a
+        // check the change does not reach.
+        let derived = route_evidence(worktree, &transaction, repository_id, &job)?;
+        if let Some(unapplicable) =
+            route::find_unapplicable(plan, &route::evidence_for(plan, &derived))
+        {
+            record_route_refusal(&transaction, repository_id, &job, generation, &unapplicable)?;
+            transaction.commit()?;
+            return Err(Error::RouteNotApplicable(unapplicable));
+        }
+
         transaction.execute(
             "INSERT INTO routing_decisions
                 (job_id, repository_id, candidate_id, commit_sha, generation, risk, recorded_at)
@@ -2501,6 +2622,7 @@ impl Database {
             ],
         )?;
         let decision_id = transaction.last_insert_rowid();
+        let observations = record_observations(&transaction, decision_id, &derived, plan)?;
         let mut reviews = Vec::with_capacity(plan.reviews.len());
         for (position, review) in plan.reviews.iter().enumerate() {
             let position = position as i64;
@@ -2575,8 +2697,32 @@ impl Database {
             risk: plan.risk.clone(),
             reviews,
             skipped,
+            observations,
             duplicate: false,
         })
+    }
+
+    /// The routing refusals this repository recorded, oldest first.
+    ///
+    /// A refusal is history, not a decision: the claim that submitted it can
+    /// still submit a corrected plan, and the refused plan never becomes work.
+    pub fn route_refusals(&self) -> Result<Vec<RouteRefusal>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT job_id, candidate_id, commit_sha, generation, check_id, reason, recorded_at
+               FROM routing_refusals WHERE repository_id = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map([self.repository.id], |row| {
+            Ok(RouteRefusal {
+                job_id: row.get(0)?,
+                candidate_id: row.get(1)?,
+                commit: row.get(2)?,
+                generation: row.get(3)?,
+                check: row.get(4)?,
+                reason: row.get(5)?,
+                recorded_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Mark a job failed, releasing its lease and recording why.
@@ -5087,6 +5233,172 @@ fn record_failure(
         .ok_or_else(|| Error::JobNotFound { id: id.to_owned() })
 }
 
+/// What the engine observes about the change one router job decides on.
+///
+/// The reads come from the pinned commits — the candidate's base commit and the
+/// job's own commit — so a moved `HEAD` changes nothing about an existing job.
+/// Nothing here reads the worktree or a reviewer's input.
+fn route_evidence(
+    worktree: &Path,
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+) -> Result<ChangeEvidence, Error> {
+    let candidate =
+        select_candidate(connection, repository_id, &job.candidate_id)?.ok_or_else(|| {
+            Error::CandidateNotFound {
+                id: job.candidate_id.clone(),
+            }
+        })?;
+    let base = candidate.base_commit;
+    let delta = reviewgraph_core::read_commit_delta(worktree, &base, &job.commit)
+        .map_err(Error::CommittedTree)?;
+    let base_sources = reviewgraph_core::read_committed_sources(
+        worktree,
+        &base,
+        reviewgraph_core::SOURCE_EXTENSIONS,
+    )
+    .map_err(Error::CommittedTree)?;
+    let head_sources = reviewgraph_core::read_committed_sources(
+        worktree,
+        &job.commit,
+        reviewgraph_core::SOURCE_EXTENSIONS,
+    )
+    .map_err(Error::CommittedTree)?;
+    route::derive(&delta, &base_sources, &head_sources, route::EVIDENCE_DEPTH)
+        .map_err(Error::CommittedTree)
+}
+
+/// Record one refused plan, so the refusal stays in history without becoming a
+/// decision.
+fn record_route_refusal(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    generation: i64,
+    unapplicable: &route::Unapplicable,
+) -> Result<(), Error> {
+    connection.execute(
+        "INSERT INTO routing_refusals
+            (repository_id, job_id, candidate_id, commit_sha, generation, check_id, reason, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
+        params![
+            repository_id,
+            job.id,
+            job.candidate_id,
+            job.commit,
+            generation,
+            unapplicable.check,
+            unapplicable.message()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Record what the decision rests on: the engine's reads first, then the
+/// declarations that survived them.
+fn record_observations(
+    connection: &Connection,
+    decision_id: i64,
+    derived: &ChangeEvidence,
+    plan: &RoutingPlan,
+) -> Result<Vec<RouteObservation>, Error> {
+    let mut observations = Vec::new();
+    for observation in derived.observations() {
+        let position = observations.len() as i64;
+        connection.execute(
+            "INSERT INTO routing_observations
+                (decision_id, position, observation, source, reason)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![
+                decision_id,
+                position,
+                observation.name(),
+                ObservationSource::Derived.name()
+            ],
+        )?;
+        observations.push(RouteObservation {
+            observation: observation.name().to_owned(),
+            source: ObservationSource::Derived,
+            reason: None,
+        });
+    }
+    for entry in plan
+        .declared
+        .iter()
+        .filter(|entry| !entry.observation.derived())
+    {
+        let position = observations.len() as i64;
+        connection.execute(
+            "INSERT INTO routing_observations
+                (decision_id, position, observation, source, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                decision_id,
+                position,
+                entry.observation.name(),
+                ObservationSource::Declared.name(),
+                entry.reason
+            ],
+        )?;
+        observations.push(RouteObservation {
+            observation: entry.observation.name().to_owned(),
+            source: ObservationSource::Declared,
+            reason: Some(entry.reason.clone()),
+        });
+    }
+    Ok(observations)
+}
+
+/// The observations one stored decision rests on, in decision order.
+fn stored_observations(
+    connection: &Connection,
+    decision_id: i64,
+) -> Result<Vec<RouteObservation>, Error> {
+    let mut observations = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT observation, source, reason FROM routing_observations
+          WHERE decision_id = ?1 ORDER BY position",
+    )?;
+    let mut rows = statement.query([decision_id])?;
+    while let Some(row) = rows.next()? {
+        let observation: String = row.get(0)?;
+        let source: String = row.get(1)?;
+        let reason: Option<String> = row.get(2)?;
+        observations.push(RouteObservation {
+            observation,
+            source: ObservationSource::parse(&source)
+                .expect("the store's check constraint keeps the source closed"),
+            reason,
+        });
+    }
+    Ok(observations)
+}
+
+/// The declarations a plan would record: the ones the engine could not derive.
+fn submitted_declarations(plan: &RoutingPlan) -> Vec<(String, String)> {
+    plan.declared
+        .iter()
+        .filter(|entry| !entry.observation.derived())
+        .map(|entry| (entry.observation.name().to_owned(), entry.reason.clone()))
+        .collect()
+}
+
+/// The declarations one stored decision recorded, in decision order.
+fn stored_declarations(
+    connection: &Connection,
+    decision_id: i64,
+) -> Result<Vec<(String, String)>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT observation, reason FROM routing_observations
+          WHERE decision_id = ?1 AND source = 'declared' ORDER BY position",
+    )?;
+    let rows = statement.query_map([decision_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Record that a router job spent its attempts without choosing any lens.
 fn mark_routing_incomplete(
     connection: &Connection,
@@ -5153,6 +5465,7 @@ fn select_routed(
         risk,
         reviews,
         skipped,
+        observations: stored_observations(connection, decision_id)?,
         duplicate: true,
     }))
 }
