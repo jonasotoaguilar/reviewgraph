@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
+use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::worker;
@@ -97,6 +98,8 @@ enum Command {
     Router(RouterArgs),
     /// Report the private worker roles, their tools and their prohibitions.
     Worker(WorkerArgs),
+    /// Print the lens manifest and reviewer prompt the check catalog derives.
+    Catalog(CatalogArgs),
 }
 
 #[derive(Debug, Args)]
@@ -605,6 +608,31 @@ struct WorkerRolesArgs {
 }
 
 #[derive(Debug, Args)]
+struct CatalogArgs {
+    #[command(subcommand)]
+    action: CatalogAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum CatalogAction {
+    /// Render the checks one lens owns and what each of them requires.
+    Manifest(CatalogRenderArgs),
+    /// Render the reviewer prompt one lens's manifest produces.
+    Prompt(CatalogRenderArgs),
+}
+
+#[derive(Debug, Args)]
+struct CatalogRenderArgs {
+    /// Lens to render; one of the five registered lenses.
+    #[arg(long, value_name = "LENS")]
+    lens: String,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct WorkerRunArgs {
     /// Git repository whose store holds the isolated agent directory; defaults to the current directory.
     #[arg(long, value_name = "PATH", default_value = ".")]
@@ -960,6 +988,37 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 }
             }
         },
+        Command::Catalog(args) => match &args.action {
+            CatalogAction::Manifest(args) => {
+                let manifest = lens_manifest(&args.lens).map_err(manifest_failure)?;
+                if args.json {
+                    print_json(&ManifestReport::from(&manifest), &[]);
+                } else {
+                    print!("{}", manifest.text());
+                }
+                Ok(())
+            }
+            CatalogAction::Prompt(args) => {
+                let prompt = lens_manifest(&args.lens)
+                    .map_err(manifest_failure)?
+                    .prompt();
+                if args.json {
+                    print_json(&PromptReport::from(&prompt), &[]);
+                } else {
+                    print!("{}", prompt.text);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Classify a derivation failure: an unknown lens is the caller's mistake,
+/// while a catalog record the manifest needs and does not have is this build's.
+fn manifest_failure(error: ManifestError) -> Failure {
+    match error {
+        ManifestError::UnknownLens { .. } => Failure::invalid_usage(error.to_string()),
+        _ => Failure::runtime(error),
     }
 }
 
@@ -3418,6 +3477,105 @@ impl From<Job> for JobReport {
             lease_expires_at: job.lease_expires_at,
             failure_reason: job.failure_reason,
             created_at: job.created_at,
+        }
+    }
+}
+
+/// The structured lens manifest: the catalog version and every record the lens
+/// owns, each with what it asks, when it applies, the evidence it requires, when
+/// a finding is allowed and the rule for each outcome.
+#[derive(Serialize)]
+struct ManifestReport {
+    lens: &'static str,
+    catalog_version: u32,
+    checks: Vec<ManifestCheckReport>,
+}
+
+#[derive(Serialize)]
+struct ManifestCheckReport {
+    id: &'static str,
+    purpose: &'static str,
+    applies_when: &'static str,
+    evidence_required: Vec<EvidenceReport>,
+    finding_requires: Vec<FindingConditionReport>,
+    outcomes: OutcomesReport,
+}
+
+#[derive(Serialize)]
+struct EvidenceReport {
+    id: &'static str,
+    description: &'static str,
+}
+
+#[derive(Serialize)]
+struct FindingConditionReport {
+    condition: &'static str,
+    requires: Vec<&'static str>,
+}
+
+/// The four outcome rules, spelled as the contract spells the outcomes.
+#[derive(Serialize)]
+struct OutcomesReport {
+    passed: &'static str,
+    failed: &'static str,
+    not_applicable: &'static str,
+    inconclusive: &'static str,
+}
+
+/// The rendered reviewer prompt plus the catalog version that produced it.
+#[derive(Serialize)]
+struct PromptReport {
+    lens: &'static str,
+    catalog_version: u32,
+    text: String,
+}
+
+impl From<&LensManifest<'_>> for ManifestReport {
+    fn from(manifest: &LensManifest<'_>) -> Self {
+        Self {
+            lens: manifest.lens,
+            catalog_version: manifest.catalog_version,
+            checks: manifest
+                .checks
+                .iter()
+                .map(|check| ManifestCheckReport {
+                    id: check.id,
+                    purpose: check.purpose,
+                    applies_when: check.applies_when,
+                    evidence_required: check
+                        .evidence_required
+                        .iter()
+                        .map(|evidence| EvidenceReport {
+                            id: evidence.id,
+                            description: evidence.description,
+                        })
+                        .collect(),
+                    finding_requires: check
+                        .finding_requires
+                        .iter()
+                        .map(|condition| FindingConditionReport {
+                            condition: condition.condition,
+                            requires: condition.requires.to_vec(),
+                        })
+                        .collect(),
+                    outcomes: OutcomesReport {
+                        passed: check.outcomes.passed,
+                        failed: check.outcomes.failed,
+                        not_applicable: check.outcomes.not_applicable,
+                        inconclusive: check.outcomes.inconclusive,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<&ReviewPrompt> for PromptReport {
+    fn from(prompt: &ReviewPrompt) -> Self {
+        Self {
+            lens: prompt.lens,
+            catalog_version: prompt.catalog_version,
+            text: prompt.text.clone(),
         }
     }
 }
