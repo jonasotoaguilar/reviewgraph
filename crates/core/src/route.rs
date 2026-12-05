@@ -1,17 +1,28 @@
-//! The engine side of FR-19: what a submitted `rg_start` plan means as work.
+//! The engine side of FR-19 and FR-28: what a change makes applicable, and what
+//! a submitted `rg_start` plan means as work.
 //!
-//! A router proposes; this module resolves what the proposal selects. It checks
-//! the document against the `rg_start` contract **and the role model** — the
-//! router is the one role allowed to call that tool — then normalizes every lens
-//! to its built-in name and refuses a check the catalog does not define or a
-//! lens the plan selects twice. The result is a typed plan the store records and
-//! the queue enqueues from, so no later reader re-interprets the document.
+//! [`select`] is the router's half of FR-28: it reads the applicability of every
+//! check record and nothing else, so a check is reached by its own criteria and
+//! never by its lens, a file kind or a metric. The lens set is then whatever the
+//! selected checks belong to, so no lens is mandatory and one with no applicable
+//! check is not routed at all.
+//!
+//! [`plan`] resolves a proposal: it checks the document against the `rg_start`
+//! contract **and the role model** — the router is the one role allowed to call
+//! that tool — then normalizes every lens to its built-in name and refuses a
+//! check the catalog does not define or a lens the plan selects twice.
+//! [`plan_for`] holds that plan against what the change made applicable, so a
+//! plan cannot assign a reviewer work its own criteria do not reach. The result
+//! is a typed plan the store records and the queue enqueues from, so no later
+//! reader re-interprets the document.
 //!
 //! Nothing here opens a store, starts a process or touches a graph revision: a
 //! plan either becomes work or is refused.
 
+use std::collections::BTreeSet;
+
 use crate::Error;
-use crate::catalog;
+use crate::catalog::{self, Observation};
 use crate::contract::{self, Document};
 
 /// The role that submits a routing plan.
@@ -70,6 +81,139 @@ pub struct RoutingPlan {
 /// are two jobs, while the same lens at the same generation is one.
 pub fn review_kind(lens: &str) -> String {
     format!("{REVIEW_KIND}.{lens}")
+}
+
+/// The kind of file a part of a change touched, as the router observes it.
+///
+/// A file kind is not an applicability criterion of its own: it contributes the
+/// observations the catalog names. `Source` contributes none, and that is a real
+/// observation — a source change that shows no property forces no check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileKind {
+    /// A non-test source file.
+    Source,
+    /// A test file.
+    Test,
+    /// A migration.
+    Migration,
+    /// A persisted format or schema definition.
+    Format,
+}
+
+impl FileKind {
+    /// The observations a change touching this kind of file reports.
+    const fn observations(self) -> &'static [Observation] {
+        match self {
+            FileKind::Source => &[],
+            FileKind::Test => &[Observation::TestChange],
+            FileKind::Migration => &[Observation::Migration],
+            FileKind::Format => &[Observation::FormatChange],
+        }
+    }
+}
+
+/// What a router observed about a change, and all selection reads.
+///
+/// The observations are the properties FR-28's applicability column names, taken
+/// from the changed and impacted symbols, the file kinds and the surrounding
+/// evidence: a symbol was added, a test touches the clock, an SLO covers the
+/// touched path. Nothing here is a lens, a metric or a verdict, so no amount of
+/// evidence selects a check whose record names none of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeEvidence {
+    observations: BTreeSet<Observation>,
+}
+
+impl ChangeEvidence {
+    /// No observation yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The evidence with one observed property added.
+    pub fn observing(mut self, observation: Observation) -> Self {
+        self.observations.insert(observation);
+        self
+    }
+
+    /// The evidence with the observations a touched file kind contributes.
+    pub fn touching(mut self, kind: FileKind) -> Self {
+        self.observations.extend(kind.observations());
+        self
+    }
+
+    /// Whether the change showed `observation`.
+    fn observed(&self, observation: Observation) -> bool {
+        self.observations.contains(&observation)
+    }
+}
+
+/// One lens the change makes applicable, with the checks it assigns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedLens {
+    /// The built-in lens name.
+    pub lens: &'static str,
+    /// The applicable checks of that lens, in catalog order.
+    pub checks: Vec<&'static str>,
+}
+
+/// The checks an observed change makes applicable, per lens.
+///
+/// The lens set is derived from the selected checks, so it carries no lens that
+/// has no work and no lens the criteria did not reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    lenses: Vec<SelectedLens>,
+}
+
+impl Selection {
+    /// The lenses this selection routes, in catalog order.
+    pub fn lenses(&self) -> &[SelectedLens] {
+        &self.lenses
+    }
+
+    /// Every selected check, in catalog order.
+    pub fn checks(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.lenses
+            .iter()
+            .flat_map(|lens| lens.checks.iter().copied())
+    }
+
+    /// Whether `check` is selected.
+    pub fn selects(&self, check: &str) -> bool {
+        self.checks().any(|selected| selected == check)
+    }
+}
+
+/// The checks `evidence` makes applicable, per lens, in catalog order.
+///
+/// `applies_when` is the only input: a check is selected exactly when one of the
+/// observations its record names was observed. A lens is routed only because one
+/// of its checks applies, so no lens is mandatory and none is inferred.
+pub fn select(evidence: &ChangeEvidence) -> Selection {
+    let mut lenses: Vec<SelectedLens> = Vec::new();
+    for record in catalog::CHECKS {
+        if !holds(record, evidence) {
+            continue;
+        }
+        match lenses.iter_mut().find(|lens| lens.lens == record.lens) {
+            Some(lens) => lens.checks.push(record.id),
+            None => lenses.push(SelectedLens {
+                lens: record.lens,
+                checks: vec![record.id],
+            }),
+        }
+    }
+    Selection { lenses }
+}
+
+/// Whether `evidence` satisfies one record's applicability.
+fn holds(record: &catalog::CheckRecord, evidence: &ChangeEvidence) -> bool {
+    record
+        .applies_when
+        .observations()
+        .iter()
+        .any(|observation| evidence.observed(*observation))
 }
 
 /// Validate `document` as the router's plan and return it as work.
@@ -140,6 +284,36 @@ pub fn plan(document: &Document<'_>) -> Result<RoutingPlan, Error> {
         reviews,
         skipped,
     })
+}
+
+/// Validate `document` as the router's plan and hold it to what the change made
+/// applicable.
+///
+/// The plan is resolved first, so its own contract and ownership rules answer
+/// exactly as they do on their own; a check the evidence does not select is then
+/// refused with the applicability its record states, and nothing is written for
+/// it. A plan that selects no lens needs only its justification, which [`plan`]
+/// already requires.
+pub fn plan_for(document: &Document<'_>, evidence: &ChangeEvidence) -> Result<RoutingPlan, Error> {
+    let plan = plan(document)?;
+    let selection = select(evidence);
+    for (index, review) in plan.reviews.iter().enumerate() {
+        for (position, check) in review.checks.iter().enumerate() {
+            // `plan` refused an identifier the catalog does not define, so the
+            // record exists here.
+            let Some(record) = catalog::get(check) else {
+                continue;
+            };
+            if selection.selects(check) {
+                continue;
+            }
+            return Err(refuse(format!(
+                "field `reviews[{index}].checks[{position}]` names `{check}`, which the change does not make applicable: {}",
+                record.applies_when.text()
+            )));
+        }
+    }
+    Ok(plan)
 }
 
 /// The value of one field of an object document.

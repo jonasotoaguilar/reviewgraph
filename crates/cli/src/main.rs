@@ -3541,7 +3541,7 @@ impl From<&LensManifest<'_>> for ManifestReport {
                 .map(|check| ManifestCheckReport {
                     id: check.id,
                     purpose: check.purpose,
-                    applies_when: check.applies_when,
+                    applies_when: check.applies_when.text(),
                     evidence_required: check
                         .evidence_required
                         .iter()

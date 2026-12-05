@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 
 use reviewgraph_core::catalog::{
-    self, CATALOG_VERSION, CHECKS, CheckRecord, Evidence, FindingCondition, Outcome, OutcomeRules,
+    self, AppliesWhen, CATALOG_VERSION, CHECKS, CheckRecord, Evidence, FindingCondition,
+    Observation, Outcome, OutcomeRules,
 };
 use reviewgraph_core::contract::LENSES;
 use reviewgraph_core::manifest::{ManifestError, lens_manifest, manifest_of, validate_ownership};
@@ -104,9 +105,9 @@ fn the_prompt_states_every_field_of_every_check_the_lens_owns() {
                 check.purpose
             );
             assert!(
-                prompt.text.contains(check.applies_when),
+                prompt.text.contains(check.applies_when.text()),
                 "`{id}` states when it applies: {}",
-                check.applies_when
+                check.applies_when.text()
             );
             for evidence in check.evidence_required {
                 assert!(
@@ -384,7 +385,10 @@ fn changing_a_record_changes_the_manifest_and_the_prompt_with_it() {
             if record.id == changed {
                 CheckRecord {
                     purpose: "Is the test stable under every run order?",
-                    applies_when: "Tests that assert on a clock, a seed or a shared fixture",
+                    applies_when: AppliesWhen::new(
+                        "Tests that assert on a clock, a seed or a shared fixture",
+                        &[Observation::UncontrolledTestInput],
+                    ),
                     evidence_required: CHANGED_EVIDENCE,
                     finding_requires: CHANGED_FINDING,
                     outcomes: OutcomeRules {
@@ -441,7 +445,7 @@ fn changing_a_record_changes_the_manifest_and_the_prompt_with_it() {
         // the shared standard rules stay.
         for replaced in [
             superseded.purpose,
-            superseded.applies_when,
+            superseded.applies_when.text(),
             superseded.finding_requires[0].condition,
         ] {
             assert!(

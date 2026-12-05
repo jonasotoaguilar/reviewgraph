@@ -142,6 +142,118 @@ pub struct FindingCondition {
     pub requires: &'static [&'static str],
 }
 
+/// One property of a change, as a router observes it.
+///
+/// Applicability is a disjunction over these observations, stated once per
+/// check as [`AppliesWhen`]: the FR-05 wording a reader sees and the
+/// observations a router reports travel in one value, so the criteria cannot
+/// say one thing and be evaluated as another. An observation is a property of
+/// the change, never a lens: a check is selected when its own observations
+/// hold, and nothing is selected because a lens, a file kind or a metric is
+/// present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Observation {
+    /// Changed code or contracts reach an identity, session, authorization or
+    /// tenant boundary.
+    IdentityBoundary,
+    /// Changed code handles untrusted input or transforms data.
+    UntrustedInputPath,
+    /// Changed code reaches a sink.
+    DangerousSink,
+    /// Changed code or configuration touches secrets, sensitive data, versions,
+    /// quotas or a tool/agent boundary.
+    SensitiveAsset,
+    /// Changed code or contracts alter behavior, inputs, caller contracts, state
+    /// or assertions.
+    BehaviorChange,
+    /// Changed code or contracts affect dependency failures, fault paths,
+    /// cancellation or recovery.
+    FailurePath,
+    /// Changed code alters module boundaries, callers, conventions or
+    /// maintenance consequences.
+    StructureChange,
+    /// Changed code or contracts reach workload-sensitive loops, queries,
+    /// allocation, caches, contention or call frequency.
+    WorkloadSensitive,
+    /// Tests were added or changed.
+    TestChange,
+    /// Changed code has tests bound to its internal shape.
+    InternalShapeCoupling,
+    /// Tests touch time, randomness, network, filesystem, concurrency, ordering
+    /// or shared state.
+    UncontrolledTestInput,
+    /// An E2E test was added or changed, or an E2E suite is reached by the
+    /// change.
+    E2eTest,
+    /// A symbol definition exists only at the candidate head.
+    SymbolAdded,
+    /// A symbol definition exists in both commits with different definition
+    /// text.
+    SymbolChanged,
+    /// A symbol exists at the candidate head under a name it did not have at
+    /// the base.
+    SymbolRenamed,
+    /// A symbol's signature changed.
+    SignatureChanged,
+    /// A symbol's only caller was removed.
+    SoleCallerRemoved,
+    /// A migration is part of the change.
+    Migration,
+    /// A persisted format or schema version changed.
+    FormatChange,
+    /// The change adds or alters a destructive write.
+    DestructiveWrite,
+    /// The change is sensitive to the order its parts deploy in.
+    DeployOrderSensitive,
+    /// An SLO is defined for a path the change touches.
+    SloDefined,
+    /// The change reaches a hot path.
+    HotPath,
+    /// The change adds or alters a cache.
+    CacheAdded,
+    /// The change adds or alters batching.
+    Batching,
+    /// The change replaces or alters an algorithm.
+    AlgorithmChange,
+    /// A benchmark artifact is present.
+    ///
+    /// Presence and absence are both observations a reviewer needs, and neither
+    /// makes a check applicable: `performance/unmeasured_optimization` reads it
+    /// as evidence, not as its applicability.
+    BenchmarkPresent,
+}
+
+/// A check's applicability: the criteria the router evaluates.
+///
+/// The text is FR-05's applicability column verbatim, so a reader of the
+/// manifest and the router read the same statement; the observations are the
+/// same criteria as the router evaluates them, and a check applies when the
+/// change showed any one of them. Selection reads this value and nothing else,
+/// so a check cannot be reached by its lens, by a metric or by a pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliesWhen {
+    text: &'static str,
+    observations: &'static [Observation],
+}
+
+impl AppliesWhen {
+    /// The criteria stated in FR-05's wording, with the observations that
+    /// satisfy them.
+    pub const fn new(text: &'static str, observations: &'static [Observation]) -> Self {
+        AppliesWhen { text, observations }
+    }
+
+    /// The criteria as FR-05 and FR-28 state them.
+    pub const fn text(&self) -> &'static str {
+        self.text
+    }
+
+    /// The observations any one of which makes the check apply.
+    pub const fn observations(&self) -> &'static [Observation] {
+        self.observations
+    }
+}
+
 /// The versioned record every check in both catalogs shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckRecord {
@@ -154,7 +266,7 @@ pub struct CheckRecord {
     /// The property the check evaluates, in one sentence.
     pub purpose: &'static str,
     /// Applicability criteria the router evaluates.
-    pub applies_when: &'static str,
+    pub applies_when: AppliesWhen,
     /// Evidence a reviewer must hold before judging.
     pub evidence_required: &'static [Evidence],
     /// Conditions under which a finding may be emitted.
@@ -168,7 +280,7 @@ pub struct CheckRecord {
 /// Why a record or catalog is not a usable definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogError {
-    /// A required text field is empty.
+    /// A required text field, or a required list of them, is empty.
     EmptyField {
         /// The check being validated.
         check: &'static str,
@@ -262,7 +374,7 @@ impl CheckRecord {
         }
         for (field, value) in [
             ("purpose", self.purpose),
-            ("applies_when", self.applies_when),
+            ("applies_when", self.applies_when.text()),
             ("outcomes.passed", self.outcomes.passed),
             ("outcomes.failed", self.outcomes.failed),
             ("outcomes.not_applicable", self.outcomes.not_applicable),
@@ -274,6 +386,14 @@ impl CheckRecord {
                     field,
                 });
             }
+        }
+        // A check with no observable criterion could never be selected, so it
+        // would silently never be judged; the record refuses to be that shape.
+        if self.applies_when.observations().is_empty() {
+            return Err(CatalogError::EmptyField {
+                check: self.id,
+                field: "applies_when.observations",
+            });
         }
         // An outcome's rule is prose, but it may not say another outcome holds.
         for outcome in Outcome::ALL {
@@ -412,6 +532,7 @@ struct V1Group {
     lens: &'static str,
     purpose: &'static str,
     applies_when: &'static str,
+    observations: &'static [Observation],
     evidence: &'static [Evidence],
     finding: &'static [FindingCondition],
     invalidation: &'static [&'static str],
@@ -424,7 +545,7 @@ const fn v1(id: &'static str, group: &'static V1Group) -> CheckRecord {
         version: CATALOG_VERSION,
         lens: group.lens,
         purpose: group.purpose,
-        applies_when: group.applies_when,
+        applies_when: AppliesWhen::new(group.applies_when, group.observations),
         evidence_required: group.evidence,
         finding_requires: group.finding,
         outcomes: OutcomeRules::standard(),
@@ -436,6 +557,7 @@ const SECURITY_IDENTITY: V1Group = V1Group {
     lens: "security",
     purpose: "Identity, access and tenant boundaries hold on every path the change reaches.",
     applies_when: "Changed code or contracts reach an identity, session, authorization or tenant boundary",
+    observations: &[Observation::IdentityBoundary],
     evidence: &[Evidence::new(
         "identity-paths",
         "identity, entrypoints, principal/resource/action, policy and guards on every relevant path",
@@ -455,6 +577,7 @@ const SECURITY_INJECTION: V1Group = V1Group {
     lens: "security",
     purpose: "Untrusted input cannot reach a dangerous sink on any relevant path.",
     applies_when: "Changed code handles untrusted input, transforms data, or reaches a sink",
+    observations: &[Observation::UntrustedInputPath, Observation::DangerousSink],
     evidence: &[Evidence::new(
         "source-to-sink",
         "source-to-sink trace, data transformations, control and sanitization, contextual defenses",
@@ -474,6 +597,7 @@ const SECURITY_DATA: V1Group = V1Group {
     lens: "security",
     purpose: "Sensitive assets, configuration and dependencies are not exposed or misused.",
     applies_when: "Changed code or configuration touches secrets, sensitive data, versions, quotas or a tool/agent boundary",
+    observations: &[Observation::SensitiveAsset],
     evidence: &[Evidence::new(
         "assets-and-config",
         "sensitive assets, exposure points, config, versions, quotas, tool/agent boundaries where relevant",
@@ -493,6 +617,7 @@ const CORRECTNESS: V1Group = V1Group {
     lens: "correctness",
     purpose: "Reachable behavior satisfies the expected contract, invariants and state transitions.",
     applies_when: "Changed code or contracts alter behavior, inputs, caller contracts, state or assertions",
+    observations: &[Observation::BehaviorChange],
     evidence: &[Evidence::new(
         "intended-vs-observed",
         "intended vs observed behavior, input conditions, caller contracts, state transitions, constraints and assertions",
@@ -512,6 +637,7 @@ const RESILIENCE: V1Group = V1Group {
     lens: "resilience",
     purpose: "The system stays safe and recoverable under the failure paths the change reaches.",
     applies_when: "Changed code or contracts affect dependency failures, fault paths, cancellation or recovery",
+    observations: &[Observation::FailurePath],
     evidence: &[Evidence::new(
         "failure-paths",
         "dependency failure and fault paths, cleanup and cancellation, bounded recovery, logs/metrics and failure assertions",
@@ -531,6 +657,7 @@ const MAINTAINABILITY: V1Group = V1Group {
     lens: "maintainability",
     purpose: "The change introduces no material design or maintenance cost beyond the existing conventions.",
     applies_when: "Changed code alters module boundaries, callers, conventions or maintenance consequences",
+    observations: &[Observation::StructureChange],
     evidence: &[Evidence::new(
         "structure",
         "module graph, existing conventions, concrete affected callers, maintenance consequences",
@@ -550,6 +677,7 @@ const PERFORMANCE: V1Group = V1Group {
     lens: "performance",
     purpose: "The change introduces no meaningful resource, latency or scalability regression.",
     applies_when: "Changed code or contracts reach workload-sensitive loops, queries, allocation, caches, contention or call frequency",
+    observations: &[Observation::WorkloadSensitive],
     evidence: &[Evidence::new(
         "workload",
         "workload and cardinality assumptions, loops/queries, allocation, call frequency, measurements if available; no invented timings",
@@ -570,7 +698,10 @@ const TEST_IMPLEMENTATION_COUPLING: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "correctness",
     purpose: "Do the tests assert behavior, or private structure that can change without changing behavior?",
-    applies_when: "Changed or added tests, or changed code with tests bound to internal shape",
+    applies_when: AppliesWhen::new(
+        "Changed or added tests, or changed code with tests bound to internal shape",
+        &[Observation::TestChange, Observation::InternalShapeCoupling],
+    ),
     evidence_required: &[
         Evidence::new("test-source", "test source"),
         Evidence::new("assertions", "the assertions in it"),
@@ -593,7 +724,10 @@ const TEST_DETERMINISM: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "correctness",
     purpose: "Can the test produce different results across runs or environments?",
-    applies_when: "Tests touching time, randomness, network, filesystem, concurrency, ordering or shared state",
+    applies_when: AppliesWhen::new(
+        "Tests touching time, randomness, network, filesystem, concurrency, ordering or shared state",
+        &[Observation::UncontrolledTestInput],
+    ),
     evidence_required: &[
         Evidence::new("test-source", "test source"),
         Evidence::new("uncontrolled-inputs", "the uncontrolled inputs"),
@@ -616,7 +750,10 @@ const TEST_SCOPE_COST: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "maintainability",
     purpose: "Is an end-to-end test standing in for cheaper coverage with no added risk coverage?",
-    applies_when: "Added or changed E2E tests, or E2E suites reached by the change",
+    applies_when: AppliesWhen::new(
+        "Added or changed E2E tests, or E2E suites reached by the change",
+        &[Observation::E2eTest],
+    ),
     evidence_required: &[
         Evidence::new("e2e-test", "the E2E test"),
         Evidence::new("cheaper-coverage", "the cheaper existing coverage"),
@@ -639,7 +776,14 @@ const DEAD_CODE: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "maintainability",
     purpose: "Is code unreachable, unused, or superseded?",
-    applies_when: "Added or changed symbols, and symbols whose only caller was removed",
+    applies_when: AppliesWhen::new(
+        "Added or changed symbols, and symbols whose only caller was removed",
+        &[
+            Observation::SymbolAdded,
+            Observation::SymbolChanged,
+            Observation::SoleCallerRemoved,
+        ],
+    ),
     evidence_required: &[
         Evidence::new("reachability", "reachability over the impact graph"),
         Evidence::new("entrypoints-exports", "entrypoints and exports"),
@@ -664,7 +808,14 @@ const NAMING_CONTRACT: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "maintainability",
     purpose: "Do names hide or contradict the intent of the entity?",
-    applies_when: "Added or renamed symbols, and changed signatures",
+    applies_when: AppliesWhen::new(
+        "Added or renamed symbols, and changed signatures",
+        &[
+            Observation::SymbolAdded,
+            Observation::SymbolRenamed,
+            Observation::SignatureChanged,
+        ],
+    ),
     evidence_required: &[
         Evidence::new("definition", "the definition"),
         Evidence::new("callers", "its callers"),
@@ -690,7 +841,15 @@ const ROLLBACK_REVERSIBILITY: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "resilience",
     purpose: "Can the change be undone or rolled back safely?",
-    applies_when: "Migrations, format changes, destructive writes, deploy-order-sensitive changes",
+    applies_when: AppliesWhen::new(
+        "Migrations, format changes, destructive writes, deploy-order-sensitive changes",
+        &[
+            Observation::Migration,
+            Observation::FormatChange,
+            Observation::DestructiveWrite,
+            Observation::DeployOrderSensitive,
+        ],
+    ),
     evidence_required: &[
         Evidence::new("migration-write-path", "the migration or write path"),
         Evidence::new("inverse", "its inverse or absence of one"),
@@ -713,7 +872,10 @@ const SLO_COMPLIANCE: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "resilience",
     purpose: "Does the change violate a defined SLO?",
-    applies_when: "An SLO is defined for the affected path and the change touches it",
+    applies_when: AppliesWhen::new(
+        "An SLO is defined for the affected path and the change touches it",
+        &[Observation::SloDefined],
+    ),
     evidence_required: &[
         Evidence::new("slo-definition", "the SLO definition"),
         Evidence::new("covered-path", "the path it covers"),
@@ -741,7 +903,15 @@ const UNMEASURED_OPTIMIZATION: CheckRecord = CheckRecord {
     version: CATALOG_VERSION,
     lens: "performance",
     purpose: "Does the change claim a performance effect without evidence?",
-    applies_when: "Changed hot paths, added caches, batching, or algorithm changes",
+    applies_when: AppliesWhen::new(
+        "Changed hot paths, added caches, batching, or algorithm changes",
+        &[
+            Observation::HotPath,
+            Observation::CacheAdded,
+            Observation::Batching,
+            Observation::AlgorithmChange,
+        ],
+    ),
     evidence_required: &[
         Evidence::new("change", "the change"),
         Evidence::new(

@@ -189,7 +189,7 @@ const NO_UNEVIDENCED_FINDING_RULE: &str = "No finding comes from style preferenc
 fn render_check(text: &mut String, check: &CheckRecord) {
     text.push_str(&format!("check {}\n", check.id));
     text.push_str(&format!("  purpose: {}\n", check.purpose));
-    text.push_str(&format!("  applies when: {}\n", check.applies_when));
+    text.push_str(&format!("  applies when: {}\n", check.applies_when.text()));
     text.push_str("  evidence required before judging:\n");
     for evidence in check.evidence_required {
         text.push_str(&format!(

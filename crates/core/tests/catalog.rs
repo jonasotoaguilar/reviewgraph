@@ -144,8 +144,12 @@ fn every_v2_check_carries_the_record_its_row_states() {
         assert_eq!(record.purpose, *purpose, "`{id}` keeps the table question");
 
         assert!(
-            !record.applies_when.trim().is_empty(),
+            !record.applies_when.text().trim().is_empty(),
             "`{id}` states when it applies"
+        );
+        assert!(
+            !record.applies_when.observations().is_empty(),
+            "`{id}` names the observations selection reads"
         );
         assert!(
             !record.evidence_required.is_empty(),
@@ -202,9 +206,9 @@ fn slo_compliance_does_not_apply_without_an_slo() {
         slo.outcomes.not_applicable
     );
     assert!(
-        slo.applies_when.contains("SLO is defined"),
+        slo.applies_when.text().contains("SLO is defined"),
         "applicability requires a defined SLO: {}",
-        slo.applies_when
+        slo.applies_when.text()
     );
 }
 
@@ -399,9 +403,9 @@ fn a_lens_outside_the_registered_five_is_rejected() {
 fn performance_applicability_covers_contention_and_keeps_the_timing_guardrail() {
     let contention = record("performance/contention");
     assert!(
-        contention.applies_when.contains("contention"),
+        contention.applies_when.text().contains("contention"),
         "a contention-only change reaches the check: {}",
-        contention.applies_when
+        contention.applies_when.text()
     );
     assert!(
         contention
