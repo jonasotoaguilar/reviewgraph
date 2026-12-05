@@ -41,9 +41,18 @@
 //! - FR-23's independent challenge before a created finding or a resolution is
 //!   published belongs to W7, so a created finding is stored `open` and is not
 //!   marked challenged.
-//! - The evidence grammar proves that evidence names the pinned commit and, for
+//! - The evidence grammar proves that evidence names the pinned commit, that a
+//!   cited `<pinned sha>:<path>` really exists in that commit's tree, and, for
 //!   `obsolete`, that a symbol is gone from it. It does not prove that a fix is
-//!   correct, and an opaque identifier proves nothing about the commit at all.
+//!   correct: a file that exists at the pin says where the reviewer looked, not
+//!   that what it describes is right. An opaque identifier proves nothing about
+//!   the commit at all.
+//! - Cross-candidate promotion and reconciliation is W10, so this slice draws the
+//!   boundary deliberately and no further: a finding of another candidate of the
+//!   same repository is shown in the related read as read-only context, an
+//!   operation on it is refused `finding_other_candidate`, and a `create` whose
+//!   key another candidate already uses makes this candidate's own finding. The
+//!   deduplication key is per candidate, so two candidates may carry one key.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
@@ -113,6 +122,18 @@ pub const MISSING_REASON_REASON: &str = "missing_reason";
 /// The recorded reason an operation is refused because its evidence names a
 /// commit other than the job's pinned one.
 pub const EVIDENCE_NOT_AT_COMMIT_REASON: &str = "evidence_not_at_commit";
+
+/// Refusal: a `<pinned sha>:<path>` evidence id cites a path the pin does not have.
+pub const EVIDENCE_PATH_NOT_FOUND_REASON: &str = "evidence_path_not_found";
+
+/// Refusal: an operation added a symbol the pinned commit does not define.
+pub const SYMBOL_NOT_FOUND_REASON: &str = "symbol_not_found";
+
+/// Refusal: the operation names a finding of another candidate of this repository.
+///
+/// The finding is visible in the related read as context, but reconciling it is not
+/// this candidate's business: see the cross-candidate limit in this module's docs.
+pub const FINDING_OTHER_CANDIDATE_REASON: &str = "finding_other_candidate";
 
 /// The recorded reason an `enrich` is refused because its evidence is already
 /// attached to the finding.
@@ -406,34 +427,52 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
 ///
 /// FR-27's evidence grammar has three forms, stated here once:
 ///
-/// - **a commit reference**: 7 to 64 hex digits. The store resolves it through
-///   Git and requires it to be the job's pinned commit, so a short id of another
-///   commit is refused instead of accepted for its shape.
-/// - **`<full pinned sha>:<path>`**: a repository path at exactly the job's pinned
-///   commit, which is the only other form that binds evidence to that commit.
+/// - **a commit reference**: 7 to 64 hex digits, resolved as an *object prefix*, not
+///   as a revision. A branch or tag whose name is hex digits is not an object id,
+///   so it names nothing here, and the prefix must name exactly one commit object:
+///   the job's pinned commit.
+/// - **`<full pinned sha>:<path>`**: a plain repository-relative path that the
+///   pinned commit's tree really carries, which is the only other form that binds
+///   evidence to that commit.
 /// - **any other identifier**: an opaque engine identifier. It is accepted only
 ///   beside a non-empty reason, because nothing about it binds it to a commit.
 ///
-/// What this proves: the evidence names the pinned commit and, for `obsolete`, the
-/// named symbol is gone from that commit. What it does not prove: that a fix is
-/// correct, or that an opaque identifier refers to anything at all.
+/// What this proves: the evidence names the pinned commit, and a cited path exists
+/// in that commit's tree — so the reviewer looked at code that is really there at
+/// the pin. It does not prove that the fix is right: a file existing at the pin
+/// says where the reviewer looked, not that what the reviewer says about it holds,
+/// and an opaque identifier proves nothing about the commit at all.
 pub fn commit_reference(evidence_id: &str) -> bool {
     (7..=64).contains(&evidence_id.len())
         && evidence_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Whether one evidence identifier is `<full pinned sha>:<path>`.
+/// The path of one `<full pinned sha>:<path>` evidence identifier.
 ///
-/// The path is not looked up: the form is what binds the evidence to the pinned
-/// commit here, and a caller that needs the path checked reads the commit itself.
-pub fn commit_path(evidence_id: &str, commit: &str) -> bool {
-    match evidence_id.strip_prefix(commit) {
-        Some(rest) => match rest.strip_prefix(':') {
-            Some(path) => !path.trim().is_empty(),
-            None => false,
-        },
-        None => false,
-    }
+/// This parses the form; it does not read the commit. The caller checks the path
+/// with [`plain_path`] and then asks Git whether the pinned commit carries it
+/// ([`reviewgraph_core::commit_has_path`]), because evidence that cites a file the
+/// pin does not have cites nothing.
+pub fn commit_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
+    let rest = evidence_id.strip_prefix(commit)?;
+    let path = rest.strip_prefix(':')?;
+    (!path.trim().is_empty()).then_some(path)
+}
+
+/// Whether `path` is a plain repository-relative path.
+///
+/// Plain means it stays inside the repository at every segment: not absolute, not
+/// leading with `-` (which a Git command line would read as an option), no `..`
+/// or `.` segment, no empty segment and no NUL. A path outside the repository
+/// would make the existence check answer about something other than this commit.
+pub fn plain_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with('-')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 /// The symbol scopes of `symbols` that `commit` no longer defines.

@@ -29,8 +29,8 @@ pub use code2graph::SymbolKind;
 pub use error::Error;
 pub use git::SOURCE_EXTENSIONS;
 pub use git::{
-    CommitDelta, CommittedSources, DeltaChange, FileDelta, read_commit_delta,
-    read_committed_sources, resolve_commit,
+    CommitDelta, CommittedSources, DeltaChange, FileDelta, commit_has_path, commit_objects,
+    read_commit_delta, read_committed_sources, resolve_commit,
 };
 pub use graph::{
     Callee, Caller, DefinitionView, Reach, ReachGap, ReachGapReason, ReachableCaller, ResolvedCall,

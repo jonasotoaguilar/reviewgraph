@@ -666,7 +666,7 @@ fn an_operation_outside_the_shown_snapshot_is_refused_with_a_recorded_violation(
     assert_eq!(body["data"]["operations"][0]["outcome"], "refused");
     assert_eq!(
         body["data"]["operations"][0]["rejection_reason"],
-        FINDING_NOT_SHOWN_REASON
+        format!("{FINDING_NOT_SHOWN_REASON}:unrelated-loose")
     );
 
     let listed = run(
@@ -1134,4 +1134,113 @@ fn related_reports_every_field_it_reported_before_plus_the_fingerprint() {
     let second = related(&fixture, &fixture.job, &fixture.token);
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
     assert_eq!(envelope(&second)["data"], first["data"]);
+}
+
+#[test]
+fn an_unshown_target_is_refused_without_revealing_the_finding() {
+    let fixture = fixture();
+    findings(
+        &fixture,
+        &[
+            ("changed-target", "src/api.ts", "target"),
+            ("unrelated-loose", "src/loose.ts", "loose"),
+        ],
+    );
+    read_history(&fixture, &fixture.job, &fixture.token);
+    let database = database_path(&fixture);
+    let hidden = {
+        let connection = rusqlite::Connection::open(&database).expect("open the store directly");
+        connection
+            .query_row(
+                "SELECT id FROM findings WHERE deduplication_key = 'unrelated-loose'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read the finding id")
+    };
+
+    let document = json!({
+        "verdict": "passed",
+        "operations": [operation(
+            "retain",
+            "unrelated-loose",
+            "not-a-shown-fingerprint",
+            &[],
+            None,
+        )],
+    });
+    let output = reconcile(&fixture, &fixture.token, &document);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = envelope(&output);
+    let refusal = &body["data"]["operations"][0];
+    assert_eq!(refusal["outcome"], "refused");
+    assert_eq!(
+        refusal["rejection_reason"],
+        format!("{FINDING_NOT_SHOWN_REASON}:unrelated-loose"),
+        "the refusal names the proposal's own identifier"
+    );
+    for field in [
+        "finding_id",
+        "from_state",
+        "to_state",
+        "fingerprint_current",
+    ] {
+        assert!(
+            refusal[field].is_null(),
+            "`{field}` is stored state the claim was not shown: {refusal}"
+        );
+    }
+    assert!(
+        !stdout(&output).contains(&hidden),
+        "the refusal does not hand back the finding's identifier"
+    );
+
+    // The same refusal reads the same way in the stored history, and the breach is
+    // still recorded as one.
+    let history = run(
+        fixture.path(),
+        &["job", "transitions", "--job", &fixture.job, "--json"],
+    );
+    assert_eq!(history.status.code(), Some(0), "{}", stderr(&history));
+    let row = &envelope(&history)["data"]["transitions"][0];
+    assert!(row["finding_id"].is_null());
+    assert!(row["from_state"].is_null());
+    assert!(row["to_state"].is_null());
+    assert!(row["fingerprint_current"].is_null());
+    assert_eq!(
+        row["rejection_reason"],
+        format!("{FINDING_NOT_SHOWN_REASON}:unrelated-loose")
+    );
+    let violations = run(
+        fixture.path(),
+        &["job", "violations", "--job", &fixture.job, "--json"],
+    );
+    assert_eq!(violations.status.code(), Some(0), "{}", stderr(&violations));
+    assert_eq!(
+        envelope(&violations)["data"]["violations"][0]["reason"],
+        FINDING_NOT_SHOWN_REASON
+    );
+
+    // The human report says the same and reveals no more than the JSON one.
+    let path = fixture.path().join("submission.json");
+    fs::write(&path, document.to_string()).expect("write the submission");
+    let human = run(
+        fixture.path(),
+        &[
+            "job",
+            "reconcile",
+            "--job",
+            &fixture.job,
+            "--lease-token",
+            &fixture.token,
+            "--file",
+            path.to_str().expect("path is UTF-8"),
+        ],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    assert!(
+        !stdout(&human).contains(&hidden),
+        "the human report does not name the finding either: {}",
+        stdout(&human)
+    );
 }

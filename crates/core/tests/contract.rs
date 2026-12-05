@@ -703,17 +703,23 @@ fn evidence_is_classified_by_its_form() {
     assert!(!commit_reference("abc123g"), "a commit id is hex only");
 
     let commit = "a".repeat(40);
-    assert!(commit_path(&format!("{commit}:src/api.ts"), &commit));
-    assert!(
-        !commit_path("evidence-1", &commit),
+    assert_eq!(
+        commit_path(&format!("{commit}:src/api.ts"), &commit),
+        Some("src/api.ts")
+    );
+    assert_eq!(
+        commit_path("evidence-1", &commit),
+        None,
         "an engine id names no commit path"
     );
-    assert!(
-        !commit_path(&format!("{commit}:"), &commit),
+    assert_eq!(
+        commit_path(&format!("{commit}:"), &commit),
+        None,
         "a commit path names a path"
     );
-    assert!(
-        !commit_path(&format!("{}:src/api.ts", "b".repeat(40)), &commit),
+    assert_eq!(
+        commit_path(&format!("{}:src/api.ts", "b".repeat(40)), &commit),
+        None,
         "the path is bound to the job's pinned commit"
     );
 }

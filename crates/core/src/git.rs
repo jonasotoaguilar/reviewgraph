@@ -271,6 +271,46 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
     Ok(commit.trim().to_owned())
 }
 
+/// Whether `path` exists in the committed tree of `commit`.
+///
+/// The question is asked of the exact commit (`git cat-file -e <commit>:<path>`),
+/// so a path that only exists in the worktree, or that appeared only after the
+/// pin, does not exist here. Any Git failure counts as "not there": the commit is
+/// the job's own pin and was already resolved, so the expected refusal is a path
+/// the commit does not carry.
+pub fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, Error> {
+    let output = Command::new("git")
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{commit}:{path}")])
+        .output()?;
+    Ok(output.status.success())
+}
+
+/// The full object ids of the commits one hex object prefix names.
+///
+/// The prefix is resolved as an object prefix (`git rev-parse --disambiguate`),
+/// never as a revision: a branch or tag whose name happens to be hex digits is not
+/// an object id and names nothing here. Only commit objects are returned, so a
+/// prefix that also matches a blob or a tree still names the one commit it
+/// matches. Hex digits are case-insensitive, as they are to Git itself.
+pub fn commit_objects(repo: &Path, prefix: &str) -> Result<Vec<String>, Error> {
+    let listing = git_text(repo, &["rev-parse", &format!("--disambiguate={prefix}")])?;
+    let mut commits = Vec::new();
+    for id in listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if git_text(repo, &["cat-file", "-t", id])?.trim() == "commit" {
+            commits.push(id.to_owned());
+        }
+    }
+    commits.sort();
+    Ok(commits)
+}
+
 /// One `--name-status` record: how a path changed and the rename it came from.
 type ChangeRecord = (DeltaChange, String, Option<String>);
 
