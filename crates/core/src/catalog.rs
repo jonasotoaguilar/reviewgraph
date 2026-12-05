@@ -501,15 +501,22 @@ const TEST_FILES: &[DependencyKind] = &[DependencyKind::TestFiles];
 const TEST_SYMBOLS_AND_FILES: &[DependencyKind] =
     &[DependencyKind::TestSymbols, DependencyKind::TestFiles];
 
-/// A test's external inputs are its own files, the data files it feeds on and the
-/// runtime environment it reads, so a changed fixture, data or environment path
-/// invalidates a determinism judgement. Build and runtime configuration is a separate
-/// scope: a check that declares a sensitive asset must not be dragged by ordinary data
-/// churn, and a test must not be dragged by a package manifest it never reads.
+/// A test's external inputs are its own files, the data files it feeds on, the runtime
+/// environment it reads and every configuration path, so a changed fixture, data,
+/// environment or configuration file invalidates a determinism judgement.
+///
+/// Configuration is declared deliberately even though most tests never read it: a test
+/// may read any configuration file, and the engine cannot know which without the
+/// program analysis this design deleted. A test whose behaviour depends on
+/// `config/runtime.json` passing while that file changed is exactly the stale verdict
+/// this model exists to prevent. The over-selection is the one the rest of the design
+/// already accepts, on a file class that changes far less often than data, and it costs
+/// a re-review rather than hiding a changed input.
 const TEST_INPUTS: &[DependencyKind] = &[
     DependencyKind::TestFiles,
     DependencyKind::DataFiles,
     DependencyKind::EnvironmentFiles,
+    DependencyKind::ConfigurationFiles,
 ];
 const SOURCE_SYMBOLS: &[DependencyKind] = &[DependencyKind::SourceSymbols];
 const FORMAT_FILES: &[DependencyKind] = &[DependencyKind::FormatFiles];
@@ -528,15 +535,17 @@ const SLO_SCOPE: &[DependencyKind] =
 /// A symbol dependency reads the reviewed change only, so `identity symbols` means
 /// the changed definitions a reader would judge under that check, not every
 /// definition in the repository. A file dependency names a path kind and is
-/// kind-wide, so a test check depends on every test, fixture, data and environment
-/// path that changes, a rollback check on every migration, format and configuration
-/// path, an SLO check on every SLO and instrumentation path, and a note is none of
-/// them.
+/// kind-wide, so a test check depends on every test, fixture, data, environment and
+/// configuration path that changes, a rollback check on every migration, format and
+/// configuration path, an SLO check on every SLO and instrumentation path, and a note
+/// is none of them.
 ///
 /// Data and configuration are separate kinds because they move for different reasons:
 /// a fixture regenerated on every build is data, so it stales the judgement that read
-/// it and leaves a security judgement that declares configuration current. The
-/// fan-out of the split is measured in the catalog tests.
+/// it and leaves a security judgement that declares configuration current. A
+/// determinism judgement declares configuration too, because a test may read any
+/// configuration file and the engine cannot know which; that over-selection is
+/// measured in the catalog tests.
 const DEPENDENCY_KINDS: &[(&str, &[DependencyKind])] = &[
     // security identity
     ("identity symbols", SYMBOLS),

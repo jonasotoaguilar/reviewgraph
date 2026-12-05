@@ -51,16 +51,23 @@
 //! 11 of the 62 installed checks — the whole security lens among them — so those
 //! checks could never become reusable in a repository that commits generated data.
 //!
-//! After the split, the measured fan-out (62 checks at this writing) is: a regenerated
-//! data file (`testdata/build.csv`, `fixtures/sample.csv`, `data/sample.csv`,
-//! `data/seed.dat`) stales 1 check, the determinism check; a test fixture
-//! `tests/fixtures/sample.json` stales 3; a configuration file (`package.json`,
-//! `pom.xml`, `Cargo.toml`, `config/sample.yaml`, a workflow) stales 10 — the seven
-//! security checks, rollback, SLO compliance and dead_code; an SLO definition stales
-//! 10; an environment file stales those 10 plus the determinism check, because the
-//! environment is a scope the test declares; and a migration stales 1. Ordinary data
-//! churn no longer reaches the security lens, and the cost is stated here and pinned by
-//! the catalog tests rather than assumed.
+//! The measured fan-out (62 checks at this writing) is: a regenerated data file
+//! (`testdata/build.csv`, `fixtures/sample.csv`, `data/sample.csv`, `data/seed.dat`)
+//! stales 1 check, the determinism check; a test fixture `tests/fixtures/sample.json`
+//! stales 3; a configuration file (`package.json`, `pom.xml`, `Cargo.toml`,
+//! `config/sample.yaml`, a workflow, an SLO definition) stales 11 — the seven security
+//! checks, determinism, rollback, SLO compliance and dead_code; an environment file
+//! stales the same 11; a migration stales 1; and a note stales the 9 maintainability
+//! checks that declare documentation.
+//!
+//! Configuration reaching the determinism check is deliberate over-selection: a test
+//! may read any configuration file (`config/runtime.json` can switch a fixed clock to
+//! a wall clock), and the engine cannot know which one without the program analysis
+//! this design deleted. A test whose behaviour changed while its verdict stayed current
+//! is the failure this model exists to prevent, so any configuration change re-judges
+//! the test. It costs a re-review on a file class that changes far less often than
+//! data. Ordinary data churn still never reaches the security lens, and every number
+//! here is pinned by the catalog tests rather than assumed.
 
 use std::collections::BTreeSet;
 

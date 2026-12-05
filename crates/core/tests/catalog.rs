@@ -802,7 +802,12 @@ fn every_declared_file_dependency_names_a_path_kind() {
         ("test symbols", vec![PathKind::Test]),
         (
             "the external inputs they touch",
-            vec![PathKind::Test, PathKind::Data, PathKind::Environment],
+            vec![
+                PathKind::Test,
+                PathKind::Data,
+                PathKind::Environment,
+                PathKind::Configuration,
+            ],
         ),
         ("fixtures and setup", vec![PathKind::Fixture]),
         ("benchmark artifacts", vec![PathKind::Benchmark]),
@@ -846,11 +851,10 @@ fn every_declared_file_dependency_names_a_path_kind() {
 
 /// How wide each kind of path dependency is, stated as numbers.
 ///
-/// Data, configuration and the environment are separate kinds, so the numbers show
-/// the split working: ordinary data churn does not stale a check that declares
-/// configuration, a package manifest does not stale a test that reads the environment,
-/// and a build definition does. Pinning them makes widening or silently narrowing the
-/// classification a visible change.
+/// Data, configuration and the environment are separate kinds, and a test declares all
+/// of them: it may read any configuration file and the engine cannot know which, so a
+/// configuration change re-judges it. Pinning the numbers makes widening or silently
+/// narrowing the classification a visible change.
 #[test]
 fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
     use std::collections::BTreeSet;
@@ -879,13 +883,13 @@ fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
     }
 
     for (probe, expected) in [
-        // Build and runtime configuration.
-        ("package.json", 10),
-        ("pom.xml", 10),
-        ("Cargo.toml", 10),
-        ("config/sample.yaml", 10),
-        (".github/workflows/ci.yml", 10),
-        ("config/slo.yaml", 10),
+        // Build and runtime configuration, which the test check declares too.
+        ("package.json", 11),
+        ("pom.xml", 11),
+        ("Cargo.toml", 11),
+        ("config/sample.yaml", 11),
+        (".github/workflows/ci.yml", 11),
+        ("config/slo.yaml", 11),
         // The runtime environment, which is its own scope.
         (concat!(".", "en", "v.local"), 11),
         // A committed fixture regenerated on every build.
@@ -897,6 +901,8 @@ fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
         ("tests/fixtures/sample.json", 3),
         // A migration.
         ("db/migrations/001_add.sql", 1),
+        // Documentation.
+        ("notes/lunch.md", 9),
     ] {
         let staled = staled_by(probe);
         assert_eq!(
@@ -908,10 +914,14 @@ fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
         );
     }
 
-    // The split is the point: a build fixture, ordinary data and a migration move one
-    // check and nothing in the security lens, while configuration moves the security
-    // lens and not the test check.
-    for probe in ["testdata/build.csv", "data/sample.csv", "data/seed.dat"] {
+    // Data, fixture and migration churn move one check and nothing in the security
+    // lens; documentation moves the maintainability lens.
+    for probe in [
+        "testdata/build.csv",
+        "fixtures/sample.csv",
+        "data/sample.csv",
+        "data/seed.dat",
+    ] {
         let staled = staled_by(probe);
         assert!(
             staled.contains(&"correctness/test_determinism"),
@@ -922,6 +932,9 @@ fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
             "ordinary data churn does not stale a security judgement: {staled:?}"
         );
     }
+
+    // Configuration moves the security lens and the test check: a test may read any
+    // configuration file, and the engine cannot know which.
     let configuration = staled_by("package.json");
     assert!(
         configuration
@@ -930,8 +943,8 @@ fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
         "a configuration change moves the security lens: {configuration:?}"
     );
     assert!(
-        !configuration.contains(&"correctness/test_determinism"),
-        "a package manifest is not the environment a test read: {configuration:?}"
+        configuration.contains(&"correctness/test_determinism"),
+        "a configuration change re-judges the test check: {configuration:?}"
     );
 
     // The environment is its own scope: the test check declares it and the security
@@ -951,6 +964,14 @@ fn the_fan_out_of_every_path_kind_is_stated_as_numbers() {
     // A build definition is configuration even though generic XML is data.
     assert!(staled_by("pom.xml").contains(&"security/dependency_risk"));
     assert!(staled_by("pom.xml").contains(&"resilience/rollback_reversibility"));
+
+    // A note is documentation and nothing else.
+    let note = staled_by("notes/lunch.md");
+    assert!(
+        note.iter()
+            .all(|check| check.starts_with("maintainability/")),
+        "a note moves only the maintainability lens: {note:?}"
+    );
 }
 
 #[test]

@@ -1109,7 +1109,7 @@ fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
     let unit = state_of(&units, "correctness/test_determinism");
     assert_eq!(
         unit.judgement.path_kinds,
-        ["data", "environment", "fixture", "test"],
+        ["configuration", "data", "environment", "fixture", "test"],
         "the declared kinds are the file dependency"
     );
     assert_eq!(unit.judgement.symbols, Vec::<String>::new());
@@ -1274,12 +1274,12 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
     }
     assert_eq!(
         state_of(&units, "correctness/test_determinism").state,
-        CoverageState::Current,
-        "a determinism check declares data, not configuration"
+        CoverageState::Stale,
+        "a determinism check declares configuration too"
     );
 
-    // A deploy path is configuration, so it moves the checks that declare the kind,
-    // and leaves the test check alone.
+    // A deploy path is configuration, so it moves every check that declares the kind,
+    // the test check included.
     write(repo, "ops/deploy.yaml", "replicas: 3\n");
     commit(repo, "change the deploy");
     let units = database
@@ -1297,8 +1297,8 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
     }
     assert_eq!(
         state_of(&units, "correctness/test_determinism").state,
-        CoverageState::Current,
-        "a deploy file is not data the test read"
+        CoverageState::Stale,
+        "a deploy file is configuration the test may read"
     );
 }
 
@@ -1630,8 +1630,8 @@ fn a_changed_slo_configuration_stales_slo_and_every_configuration_check() {
     );
     assert_eq!(
         state_of(&units, "correctness/test_determinism").state,
-        CoverageState::Current,
-        "a determinism check declares data, not build or runtime configuration"
+        CoverageState::Stale,
+        "a determinism check declares configuration too"
     );
 }
 
@@ -2056,6 +2056,7 @@ fn fixture_with_project_files() -> Fixture {
     );
     write(repo, "data/seed.csv", "id,value\n1,2\n");
     write(repo, "package.json", "{\"name\": \"fixture\"}\n");
+    write(repo, "config/runtime.json", "{\"clock\": \"fixed\"}\n");
     write(repo, "pom.xml", "<project><version>1</version></project>\n");
     write(repo, ENVIRONMENT_FILE, "SEED=1\n");
     force_stage(repo, ENVIRONMENT_FILE);
@@ -2214,7 +2215,7 @@ fn a_build_project_file_stales_dependency_risk_and_rollback() {
 }
 
 #[test]
-fn a_package_manifest_does_not_stale_a_test_that_reads_the_environment() {
+fn changing_configuration_stales_a_test_and_the_environment_keeps_its_scope() {
     let fixture = fixture_with_project_files();
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
@@ -2231,8 +2232,8 @@ fn a_package_manifest_does_not_stale_a_test_that_reads_the_environment() {
         .expect("record a judgement");
     }
 
-    // A package manifest is configuration: the security judgement notices it, the
-    // environment a test reads does not change with it.
+    // A test may read any configuration file and the engine cannot know which, so a
+    // package manifest change re-judges the determinism check as well.
     write(
         repo,
         "package.json",
@@ -2247,11 +2248,27 @@ fn a_package_manifest_does_not_stale_a_test_that_reads_the_environment() {
         CoverageState::Stale,
         "a package manifest is configuration"
     );
+    let determinism = state_of(&units, "correctness/test_determinism");
+    assert_eq!(determinism.state, CoverageState::Stale, "{determinism:?}");
     assert_eq!(
-        state_of(&units, "correctness/test_determinism").state,
-        CoverageState::Current,
-        "a determinism check does not depend on the package manifest"
+        determinism.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Configuration,
+            files: vec!["package.json".to_owned()],
+        })
     );
+
+    // Re-judge so the environment change is read against a current judgement.
+    record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &repo_head(repo),
+        "passed",
+        &["test-source"],
+        false,
+    )
+    .expect("re-judge the test");
 
     // The environment file is its own scope, so changing it stales the test that
     // reads the environment.
@@ -2268,6 +2285,41 @@ fn a_package_manifest_does_not_stale_a_test_that_reads_the_environment() {
         Some(Staleness::PathKind {
             kind: reviewgraph_core::paths::PathKind::Environment,
             files: vec![ENVIRONMENT_FILE.to_owned()],
+        })
+    );
+}
+
+#[test]
+fn changing_configuration_read_by_a_test_stales_determinism() {
+    let fixture = fixture_with_project_files();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    record(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+        &["test-source"],
+        false,
+    )
+    .expect("record a judgement");
+
+    // The test's behaviour depends on `config/runtime.json`: switching the clock is
+    // exactly the evidence a determinism judgement rested on. The engine cannot know
+    // which configuration a test reads, so any configuration change re-judges it.
+    write(repo, "config/runtime.json", "{\"clock\": \"wall\"}\n");
+    commit(repo, "switch the clock");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/test_determinism");
+    assert_eq!(unit.state, CoverageState::Stale, "{unit:?}");
+    assert_eq!(
+        unit.staleness,
+        Some(Staleness::PathKind {
+            kind: reviewgraph_core::paths::PathKind::Configuration,
+            files: vec!["config/runtime.json".to_owned()],
         })
     );
 }
