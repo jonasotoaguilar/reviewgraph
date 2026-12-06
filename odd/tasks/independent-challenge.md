@@ -69,9 +69,16 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 
 ## Progress
 
-- Cut decided; document written. T1 to T4 next, one writer per task, RED observed first.
+- Cut decided; document written.
+- T1 — delivered `19515ab`. Schema fifteen, a real forward migration; a schema-fourteen store upgrades in place and its findings read `proposed`.
+- T2 — delivered `6803b81`. The second job of a snapshot is `verify:2`, `verify:3`, resolved to the same role by the part before the colon, because the jobs identity includes the kind. The batch limit is a constant of five and a setter; the CLI does not expose it yet.
+- T3 — delivered `ba00afa` and `29ac3dc` as two halves, storage and CLI. The design changed once on the way: D2 first demanded that verifier evidence touch the change, which would have forbidden citing the guard that refutes a hypothesis. It is now presence at the judged commit.
+- T4 — delivered `865567d`. Five existing assertions moved, each because a finding that was `pending` is now `unverified`.
+- Delivery shape: single PR for W7a, as asked, with five work-unit commits. The slice is far past 400 lines and most of it is tests; no cohesive split exists because the migration, the hand-over, the decision and the report only mean something together.
 
 ## Named limits carried in
 
+- The batch limit has no CLI flag: production always uses five.
+- The resolved section reports a closure whatever the finding's own challenge said. The challenge of a resolution is W7b and FR-27.
 - A rejected finding keeps its deduplication key, so a later `create` of the same key is refused as a duplicate until T6 lets new evidence re-open it.
 - A finding retained across later commits is verified once, at the commit that created it. Re-verification after the code moved is the reconciliation protocol's `needs_revalidation`, not this feature's.
