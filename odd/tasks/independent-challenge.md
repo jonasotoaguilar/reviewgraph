@@ -9,7 +9,7 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 | Delivery | What a reader can do afterwards | Tasks |
 | --- | --- | --- |
 | W7a | A created finding is `pending`, a verifier decision moves it to `static_verified`, `rejected` or `inconclusive`, and the finalization report shows only verified findings as findings | T1 to T4 |
-| W7b | Finalize reports `incomplete` while a verify job is queued or running, a stale or inconclusive hypothesis is re-queued by new evidence, the finding payload keeps severity, confidence, reachability and exploitability apart, and a runtime that cannot start is `inconclusive` | T5 to T8 |
+| W7b | The report states whether verification is complete and the command exits four when it is not, without waiting; a decided hypothesis is re-challenged once when new evidence arrives; the four dimensions stay apart, both reports carry them and `catalog verifier` prints the verifier prompt; a runtime request is answered `inconclusive` and executes nothing | T5 to T8 |
 
 ## Starting point (main `9cbeb0b`, schema 14)
 
@@ -80,6 +80,9 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 - Round two passed all nineteen rows on binaries built from `git archive 1db33ae` (candidate `b1a7dd6a`, base `c5fb810e`), with no blockers. The sandbox forbids the verifier from writing to the Cargo cache, so the parent built the binaries and ran the suite (592 passed, clippy 0 errors, fmt clean) from the same archive; the verifier only drove the binaries. The probes also showed that a refused `job reconcile` and a successful `job list` migrate a schema-fourteen store exactly as a refused `job verify` does, which supports declining that blocker. One regression the verifier proposed was added as a test: a conflict on a decided member rolls back a new member listed before it.
 - Delivery shape: W7a shipped as a single PR (#8, nine commits) with about 6.6k changed lines, most of them tests: the migration, the hand-over, the decision and the report only mean something together. W7b follows in its own PR.
 - T5 — delivered `ec0060a`. The count is per hypothesis, because a job's own state says nothing about the work it holds; the exit code is four, which the PRD reserves for an incomplete report; a closed candidate keeps its report incomplete, because a closed candidate refuses a decision.
+- T6 — delivered `5df6cf9`. The bound is two target rows per finding, counted from the table. The exhausted case applies the enrichment and records `rechallenge_exhausted` in the transition, because refusing it would drop evidence a reviewer really gathered. `open_verify_job` now skips a queued job that already holds the finding, so a second hand-over writes its own target row instead of colliding with the first.
+- T7 — delivered `f6ced06`. `security.reachability_scope` is the one addition: no existing field can state the scope of a negative reachability conclusion, and `blast_radius.scope` and `path_status` belong to other dimensions. The verifier prompt has no catalog record of its own — a check record is one lens's rubric, and a verifier challenges hypotheses from any lens — so it derives from the verification contract and carries the catalog version. One exact-key-set assertion in the close-report test gained the five stored dimensions; that was the only existing assertion the rule required.
+- T8 — delivered `c286482`. `job verify --runtime --hypothesis` records the request as an `inconclusive` decision whose rationale is the stable `RUNTIME_UNSUPPORTED_REASON`, so no column and no status was added. `--runtime` with `--file`, `--runtime` with no hypothesis and `--hypothesis` without `--runtime` are refused before the store is opened.
 
 ## Named limits carried in
 
@@ -89,3 +92,7 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 - The resolved section reports a closure whatever the finding's own challenge said. The challenge of a resolution is W7b and FR-27.
 - A rejected finding keeps its deduplication key, so a later `create` of the same key is refused as a duplicate until T6 lets new evidence re-open it.
 - A finding retained across later commits is verified once, at the commit that created it. Re-verification after the code moved is the reconciliation protocol's `needs_revalidation`, not this feature's.
+- A re-challenged finding keeps its first target in the earlier queued job, so a verifier that claims that job decides the older revision and is told `stale`. A target row is the record of one hand-over, and a new row is what makes the count-based bound work.
+- A finding whose two targets were both consumed stays `pending` with no live job, because D9 opens no third challenge. The report then stays incomplete rather than falsely clean.
+- The four dimensions are read from the stored `rg_submit` payload, one indexed query per report entry; they are not columns on the finding.
+- `runtime_confirmed` and `runtime_refuted` remain unreachable: nothing writes them until a tested isolation backend exists.
