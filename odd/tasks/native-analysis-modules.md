@@ -90,6 +90,8 @@ Two deliveries.
 
 - T4 round 1 — the independent verification passed the baseline rows and found two defects. The stored detail asserted what a pattern cannot know (a value guarded by an explicit check described as "instead of being validated", a literal-only URL called a request value): the detail now states the fragments, the arrangement, the baseline count and the standing note, with a deny-list in the tests so a future rule cannot reintroduce provenance or safety wording. And precedence was deciding a check's outcome: a line two rules matched minted one finding and judged the passed-over rule's check `passed`. Each check is now judged from what its own rules matched before precedence, so that line fails both. Rule set moved to 4 for that reason.
 
+- T4 round 2 — both defects confirmed fixed, the eleven rules still find their shapes, and a mixed three-rule line fails all three checks from one finding. One residual overreach was corrected by the parent: nine catalog summaries said "call" where the matcher only looks for literal fragments, so a string assignment carrying `fetch( req.` described a call that never happened. The summaries now name the line and its fragments. The wording test rejected the parent's own first rewrite for naming the literal fragment `input`, which is how it is meant to work.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.

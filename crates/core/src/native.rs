@@ -3455,8 +3455,8 @@ pub mod rules {
         id: "rules/js/command_injection/dynamic_shell",
         check: "security/command_injection",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "an `exec`, `execSync` or `spawn` call on a line that also carries \
-                      a template-interpolation or concatenation fragment",
+        description: "a line carrying `exec(`, `execSync(` or `spawn(` beside a \
+                      template-interpolation or concatenation fragment",
         severity: "critical",
         confidence: "medium",
         shapes: &[
@@ -3471,8 +3471,8 @@ pub mod rules {
         id: "rules/rust/command_injection/formatted_command",
         check: "security/command_injection",
         languages: &[Language::Rust],
-        description: "a `Command::new` call on a line that also carries `format!`, or \
-                      `Command::new(\"sh\")` with `\"-c\"` on the same line",
+        description: "a line carrying `Command::new` beside `format!`, or \
+                      `Command::new(\"sh\")` beside `\"-c\"`",
         severity: "critical",
         confidence: "medium",
         shapes: &[
@@ -3485,8 +3485,8 @@ pub mod rules {
         id: "rules/js/input_validation/unvalidated_request_value",
         check: "security/input_validation",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a `Number(` or `parseInt(` call on a line that also carries `req.`, \
-                      or a line holding `req.body` beside ` as `",
+        description: "a line carrying `Number(` or `parseInt(` beside `req.`, or \
+                      holding `req.body` beside ` as `",
         severity: "medium",
         confidence: "low",
         shapes: &[
@@ -3500,8 +3500,8 @@ pub mod rules {
         id: "rules/js/path_traversal/request_path",
         check: "security/path_traversal",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a `readFile`, `sendFile` or `createReadStream` call on a line that \
-                      also carries `path.join(` or a template-interpolation fragment",
+        description: "a line carrying `readFile(`, `sendFile(` or `createReadStream(` \
+                      beside `path.join(` or a template-interpolation fragment",
         severity: "high",
         confidence: "medium",
         shapes: &[
@@ -3516,8 +3516,7 @@ pub mod rules {
         id: "rules/rust/path_traversal/formatted_path",
         check: "security/path_traversal",
         languages: &[Language::Rust],
-        description: "a `File::open` or `Path::new` call on a line that also carries \
-                      `format!`",
+        description: "a line carrying `File::open` or `Path::new` beside `format!`",
         severity: "high",
         confidence: "medium",
         shapes: &[&["File::open", "format!"], &["Path::new", "format!"]],
@@ -3527,7 +3526,7 @@ pub mod rules {
         id: "rules/js/sql_injection/interpolated_query",
         check: "security/sql_injection",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a `query(` or `execute(` call on a line that also carries a \
+        description: "a line carrying `query(` or `execute(` beside a \
                       template-interpolation or concatenation fragment",
         severity: "critical",
         confidence: "medium",
@@ -3538,7 +3537,7 @@ pub mod rules {
         id: "rules/rust/sql_injection/formatted_query",
         check: "security/sql_injection",
         languages: &[Language::Rust],
-        description: "a `query(` or `execute(` call on a line that also carries `format!`",
+        description: "a line carrying `query(` or `execute(` beside `format!`",
         severity: "critical",
         confidence: "medium",
         shapes: &[&["query(", "format!"], &["execute(", "format!"]],
@@ -3548,7 +3547,7 @@ pub mod rules {
         id: "rules/js/ssrf/request_url",
         check: "security/ssrf",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a `fetch(` or `axios.get(` call on a line that also carries a \
+        description: "a line carrying `fetch(` or `axios.get(` beside a \
                       template-interpolation fragment or `req.`",
         severity: "high",
         confidence: "medium",
@@ -3563,8 +3562,8 @@ pub mod rules {
         id: "rules/js/unsafe_deserialization/untrusted_parse",
         check: "security/unsafe_deserialization",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a `JSON.parse(` or `unserialize(` call on a line that also carries \
-                      the second fragment of one of its shapes",
+        description: "a line carrying `JSON.parse(` or `unserialize(` beside the \
+                      second fragment this rule declares",
         severity: "high",
         confidence: "low",
         shapes: &[
