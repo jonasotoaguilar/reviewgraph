@@ -1,0 +1,85 @@
+# Native analysis modules
+
+W8 of the implementation plan: the engine answers what it can read itself, without a model, and says plainly when it cannot. PRD.md FR-15, AC-18.
+
+## Quick path
+
+Two deliveries.
+
+| Delivery | What a reader can do afterwards | Tasks |
+| --- | --- | --- |
+| W8a | Every module has a lifecycle a person can toggle; the secrets module finds a credential in the change and publishes a redacted finding that never carries the secret | T1, T2 |
+| W8b | Rules, dependency advisories, local documentation and test associations each report their own status, and a missing cache or an unsupported language is visible instead of a silent pass | T3 to T6 |
+
+## Starting point (main `1187e6c`, schema 15)
+
+- No native analysis exists: no module registry, no rule engine, no secret scanner, no advisory cache, no documentation lookup. Everything the engine reports today comes from a reviewer or a verifier session.
+- The coverage machinery a module's result must feed already exists: `CheckRecord`, the outcome gate, coverage units and their invalidation.
+- Findings carry `verification_status` and are published only when `static_verified` or `runtime_confirmed` (W7 D4). A native analyzer finding therefore has its own provenance question: FR-23 says native findings "retain their own provenance; they may be challenged explicitly and cannot be erased silently by an LLM".
+
+## Specs
+
+- S1 — FR-15: each module "can be disabled independently".
+- S2 — FR-15: modules "report `completed`, `skipped`, `unsupported`, `failed` or `stale`; missing coverage is visible".
+- S3 — FR-15: "Native analyzers consume immutable committed content or a read-only materialization controlled by the engine, never arbitrary dirty source."
+- S4 — FR-15, Secrets: "Added/changed source, config and artifacts" are scanned; output is "Redacted findings; never send raw secrets to provider or store them in prompts/logs; no credential verification or revocation".
+- S5 — AC-18: "Secret introduced in diff" yields a "Native redacted finding; no raw credential in prompt/log/artifact".
+- S6 — FR-15, Dependencies: "Manifest/lockfile delta or advisory database update" yields "Package/version/advisory, affected references when available; dependency advisory freshness visible; no silent pass if offline cache absent".
+- S7 — FR-15, SAST: "Changed source and impacted relevant rules" yields "Rule matches/taint evidence with rule IDs, before/after baseline and provenance; unsupported language reported".
+- S8 — FR-15, Documentation: "Relevant changed external API" yields "Exact version when verifiable, snippets, origin and retrieval time; local source first, network opt-in, bounded token budget".
+- S9 — FR-15, Tests: "Relevant changed tests and available test evidence" yields "Static test associations only by default; do not automatically execute untrusted project code or infer tests passed from test source".
+- S10 — FR-15: "If an adapter cannot meet embedding/security requirements, ship the narrower native fallback rather than introducing a mandatory external executable."
+- S11 — FR-15: "No standalone analysis CLI is required."
+- S12 — FR-27: native findings "retain their own provenance; they may be challenged explicitly and cannot be erased silently by an LLM".
+- S13 — FR-20: an unvalidated claim never publishes; coverage must show what was not analyzed.
+
+## Decisions that bind the design
+
+- D1 — A module result is a coverage judgement plus, when it has one, a finding. Silence is never a pass: a module that did not run leaves its checks `unreviewed`, its own status states why, and the close report shows it.
+- D2 — A native finding is created `proposed` and never skips the challenge, but it does not need a reviewer session to produce it. It records `origin: native` through the payload's existing provenance, so a later reconciliation cannot erase it by silence (S12).
+- D3 — The secret itself is never written anywhere: not in the finding's detail, evidence, rationale, transition, log line or error message. Only a stable masked form (kind, and a short non-reversible digest) identifies it, plus the path and line. A test asserts the raw value appears in no row of any table and in no stdout or stderr of the command that produced it.
+- D4 — Modules read the pinned commit's blobs through the existing committed-tree reader, never the worktree. A module that needs a file the commit does not carry reports `unsupported`, not `failed`.
+- D5 — Each module's enablement is stored per repository and defaults from the PRD: secrets, dependencies and rules on; documentation and tests off until a person asks for them, because S8's network and S9's project-code questions are opt-in by nature. The default is recorded in the doc comment and in `analysis status`.
+- D6 — No module executes project code, and no module shells out to a project's own tooling. Dependency advisories come from a local cache file the engine owns; documentation comes from the repository's own docs first.
+- D7 — A module's own status is distinct from a check's outcome: `stale` means the analyzer's input or its own version moved since the judgement, and it invalidates the coverage units that depend on it exactly as a catalog change does.
+
+## Tasks
+
+### W8a — the lifecycle and the secret
+
+- T1 — S1, S2, S11, D1, D5, D7 — Writer: schema 16 with the module registry (module id, enabled, version) per repository; `reviewgraph analysis status|enable|disable`; a `NativeAnalysis` seam that yields, per module, a status and its judgements, with `completed`, `skipped`, `unsupported`, `failed` and `stale` distinct and the last two visible in the close report. A module disabled reports `skipped` and its checks stay unreviewed.
+- T2 — S4, S5, D3, D4 — Writer: the secrets module. It scans the change's added and changed content at the pinned commit for credential shapes (a fixed, documented rule set: private key blocks, cloud access keys, bearer tokens, password assignments in config and env files), publishes one redacted finding per hit with path, line range and masked identifier, and writes the rule set's version into the finding's provenance. The raw value appears in no stored row and in no output.
+
+### W8b — the rest of the modules
+
+- T3 — S6, D4, D6 — Writer: the dependencies module. It reads manifest and lockfile deltas at the pinned commit, consults a local advisory cache the engine owns (path, format and staleness are documented), publishes a finding per advisory hit with package, version and advisory id, and reports `stale` when the cache is absent or too old. Absence is visible; there is no silent pass.
+- T4 — S7, D4 — Writer: the rules module. Rule-backed structural analysis over the change with stable rule ids, the before/after baseline of the rule's own version, and `unsupported` for a language the rules do not cover.
+- T5 — S8, D4, D6 — Writer: the documentation module. Local repository docs first; network only when explicitly enabled, bounded by a token budget; records origin, retrieval time and the exact version when it is verifiable.
+- T6 — S9, D6 — Writer: the tests module. Static associations between changed tests and changed production code, never executing anything, and never inferring that a test passed from its source.
+
+## Out of scope
+
+- The Deep Scan fleet (W9). A module here answers about one commit; a scan across a repository is W9's.
+- External analyzers behind an adapter (S10). The native fallback is what ships; an adapter would need its own security case.
+- Challenging a native finding automatically. FR-23 permits an explicit challenge; it does not require one per finding, and W7's job queue already allows it.
+
+## Progress
+
+- Cut decided; document written.
+- T1 — delivered `62d6766`. Schema sixteen, the registry with the documented defaults, the five-status lifecycle, `analysis status|enable|disable`, and a module section in the close report. Three migration-rewind fixtures gained one `DROP TABLE` each, the project's own convention; no assertion changed.
+- T2 — delivered `96bc1f5`, then fixed in `b08875e` after the independent verification found two defects. A BEGIN header with no END line panicked the scanner: it is now one hit on its own line. A rescan whose every hit was found at an earlier commit recorded a failing judgement the coverage gate correctly refused, which turned the whole run into a runtime failure: the module now records that judgement only when it rests on a finding first seen at the scanned commit, and otherwise reports `completed` and says why. The unreadable paths are named in the reason, not only counted.
+
+## Verification
+
+- Round 1 (behaviour, binaries built from `git archive`): lifecycle rows and a redacted finding; found two defects — a panic on an unterminated key header, and a rescan of already-recorded hits producing a coverage refusal.
+- Round 2: found four — PEM labels not matching, assignment rule ignoring artifacts and quoted JSON keys, a module reporting `completed` while its scan was stale, and a disabled module keeping its verdict current.
+- Round 3: found two — a later matching footer rescuing a mismatched one, and a change to source or data not staling the judgement (only configuration did).
+- Round 4: found two — a non-private-key footer being skipped, and another candidate's run reviving this one's invalidated verdict; the fix moved the module facts onto the coverage unit.
+- Round 5: found three — the close report using the repository's module status, a unit with unrecorded module facts reading current, and a store from an earlier build of schema sixteen failing with a bare SQL error.
+- Final round: every row passed, including a store from the earlier build refused at open with the missing column, the claimed version and the file to delete.
+
+## Named limits carried in
+
+- The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.
+- A change that reads some files and finds no hit while other scannable paths are unreadable keeps the unit `passed`; the unreadable paths are named in the module reason and therefore visible in the close report, not carried in the judgement.
+- The advisory cache is a file the engine owns; refreshing it is a documented manual step, not a network call the daemon makes on its own (S10 keeps the mandatory surface small).

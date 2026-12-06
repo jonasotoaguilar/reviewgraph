@@ -23,6 +23,7 @@ mod size;
 pub mod catalog;
 pub mod contract;
 pub mod manifest;
+pub mod native;
 pub mod reconcile;
 pub mod route;
 pub mod verify;

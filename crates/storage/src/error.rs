@@ -37,6 +37,22 @@ pub enum Error {
         /// The version this build writes.
         supported: u32,
     },
+    /// A stored database claims this build's schema version without the shape it
+    /// requires, so it cannot be used and cannot be upgraded.
+    ///
+    /// A version that is still unmerged is written in place, so a store an earlier
+    /// build of that same version created never runs the migration that added what
+    /// this build reads. Reporting it as a missing shape, while the store opens,
+    /// states the remedy a person can act on instead of leaving the first query that
+    /// reads the shape to fail as a SQL error.
+    SchemaShape {
+        /// The required column the store does not have, as `table.column`.
+        missing: String,
+        /// The schema version the store records in `user_version`.
+        version: i64,
+        /// The store file that has to be recreated.
+        path: PathBuf,
+    },
     /// `HEAD` is detached, so no branch exists to bind.
     DetachedHead,
     /// The bound branch does not resolve to a commit in the repository.
@@ -278,6 +294,33 @@ pub enum Error {
         /// Why it is stale, naming the check and what moved.
         reason: String,
     },
+    /// The module named is not one this build's native analysis knows.
+    ///
+    /// The refusal writes nothing: no registry row is created and no result is
+    /// recorded for a module the engine cannot run.
+    UnknownAnalysisModule {
+        /// The module identifier exactly as supplied by the caller.
+        module: String,
+    },
+    /// A native module result names a status the lifecycle does not define.
+    ///
+    /// A check's outcome is not a module's status, so `passed` is refused here.
+    UnknownAnalysisStatus {
+        /// The module the result was recorded for.
+        module: String,
+        /// The status exactly as supplied by the caller.
+        status: String,
+    },
+    /// A native module result states no reason for a status other than `completed`.
+    ///
+    /// D1: a module that did not complete states why, so a reader never takes silence
+    /// for a clean run.
+    AnalysisReasonRequired {
+        /// The module the result was recorded for.
+        module: String,
+        /// The status that requires a reason.
+        status: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -298,6 +341,19 @@ impl fmt::Display for Error {
             Self::UnsupportedSchema { found, supported } => write!(
                 formatter,
                 "database schema version {found} is newer than the supported version {supported}"
+            ),
+            Self::SchemaShape {
+                missing,
+                version,
+                path,
+            } => write!(
+                formatter,
+                "the store at `{}` records schema version {version} but is missing `{missing}`; \
+                 a store created by an earlier build of schema {version} is not upgraded and \
+                 must be recreated: it is a file under this repository's Git directory, and the \
+                 data it holds is derived, so recreating it means deleting that file and letting \
+                 the next command create it again",
+                path.display()
             ),
             Self::DetachedHead => write!(
                 formatter,
@@ -459,6 +515,20 @@ impl fmt::Display for Error {
                 write!(formatter, "coverage for `{check}` is refused: {reason}")
             }
             Self::RouteCoverageStale { reason, .. } => write!(formatter, "{reason}"),
+            Self::UnknownAnalysisModule { module } => write!(
+                formatter,
+                "module `{module}` is not a native analysis module: {}",
+                reviewgraph_core::native::module_names().join(", ")
+            ),
+            Self::UnknownAnalysisStatus { module, status } => write!(
+                formatter,
+                "status `{status}` is not a native analysis status for module `{module}`: {}",
+                reviewgraph_core::native::status_names().join(", ")
+            ),
+            Self::AnalysisReasonRequired { module, status } => write!(
+                formatter,
+                "module `{module}` reports `{status}`, which requires a reason stating why it is not `completed`"
+            ),
         }
     }
 }

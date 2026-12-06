@@ -1,0 +1,2236 @@
+//! The native analysis module registry: schema sixteen, the D5 defaults per
+//! repository, the enable/disable lifecycle and the staleness a module version move
+//! puts on the checks that module owns.
+//!
+//! Every fixture is a real Git repository in a temporary directory and every
+//! assertion reads what the store wrote: a module that did not run records no
+//! judgement, so its checks stay `unreviewed` instead of passing.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use reviewgraph_core::native::{MODULES, ModuleId, ModuleStatus};
+use reviewgraph_storage::{
+    Candidate, CoverageState, CoverageSubmission, Database, Error, OpenCandidate, Staleness,
+    database_path,
+};
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git is available");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+}
+
+fn commit(repo: &Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn write(repo: &Path, path: &str, contents: &str) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+/// A repository whose candidate is pinned at a change that modified one symbol.
+struct Fixture {
+    dir: tempfile::TempDir,
+    candidate: Candidate,
+    head: String,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 3; }\nexport function helper() { return 2; }\n",
+    );
+    let head = commit(repo, "change value");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+impl Fixture {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// The `(module_id, enabled, version)` rows of the registry, in module order.
+fn registry_rows(path: &Path) -> Vec<(String, i64, i64)> {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .prepare("SELECT module_id, enabled, version FROM analysis_modules ORDER BY module_id")
+        .expect("prepare the registry query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query the registry")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the registry")
+}
+
+/// The version the registry records for one module.
+fn registry_version(path: &Path, module: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .query_row(
+            "SELECT version FROM analysis_modules WHERE module_id = ?1",
+            [module],
+            |row| row.get(0),
+        )
+        .expect("read the recorded module version")
+}
+
+/// The last result one module recorded, as `(status, reason)`.
+fn recorded_result(path: &Path, module: &str) -> (Option<String>, Option<String>) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .query_row(
+            "SELECT last_status, last_reason FROM analysis_modules WHERE module_id = ?1",
+            [module],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read the recorded result")
+}
+
+/// How many rows `table` holds, read directly from the store.
+fn count(path: &Path, table: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("count the rows")
+}
+
+fn schema_version(path: &Path) -> i64 {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("read the schema version")
+}
+
+fn table_exists(path: &Path, table: &str) -> bool {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    let count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .expect("count the table");
+    count == 1
+}
+
+#[test]
+fn a_fresh_store_reaches_schema_sixteen_and_registers_the_modules_at_their_defaults() {
+    let fixture = fixture();
+    let path = {
+        let database = Database::open(fixture.repo()).expect("open store");
+        database.path().to_path_buf()
+    };
+    assert_eq!(
+        path,
+        database_path(fixture.repo()).expect("resolve the database path"),
+        "the registry lives in this repository's own store"
+    );
+    assert!(table_exists(&path, "analysis_modules"));
+    assert_eq!(schema_version(&path), 16, "a fresh store is schema sixteen");
+
+    let expected: Vec<(String, i64, i64)> = MODULES
+        .iter()
+        .map(|definition| {
+            (
+                definition.id().as_str().to_owned(),
+                i64::from(definition.enabled_by_default()),
+                i64::from(definition.version()),
+            )
+        })
+        .collect();
+    let mut sorted = expected.clone();
+    sorted.sort();
+    assert_eq!(
+        registry_rows(&path),
+        sorted,
+        "every module is registered at its documented default, D5"
+    );
+
+    let database = Database::open(fixture.repo()).expect("open the store again");
+    let results = database.analysis().expect("read the module results");
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.module)
+            .collect::<Vec<_>>(),
+        ModuleId::ALL.to_vec(),
+        "the results are reported for every module, in reporting order"
+    );
+    for result in &results {
+        let definition = MODULES
+            .iter()
+            .find(|definition| definition.id() == result.module)
+            .expect("every result names a module");
+        assert_eq!(result.enabled, definition.enabled_by_default());
+        assert_eq!(result.version, definition.version());
+        assert!(
+            result.judgements.is_empty(),
+            "no analyzer exists yet, so no module produced a judgement"
+        );
+        if result.module == ModuleId::Secrets {
+            // The secrets module has an analyzer that has not run for this repository
+            // yet, so it states that instead of claiming the build has none.
+            assert_eq!(result.status, ModuleStatus::Unsupported);
+            let reason = result.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("has not run"), "{reason}");
+        } else if definition.enabled_by_default() {
+            assert_eq!(
+                result.status,
+                ModuleStatus::Unsupported,
+                "`{}` has no analyzer yet",
+                definition.id().as_str()
+            );
+            let reason = result.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("no analyzer"), "{reason}");
+        } else {
+            assert_eq!(
+                result.status,
+                ModuleStatus::Skipped,
+                "`{}` is opted out by default",
+                definition.id().as_str()
+            );
+            let reason = result.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("disabled"), "{reason}");
+        }
+    }
+}
+
+#[test]
+fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "resilience/slo_compliance",
+            &fixture.head,
+            CoverageSubmission {
+                outcome: "inconclusive",
+                evidence: &[],
+                reason: None,
+                missing: Some("the repository declares no SLO definition"),
+                historical: false,
+            },
+        )
+        .expect("record one judgement");
+    let path = database.path().to_path_buf();
+    drop(database);
+
+    // There is no way for a test to build a schema-fifteen store from code this tree
+    // no longer holds, so the fifteen store is the store this build just wrote with
+    // the one table this version added removed. The candidate, its graph revisions and
+    // its coverage rows are untouched by that rewind.
+    let before = {
+        let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+        connection
+            .execute_batch(
+                "DROP TABLE analysis_modules;
+                 ALTER TABLE coverage_units DROP COLUMN module_version;
+                 ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+                 PRAGMA user_version = 15;",
+            )
+            .expect("rewind the schema to version fifteen");
+        assert_eq!(
+            schema_version(&path),
+            15,
+            "the fixture is a schema-fifteen store"
+        );
+        assert!(!table_exists(&path, "analysis_modules"));
+        let tables = [
+            "repositories",
+            "refs",
+            "graph_revisions",
+            "candidates",
+            "coverage_units",
+        ];
+        tables
+            .iter()
+            .map(|table| ((*table).to_owned(), count(&path, table)))
+            .collect::<Vec<(String, i64)>>()
+    };
+
+    let database = Database::open(fixture.repo()).expect("open the migrated store");
+    assert_eq!(
+        database.path(),
+        path,
+        "the store is upgraded where it lives"
+    );
+    assert_eq!(schema_version(&path), 16);
+    assert_eq!(
+        before
+            .iter()
+            .map(|(table, _)| (table.clone(), count(&path, table)))
+            .collect::<Vec<(String, i64)>>(),
+        before,
+        "every row the schema-fifteen store held survives the upgrade"
+    );
+
+    let defaults: Vec<(String, i64, i64)> = MODULES
+        .iter()
+        .map(|definition| {
+            (
+                definition.id().as_str().to_owned(),
+                i64::from(definition.enabled_by_default()),
+                i64::from(definition.version()),
+            )
+        })
+        .collect();
+    let mut expected = defaults;
+    expected.sort();
+    assert_eq!(
+        registry_rows(&path),
+        expected,
+        "no repository is left without a registry entry"
+    );
+    let results = database.analysis().expect("read the module results");
+    let mut statuses: Vec<(&str, ModuleStatus)> = results
+        .iter()
+        .map(|result| (result.module.as_str(), result.status))
+        .collect();
+    statuses.sort_by_key(|(module, _)| *module);
+    assert_eq!(
+        statuses,
+        [
+            ("dependencies", ModuleStatus::Unsupported),
+            ("documentation", ModuleStatus::Skipped),
+            ("rules", ModuleStatus::Unsupported),
+            ("secrets", ModuleStatus::Unsupported),
+            ("tests", ModuleStatus::Skipped),
+        ],
+        "an upgraded store starts with no module result, on the documented defaults"
+    );
+}
+
+#[test]
+fn disabling_a_module_records_it_and_leaves_its_checks_unreviewed() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let disabled = database
+        .set_module_enabled("secrets", false)
+        .expect("disable the secrets module");
+    assert!(disabled.changed, "the first disable changes the row");
+    assert!(!disabled.module.enabled);
+    assert_eq!(disabled.module.status, ModuleStatus::Skipped);
+    let reason = disabled.module.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("disabled"), "{reason}");
+    assert_eq!(
+        recorded_result(&path, "secrets"),
+        (None, None),
+        "a disabled module is not a module that ran"
+    );
+
+    let repeated = database
+        .set_module_enabled("secrets", false)
+        .expect("disable the secrets module again");
+    assert!(!repeated.changed, "the second disable writes nothing");
+    assert_eq!(repeated.module.status, ModuleStatus::Skipped);
+
+    let results = database.analysis().expect("read the module results");
+    let secrets = results
+        .iter()
+        .find(|result| result.module == ModuleId::Secrets)
+        .expect("the secrets module is reported");
+    assert_eq!(secrets.status, ModuleStatus::Skipped);
+    assert!(!secrets.enabled);
+
+    // D1: the checks the module owns keep the state they had, which is nothing, so
+    // they are unreviewed instead of passing.
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    assert!(
+        units.is_empty(),
+        "a module that did not run records no coverage: {units:?}"
+    );
+
+    let enabled = database
+        .set_module_enabled("secrets", true)
+        .expect("enable the secrets module");
+    assert!(enabled.changed);
+    assert!(enabled.module.enabled);
+    assert_eq!(enabled.module.status, ModuleStatus::Unsupported);
+    assert_eq!(
+        registry_rows(&path)
+            .iter()
+            .find(|(module, _, _)| module == "secrets")
+            .map(|(_, enabled, _)| *enabled),
+        Some(1),
+        "enable records the change for this repository"
+    );
+}
+
+#[test]
+fn an_unknown_module_or_an_unknown_status_is_refused_and_writes_nothing() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let before = registry_rows(&path);
+
+    let error = database
+        .set_module_enabled("sast", false)
+        .expect_err("`sast` is the PRD's row name, not a module id");
+    assert!(
+        matches!(&error, Error::UnknownAnalysisModule { module } if module == "sast"),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("sast"), "{message}");
+    assert!(
+        message.contains("secrets"),
+        "the refusal lists the set: {message}"
+    );
+
+    let error = database
+        .record_analysis_result("made_up", "failed", Some("what failed"))
+        .expect_err("an unknown module cannot record a result");
+    assert!(
+        matches!(&error, Error::UnknownAnalysisModule { module } if module == "made_up"),
+        "{error:?}"
+    );
+
+    let error = database
+        .record_analysis_result("secrets", "passed", Some("not a module status"))
+        .expect_err("a check's outcome is not a module status");
+    assert!(
+        matches!(&error, Error::UnknownAnalysisStatus { module, status }
+            if module == "secrets" && status == "passed"),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("passed"), "{message}");
+    assert!(
+        message.contains("unsupported"),
+        "the refusal lists the set: {message}"
+    );
+
+    let error = database
+        .record_analysis_result("secrets", "failed", None)
+        .expect_err("a module that is not completed states why");
+    assert!(
+        matches!(&error, Error::AnalysisReasonRequired { module, status }
+            if module == "secrets" && *status == "failed"),
+        "{error:?}"
+    );
+    assert!(
+        database
+            .record_analysis_result("secrets", "failed", Some("   "))
+            .is_err(),
+        "a blank reason states nothing"
+    );
+
+    assert_eq!(
+        registry_rows(&path),
+        before,
+        "every refusal leaves the registry as it was found"
+    );
+    assert_eq!(recorded_result(&path, "secrets"), (None, None));
+
+    // A result inside the closed set is recorded and reported as itself.
+    let recorded = database
+        .record_analysis_result(
+            "secrets",
+            "failed",
+            Some("the pinned tree carries no readable blob"),
+        )
+        .expect("record a failed result");
+    assert_eq!(recorded.status, ModuleStatus::Failed);
+    assert_eq!(
+        recorded.reason.as_deref(),
+        Some("the pinned tree carries no readable blob")
+    );
+    assert_eq!(
+        recorded_result(&path, "secrets"),
+        (
+            Some("failed".to_owned()),
+            Some("the pinned tree carries no readable blob".to_owned())
+        )
+    );
+    let completed = database
+        .record_analysis_result("secrets", "completed", None)
+        .expect("a completed module needs no reason");
+    assert_eq!(completed.status, ModuleStatus::Completed);
+    assert_eq!(completed.reason, None);
+}
+
+#[test]
+fn a_module_version_moved_stales_the_units_of_the_checks_it_owns() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "security/secret_exposure",
+            &fixture.head,
+            CoverageSubmission {
+                outcome: "inconclusive",
+                evidence: &[],
+                reason: None,
+                missing: Some("the scan needs a credential rule set this build does not ship"),
+                historical: false,
+            },
+        )
+        .expect("record a judgement of a module-owned check");
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "resilience/slo_compliance",
+            &fixture.head,
+            CoverageSubmission {
+                outcome: "inconclusive",
+                evidence: &[],
+                reason: None,
+                missing: Some("the repository declares no SLO definition"),
+                historical: false,
+            },
+        )
+        .expect("record a judgement of a check no module owns");
+    let path = database.path().to_path_buf();
+
+    let current = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    assert_eq!(current.len(), 2);
+    assert!(
+        current
+            .iter()
+            .all(|unit| unit.state == CoverageState::Current),
+        "a judgement at the head of the module's own version is current: {current:?}"
+    );
+
+    // A store outliving its build: the unit was judged under an earlier module version.
+    // The registry row already carries the version this build declares, which is what a
+    // run in another candidate of the same repository leaves behind, so the unit's own
+    // row is the evidence a reader has and nothing about the registry revives it.
+    let judged = {
+        let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+        connection
+            .execute_batch(
+                "UPDATE coverage_units SET module_version = module_version - 1
+                  WHERE check_id = 'security/secret_exposure';",
+            )
+            .expect("age the version the unit was judged under");
+        connection
+            .query_row(
+                "SELECT module_version FROM coverage_units
+                  WHERE check_id = 'security/secret_exposure'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .expect("read the judged version")
+    };
+    let secrets_version = MODULES
+        .iter()
+        .find(|definition| definition.id() == ModuleId::Secrets)
+        .expect("the secrets module")
+        .version();
+    assert_ne!(judged, secrets_version, "the fixture really moved it");
+    assert_eq!(
+        registry_version(&path, "secrets"),
+        i64::from(secrets_version),
+        "the registry row already carries the declared version, as a run in another \
+         candidate leaves it"
+    );
+
+    let results = database.analysis().expect("read the module results");
+    let secrets = results
+        .iter()
+        .find(|result| result.module == ModuleId::Secrets)
+        .expect("the secrets module is reported");
+    assert_ne!(
+        secrets.status,
+        ModuleStatus::Completed,
+        "a unit judged under another version is not a completed run: {secrets:?}"
+    );
+    let others = results
+        .iter()
+        .find(|result| result.module == ModuleId::Dependencies)
+        .expect("the dependencies module is reported");
+    assert_ne!(
+        others.status,
+        ModuleStatus::Stale,
+        "only the module whose version moved is stale"
+    );
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    let owned = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module-owned check is reported");
+    assert_eq!(owned.state, CoverageState::Stale);
+    match owned.staleness.as_ref().expect("a stale unit states why") {
+        Staleness::ModuleVersion {
+            module,
+            recorded: judged_under,
+            declared,
+        } => {
+            assert_eq!(module, "secrets");
+            assert_eq!(*judged_under, judged);
+            assert_eq!(*declared, secrets_version);
+        }
+        other => panic!("the unit is stale through the module version, not {other:?}"),
+    }
+    let unowned = units
+        .iter()
+        .find(|unit| unit.judgement.check == "resilience/slo_compliance")
+        .expect("the check no module owns is reported");
+    assert_eq!(
+        unowned.state,
+        CoverageState::Current,
+        "a check no module owns is not moved by a module version"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The secrets module against one committed change: S4, S5, D3 and D4.
+// ---------------------------------------------------------------------------
+
+const FAKE_AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+const FAKE_PRIVATE_KEY_BODY: &str = "MIIEowIBAAKCAQEA0fakeprivatematerial0notarealkey0example";
+
+fn env_file() -> String {
+    format!("AWS_ACCESS_KEY_ID={FAKE_AWS_KEY}\n")
+}
+
+fn pem_file() -> String {
+    format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{FAKE_PRIVATE_KEY_BODY}\n-----END RSA PRIVATE KEY-----\n"
+    )
+}
+
+/// A repository whose base carries `base` and whose change is exactly `changed`.
+///
+/// Each fixture path is force-added: a developer's global Git ignore may rule out a
+/// credential-shaped name (`*.pem`, `*.key`, `.env*`), and what a fixture commits must
+/// not depend on the machine it runs on.
+fn repository(base: &[(&str, &str)], changed: &[(&str, &str)]) -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    for (path, contents) in base {
+        write(repo, path, contents);
+        git(repo, &["add", "-f", "--", path]);
+    }
+    let base = commit(repo, "base");
+    for (path, contents) in changed {
+        write(repo, path, contents);
+        git(repo, &["add", "-f", "--", path]);
+    }
+    let head = commit(repo, "change");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+/// `(deduplication_key, title, detail, verification_status, first_seen_commit)` for
+/// every stored finding, ordered by key.
+fn finding_rows(path: &Path) -> Vec<(String, String, String, String, String)> {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .prepare(
+            "SELECT deduplication_key, title, detail, verification_status, first_seen_commit
+               FROM findings ORDER BY deduplication_key",
+        )
+        .expect("prepare the finding query")
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .expect("query the findings")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the findings")
+}
+
+/// Every value of every row of every table, read directly from the store.
+fn every_stored_text(path: &Path) -> String {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    let tables: Vec<String> = connection
+        .prepare(
+            "SELECT name FROM sqlite_master
+              WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .expect("prepare the table query")
+        .query_map([], |row| row.get(0))
+        .expect("query the tables")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the tables");
+    let mut text = String::new();
+    for table in tables {
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM \"{table}\""))
+            .expect("prepare a whole-table query");
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).expect("query a table");
+        while let Some(row) = rows.next().expect("read a row") {
+            for index in 0..columns {
+                match row.get_ref(index).expect("read a value") {
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => {
+                        text.push_str(&String::from_utf8_lossy(bytes));
+                        text.push('\n');
+                    }
+                    rusqlite::types::ValueRef::Integer(value) => {
+                        text.push_str(&value.to_string());
+                        text.push('\n');
+                    }
+                    rusqlite::types::ValueRef::Real(value) => {
+                        text.push_str(&value.to_string());
+                        text.push('\n');
+                    }
+                    rusqlite::types::ValueRef::Null => {}
+                }
+            }
+        }
+    }
+    text
+}
+
+/// The bytes of the store file and its write-ahead log, which is part of the store.
+fn store_bytes(path: &Path) -> Vec<u8> {
+    let mut bytes = fs::read(path).expect("read the store file");
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = format!("{}{suffix}", path.display());
+        if let Ok(more) = fs::read(&sidecar) {
+            bytes.extend_from_slice(&more);
+        }
+    }
+    bytes
+}
+
+fn run_of(
+    runs: &[reviewgraph_storage::NativeAnalysisRun],
+    module: ModuleId,
+) -> &reviewgraph_storage::NativeAnalysisRun {
+    runs.iter()
+        .find(|run| run.module.module == module)
+        .unwrap_or_else(|| panic!("`{}` is reported", module.as_str()))
+}
+
+#[test]
+fn the_secrets_module_reads_the_committed_change_and_stores_a_redacted_finding() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+            ("certs/server.pem", &pem_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert_eq!(secrets.module.version, 4);
+    assert_eq!(secrets.commit, fixture.head);
+    let scan = secrets
+        .scan
+        .as_ref()
+        .expect("a completed run states what it read");
+    assert_eq!(
+        (
+            scan.files_read,
+            scan.source_files,
+            scan.config_files,
+            scan.artifact_files
+        ),
+        (3, 1, 1, 1),
+        "the change's source, config and artifact files are read"
+    );
+    assert_eq!((scan.findings, scan.new_findings), (2, 2));
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("scanned 3 file(s) (1 source, 1 config, 1 artifact)"),
+        "{reason}"
+    );
+    assert!(reason.contains("2 finding(s), 2 new"), "{reason}");
+    assert_eq!(secrets.findings.len(), 2, "both hits are reported");
+    assert_eq!(
+        secrets
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| (judgement.check.as_str(), judgement.outcome.as_str()))
+            .collect::<Vec<_>>(),
+        [("security/secret_exposure", "failed")],
+        "a completed run reports the judgement it recorded"
+    );
+
+    // D2: a native finding is `proposed`, so it never skips the challenge.
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 2, "one finding per hit: {rows:?}");
+    for (key, title, detail, status, first_seen) in &rows {
+        assert_eq!(status, "proposed", "{key}");
+        assert_eq!(first_seen, &fixture.head, "{key}");
+        assert!(detail.contains("origin: native"), "{detail}");
+        assert!(detail.contains("rule_set: 4"), "{detail}");
+        assert!(
+            !title.contains(FAKE_AWS_KEY) && !detail.contains(FAKE_AWS_KEY),
+            "no finding field carries the value"
+        );
+    }
+    let aws = rows
+        .iter()
+        .find(|(key, ..)| key.contains("secrets/aws_access_key_id"))
+        .expect("the AWS key is one finding");
+    assert!(aws.0.contains("config/prod.env"), "{}", aws.0);
+    for line in [
+        "rule: secrets/aws_access_key_id",
+        "path: config/prod.env",
+        "lines: 1-1",
+        "file_kind: config",
+        "identifier: aws_access_key_id#",
+        "severity: critical",
+        "confidence: high",
+    ] {
+        assert!(aws.2.contains(line), "`{}` carries `{line}`", aws.2);
+    }
+    let key = rows
+        .iter()
+        .find(|(key, ..)| key.contains("secrets/private_key_block"))
+        .expect("the private key block is one finding");
+    assert!(key.0.contains("certs/server.pem"), "{}", key.0);
+    assert!(key.2.contains("lines: 1-3"), "{}", key.2);
+    assert!(!key.2.contains(FAKE_PRIVATE_KEY_BODY), "{}", key.2);
+
+    // D3: the value is in no stored row and in no byte of the store.
+    let stored = every_stored_text(&path);
+    assert!(
+        stored.contains("secrets/aws_access_key_id"),
+        "the rows were read"
+    );
+    let bytes = store_bytes(&path);
+    for secret in [FAKE_AWS_KEY, FAKE_PRIVATE_KEY_BODY] {
+        assert!(!stored.contains(secret), "a stored row carries the value");
+        assert!(
+            !bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes()),
+            "a byte of the store carries the value"
+        );
+    }
+    assert!(!stored.contains("AKIA"), "no stored prefix of the value");
+
+    // D1: the module's judgement is a coverage unit, through the same gate.
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module judged its own check");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(unit.judgement.evidence, ["assets-and-config".to_owned()]);
+    assert_eq!(unit.state, CoverageState::Current);
+
+    let reported = database
+        .analysis()
+        .expect("read the module results")
+        .into_iter()
+        .find(|result| result.module == ModuleId::Secrets)
+        .expect("the secrets module is reported");
+    assert_eq!(reported.status, ModuleStatus::Completed);
+    assert_eq!(reported.reason, secrets.module.reason);
+}
+
+#[test]
+fn the_scan_reads_the_pinned_commit_and_never_the_worktree() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    // The worktree copy loses the credential; the pinned commit still carries it.
+    write(
+        fixture.repo(),
+        "config/prod.env",
+        "AWS_ACCESS_KEY_ID=redacted-in-the-worktree\n",
+    );
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        secrets.findings.len(),
+        1,
+        "the committed blob is read, not the dirty worktree"
+    );
+
+    // And a credential that only exists in the worktree is not read at all.
+    let clean = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("lib.ts", "export function value() { return 3; }\n")],
+    );
+    let mut database = Database::open(clean.repo()).expect("open the clean store");
+    write(clean.repo(), "config/prod.env", &env_file());
+    let runs = database
+        .run_analysis(&clean.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert!(
+        secrets.findings.is_empty(),
+        "an untracked worktree file never participates (D4): {:?}",
+        secrets.findings
+    );
+}
+
+#[test]
+fn an_unchanged_credential_is_not_reported_again() {
+    let fixture = repository(
+        &[
+            ("lib.ts", "export function value() { return 1; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+        &[("lib.ts", "export function value() { return 3; }\n")],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    let scan = secrets
+        .scan
+        .as_ref()
+        .expect("a completed run states what it read");
+    assert_eq!((scan.files_read, scan.findings), (1, 0));
+    assert!(secrets.findings.is_empty());
+    assert!(
+        finding_rows(&path).is_empty(),
+        "the unchanged file is not scanned, so it reports nothing"
+    );
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("a clean scan is still a judgement");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("passed")
+    );
+}
+
+#[test]
+fn a_disabled_module_reports_skipped_and_records_nothing() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .set_module_enabled("secrets", false)
+        .expect("disable the secrets module");
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Skipped);
+    assert!(secrets.scan.is_none(), "a skipped module did not scan");
+    assert!(secrets.findings.is_empty());
+    assert!(finding_rows(&path).is_empty(), "no finding appears");
+    assert_eq!(recorded_result(&path, "secrets"), (None, None));
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units")
+            .is_empty(),
+        "the checks stay unreviewed"
+    );
+}
+
+#[test]
+fn a_change_with_no_scannable_kind_reports_unsupported_and_names_it() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("README.md", "# notes\n")],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Unsupported);
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(
+        reason.contains("source") && reason.contains("config") && reason.contains("artifact"),
+        "the reason names the kinds it reads: {reason}"
+    );
+    assert_eq!(secrets.scan.as_ref().map(|scan| scan.files_read), Some(0));
+    assert!(finding_rows(&path).is_empty());
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units")
+            .is_empty(),
+        "nothing was judged, so nothing passes by silence"
+    );
+    assert_eq!(
+        recorded_result(&path, "secrets").0.as_deref(),
+        Some("unsupported"),
+        "the result is recorded so the close report shows it"
+    );
+}
+
+#[test]
+fn a_rerun_at_the_same_commit_adds_no_finding_and_states_what_it_did() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let first = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let first = run_of(&first, ModuleId::Secrets).clone();
+    assert_eq!(first.scan.as_ref().map(|scan| scan.new_findings), Some(1));
+
+    let second = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    let second = run_of(&second, ModuleId::Secrets).clone();
+    assert_eq!(second.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        second
+            .scan
+            .as_ref()
+            .map(|scan| (scan.findings, scan.new_findings)),
+        Some((1, 0)),
+        "the second run finds the same hit and writes nothing"
+    );
+    assert_eq!(finding_rows(&path).len(), 1, "the key deduplicates it");
+    let reason = second.module.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("0 new"), "the outcome is honest: {reason}");
+    assert_eq!(
+        first.findings[0].identifier, second.findings[0].identifier,
+        "the masked identifier is stable for the same value at the same place"
+    );
+}
+
+/// Bytes that are not UTF-8 text, so the committed-tree reader cannot read the file.
+const NOT_TEXT: &[u8] = b"\x00\x01\x02binary\xff\xfe";
+
+/// One file a change commits: text, or raw bytes the module cannot read.
+enum Change<'a> {
+    Text(&'a str, &'a str),
+    Bytes(&'a str, &'a [u8]),
+}
+
+fn write_bytes(repo: &Path, path: &str, contents: &[u8]) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+/// Commit `changed` on top of the current head, and report the new head.
+fn commit_changes(repo: &Path, changed: &[Change<'_>]) -> String {
+    for change in changed {
+        match change {
+            Change::Text(path, contents) => {
+                write(repo, path, contents);
+                git(repo, &["add", "-f", "--", path]);
+            }
+            Change::Bytes(path, contents) => {
+                write_bytes(repo, path, contents);
+                git(repo, &["add", "-f", "--", path]);
+            }
+        }
+    }
+    commit(repo, "change")
+}
+
+/// A repository whose base carries `base` and whose change commits exactly `changed`.
+fn repository_of(base: &[(&str, &str)], changed: &[Change<'_>]) -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    for (path, contents) in base {
+        write(repo, path, contents);
+        git(repo, &["add", "-f", "--", path]);
+    }
+    let base = commit(repo, "base");
+    let head = commit_changes(repo, changed);
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_change_whose_only_scannable_file_is_unreadable_reports_unsupported_and_names_it() {
+    let fixture = repository_of(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[Change::Bytes("data.bin", NOT_TEXT)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("an unreadable file is reported, not a runtime failure");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Unsupported);
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(
+        reason.contains("data.bin"),
+        "the reason names the unreadable path: {reason}"
+    );
+    assert!(reason.contains("no readable text"), "{reason}");
+    assert_eq!(secrets.scan.as_ref().map(|scan| scan.files_read), Some(0));
+    assert!(
+        secrets.module.judgements.is_empty(),
+        "nothing was read, so nothing is judged"
+    );
+    assert!(finding_rows(&path).is_empty());
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units")
+            .is_empty(),
+        "an unreadable path keeps its check unreviewed instead of passing it"
+    );
+    assert_eq!(
+        recorded_result(&path, "secrets").0.as_deref(),
+        Some("unsupported"),
+        "the result is recorded so the close report shows it"
+    );
+}
+
+#[test]
+fn a_scan_that_cannot_rest_on_a_finding_does_not_claim_a_failure() {
+    // The credential arrives with the first change and the branch moves on: the next
+    // run still hits it, but its finding was first seen at the earlier commit, so a
+    // `failed` judgement at the new head has no finding of its own to rest on.
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    let credential = commit_changes(
+        repo,
+        &[
+            Change::Text(
+                "lib.ts",
+                "export function value() { return 1; }\n// one more line\n",
+            ),
+            Change::Text("config/prod.env", &env_file()),
+        ],
+    );
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    let mut database = Database::open(repo).expect("open store");
+    let path = database.path().to_path_buf();
+    let first = database
+        .run_analysis(&candidate.id)
+        .expect("run the analysis at the first change");
+    let first = run_of(&first, ModuleId::Secrets);
+    assert_eq!(
+        first.scan.as_ref().map(|scan| scan.new_findings),
+        Some(1),
+        "the credential is reported at the commit that added it"
+    );
+
+    // The branch moves on and the change grows a file the reader cannot read.
+    let head = commit_changes(
+        repo,
+        &[
+            Change::Text(
+                "lib.ts",
+                "export function value() { return 1; }\n// two more lines\n",
+            ),
+            Change::Bytes("data.bin", NOT_TEXT),
+        ],
+    );
+    let runs = database
+        .run_analysis(&candidate.id)
+        .expect("the run reports instead of refusing its own judgement");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert_eq!(secrets.commit, head);
+    let scan = secrets
+        .scan
+        .as_ref()
+        .expect("a completed run states what it read");
+    assert_eq!(
+        (scan.findings, scan.new_findings),
+        (1, 0),
+        "the credential is still hit and is not reported again"
+    );
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("data.bin"),
+        "the reason names the unreadable path: {reason}"
+    );
+    assert!(
+        reason.contains("earlier commit"),
+        "the reason states why no judgement was recorded: {reason}"
+    );
+    assert!(
+        secrets.module.judgements.is_empty(),
+        "a failure the store cannot rest on is not claimed"
+    );
+
+    // The finding is unchanged: it still belongs to the commit that introduced it.
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "one finding per hit: {rows:?}");
+    assert_eq!(rows[0].4, credential, "the finding keeps its first commit");
+    // And the judgement recorded at that commit still stands.
+    let units = database
+        .coverage_state(&candidate.id)
+        .expect("read the coverage units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the earlier judgement is still the unit");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(
+        unit.judgement.judged_commit, credential,
+        "the unit keeps judging the commit its finding was first seen at"
+    );
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "the change grew a source file the scan read after the judgement, so the unit no \
+         longer describes the pinned head: {:?}",
+        unit.staleness
+    );
+}
+
+#[test]
+fn a_credential_beside_an_unreadable_file_is_still_reported_unchanged() {
+    let fixture = repository_of(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            Change::Text("lib.ts", "export function value() { return 3; }\n"),
+            Change::Text("config/prod.env", &env_file()),
+            Change::Bytes("data.bin", NOT_TEXT),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("an unreadable file never fails the run");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("scanned 2 file(s) (1 source, 1 config, 0 artifact): 1 finding(s), 1 new"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("data.bin"),
+        "the reason names the unreadable path: {reason}"
+    );
+    assert_eq!(
+        secrets.findings.len(),
+        1,
+        "the credential is still reported"
+    );
+    assert_eq!(
+        secrets
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| (judgement.check.as_str(), judgement.outcome.as_str()))
+            .collect::<Vec<_>>(),
+        [("security/secret_exposure", "failed")]
+    );
+
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "one finding per hit: {rows:?}");
+    let (key, _title, detail, status, first_seen) = &rows[0];
+    assert!(key.contains("secrets/aws_access_key_id"), "{key}");
+    assert!(key.contains("config/prod.env"), "{key}");
+    assert_eq!(status, "proposed");
+    assert_eq!(first_seen, &fixture.head);
+    for line in [
+        "rule: secrets/aws_access_key_id",
+        "path: config/prod.env",
+        "lines: 1-1",
+        "identifier: aws_access_key_id#",
+    ] {
+        assert!(detail.contains(line), "`{detail}` carries `{line}`");
+    }
+    assert!(!detail.contains(FAKE_AWS_KEY), "{detail}");
+}
+
+#[test]
+fn a_module_whose_scanned_configuration_moved_reports_stale() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "the run judged the change it read"
+    );
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    assert_eq!(
+        units
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported")
+            .state,
+        CoverageState::Current
+    );
+
+    // The very configuration file the scan read changes, and the branch moves with it.
+    let moved = commit_changes(
+        fixture.repo(),
+        &[Change::Text("config/prod.env", "AWS_ACCESS_KEY_ID=\n")],
+    );
+    assert_ne!(moved, fixture.head, "the fixture really committed");
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the moved units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module-owned check is reported");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "the scan no longer describes the pinned head"
+    );
+
+    let results = database.analysis().expect("read the module results");
+    let secrets = results
+        .iter()
+        .find(|result| result.module == ModuleId::Secrets)
+        .expect("the secrets module is reported");
+    assert_eq!(
+        secrets.status,
+        ModuleStatus::Stale,
+        "a module whose scan is stale reports stale, not completed: {secrets:?}"
+    );
+    let reason = secrets
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(reason.contains("security/secret_exposure"), "{reason}");
+    assert!(
+        reason.contains("config/prod.env"),
+        "the reason names the file that moved: {reason}"
+    );
+    assert!(reason.contains("configuration"), "{reason}");
+
+    // The recorded scan stays readable: it is what the module ran, and the derived
+    // status is the honest statement about it.
+    let (status, recorded) = recorded_result(&path, "secrets");
+    assert_eq!(status.as_deref(), Some("completed"));
+    assert!(
+        recorded.unwrap_or_default().contains("1 finding(s)"),
+        "the recorded scan keeps its counts"
+    );
+}
+
+/// A native judgement depends on every file class its module declares it reads, not
+/// only on the class its catalog check declares (D7). The secrets module reads source,
+/// configuration and artifact files, so removing the very source or artifact file the
+/// scan hit stales the unit and the module, naming the path that moved.
+#[test]
+fn a_module_whose_scanned_source_or_artifact_file_was_removed_reports_stale() {
+    for (path, contents) in [
+        (
+            "src/main.ts",
+            format!("export const key = \"{FAKE_AWS_KEY}\";\n"),
+        ),
+        (
+            "data/app.json",
+            format!("{{\"aws_access_key_id\":\"{FAKE_AWS_KEY}\"}}\n"),
+        ),
+    ] {
+        let fixture = repository_of(
+            &[("lib.ts", "export function value() { return 1; }\n")],
+            &[Change::Text(path, &contents)],
+        );
+        let mut database = Database::open(fixture.repo()).expect("open store");
+        let runs = database
+            .run_analysis(&fixture.candidate.id)
+            .expect("run the analysis");
+        let secrets = run_of(&runs, ModuleId::Secrets);
+        assert_eq!(
+            secrets.module.status,
+            ModuleStatus::Completed,
+            "`{path}`: {secrets:?}"
+        );
+        assert_eq!(
+            secrets.scan.as_ref().map(|scan| scan.findings),
+            Some(1),
+            "`{path}` carries one hit"
+        );
+        let current = database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units");
+        assert_eq!(
+            current
+                .iter()
+                .find(|unit| unit.judgement.check == "security/secret_exposure")
+                .expect("the module-owned check is reported")
+                .state,
+            CoverageState::Current,
+            "`{path}`: the run judged the commit it read"
+        );
+
+        // The branch removes the file the scan read, and the judgement moves with it.
+        fs::remove_file(fixture.repo().join(path)).expect("remove the scanned file");
+        let removed = commit(fixture.repo(), "remove the scanned file");
+        assert_ne!(removed, fixture.head, "the fixture really committed");
+
+        let units = database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the moved units");
+        let unit = units
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported");
+        assert_eq!(
+            unit.state,
+            CoverageState::Stale,
+            "`{path}`: the scan no longer describes the pinned head: {:?}",
+            unit.staleness
+        );
+        let reason = unit
+            .staleness
+            .as_ref()
+            .expect("a stale unit states why")
+            .message();
+        assert!(
+            reason.contains(path),
+            "`{path}`: the reason names the path that moved: {reason}"
+        );
+
+        let results = database.analysis().expect("read the module results");
+        let secrets = results
+            .iter()
+            .find(|result| result.module == ModuleId::Secrets)
+            .expect("the secrets module is reported");
+        assert_eq!(
+            secrets.status,
+            ModuleStatus::Stale,
+            "`{path}`: a module whose scan is stale reports stale, not completed: {secrets:?}"
+        );
+        let reason = secrets
+            .reason
+            .as_deref()
+            .expect("a stale module states why");
+        assert!(
+            reason.contains("security/secret_exposure"),
+            "`{path}`: {reason}"
+        );
+        assert!(
+            reason.contains(path),
+            "`{path}`: the reason names the path that moved: {reason}"
+        );
+    }
+}
+
+#[test]
+fn disabling_a_module_invalidates_the_judgement_it_made_until_the_next_run() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let current = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    assert_eq!(
+        current
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported")
+            .state,
+        CoverageState::Current
+    );
+
+    let disabled = database
+        .set_module_enabled("secrets", false)
+        .expect("disable the module");
+    assert!(disabled.changed);
+    assert_eq!(
+        disabled.module.status,
+        ModuleStatus::Skipped,
+        "a disabled module reports skipped"
+    );
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the invalidated units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module-owned check is reported");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "a module that never runs again must not keep passing by inheritance"
+    );
+    match unit.staleness.as_ref().expect("a stale unit states why") {
+        Staleness::ModuleInvalidated {
+            module,
+            status,
+            reason,
+        } => {
+            assert_eq!(module, "secrets");
+            assert_eq!(*status, ModuleStatus::Skipped);
+            assert!(reason.contains("disabled"), "{reason}");
+        }
+        other => panic!("the unit is stale through the disablement, not {other:?}"),
+    }
+
+    // Re-enabling restores the module, not the judgement it made before.
+    let enabled = database
+        .set_module_enabled("secrets", true)
+        .expect("enable the module");
+    assert!(enabled.changed);
+    assert_eq!(
+        enabled.module.status,
+        ModuleStatus::Stale,
+        "re-enabling does not resurrect the old result"
+    );
+    let reason = enabled
+        .module
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(reason.contains("disabled"), "{reason}");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the units after re-enabling");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module-owned check is reported");
+    assert_eq!(unit.state, CoverageState::Stale);
+    assert!(
+        matches!(
+            unit.staleness.as_ref().expect("a stale unit states why"),
+            Staleness::ModuleInvalidated { status, .. } if *status == ModuleStatus::Stale
+        ),
+        "{:?}",
+        unit.staleness
+    );
+
+    // The next run judges again, and only then is the unit current.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "the run re-judges the check"
+    );
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the re-judged units");
+    assert_eq!(
+        units
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported")
+            .state,
+        CoverageState::Current
+    );
+    let results = database.analysis().expect("read the module results");
+    assert_eq!(
+        results
+            .iter()
+            .find(|result| result.module == ModuleId::Secrets)
+            .expect("the secrets module is reported")
+            .status,
+        ModuleStatus::Completed
+    );
+}
+
+/// The `security/secret_exposure` unit of one candidate and the state it reports now.
+fn secret_exposure_unit(database: &Database, candidate: &str) -> reviewgraph_storage::CoverageUnit {
+    database
+        .coverage_state(candidate)
+        .expect("read the coverage units")
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .unwrap_or_else(|| panic!("`{candidate}` carries the module-owned check"))
+}
+
+/// The two branches of the fixture below: one carries a credential, one is clean, and
+/// both are pinned at the same base commit.
+struct TwoCandidates {
+    dir: tempfile::TempDir,
+    a: Candidate,
+    b: Candidate,
+    a_head: String,
+    b_head: String,
+}
+
+impl TwoCandidates {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn two_candidates() -> TwoCandidates {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+
+    git(repo, &["checkout", "-q", "-b", "feat/a"]);
+    write(repo, "lib.ts", "export function value() { return 3; }\n");
+    write(repo, "config/prod.env", &env_file());
+    git(repo, &["add", "-f", "--", "config/prod.env"]);
+    let a_head = commit(repo, "add a credential");
+
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["checkout", "-q", "-b", "feat/b"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    let b_head = commit(repo, "a clean change");
+
+    let (a, b) = {
+        let mut database = Database::open(repo).expect("open store");
+        let a = database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: Some("feat/a"),
+                    intent: None,
+                },
+            )
+            .expect("open candidate A");
+        let b = database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: Some("feat/b"),
+                    intent: None,
+                },
+            )
+            .expect("open candidate B");
+        (a, b)
+    };
+    TwoCandidates {
+        dir,
+        a,
+        b,
+        a_head,
+        b_head,
+    }
+}
+
+#[test]
+fn a_run_in_another_candidate_does_not_revive_an_invalidated_judgement() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+
+    let runs = database.run_analysis(&fixture.a.id).expect("run A");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "A's change carries a credential"
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.a.id).state,
+        CoverageState::Current
+    );
+
+    database
+        .set_module_enabled("secrets", false)
+        .expect("disable the module");
+    database
+        .set_module_enabled("secrets", true)
+        .expect("enable the module");
+    let unit = secret_exposure_unit(&database, &fixture.a.id);
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "re-enabling does not resurrect the judgement a disable invalidated"
+    );
+    assert!(
+        matches!(
+            unit.staleness.as_ref().expect("a stale unit states why"),
+            Staleness::ModuleInvalidated { status, .. } if *status == ModuleStatus::Stale
+        ),
+        "{:?}",
+        unit.staleness
+    );
+
+    // A clean candidate on another branch from the same base, judged afterwards.
+    let runs = database.run_analysis(&fixture.b.id).expect("run B");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "B's change carries no credential"
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.b.id).state,
+        CoverageState::Current,
+        "B was judged by the run in B"
+    );
+    let unit = secret_exposure_unit(&database, &fixture.a.id);
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "a run in another candidate is not a judgement of A, and this unit's evidence is \
+         A's own judgement: {:?} ({}) ({})",
+        unit.staleness,
+        fixture.a_head,
+        fixture.b_head
+    );
+    assert!(
+        matches!(
+            unit.staleness.as_ref().expect("a stale unit states why"),
+            Staleness::ModuleInvalidated { status, .. } if *status == ModuleStatus::Stale
+        ),
+        "{:?}",
+        unit.staleness
+    );
+
+    // A itself re-judges it, and only then is it current again.
+    let runs = database.run_analysis(&fixture.a.id).expect("run A again");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.a.id).state,
+        CoverageState::Current,
+        "the candidate that was invalidated judged again"
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.b.id).state,
+        CoverageState::Current,
+        "A's re-judgement says nothing about B"
+    );
+}
+
+/// One module's result as it stands for one candidate, with the repository's beside it.
+fn candidate_module(
+    database: &Database,
+    candidate: &str,
+    module: ModuleId,
+) -> reviewgraph_storage::CandidateAnalysis {
+    database
+        .candidate_analysis(candidate)
+        .expect("read the candidate's module results")
+        .into_iter()
+        .find(|result| result.candidate.module == module)
+        .unwrap_or_else(|| panic!("`{}` is reported", module.as_str()))
+}
+
+#[test]
+fn a_candidate_report_states_its_own_verdict_after_another_candidate_runs() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+
+    let runs = database.run_analysis(&fixture.a.id).expect("run A");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "A's change carries a credential"
+    );
+    database
+        .set_module_enabled("secrets", false)
+        .expect("disable the module");
+    database
+        .set_module_enabled("secrets", true)
+        .expect("enable the module");
+    database.run_analysis(&fixture.b.id).expect("run B");
+
+    let a = candidate_module(&database, &fixture.a.id, ModuleId::Secrets);
+    assert_eq!(
+        a.candidate.status,
+        ModuleStatus::Stale,
+        "A's own judgement is what the disable invalidated, and no run since judged A"
+    );
+    let reason = a
+        .candidate
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("disabled"), "{reason}");
+    assert_eq!(
+        a.repository.status,
+        ModuleStatus::Completed,
+        "the repository's newest judgement is B's, and it is stated beside A's verdict instead \
+         of in place of it"
+    );
+
+    let b = candidate_module(&database, &fixture.b.id, ModuleId::Secrets);
+    assert_eq!(b.candidate.status, ModuleStatus::Completed);
+    assert_eq!(b.repository.status, ModuleStatus::Completed);
+}
+
+#[test]
+fn a_candidate_nothing_judged_holds_no_completed_run_of_its_own() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database.run_analysis(&fixture.b.id).expect("run B");
+
+    // A third candidate from the same base that no run judged, opened while the run's
+    // candidate is still open.
+    let base = git(fixture.repo(), &["rev-parse", "HEAD~1"])
+        .trim()
+        .to_owned();
+    git(fixture.repo(), &["checkout", "-q", "-b", "feat/c"]);
+    write(
+        fixture.repo(),
+        "lib.ts",
+        "export function value() { return 7; }\n",
+    );
+    commit(fixture.repo(), "an unjudged change");
+    let unjudged = database
+        .open_candidate(
+            fixture.repo(),
+            &OpenCandidate {
+                base: &base,
+                branch: Some("feat/c"),
+                intent: None,
+            },
+        )
+        .expect("open the third candidate");
+
+    let c = candidate_module(&database, &unjudged.id, ModuleId::Secrets);
+    assert_eq!(
+        c.candidate.status,
+        ModuleStatus::Unsupported,
+        "no run judged this candidate, so no completed run is claimed for it"
+    );
+    let reason = c
+        .candidate
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(reason.contains("this candidate"), "{reason}");
+    assert_eq!(
+        c.repository.status,
+        ModuleStatus::Completed,
+        "the repository's own result is what B recorded, stated beside nothing of C's"
+    );
+}
+
+#[test]
+fn a_failed_result_stays_visible_without_becoming_the_candidates_verdict() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .record_analysis_result(
+            "secrets",
+            "failed",
+            Some("the committed-tree reader failed"),
+        )
+        .expect("record a failed result");
+
+    // A failed run records no judgement, so nothing attributes it to B. It is still the
+    // repository's result and stays visible beside B's verdict instead of vanishing (S2,
+    // D1).
+    let b = candidate_module(&database, &fixture.b.id, ModuleId::Secrets);
+    assert_eq!(b.candidate.status, ModuleStatus::Unsupported);
+    let reason = b
+        .candidate
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(reason.contains("this candidate"), "{reason}");
+    assert_eq!(b.repository.status, ModuleStatus::Failed);
+    assert_eq!(
+        b.repository.reason.as_deref(),
+        Some("the committed-tree reader failed")
+    );
+}
+
+#[test]
+fn a_unit_that_predates_the_module_facts_is_stale_until_it_is_judged_again() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let submission = CoverageSubmission {
+        outcome: "inconclusive",
+        evidence: &[],
+        reason: None,
+        missing: Some("the scan needs a credential rule set this build does not ship"),
+        historical: false,
+    };
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "security/secret_exposure",
+            &fixture.head,
+            submission,
+        )
+        .expect("record a judgement of a module-owned check");
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.candidate.id).state,
+        CoverageState::Current,
+        "a judgement that recorded the module version it was made under reads as before"
+    );
+    let path = database.path().to_path_buf();
+
+    // A store upgraded from schema fifteen holds the unit without the module facts this
+    // version keeps there: the row is exactly what a judgement made before them holds.
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "UPDATE coverage_units SET module_version = NULL
+              WHERE check_id = 'security/secret_exposure';",
+        )
+        .expect("drop the recorded module facts");
+    drop(connection);
+
+    let unit = secret_exposure_unit(&database, &fixture.candidate.id);
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "a unit that predates the module facts is not a current judgement: {:?}",
+        unit.staleness
+    );
+    match unit.staleness.as_ref().expect("a stale unit states why") {
+        Staleness::ModuleUntracked { module } => assert_eq!(module, "secrets"),
+        other => panic!("the unit is stale because it predates the facts, not {other:?}"),
+    }
+    let message = unit.staleness.as_ref().expect("stale").message();
+    assert!(message.contains("predates"), "{message}");
+    assert!(message.contains("secrets"), "{message}");
+
+    // The next judgement of the unit records the facts again and stands.
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "security/secret_exposure",
+            &fixture.head,
+            submission,
+        )
+        .expect("judge the check again");
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.candidate.id).state,
+        CoverageState::Current,
+        "a later judgement records the module facts and stands"
+    );
+}
+
+/// Rewind a store this build just wrote to the shape an earlier build of the same
+/// schema version left behind.
+///
+/// Schema sixteen was written in place while it was unmerged, so a store created by an
+/// earlier build advertises sixteen and lacks the module columns this build adds to
+/// `coverage_units`. That build is not in this tree, so the rewind is the store this
+/// build just wrote with exactly those two columns removed.
+fn rewind_to_an_earlier_build_of_sixteen(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "ALTER TABLE coverage_units DROP COLUMN module_version;
+             ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             PRAGMA user_version = 16;",
+        )
+        .expect("rewind the store to the shape an earlier build wrote");
+}
+
+/// Rewind a store this build just wrote to the one the previous version left behind.
+fn rewind_to_schema_fifteen(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "DROP TABLE analysis_modules;
+             ALTER TABLE coverage_units DROP COLUMN module_version;
+             ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             PRAGMA user_version = 15;",
+        )
+        .expect("rewind the schema to version fifteen");
+}
+
+#[test]
+fn a_store_from_an_earlier_build_of_sixteen_is_refused_at_open_with_the_remedy() {
+    let fixture = fixture();
+    let path = {
+        let database = Database::open(fixture.repo()).expect("open store");
+        database.path().to_path_buf()
+    };
+    rewind_to_an_earlier_build_of_sixteen(&path);
+    assert_eq!(
+        schema_version(&path),
+        16,
+        "the fixture is what an earlier build of schema sixteen advertises"
+    );
+
+    // The refusal is the store's own, raised while it opens: no command's query runs,
+    // so no SQL failure is what a later reader has to interpret.
+    let error = match Database::open(fixture.repo()) {
+        Ok(_) => panic!("a store missing a column this build reads opened"),
+        Err(error) => error,
+    };
+    let (missing, version, named) = match &error {
+        Error::SchemaShape {
+            missing,
+            version,
+            path,
+        } => (missing.clone(), *version, path.clone()),
+        other => panic!("the refusal is the store's shape, not {other:?}"),
+    };
+    assert_eq!(
+        missing, "coverage_units.module_version",
+        "the missing column is named as the table and column a reader has to find"
+    );
+    assert_eq!(
+        version, 16,
+        "the version the store claims is named, not the version this build writes"
+    );
+    assert_eq!(named, path, "the store that has to be recreated is named");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("coverage_units.module_version"),
+        "the message names the missing column: {message}"
+    );
+    assert!(
+        message.contains("schema version 16"),
+        "the message names the version the store claims: {message}"
+    );
+    assert!(
+        message.contains("recreated"),
+        "the message states the remedy: {message}"
+    );
+    assert!(
+        message.contains("deleting"),
+        "the remedy says what recreating means: {message}"
+    );
+    assert!(
+        message.contains("derived"),
+        "the remedy says why deleting it loses nothing the repository cannot rebuild: {message}"
+    );
+
+    // The refusal wrote nothing: the store still claims sixteen and still lacks the
+    // column, so a second attempt reports the same thing instead of a half-upgrade.
+    assert_eq!(schema_version(&path), 16);
+    assert!(
+        matches!(
+            Database::open(fixture.repo()),
+            Err(Error::SchemaShape { .. })
+        ),
+        "a second open is refused the same way"
+    );
+}
+
+#[test]
+fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
+    let fresh = fixture();
+    let database = Database::open(fresh.repo()).expect("a fresh store opens");
+    assert_eq!(schema_version(database.path()), 16);
+    assert!(
+        database
+            .coverage_state(&fresh.candidate.id)
+            .expect("read a fresh candidate's coverage")
+            .is_empty(),
+        "a fresh store carries no judgement yet"
+    );
+    drop(database);
+
+    // A store from the previous version upgrades in place, and the shape check has to
+    // leave that path alone.
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "resilience/slo_compliance",
+            &fixture.head,
+            CoverageSubmission {
+                outcome: "inconclusive",
+                evidence: &[],
+                reason: None,
+                missing: Some("the repository declares no SLO definition"),
+                historical: false,
+            },
+        )
+        .expect("record one judgement");
+    let path = database.path().to_path_buf();
+    drop(database);
+    rewind_to_schema_fifteen(&path);
+    assert_eq!(schema_version(&path), 15, "the fixture is schema fifteen");
+
+    let database = Database::open(fixture.repo()).expect("a schema fifteen store opens");
+    assert_eq!(schema_version(&path), 16, "the store is upgraded in place");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the upgraded store's coverage");
+    assert_eq!(
+        units.len(),
+        1,
+        "the judgement the fifteen store held is read"
+    );
+    assert_eq!(units[0].judgement.check, "resilience/slo_compliance");
+}

@@ -1,0 +1,1590 @@
+//! End-to-end behaviour of `reviewgraph analysis`: every module's documented default,
+//! its status when it has no analyzer yet, the enable/disable lifecycle and the
+//! native-analysis section the close report carries.
+//!
+//! Nothing below starts a Pi session or calls a model; every expectation reads the
+//! envelope the command printed.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git is available");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+}
+
+fn commit(repo: &Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn write(repo: &Path, path: &str, contents: &str) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+fn run(repo: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("reviewgraph binary runs")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+fn envelope(output: &Output) -> Value {
+    serde_json::from_str(&stdout(output)).expect("stdout is one JSON object")
+}
+
+/// A repository whose candidate is pinned at a change that modified one symbol.
+struct Fixture {
+    dir: tempfile::TempDir,
+    candidate: String,
+    head: String,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 3; }\nexport function helper() { return 2; }\n",
+    );
+    let head = commit(repo, "change value");
+
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let opened = envelope(&opened);
+    let candidate = opened["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+impl Fixture {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// The database file of the fixture's store, for the one fixture that has to age a
+/// recorded module version the way a store outliving its build is aged.
+fn database(fixture: &Fixture) -> PathBuf {
+    reviewgraph_storage::database_path(fixture.repo()).expect("resolve the database path")
+}
+
+/// Every module row of a `analysis status` report, keyed by module id.
+fn modules(report: &Value) -> Vec<(String, Value)> {
+    report["data"]["modules"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no modules section: {report}"))
+        .iter()
+        .map(|row| {
+            (
+                row["module"].as_str().expect("module id").to_owned(),
+                row.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
+    let fixture = fixture();
+    let output = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let report = envelope(&output);
+    assert_eq!(report["ok"], true);
+    let rows = modules(&report);
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["secrets", "dependencies", "rules", "documentation", "tests"],
+        "every module is reported, in the documented order"
+    );
+    for (id, row) in &rows {
+        let enabled_by_default = matches!(id.as_str(), "secrets" | "dependencies" | "rules");
+        assert_eq!(row["enabled"], json!(enabled_by_default), "{id}");
+        assert_eq!(row["enabled_by_default"], json!(enabled_by_default), "{id}");
+        let version = if id == "secrets" { 4 } else { 1 };
+        assert_eq!(row["version"], json!(version), "{id}");
+        let reason = row["reason"].as_str().expect("a status states why");
+        if id == "secrets" {
+            // The build ships the secrets analyzer; it has not run in this store yet.
+            assert_eq!(row["status"], "unsupported", "{id}");
+            assert!(reason.contains("has not run"), "{id}: {reason}");
+        } else if enabled_by_default {
+            assert_eq!(row["status"], "unsupported", "{id}");
+            assert!(reason.contains("no analyzer"), "{id}: {reason}");
+        } else {
+            assert_eq!(row["status"], "skipped", "{id}");
+            assert!(reason.contains("disabled"), "{id}: {reason}");
+            assert!(
+                reason.contains(id.as_str()),
+                "the reason names the module: {id}: {reason}"
+            );
+        }
+    }
+
+    let human = run(fixture.repo(), &["analysis", "status"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        "modules 5",
+        "  secrets enabled (default) version 4 status unsupported",
+        "    reason module `secrets` has not run for this repository yet",
+        "  documentation disabled (default) version 1 status skipped",
+        "    reason module `documentation` is disabled",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+}
+
+#[test]
+fn disabling_a_module_reports_skipped_and_leaves_its_checks_unreviewed() {
+    let fixture = fixture();
+    let disabled = run(
+        fixture.repo(),
+        &["analysis", "disable", "secrets", "--json"],
+    );
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    let report = envelope(&disabled);
+    assert_eq!(report["data"]["changed"], true);
+    assert_eq!(report["data"]["module"]["module"], "secrets");
+    assert_eq!(report["data"]["module"]["enabled"], false);
+    assert_eq!(report["data"]["module"]["status"], "skipped");
+    assert!(
+        report["data"]["module"]["reason"]
+            .as_str()
+            .expect("a skipped module states why")
+            .contains("disabled")
+    );
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status_body = envelope(&status);
+    let secrets = modules(&status_body)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["enabled"], false);
+    assert_eq!(secrets["status"], "skipped");
+    // D1: the checks the module owns are unreviewed, never a pass by silence.
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    assert_eq!(
+        coverage["data"]["units"],
+        json!([]),
+        "a module that did not run records no coverage"
+    );
+
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    let secrets = closed["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(secrets["enabled"], false);
+    assert_eq!(secrets["status"], "skipped");
+
+    let human = run(
+        fixture.repo(),
+        &["candidate", "close", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        "analysis 5 modules",
+        "  secrets disabled (not the default) version 4 status skipped",
+        "    reason module `secrets` is disabled",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+}
+
+#[test]
+fn enabling_restores_the_module() {
+    let fixture = fixture();
+    let disabled = run(fixture.repo(), &["analysis", "disable", "tests", "--json"]);
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    assert_eq!(envelope(&disabled)["data"]["module"]["status"], "skipped");
+
+    let enabled = run(fixture.repo(), &["analysis", "enable", "tests", "--json"]);
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    let report = envelope(&enabled);
+    assert_eq!(report["data"]["changed"], true);
+    assert_eq!(report["data"]["module"]["enabled"], true);
+    assert_eq!(report["data"]["module"]["enabled_by_default"], false);
+    assert_eq!(report["data"]["module"]["status"], "unsupported");
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status = envelope(&status);
+    let tests = modules(&status)
+        .into_iter()
+        .find(|(id, _)| id == "tests")
+        .expect("the tests module is reported")
+        .1;
+    assert_eq!(tests["enabled"], true);
+    assert_eq!(tests["status"], "unsupported");
+    assert_eq!(
+        status["data"]["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .filter(|row| row["module"] == "documentation")
+            .map(|row| row["enabled"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(false)],
+        "enabling one module leaves the other opt-in module alone"
+    );
+}
+
+#[test]
+fn the_close_report_lists_every_module_even_when_nothing_ran() {
+    let fixture = fixture();
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    assert_eq!(closed["data"]["coverage"], json!([]));
+    let analysis = closed["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section");
+    assert_eq!(
+        analysis
+            .iter()
+            .map(|row| row["module"].as_str().expect("module id"))
+            .collect::<Vec<_>>(),
+        ["secrets", "dependencies", "rules", "documentation", "tests"],
+        "every module is listed, not only the ones that produced something"
+    );
+    for row in analysis {
+        let module = row["module"].as_str().expect("module id");
+        assert!(row["enabled_by_default"].is_boolean(), "{module}");
+        let version = if module == "secrets" { 4 } else { 1 };
+        assert_eq!(row["version"], json!(version), "{module}");
+        assert!(
+            row["reason"].as_str().is_some(),
+            "`{module}` states why it is not completed: {row}"
+        );
+        assert!(
+            !matches!(row["status"].as_str(), Some("completed")),
+            "`{module}` has not run, so it cannot report a completed run"
+        );
+    }
+
+    let human = run(
+        fixture.repo(),
+        &["candidate", "close", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains("analysis 5 modules"), "{text}");
+    for module in ["secrets", "dependencies", "rules", "documentation", "tests"] {
+        assert!(
+            text.contains(&format!("  {module} ")),
+            "the close report names `{module}`: {text}"
+        );
+    }
+    assert!(
+        text.contains("reason module `secrets` holds no judgement for this candidate yet"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_unknown_module_is_refused_and_nothing_is_written() {
+    let fixture = fixture();
+    let before = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(before.status.code(), Some(0), "{}", stderr(&before));
+    let before = envelope(&before);
+
+    let refused = run(fixture.repo(), &["analysis", "disable", "sast", "--json"]);
+    assert_eq!(
+        refused.status.code(),
+        Some(2),
+        "an unknown module is a caller mistake: {}",
+        stderr(&refused)
+    );
+    let refused = envelope(&refused);
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["error"]["kind"], "invalid_usage");
+    let message = refused["error"]["message"]
+        .as_str()
+        .expect("the refusal states why");
+    assert!(message.contains("sast"), "{message}");
+    assert!(
+        message.contains("secrets") && message.contains("documentation"),
+        "the refusal lists the closed set: {message}"
+    );
+
+    let after = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr(&after));
+    assert_eq!(
+        envelope(&after)["data"]["modules"],
+        before["data"]["modules"],
+        "the refusal wrote nothing"
+    );
+}
+
+#[test]
+fn a_module_version_moved_shows_stale_and_stales_the_units_it_owns() {
+    let fixture = fixture();
+    let recorded = run(
+        fixture.repo(),
+        &[
+            "coverage",
+            "record",
+            "--candidate",
+            &fixture.candidate,
+            "--check",
+            "security/secret_exposure",
+            "--outcome",
+            "inconclusive",
+            "--commit",
+            &fixture.head,
+            "--missing",
+            "the scan needs a credential rule set this build does not ship",
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+    assert_eq!(envelope(&recorded)["data"]["state"], "current");
+
+    // A store that outlived its build records the version it judged under, in the
+    // registry and on the unit that holds the judgement.
+    let connection =
+        rusqlite::Connection::open(database(&fixture)).expect("open the store directly");
+    connection
+        .execute_batch(
+            "UPDATE analysis_modules SET version = version + 1 WHERE module_id = 'secrets';
+             UPDATE coverage_units SET module_version = module_version + 1
+              WHERE check_id = 'security/secret_exposure';",
+        )
+        .expect("move the recorded module version");
+    drop(connection);
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status = envelope(&status);
+    let secrets = modules(&status)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "stale");
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("a stale module states why");
+    let declared = secrets["version"]
+        .as_u64()
+        .expect("the module declares a version");
+    assert!(
+        reason.contains(&declared.to_string()),
+        "the reason names the version the engine declares: {reason}"
+    );
+    assert!(
+        reason.contains(&(declared + 1).to_string()),
+        "the reason names the version the store recorded: {reason}"
+    );
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    let unit = &coverage["data"]["units"][0];
+    assert_eq!(unit["check"], "security/secret_exposure");
+    assert_eq!(unit["state"], "stale");
+    assert!(
+        unit["stale_reason"]
+            .as_str()
+            .expect("a stale unit states why")
+            .contains("secrets"),
+        "{unit}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The secrets module end to end: AC-18, D3 and the close report.
+// ---------------------------------------------------------------------------
+
+const FAKE_AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+const FAKE_PRIVATE_KEY_BODY: &str = "MIIEowIBAAKCAQEA0fakeprivatematerial0notarealkey0example";
+
+/// A repository whose change adds a fake AWS key and a fake private key block.
+///
+/// The files are force-added: a developer's global Git ignore may rule out a
+/// credential-shaped name (`*.pem`, `*.key`, `.env*`), and what a fixture commits must
+/// not depend on the machine it runs on.
+fn secrets_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(repo, "lib.ts", "export function value() { return 3; }\n");
+    write(
+        repo,
+        "config/prod.env",
+        &format!("AWS_ACCESS_KEY_ID={FAKE_AWS_KEY}\n"),
+    );
+    write(
+        repo,
+        "certs/server.pem",
+        &format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{FAKE_PRIVATE_KEY_BODY}\n-----END RSA PRIVATE KEY-----\n"
+        ),
+    );
+    git(
+        repo,
+        &["add", "-f", "--", "config/prod.env", "certs/server.pem"],
+    );
+    let head = commit(repo, "add a credential");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+fn sqlite(args: &[&str]) -> String {
+    let output = Command::new("sqlite3")
+        .args(args)
+        .output()
+        .expect("sqlite3 is available");
+    assert!(
+        output.status.success(),
+        "sqlite3 {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("sqlite3 stdout is UTF-8")
+}
+
+/// Fold the write-ahead log into the store, so an immutable reader sees every row.
+fn checkpoint(db: &Path) {
+    sqlite(&[
+        db.to_str().expect("the store path is UTF-8"),
+        "PRAGMA wal_checkpoint(TRUNCATE);",
+    ]);
+}
+
+/// Every row of every table, read from an immutable snapshot of the store.
+fn store_rows(db: &Path) -> String {
+    checkpoint(db);
+    let uri = format!("file:{}?immutable=1", db.display());
+    let tables = sqlite(&[
+        "-readonly",
+        &uri,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    ]);
+    let mut rows = String::new();
+    for table in tables
+        .lines()
+        .map(str::trim)
+        .filter(|table| !table.is_empty())
+    {
+        rows.push_str(&sqlite(&[
+            "-readonly",
+            &uri,
+            &format!("SELECT * FROM \"{table}\";"),
+        ]));
+    }
+    rows
+}
+
+fn store_count(db: &Path, sql: &str) -> String {
+    checkpoint(db);
+    let uri = format!("file:{}?immutable=1", db.display());
+    sqlite(&["-readonly", &uri, sql]).trim().to_owned()
+}
+
+/// Whether the store file, or either of its sidecars, carries `needle` as bytes.
+fn store_carries(db: &Path, needle: &str) -> bool {
+    let mut files = vec![db.to_path_buf()];
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", db.display()));
+        if sidecar.exists() {
+            files.push(sidecar);
+        }
+    }
+    files.iter().any(|file| {
+        Command::new("grep")
+            .args(["-a", "-q", "-F", needle])
+            .arg(file)
+            .status()
+            .expect("grep is available")
+            .success()
+    })
+}
+
+#[test]
+fn a_credential_in_the_change_is_reported_redacted_and_never_stored_or_printed() {
+    let fixture = secrets_fixture();
+    let db = database(&fixture);
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(stderr(&executed), "");
+    let report = envelope(&executed);
+    assert_eq!(report["ok"], true);
+    let secrets = modules(&report)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "completed");
+    let scan = &secrets["scan"];
+    assert_eq!(scan["files_read"], json!(3));
+    assert_eq!(scan["source_files"], json!(1));
+    assert_eq!(scan["config_files"], json!(1));
+    assert_eq!(scan["artifact_files"], json!(1));
+    assert_eq!(scan["findings"], json!(2));
+    assert_eq!(scan["new_findings"], json!(2));
+
+    let findings = secrets["findings"]
+        .as_array()
+        .expect("the run lists its redacted findings");
+    assert_eq!(findings.len(), 2);
+    let aws = findings
+        .iter()
+        .find(|finding| finding["rule"] == "secrets/aws_access_key_id")
+        .expect("the AWS shape is reported with its rule id");
+    assert_eq!(aws["path"], "config/prod.env");
+    assert_eq!(aws["line_start"], json!(1));
+    assert_eq!(aws["line_end"], json!(1));
+    let identifier = aws["identifier"].as_str().expect("a masked identifier");
+    assert!(identifier.starts_with("aws_access_key_id#"), "{identifier}");
+    assert!(!identifier.contains("AKIA"), "{identifier}");
+    assert_eq!(aws["severity"], "critical");
+    assert_eq!(aws["confidence"], "high");
+    let block = findings
+        .iter()
+        .find(|finding| finding["rule"] == "secrets/private_key_block")
+        .expect("the private key block is reported with its rule id");
+    assert_eq!(block["path"], "certs/server.pem");
+    assert_eq!(block["line_start"], json!(1));
+    assert_eq!(block["line_end"], json!(3));
+
+    let human = run(
+        fixture.repo(),
+        &["analysis", "run", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        "  secrets enabled (default) version 4 status completed",
+        "    finding secrets/aws_access_key_id config/prod.env:1-1",
+        "    finding secrets/private_key_block certs/server.pem:1-3",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status_body = envelope(&status);
+    let secrets = modules(&status_body)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "completed");
+    assert_eq!(secrets["version"], json!(4));
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("a result states its counts");
+    assert!(
+        reason.contains("scanned 3 file(s) (1 source, 1 config, 1 artifact)"),
+        "{reason}"
+    );
+    assert!(reason.contains("2 finding(s)"), "{reason}");
+
+    // D2 and W7 D4: the finding is `proposed`, so the close report shows it as
+    // unverified instead of publishing it.
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed_body = envelope(&closed);
+    let unverified = closed_body["data"]["findings"]["unverified"]
+        .as_array()
+        .expect("the unverified section");
+    assert_eq!(
+        unverified.len(),
+        2,
+        "both findings are unverified: {unverified:?}"
+    );
+    let entry = unverified
+        .iter()
+        .find(|entry| {
+            entry["deduplication_key"]
+                .as_str()
+                .is_some_and(|key| key.contains("secrets/aws_access_key_id"))
+        })
+        .expect("the AWS finding is unverified");
+    assert_eq!(entry["verification_status"], "proposed");
+    assert_eq!(
+        entry["title"],
+        "secrets/aws_access_key_id: config/prod.env:1"
+    );
+    let analysis = closed_body["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(analysis["status"], "completed");
+    assert!(
+        analysis["reason"]
+            .as_str()
+            .expect("a completed module states what its judgement is")
+            .contains("security/secret_exposure"),
+        "{analysis}"
+    );
+    assert!(
+        analysis["repository"]["reason"]
+            .as_str()
+            .expect("the repository's result states its counts")
+            .contains("2 finding(s)"),
+        "the scope the run read stays in the close report beside the candidate's verdict: \
+         {analysis}"
+    );
+
+    // D3: the value appears in no stored row, in no byte of the store and in no
+    // output of any command that produced the finding.
+    let printed = [
+        stdout(&executed),
+        stdout(&human),
+        stdout(&status),
+        stdout(&closed),
+        stderr(&executed),
+        stderr(&human),
+        stderr(&status),
+        stderr(&closed),
+    ]
+    .concat();
+    let rows = store_rows(&db);
+    assert!(
+        rows.contains("secrets/aws_access_key_id"),
+        "every table of the store was read: {rows}"
+    );
+    for secret in [FAKE_AWS_KEY, FAKE_PRIVATE_KEY_BODY] {
+        assert!(!printed.contains(secret), "a command printed the value");
+        assert!(!rows.contains(secret), "a stored row carries the value");
+        assert!(
+            !store_carries(&db, secret),
+            "a byte of the store carries the value"
+        );
+    }
+    assert!(
+        !printed.contains("AKIA"),
+        "no command printed a prefix of the value"
+    );
+}
+
+#[test]
+fn a_disabled_secrets_module_is_skipped_by_the_run_and_records_nothing() {
+    let fixture = secrets_fixture();
+    let disabled = run(
+        fixture.repo(),
+        &["analysis", "disable", "secrets", "--json"],
+    );
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let secrets = modules(&envelope(&executed))
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "skipped");
+    assert!(secrets["scan"].is_null(), "a skipped module did not scan");
+    assert_eq!(secrets["findings"], json!([]));
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    assert_eq!(
+        envelope(&coverage)["data"]["units"],
+        json!([]),
+        "the checks stay unreviewed"
+    );
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    assert_eq!(
+        closed["data"]["findings"]["unverified"],
+        json!([]),
+        "no finding appears"
+    );
+    let analysis = closed["data"]["analysis"]
+        .as_array()
+        .expect("the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(analysis["status"], "skipped");
+}
+
+#[test]
+fn close_reports_the_module_stale_after_its_scanned_configuration_changes() {
+    let fixture = secrets_fixture();
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let executed = envelope(&executed);
+    assert_eq!(
+        executed["data"]["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .find(|row| row["module"] == "secrets")
+            .expect("the secrets module is reported")["status"],
+        "completed"
+    );
+
+    // The very configuration file the scan read changes, and the branch moves with it.
+    write(fixture.repo(), "config/prod.env", "# rotated\n");
+    git(fixture.repo(), &["add", "-f", "--", "config/prod.env"]);
+    let moved = commit(fixture.repo(), "rotate the credential");
+    assert_ne!(moved, fixture.head, "the fixture really committed");
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    assert_eq!(coverage["data"]["units"][0]["state"], "stale");
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status_body = envelope(&status);
+    let secrets = modules(&status_body)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(
+        secrets["status"], "stale",
+        "a module whose scan is stale does not report completed: {secrets}"
+    );
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("a stale module states why");
+    assert!(reason.contains("config/prod.env"), "{reason}");
+
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed_body = envelope(&closed);
+    assert_eq!(closed_body["data"]["coverage"][0]["state"], "stale");
+    assert!(
+        closed_body["data"]["coverage"][0]["stale_reason"]
+            .as_str()
+            .expect("a stale unit states why")
+            .contains("configuration"),
+        "{}",
+        closed_body["data"]["coverage"][0]
+    );
+    let analysis = closed_body["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(analysis["status"], "stale", "{analysis}");
+    assert!(
+        analysis["reason"]
+            .as_str()
+            .expect("a stale module states why")
+            .contains("security/secret_exposure"),
+        "{analysis}"
+    );
+
+    let human = run(
+        fixture.repo(),
+        &["candidate", "close", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("  secrets enabled (default) version 4 status stale"),
+        "{text}"
+    );
+}
+
+#[test]
+fn disabling_a_module_after_a_run_invalidates_the_judgement_it_made() {
+    let fixture = secrets_fixture();
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    assert_eq!(envelope(&coverage)["data"]["units"][0]["state"], "current");
+
+    let disabled = run(
+        fixture.repo(),
+        &["analysis", "disable", "secrets", "--json"],
+    );
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    assert_eq!(envelope(&disabled)["data"]["module"]["status"], "skipped");
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    let unit = &coverage["data"]["units"][0];
+    assert_eq!(
+        unit["state"], "stale",
+        "the judgement of a module that will not run again is not current: {unit}"
+    );
+    let reason = unit["stale_reason"]
+        .as_str()
+        .expect("a stale unit states why");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("disabled"), "{reason}");
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let secrets = modules(&envelope(&status))
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "skipped");
+
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed_body = envelope(&closed);
+    assert_eq!(
+        closed_body["data"]["coverage"][0]["state"], "stale",
+        "the close report shows the unit stale instead of current"
+    );
+    let analysis = closed_body["data"]["analysis"]
+        .as_array()
+        .expect("the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(analysis["status"], "skipped");
+
+    let human = run(
+        fixture.repo(),
+        &["candidate", "close", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("  secrets disabled (not the default) version 4 status skipped"),
+        "{text}"
+    );
+    assert!(text.contains("stale"), "{text}");
+}
+
+#[test]
+fn a_second_run_at_the_same_commit_adds_no_finding_and_says_so() {
+    let fixture = secrets_fixture();
+    let db = database(&fixture);
+    let first = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first = modules(&envelope(&first))
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(first["scan"]["new_findings"], json!(2));
+    let second = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let second = modules(&envelope(&second))
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(second["status"], "completed");
+    assert_eq!(second["scan"]["findings"], json!(2));
+    assert_eq!(second["scan"]["new_findings"], json!(0));
+    assert!(
+        second["reason"]
+            .as_str()
+            .expect("the second run states what it did")
+            .contains("0 new"),
+        "{second}"
+    );
+    let keys = |report: &Value| {
+        report["findings"]
+            .as_array()
+            .expect("the run lists its findings")
+            .iter()
+            .map(|finding| {
+                (
+                    finding["deduplication_key"].clone(),
+                    finding["identifier"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(&first),
+        keys(&second),
+        "the same redacted findings, only one of them new"
+    );
+    assert_eq!(
+        store_count(&db, "SELECT count(*) FROM findings;"),
+        "2",
+        "the deduplication key keeps one row per hit"
+    );
+}
+
+/// Bytes that are not UTF-8 text, so the committed-tree reader cannot read the file.
+const NOT_TEXT: &[u8] = b"\x00\x01\x02binary\xff\xfe";
+
+fn write_bytes(repo: &Path, path: &str, contents: &[u8]) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+#[test]
+fn an_unreadable_file_leaves_the_run_a_successful_report() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\n// one more line\n",
+    );
+    write(
+        repo,
+        "config/prod.env",
+        &format!("AWS_ACCESS_KEY_ID={FAKE_AWS_KEY}\n"),
+    );
+    git(repo, &["add", "-f", "--", "config/prod.env"]);
+    commit(repo, "add a credential");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let first = run(
+        repo,
+        &["analysis", "run", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+
+    // The branch moves on and the change grows a file that is not text at all.
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\n// two more lines\n",
+    );
+    write_bytes(repo, "data.bin", NOT_TEXT);
+    git(repo, &["add", "-f", "--", "data.bin"]);
+    commit(repo, "add a binary file");
+    let second = run(
+        repo,
+        &["analysis", "run", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "a successful report with an unreadable file is not a runtime failure: {}",
+        stderr(&second)
+    );
+    assert_eq!(stderr(&second), "");
+    let report = envelope(&second);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["warnings"], json!([]));
+    let secrets = modules(&report)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "completed");
+    assert_eq!(secrets["scan"]["findings"], json!(1));
+    assert_eq!(secrets["scan"]["new_findings"], json!(0));
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("the run states what it did");
+    assert!(reason.contains("data.bin"), "{reason}");
+    let findings = secrets["findings"]
+        .as_array()
+        .expect("the run lists its findings");
+    assert_eq!(findings.len(), 1, "the credential is still reported");
+    assert_eq!(findings[0]["path"], "config/prod.env");
+    assert_eq!(findings[0]["new"], false);
+
+    // The close report shows the module honestly instead of a failed run.
+    let closed = run(
+        repo,
+        &["candidate", "close", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let printed = closed.stdout.clone();
+    let closed = envelope(&closed);
+    let secrets = closed["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(
+        secrets["status"], "stale",
+        "the close report states that the scan no longer describes the head the change grew: \
+         {secrets}"
+    );
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("the close report states what the module did");
+    assert!(
+        reason.contains("lib.ts"),
+        "the reason names the source file the scan read that moved: {reason}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&printed).contains("missing_finding"),
+        "no judgement is refused: {}",
+        String::from_utf8_lossy(&printed)
+    );
+}
+
+/// A repository whose base is clean and which carries two candidate branches from it:
+/// `feat/a` adds a credential and `feat/b` changes the source differently, with no
+/// credential.
+struct TwoCandidates {
+    dir: tempfile::TempDir,
+    a: String,
+    b: String,
+}
+
+impl TwoCandidates {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn two_candidates() -> TwoCandidates {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+
+    git(repo, &["checkout", "-q", "-b", "feat/a"]);
+    write(repo, "lib.ts", "export function value() { return 3; }\n");
+    write(
+        repo,
+        "config/prod.env",
+        &format!("AWS_ACCESS_KEY_ID={FAKE_AWS_KEY}\n"),
+    );
+    git(repo, &["add", "-f", "--", "config/prod.env"]);
+    commit(repo, "add a credential");
+
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["checkout", "-q", "-b", "feat/b"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    commit(repo, "a clean change");
+
+    let open = |branch: &str| -> String {
+        let opened = run(
+            repo,
+            &[
+                "candidate",
+                "open",
+                "--base",
+                &base,
+                "--branch",
+                branch,
+                "--json",
+            ],
+        );
+        assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+        envelope(&opened)["data"]["candidate"]["id"]
+            .as_str()
+            .expect("candidate id")
+            .to_owned()
+    };
+    TwoCandidates {
+        a: open("feat/a"),
+        b: open("feat/b"),
+        dir,
+    }
+}
+
+/// The state and stale reason `coverage` reports for one candidate's single unit.
+fn coverage_state_of(repo: &Path, candidate: &str) -> (String, String) {
+    let coverage = run(repo, &["coverage", "--candidate", candidate, "--json"]);
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    let unit = coverage["data"]["units"]
+        .as_array()
+        .and_then(|units| units.first())
+        .unwrap_or_else(|| panic!("`{candidate}` carries a unit: {coverage}"));
+    (
+        unit["state"].as_str().unwrap_or_default().to_owned(),
+        unit["stale_reason"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+#[test]
+fn a_run_in_another_candidate_leaves_the_invalidated_candidate_stale() {
+    let fixture = two_candidates();
+    let repo = fixture.repo();
+
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(coverage_state_of(repo, &fixture.a).0, "current");
+
+    let disabled = run(repo, &["analysis", "disable", "secrets", "--json"]);
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    let enabled = run(repo, &["analysis", "enable", "secrets", "--json"]);
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    assert_eq!(
+        envelope(&enabled)["data"]["module"]["status"],
+        "stale",
+        "re-enabling does not resurrect the invalidated result"
+    );
+    let (state, reason) = coverage_state_of(repo, &fixture.a);
+    assert_eq!(state, "stale", "A is stale until it is judged again");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("disabled"), "{reason}");
+
+    // A clean candidate on another branch from the same base, run afterwards.
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.b, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(
+        coverage_state_of(repo, &fixture.b).0,
+        "current",
+        "B was judged by the run in B"
+    );
+    let (state, reason) = coverage_state_of(repo, &fixture.a);
+    assert_eq!(
+        state, "stale",
+        "a run in another candidate is not a judgement of A: {reason}"
+    );
+    assert!(reason.contains("disabled"), "{reason}");
+
+    // A itself re-judges it, and only then is it current again.
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(coverage_state_of(repo, &fixture.a).0, "current");
+    assert_eq!(coverage_state_of(repo, &fixture.b).0, "current");
+}
+
+/// One module row of a close report, by module id.
+fn close_module(report: &Value, module: &str) -> Value {
+    report["data"]["analysis"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no module section: {report}"))
+        .iter()
+        .find(|row| row["module"] == module)
+        .unwrap_or_else(|| panic!("`{module}` is reported: {report}"))
+        .clone()
+}
+
+#[test]
+fn a_close_report_states_the_candidate_it_closes_and_not_another_candidates_result() {
+    let fixture = two_candidates();
+    let repo = fixture.repo();
+
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let disabled = run(repo, &["analysis", "disable", "secrets", "--json"]);
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    let enabled = run(repo, &["analysis", "enable", "secrets", "--json"]);
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    // A clean candidate on another branch from the same base, judged afterwards: its
+    // judgement is the repository's newest one, and it says nothing about A.
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.b, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+
+    // A closes only once B has run, because both builds refuse to run analysis on a
+    // closed candidate.
+    let closed = run(
+        repo,
+        &["candidate", "close", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    let secrets = close_module(&closed, "secrets");
+    assert_eq!(
+        secrets["status"], "stale",
+        "A's own judgement is what the disable invalidated, and B's run judges nothing of \
+         A's: {secrets}"
+    );
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("a stale module states why");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(
+        reason.contains("disabled"),
+        "the reason names the disablement: {reason}"
+    );
+    assert_eq!(
+        secrets["repository"]["status"], "completed",
+        "the repository's own result is stated beside A's verdict, not claimed for A: {secrets}"
+    );
+
+    let human = run(repo, &["candidate", "close", "--candidate", &fixture.a]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("  secrets enabled (default) version 4 status stale"),
+        "{text}"
+    );
+    assert!(text.contains("    repository completed"), "{text}");
+
+    let closed = run(
+        repo,
+        &["candidate", "close", "--candidate", &fixture.b, "--json"],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    assert_eq!(
+        close_module(&closed, "secrets")["status"],
+        "completed",
+        "B was judged by the run in B"
+    );
+}
+
+#[test]
+fn a_store_from_an_earlier_build_of_sixteen_is_refused_with_the_remedy_not_a_sql_error() {
+    let fixture = fixture();
+    let db = database(&fixture);
+    let recorded = run(
+        fixture.repo(),
+        &[
+            "coverage",
+            "record",
+            "--candidate",
+            &fixture.candidate,
+            "--check",
+            "resilience/slo_compliance",
+            "--outcome",
+            "inconclusive",
+            "--commit",
+            &fixture.head,
+            "--missing",
+            "the repository declares no SLO definition",
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    // The shape an earlier build of schema sixteen left behind: the version this build
+    // expects, without the module columns on the unit.
+    let connection = rusqlite::Connection::open(&db).expect("open the store directly");
+    connection
+        .execute_batch(
+            "ALTER TABLE coverage_units DROP COLUMN module_version;
+             ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             PRAGMA user_version = 16;",
+        )
+        .expect("rewind the store to the shape an earlier build wrote");
+    drop(connection);
+    checkpoint(&db);
+    let before = fs::read(&db).expect("read the store");
+
+    let refused = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    let after = fs::read(&db).expect("read the store");
+
+    assert_eq!(
+        refused.status.code(),
+        Some(5),
+        "a store that cannot be opened is a runtime failure: {}",
+        stderr(&refused)
+    );
+    let refused = envelope(&refused);
+    assert_eq!(refused["ok"], false);
+    assert_eq!(
+        refused["error"]["kind"], "runtime_failure",
+        "the store's own unopenable class, not a coverage failure: {refused}"
+    );
+    let message = refused["error"]["message"]
+        .as_str()
+        .expect("the refusal states why");
+    assert!(
+        message.contains("coverage_units.module_version"),
+        "the refusal names the missing column: {message}"
+    );
+    assert!(
+        message.contains("schema version 16"),
+        "the refusal names the version the store claims: {message}"
+    );
+    assert!(
+        message.contains("recreated") && message.contains("deleting"),
+        "the refusal states the remedy a person can act on: {message}"
+    );
+    assert!(
+        !message.contains("no such column"),
+        "the store is refused while it opens, not by a SQL error deep in a query: {message}"
+    );
+    assert_eq!(
+        before, after,
+        "the refusal wrote nothing to the store it could not open"
+    );
+}
+
+/// A close reads its own candidate's unit version, never another candidate's
+/// result, and an unknown version is never current.
+#[test]
+fn a_close_reads_its_own_unit_version_after_another_candidate_runs() {
+    let fixture = two_candidates();
+    let repo = fixture.repo();
+    for id in [&fixture.a, &fixture.b] {
+        let result = run(repo, &["analysis", "run", "--candidate", id, "--json"]);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert_eq!(coverage_state_of(repo, id).0, "current");
+    }
+
+    let store = reviewgraph_storage::database_path(fixture.repo()).expect("resolve the store");
+    let connection = rusqlite::Connection::open(&store).expect("open the store");
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE coverage_units SET module_version = module_version - 1 \
+                 WHERE candidate_id = ?1",
+                [&fixture.a],
+            )
+            .expect("age one candidate's unit version"),
+        1
+    );
+    drop(connection);
+
+    assert_eq!(coverage_state_of(repo, &fixture.b).0, "current");
+    let (state, reason) = coverage_state_of(repo, &fixture.a);
+    assert_eq!(state, "stale", "{reason}");
+    assert!(
+        reason.contains("version 4 is declared, 3 was recorded"),
+        "{reason}"
+    );
+    for (id, expected) in [(&fixture.a, "stale"), (&fixture.b, "completed")] {
+        let result = run(repo, &["candidate", "close", "--candidate", id, "--json"]);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        let row = close_module(&envelope(&result), "secrets");
+        assert_eq!(row["status"], expected, "{row}");
+        assert_eq!(row["repository"]["status"], "completed", "{row}");
+        if expected == "stale" {
+            assert!(
+                row["reason"]
+                    .as_str()
+                    .expect("a stale module states why")
+                    .ends_with(&reason),
+                "{row}"
+            );
+        }
+    }
+
+    let connection = rusqlite::Connection::open(&store).expect("open the store");
+    connection
+        .execute(
+            "UPDATE coverage_units SET module_version = NULL, module_invalidated_reason = NULL \
+             WHERE candidate_id = ?1",
+            [&fixture.a],
+        )
+        .expect("forget the unit's module facts");
+    drop(connection);
+    assert_eq!(coverage_state_of(repo, &fixture.a).0, "stale");
+}
