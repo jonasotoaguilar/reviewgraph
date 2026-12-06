@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
 use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
+use reviewgraph_core::native::ModuleResult;
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::verify;
@@ -114,6 +115,8 @@ enum Command {
     Catalog(CatalogArgs),
     /// Report and record the check coverage one candidate carries.
     Coverage(CoverageArgs),
+    /// Report and change the native analysis modules this repository runs.
+    Analysis(AnalysisArgs),
 }
 
 #[derive(Debug, Args)]
@@ -771,6 +774,36 @@ struct CoverageRecordArgs {
 }
 
 #[derive(Debug, Args)]
+struct AnalysisArgs {
+    #[command(subcommand)]
+    action: AnalysisAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum AnalysisAction {
+    /// Report every module, its documented default, its version and its result.
+    ///
+    /// A module with no analyzer reports `unsupported`, a disabled one `skipped`, and a
+    /// module whose recorded version is not the one this build declares `stale`. None of
+    /// those is a clean run, and the reason each one states says which it is.
+    Status(JobTargetArgs),
+    /// Enable one module, recording the change for this repository.
+    Enable(AnalysisModuleArgs),
+    /// Disable one module; its next result is `skipped` and its checks stay unreviewed.
+    Disable(AnalysisModuleArgs),
+}
+
+#[derive(Debug, Args)]
+struct AnalysisModuleArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Module to change: secrets, dependencies, rules, documentation or tests.
+    #[arg(value_name = "MODULE")]
+    module: String,
+}
+
+#[derive(Debug, Args)]
 struct WorkerRunArgs {
     /// Git repository whose store holds the isolated agent directory; defaults to the current directory.
     #[arg(long, value_name = "PATH", default_value = ".")]
@@ -1208,6 +1241,68 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 Ok(())
             }
         },
+        Command::Analysis(args) => match &args.action {
+            AnalysisAction::Status(target) => {
+                let report = analysis_status(target)?;
+                if target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_analysis_human(&report);
+                }
+                Ok(())
+            }
+            AnalysisAction::Enable(args) => analysis_change(args, true),
+            AnalysisAction::Disable(args) => analysis_change(args, false),
+        },
+    }
+}
+
+/// Report every native analysis module of this repository.
+fn analysis_status(target: &JobTargetArgs) -> Result<NativeAnalysisReport, Failure> {
+    let database = Database::open(&target.repo).map_err(Failure::runtime)?;
+    Ok(NativeAnalysisReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        modules: database
+            .analysis()
+            .map_err(native_analysis_failure)?
+            .iter()
+            .map(NativeModuleReport::from)
+            .collect(),
+    })
+}
+
+/// Enable or disable one native analysis module, reporting its state afterwards.
+///
+/// The store refuses a module this build does not know before it writes anything, so a
+/// refused change leaves every module exactly as it was.
+fn analysis_change(args: &AnalysisModuleArgs, enabled: bool) -> Result<(), Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let change = database
+        .set_module_enabled(&args.module, enabled)
+        .map_err(native_analysis_failure)?;
+    let report = NativeAnalysisChangeReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        changed: change.changed,
+        module: NativeModuleReport::from(&change.module),
+    };
+    if args.target.json {
+        print_json(&report, &[]);
+    } else {
+        print_analysis_change_human(&report);
+    }
+    Ok(())
+}
+
+/// Classify a native analysis refusal: an unknown module or status is the caller's
+/// mistake, while a store or Git failure is this build's.
+fn native_analysis_failure(error: StorageError) -> Failure {
+    match error {
+        StorageError::UnknownAnalysisModule { .. }
+        | StorageError::UnknownAnalysisStatus { .. }
+        | StorageError::AnalysisReasonRequired { .. } => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
     }
 }
 
@@ -1513,6 +1608,12 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
             .map(FinalizationCoverageReport::from)
             .collect(),
         findings: FindingsReport::new(&database, findings),
+        analysis: database
+            .analysis()
+            .map_err(candidate_failure)?
+            .iter()
+            .map(NativeModuleReport::from)
+            .collect(),
     })
 }
 
@@ -2429,6 +2530,7 @@ fn print_close_human(report: &CloseReport) {
     }
     print_finalization_coverage_human(&report.coverage);
     print_findings_human(&report.findings);
+    print_close_analysis_human(&report.analysis);
 }
 
 /// The coverage section in readable form: one line per check and, beneath it, what
@@ -2740,6 +2842,63 @@ fn print_router_refusals_human(report: &RouteRefusalsReport) {
         );
     }
     println!("refusals {}", report.refusals.len());
+}
+
+/// The native analysis section of `analysis status` in readable form.
+fn print_analysis_human(report: &NativeAnalysisReport) {
+    println!("repository {}", report.repository);
+    println!("database {}", report.database);
+    println!("modules {}", report.modules.len());
+    for module in &report.modules {
+        print_module_human(module);
+    }
+}
+
+/// One module after an enable or a disable in readable form.
+fn print_analysis_change_human(report: &NativeAnalysisChangeReport) {
+    println!("repository {}", report.repository);
+    println!("database {}", report.database);
+    if report.changed {
+        println!("changed");
+    } else {
+        println!("unchanged (the store already held this)");
+    }
+    print_module_human(&report.module);
+}
+
+/// One module line and, beneath it, the reason it is not `completed`.
+///
+/// The enablement is printed with the documented default beside it, so a module
+/// nobody configured cannot be mistaken for one a person changed (D5).
+fn print_module_human(module: &NativeModuleReport) {
+    let enabled = if module.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let default = if module.enabled == module.enabled_by_default {
+        "(default)"
+    } else {
+        "(not the default)"
+    };
+    println!(
+        "  {} {enabled} {default} version {} status {}",
+        module.module, module.version, module.status
+    );
+    if let Some(reason) = &module.reason {
+        println!("    reason {reason}");
+    }
+}
+
+/// The native analysis section a closed candidate's report carries.
+///
+/// Every module is listed, whatever its status: a module that did not run is visible
+/// here instead of being implied clean by its absence (S2, D1).
+fn print_close_analysis_human(modules: &[NativeModuleReport]) {
+    println!("analysis {} modules", modules.len());
+    for module in modules {
+        print_module_human(module);
+    }
 }
 
 fn print_coverage_human(report: &CoverageReport) {
@@ -3441,6 +3600,9 @@ struct CloseReport {
     /// One row per check in scope: its coverage now, never a pass by inheritance.
     coverage: Vec<FinalizationCoverageReport>,
     findings: FindingsReport,
+    /// One row per native analysis module. Every module is listed, so a module that
+    /// did not run is visible instead of implied clean (S2, D1).
+    analysis: Vec<NativeModuleReport>,
 }
 
 /// One check's coverage in a finalization report.
@@ -4165,6 +4327,55 @@ struct ViolationsReport {
     repository: String,
     database: String,
     violations: Vec<ViolationReport>,
+}
+
+/// Every native analysis module of this repository, with the state each one reports.
+///
+/// Each row states the documented default beside the recorded flag, so a reader can
+/// tell a module nobody configured from one a person turned on or off (D5).
+#[derive(Serialize)]
+struct NativeAnalysisReport {
+    repository: String,
+    database: String,
+    modules: Vec<NativeModuleReport>,
+}
+
+/// One module after an enable or a disable.
+#[derive(Serialize)]
+struct NativeAnalysisChangeReport {
+    repository: String,
+    database: String,
+    /// False when the store already held the requested state, so nothing was written.
+    changed: bool,
+    module: NativeModuleReport,
+}
+
+/// One native analysis module: its identity, its enablement, its version and its
+/// result.
+///
+/// `status` is one of the five statuses FR-15 names and `reason` states why it is not
+/// `completed`, so an absent module result is visible here instead of implied clean.
+#[derive(Serialize)]
+struct NativeModuleReport {
+    module: &'static str,
+    enabled: bool,
+    enabled_by_default: bool,
+    version: u32,
+    status: &'static str,
+    reason: Option<String>,
+}
+
+impl From<&ModuleResult> for NativeModuleReport {
+    fn from(result: &ModuleResult) -> Self {
+        Self {
+            module: result.module.as_str(),
+            enabled: result.enabled,
+            enabled_by_default: result.enabled_by_default,
+            version: result.version,
+            status: result.status.as_str(),
+            reason: result.reason.clone(),
+        }
+    }
 }
 
 /// The coverage units one candidate carries, with the state derived for each.

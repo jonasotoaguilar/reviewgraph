@@ -95,6 +95,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
+use reviewgraph_core::native::{self, ModuleId, ModuleResult, ModuleState, ModuleStatus};
 use reviewgraph_core::paths::{PathKind, path_kinds};
 use reviewgraph_core::reconcile::{
     ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
@@ -119,7 +120,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
 /// The default number of findings one verify job is handed (FR-23 S7).
 ///
@@ -773,6 +774,61 @@ CREATE INDEX verification_runs_by_attempt
     ON verification_runs (job_id, claim_attempt, id);
 ";
 
+/// Schema version sixteen: the native analysis modules of FR-15 and their lifecycle.
+///
+/// One row per repository and module: whether the module may run here, the module
+/// version the row's state belongs to, and — once a module has run or stated why it
+/// could not — the status and reason of that result. The enablement defaults come from
+/// D5: secrets, dependencies and rules are on, and documentation and tests are off
+/// until a person asks for them, because documentation retrieval is a network question
+/// (S8) and test associations are a project-code question (S9).
+///
+/// The status column holds exactly the five statuses FR-15 names. `enabled` is a
+/// boolean flag stored as one so a row cannot hold a third answer. The reason is
+/// nullable because a `completed` module has nothing to state; every other status has
+/// one, and the store refuses a result that omits it.
+///
+/// The table is a registry, not a log: a module's last result replaces its previous
+/// one, and the judgements a module produced are coverage units, where every
+/// superseded judgement is kept in the history tables like a reviewer's. Nothing here
+/// is derived from a commit, so the rows survive a rebase of the review history.
+///
+/// This is a forward migration: a schema-fifteen store is upgraded in place, no row it
+/// holds is rewritten, and every repository it already stores is registered at the D5
+/// defaults. A repository created afterwards is registered when its store is opened,
+/// through the same function, so a row a person disabled is never reset.
+const MIGRATION_16: &str = "
+CREATE TABLE analysis_modules (
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    module_id TEXT NOT NULL CHECK (module_id IN (
+        'secrets', 'dependencies', 'rules', 'documentation', 'tests'
+    )),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    version INTEGER NOT NULL,
+    last_status TEXT CHECK (last_status IS NULL OR last_status IN (
+        'completed', 'skipped', 'unsupported', 'failed', 'stale'
+    )),
+    last_reason TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repository_id, module_id)
+);
+
+INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
+    SELECT id, 'secrets', 1, 1, datetime('now') FROM repositories;
+
+INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
+    SELECT id, 'dependencies', 1, 1, datetime('now') FROM repositories;
+
+INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
+    SELECT id, 'rules', 1, 1, datetime('now') FROM repositories;
+
+INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
+    SELECT id, 'documentation', 0, 1, datetime('now') FROM repositories;
+
+INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
+    SELECT id, 'tests', 0, 1, datetime('now') FROM repositories;
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -790,6 +846,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_13,
     MIGRATION_14,
     MIGRATION_15,
+    MIGRATION_16,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -1258,6 +1315,19 @@ pub enum Staleness {
         /// Every changed file of that kind, sorted.
         files: Vec<String>,
     },
+    /// The module that owns the judged check moved to another version.
+    ///
+    /// A module's own status being `stale` (D7) is the module-level statement of this;
+    /// the unit is the same fact seen from the judgement it was made under, and it is
+    /// invalidated exactly as a catalog change invalidates one.
+    ModuleVersion {
+        /// The module whose version moved.
+        module: String,
+        /// The version the store recorded for the judgement.
+        recorded: u32,
+        /// The version the engine declares now.
+        declared: u32,
+    },
 }
 
 impl Staleness {
@@ -1275,6 +1345,13 @@ impl Staleness {
                 "files of kind `{}` changed after the judgement: {}",
                 kind.name(),
                 files.join(", ")
+            ),
+            Staleness::ModuleVersion {
+                module,
+                recorded,
+                declared,
+            } => format!(
+                "the `{module}` module version changed: version {declared} is declared, {recorded} was recorded"
             ),
         }
     }
@@ -1377,6 +1454,15 @@ pub struct RecordedCoverage {
     pub duplicate: bool,
     /// True when the caller stated the judgement is historical, so it never became current.
     pub historical: bool,
+}
+
+/// One native analysis module's state after a change, and whether the change moved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleChange {
+    /// The result the module reports now.
+    pub module: ModuleResult,
+    /// True when the write moved the row; a repeat of the stored state writes nothing.
+    pub changed: bool,
 }
 
 /// The analysis one claim attempt recorded, as the store persisted it.
@@ -2081,6 +2167,7 @@ impl Database {
         let mut connection = retrying(|| connect(&path))?;
         migrate(&mut connection)?;
         let repository = upsert_repository(&mut connection, &common_dir)?;
+        ensure_modules(&connection, repository.id)?;
         Ok(Self {
             connection,
             path,
@@ -2151,6 +2238,7 @@ impl Database {
         let mut connection = connect_with(&path, HOOK_BUSY_TIMEOUT)?;
         migrate(&mut connection)?;
         let repository = upsert_repository(&mut connection, &common_dir)?;
+        ensure_modules(&connection, repository.id)?;
         Ok(Self {
             connection,
             path,
@@ -3958,6 +4046,7 @@ impl Database {
         let head = self.pinned_head(&stored)?;
         let judgements =
             select_coverage_judgements(&self.connection, self.repository.id, candidate)?;
+        let modules = recorded_module_versions(&self.connection, self.repository.id)?;
         let mut surfaces: BTreeMap<String, ChangeSurface> = BTreeMap::new();
         let mut units = Vec::with_capacity(judgements.len());
         for (_, judgement) in judgements {
@@ -3965,6 +4054,7 @@ impl Database {
                 self.repository.common_dir(),
                 &judgement,
                 &head,
+                &modules,
                 &mut surfaces,
             )?;
             let state = if judgement.outcome.is_none() {
@@ -4178,6 +4268,108 @@ impl Database {
             duplicate,
             historical,
         })
+    }
+
+    /// Every native analysis module's result for this repository, in module order.
+    ///
+    /// The result is derived, never stored twice: enablement and the recorded module
+    /// version live in the registry, and the status follows from them (D5, D7). A
+    /// module that is disabled reports `skipped`, one whose recorded version moved
+    /// reports `stale`, one that recorded a result reports that result, and one with no
+    /// analyzer reports `unsupported` — never a completed run and never a pass.
+    pub fn analysis(&self) -> Result<Vec<ModuleResult>, Error> {
+        let recorded = recorded_modules(&self.connection, self.repository.id)?;
+        Ok(native::MODULES
+            .iter()
+            .map(|definition| {
+                let state = recorded
+                    .get(definition.id().as_str())
+                    .cloned()
+                    .unwrap_or_else(|| ModuleState::unrecorded(definition));
+                native::result(definition, &state)
+            })
+            .collect())
+    }
+
+    /// Enable or disable one native analysis module for this repository.
+    ///
+    /// The change is recorded per repository and survives every later open, so a
+    /// module a person disabled stays disabled. Repeating a change writes nothing and
+    /// reports the state the store already holds. A module nobody has run yet reports
+    /// `skipped` once disabled (D1), so its checks keep the coverage they had instead
+    /// of passing by silence.
+    pub fn set_module_enabled(
+        &mut self,
+        module: &str,
+        enabled: bool,
+    ) -> Result<ModuleChange, Error> {
+        let definition = module_definition(module)?;
+        ensure_modules(&self.connection, self.repository.id)?;
+        let changed = self.connection.execute(
+            "UPDATE analysis_modules
+                SET enabled = ?1, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND module_id = ?3 AND enabled <> ?1",
+            params![enabled, self.repository.id, definition.id().as_str()],
+        )? > 0;
+        Ok(ModuleChange {
+            module: self.module_result(definition.id())?,
+            changed,
+        })
+    }
+
+    /// Record the result one module's run produced, or why it could not complete.
+    ///
+    /// The status is one of the five the lifecycle defines, and every status except
+    /// `completed` has to state why (D1). A result is a statement about this build's
+    /// analyzer, so recording it also records the version it ran under, which is what
+    /// makes a later version move `stale` (D7). Refusals write nothing: no row is
+    /// created, no version and no status is replaced.
+    pub fn record_analysis_result(
+        &mut self,
+        module: &str,
+        status: &str,
+        reason: Option<&str>,
+    ) -> Result<ModuleResult, Error> {
+        let definition = module_definition(module)?;
+        let status = ModuleStatus::parse(status).ok_or_else(|| Error::UnknownAnalysisStatus {
+            module: module.to_owned(),
+            status: status.to_owned(),
+        })?;
+        let reason = reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned);
+        if !status.is_completed() && reason.is_none() {
+            return Err(Error::AnalysisReasonRequired {
+                module: module.to_owned(),
+                status: status.as_str(),
+            });
+        }
+        ensure_modules(&self.connection, self.repository.id)?;
+        self.connection.execute(
+            "UPDATE analysis_modules
+                SET version = ?1, last_status = ?2, last_reason = ?3,
+                    updated_at = datetime('now')
+              WHERE repository_id = ?4 AND module_id = ?5",
+            params![
+                definition.version(),
+                status.as_str(),
+                reason,
+                self.repository.id,
+                definition.id().as_str()
+            ],
+        )?;
+        self.module_result(definition.id())
+    }
+
+    /// The result one module reports now.
+    fn module_result(&self, module: ModuleId) -> Result<ModuleResult, Error> {
+        self.analysis()?
+            .into_iter()
+            .find(|result| result.module == module)
+            .ok_or_else(|| Error::UnknownAnalysisModule {
+                module: module.as_str().to_owned(),
+            })
     }
 
     /// The commit the candidate's branch is pinned at now, resolved to an immutable
@@ -6610,6 +6802,93 @@ fn upsert_repository(connection: &mut Connection, common_dir: &Path) -> Result<R
     })
 }
 
+/// Register every native analysis module this build knows for one repository.
+///
+/// A store upgraded from an earlier schema is registered by the migration that created
+/// the table; this is what registers a repository the store gains afterwards. A row
+/// that already exists is left exactly as it is, so a module a person disabled is never
+/// reset to its default by a later open.
+fn ensure_modules(connection: &Connection, repository_id: i64) -> Result<(), Error> {
+    let mut statement = connection.prepare_cached(
+        "INSERT OR IGNORE INTO analysis_modules
+            (repository_id, module_id, enabled, version, updated_at)
+         VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+    )?;
+    for definition in native::MODULES {
+        statement.execute(params![
+            repository_id,
+            definition.id().as_str(),
+            definition.enabled_by_default(),
+            definition.version()
+        ])?;
+    }
+    Ok(())
+}
+
+/// The definition of the module `name` spells, refusing a name no module carries.
+fn module_definition(module: &str) -> Result<&'static native::ModuleDefinition, Error> {
+    ModuleId::parse(module)
+        .map(native::module)
+        .ok_or_else(|| Error::UnknownAnalysisModule {
+            module: module.to_owned(),
+        })
+}
+
+/// The module states this repository recorded, keyed by module identifier.
+///
+/// A module the store has no row for is absent here, and the caller answers it as an
+/// unrecorded module, so this read never writes. A status the schema cannot hold is
+/// read as no recorded result instead of as a completed run.
+fn recorded_modules(
+    connection: &Connection,
+    repository_id: i64,
+) -> Result<BTreeMap<&'static str, ModuleState>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT module_id, enabled, version, last_status, last_reason
+           FROM analysis_modules WHERE repository_id = ?1",
+    )?;
+    let rows = statement.query_map([repository_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, u32>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut modules = BTreeMap::new();
+    for row in rows {
+        let (name, enabled, version, status, reason) = row?;
+        let Some(id) = ModuleId::parse(&name) else {
+            continue;
+        };
+        modules.insert(
+            id.as_str(),
+            ModuleState {
+                enabled,
+                version,
+                last_status: status.as_deref().and_then(ModuleStatus::parse),
+                last_reason: reason.filter(|_| status.is_some()),
+            },
+        );
+    }
+    Ok(modules)
+}
+
+/// The module versions this repository recorded, keyed by module identifier.
+///
+/// A judgement of a check one of these modules owns was made under the version beside
+/// it, so a module version this build no longer declares stales that judgement (D7).
+fn recorded_module_versions(
+    connection: &Connection,
+    repository_id: i64,
+) -> Result<BTreeMap<&'static str, u32>, Error> {
+    Ok(recorded_modules(connection, repository_id)?
+        .into_iter()
+        .map(|(module, state)| (module, state.version))
+        .collect())
+}
+
 /// The candidate rows, joined to the pinned base commit they reference.
 const CANDIDATE_SELECT: &str = "
 SELECT c.id, c.branch_ref, c.base_revision, r.commit_sha, c.head_commit,
@@ -8255,6 +8534,7 @@ fn coverage_staleness(
     repo: &Path,
     judgement: &CoverageJudgement,
     head: &str,
+    modules: &BTreeMap<&'static str, u32>,
     surfaces: &mut BTreeMap<String, ChangeSurface>,
 ) -> Result<Option<Staleness>, Error> {
     if judgement.outcome.is_none() {
@@ -8270,6 +8550,22 @@ fn coverage_staleness(
         return Ok(Some(Staleness::CheckVersion {
             judged: judgement.check_version.clone(),
             installed: record.version(),
+        }));
+    }
+    // A module's own version is the second definition a judgement of its checks rests
+    // on: a unit of a check the module owns was made under the version the store
+    // recorded, and a build that declares another one describes more than it did, so
+    // the unit is stale exactly as a catalog change stales one (D7). A unit carries no
+    // judgement provenance, so the gate applies to every unit of the check the module
+    // owns, whether a reviewer or the module made it.
+    if let Some(definition) = native::module_of_check(&judgement.check)
+        && let Some(recorded) = modules.get(definition.id().as_str())
+        && *recorded != definition.version()
+    {
+        return Ok(Some(Staleness::ModuleVersion {
+            module: definition.id().as_str().to_owned(),
+            recorded: *recorded,
+            declared: definition.version(),
         }));
     }
     if judgement.judged_commit == head {
@@ -8348,6 +8644,7 @@ fn stale_coverage(
             }
         })?;
     let head = pinned_head(repo, &candidate)?;
+    let modules = recorded_module_versions(connection, repository_id)?;
     let mut surfaces = BTreeMap::new();
     for review in &plan.reviews {
         for check in &review.checks {
@@ -8356,7 +8653,9 @@ fn stale_coverage(
             else {
                 continue;
             };
-            if let Some(staleness) = coverage_staleness(repo, &judgement, &head, &mut surfaces)? {
+            if let Some(staleness) =
+                coverage_staleness(repo, &judgement, &head, &modules, &mut surfaces)?
+            {
                 return Ok(Some(StaleCoverage {
                     check: check.clone(),
                     staleness,

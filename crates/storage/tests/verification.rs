@@ -205,7 +205,7 @@ fn table_exists(path: &Path, table: &str) -> bool {
 }
 
 #[test]
-fn a_fresh_store_reaches_schema_fifteen_and_stores_the_three_additions() {
+fn a_fresh_store_reaches_schema_sixteen_and_stores_the_three_additions() {
     let fixture = fixture();
     let mut database = Database::open(fixture.dir.path()).expect("open store");
     finding(&mut database, &fixture, "fresh");
@@ -217,7 +217,7 @@ fn a_fresh_store_reaches_schema_fifteen_and_stores_the_three_additions() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('findings')")
         .expect("prepare the column query")
@@ -279,6 +279,7 @@ fn a_schema_fourteen_store_upgrades_in_place_and_proposes_its_legacy_findings() 
             .execute_batch(
                 "DROP TABLE verification_runs;
                  DROP TABLE verification_targets;
+                 DROP TABLE analysis_modules;
                  ALTER TABLE findings DROP COLUMN verification_status;
                  PRAGMA user_version = 14;",
             )

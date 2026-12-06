@@ -278,6 +278,33 @@ pub enum Error {
         /// Why it is stale, naming the check and what moved.
         reason: String,
     },
+    /// The module named is not one this build's native analysis knows.
+    ///
+    /// The refusal writes nothing: no registry row is created and no result is
+    /// recorded for a module the engine cannot run.
+    UnknownAnalysisModule {
+        /// The module identifier exactly as supplied by the caller.
+        module: String,
+    },
+    /// A native module result names a status the lifecycle does not define.
+    ///
+    /// A check's outcome is not a module's status, so `passed` is refused here.
+    UnknownAnalysisStatus {
+        /// The module the result was recorded for.
+        module: String,
+        /// The status exactly as supplied by the caller.
+        status: String,
+    },
+    /// A native module result states no reason for a status other than `completed`.
+    ///
+    /// D1: a module that did not complete states why, so a reader never takes silence
+    /// for a clean run.
+    AnalysisReasonRequired {
+        /// The module the result was recorded for.
+        module: String,
+        /// The status that requires a reason.
+        status: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -459,6 +486,20 @@ impl fmt::Display for Error {
                 write!(formatter, "coverage for `{check}` is refused: {reason}")
             }
             Self::RouteCoverageStale { reason, .. } => write!(formatter, "{reason}"),
+            Self::UnknownAnalysisModule { module } => write!(
+                formatter,
+                "module `{module}` is not a native analysis module: {}",
+                reviewgraph_core::native::module_names().join(", ")
+            ),
+            Self::UnknownAnalysisStatus { module, status } => write!(
+                formatter,
+                "status `{status}` is not a native analysis status for module `{module}`: {}",
+                reviewgraph_core::native::status_names().join(", ")
+            ),
+            Self::AnalysisReasonRequired { module, status } => write!(
+                formatter,
+                "module `{module}` reports `{status}`, which requires a reason stating why it is not `completed`"
+            ),
         }
     }
 }

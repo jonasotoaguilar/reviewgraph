@@ -2491,7 +2491,7 @@ fn a_schema_eleven_store_migrates_with_every_row_intact() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
     assert_eq!(
         legacy_rows(&connection),
         previous,
@@ -2572,6 +2572,7 @@ fn rewind_to_schema_eleven(path: &Path) {
              DROP TABLE coverage_history_dependencies;
              DROP TABLE coverage_history_evidence;
              DROP TABLE coverage_history;
+             DROP TABLE analysis_modules;
              PRAGMA user_version = 11;",
         )
         .expect("rewind the schema to version eleven");
