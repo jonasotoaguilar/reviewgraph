@@ -210,7 +210,13 @@ fn a_fresh_store_reaches_schema_sixteen_and_registers_the_modules_at_their_defau
             result.judgements.is_empty(),
             "no analyzer exists yet, so no module produced a judgement"
         );
-        if definition.enabled_by_default() {
+        if result.module == ModuleId::Secrets {
+            // The secrets module has an analyzer that has not run for this repository
+            // yet, so it states that instead of claiming the build has none.
+            assert_eq!(result.status, ModuleStatus::Unsupported);
+            let reason = result.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("has not run"), "{reason}");
+        } else if definition.enabled_by_default() {
             assert_eq!(
                 result.status,
                 ModuleStatus::Unsupported,
@@ -606,5 +612,482 @@ fn a_module_version_moved_stales_the_units_of_the_checks_it_owns() {
         unowned.state,
         CoverageState::Current,
         "a check no module owns is not moved by a module version"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The secrets module against one committed change: S4, S5, D3 and D4.
+// ---------------------------------------------------------------------------
+
+const FAKE_AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+const FAKE_PRIVATE_KEY_BODY: &str = "MIIEowIBAAKCAQEA0fakeprivatematerial0notarealkey0example";
+
+fn env_file() -> String {
+    format!("AWS_ACCESS_KEY_ID={FAKE_AWS_KEY}\n")
+}
+
+fn pem_file() -> String {
+    format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{FAKE_PRIVATE_KEY_BODY}\n-----END RSA PRIVATE KEY-----\n"
+    )
+}
+
+/// A repository whose base carries `base` and whose change is exactly `changed`.
+///
+/// Each fixture path is force-added: a developer's global Git ignore may rule out a
+/// credential-shaped name (`*.pem`, `*.key`, `.env*`), and what a fixture commits must
+/// not depend on the machine it runs on.
+fn repository(base: &[(&str, &str)], changed: &[(&str, &str)]) -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    for (path, contents) in base {
+        write(repo, path, contents);
+        git(repo, &["add", "-f", "--", path]);
+    }
+    let base = commit(repo, "base");
+    for (path, contents) in changed {
+        write(repo, path, contents);
+        git(repo, &["add", "-f", "--", path]);
+    }
+    let head = commit(repo, "change");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+/// `(deduplication_key, title, detail, verification_status, first_seen_commit)` for
+/// every stored finding, ordered by key.
+fn finding_rows(path: &Path) -> Vec<(String, String, String, String, String)> {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .prepare(
+            "SELECT deduplication_key, title, detail, verification_status, first_seen_commit
+               FROM findings ORDER BY deduplication_key",
+        )
+        .expect("prepare the finding query")
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .expect("query the findings")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the findings")
+}
+
+/// Every value of every row of every table, read directly from the store.
+fn every_stored_text(path: &Path) -> String {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    let tables: Vec<String> = connection
+        .prepare(
+            "SELECT name FROM sqlite_master
+              WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .expect("prepare the table query")
+        .query_map([], |row| row.get(0))
+        .expect("query the tables")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the tables");
+    let mut text = String::new();
+    for table in tables {
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM \"{table}\""))
+            .expect("prepare a whole-table query");
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).expect("query a table");
+        while let Some(row) = rows.next().expect("read a row") {
+            for index in 0..columns {
+                match row.get_ref(index).expect("read a value") {
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => {
+                        text.push_str(&String::from_utf8_lossy(bytes));
+                        text.push('\n');
+                    }
+                    rusqlite::types::ValueRef::Integer(value) => {
+                        text.push_str(&value.to_string());
+                        text.push('\n');
+                    }
+                    rusqlite::types::ValueRef::Real(value) => {
+                        text.push_str(&value.to_string());
+                        text.push('\n');
+                    }
+                    rusqlite::types::ValueRef::Null => {}
+                }
+            }
+        }
+    }
+    text
+}
+
+/// The bytes of the store file and its write-ahead log, which is part of the store.
+fn store_bytes(path: &Path) -> Vec<u8> {
+    let mut bytes = fs::read(path).expect("read the store file");
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = format!("{}{suffix}", path.display());
+        if let Ok(more) = fs::read(&sidecar) {
+            bytes.extend_from_slice(&more);
+        }
+    }
+    bytes
+}
+
+fn run_of(
+    runs: &[reviewgraph_storage::NativeAnalysisRun],
+    module: ModuleId,
+) -> &reviewgraph_storage::NativeAnalysisRun {
+    runs.iter()
+        .find(|run| run.module.module == module)
+        .unwrap_or_else(|| panic!("`{}` is reported", module.as_str()))
+}
+
+#[test]
+fn the_secrets_module_reads_the_committed_change_and_stores_a_redacted_finding() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+            ("certs/server.pem", &pem_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert_eq!(secrets.module.version, 2);
+    assert_eq!(secrets.commit, fixture.head);
+    let scan = secrets
+        .scan
+        .as_ref()
+        .expect("a completed run states what it read");
+    assert_eq!(
+        (
+            scan.files_read,
+            scan.source_files,
+            scan.config_files,
+            scan.artifact_files
+        ),
+        (3, 1, 1, 1),
+        "the change's source, config and artifact files are read"
+    );
+    assert_eq!((scan.findings, scan.new_findings), (2, 2));
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("scanned 3 file(s) (1 source, 1 config, 1 artifact)"),
+        "{reason}"
+    );
+    assert!(reason.contains("2 finding(s), 2 new"), "{reason}");
+    assert_eq!(secrets.findings.len(), 2, "both hits are reported");
+    assert_eq!(
+        secrets
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| (judgement.check.as_str(), judgement.outcome.as_str()))
+            .collect::<Vec<_>>(),
+        [("security/secret_exposure", "failed")],
+        "a completed run reports the judgement it recorded"
+    );
+
+    // D2: a native finding is `proposed`, so it never skips the challenge.
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 2, "one finding per hit: {rows:?}");
+    for (key, title, detail, status, first_seen) in &rows {
+        assert_eq!(status, "proposed", "{key}");
+        assert_eq!(first_seen, &fixture.head, "{key}");
+        assert!(detail.contains("origin: native"), "{detail}");
+        assert!(detail.contains("rule_set: 2"), "{detail}");
+        assert!(
+            !title.contains(FAKE_AWS_KEY) && !detail.contains(FAKE_AWS_KEY),
+            "no finding field carries the value"
+        );
+    }
+    let aws = rows
+        .iter()
+        .find(|(key, ..)| key.contains("secrets/aws_access_key_id"))
+        .expect("the AWS key is one finding");
+    assert!(aws.0.contains("config/prod.env"), "{}", aws.0);
+    for line in [
+        "rule: secrets/aws_access_key_id",
+        "path: config/prod.env",
+        "lines: 1-1",
+        "file_kind: config",
+        "identifier: aws_access_key_id#",
+        "severity: critical",
+        "confidence: high",
+    ] {
+        assert!(aws.2.contains(line), "`{}` carries `{line}`", aws.2);
+    }
+    let key = rows
+        .iter()
+        .find(|(key, ..)| key.contains("secrets/private_key_block"))
+        .expect("the private key block is one finding");
+    assert!(key.0.contains("certs/server.pem"), "{}", key.0);
+    assert!(key.2.contains("lines: 1-3"), "{}", key.2);
+    assert!(!key.2.contains(FAKE_PRIVATE_KEY_BODY), "{}", key.2);
+
+    // D3: the value is in no stored row and in no byte of the store.
+    let stored = every_stored_text(&path);
+    assert!(
+        stored.contains("secrets/aws_access_key_id"),
+        "the rows were read"
+    );
+    let bytes = store_bytes(&path);
+    for secret in [FAKE_AWS_KEY, FAKE_PRIVATE_KEY_BODY] {
+        assert!(!stored.contains(secret), "a stored row carries the value");
+        assert!(
+            !bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes()),
+            "a byte of the store carries the value"
+        );
+    }
+    assert!(!stored.contains("AKIA"), "no stored prefix of the value");
+
+    // D1: the module's judgement is a coverage unit, through the same gate.
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module judged its own check");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(unit.judgement.evidence, ["assets-and-config".to_owned()]);
+    assert_eq!(unit.state, CoverageState::Current);
+
+    let reported = database
+        .analysis()
+        .expect("read the module results")
+        .into_iter()
+        .find(|result| result.module == ModuleId::Secrets)
+        .expect("the secrets module is reported");
+    assert_eq!(reported.status, ModuleStatus::Completed);
+    assert_eq!(reported.reason, secrets.module.reason);
+}
+
+#[test]
+fn the_scan_reads_the_pinned_commit_and_never_the_worktree() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    // The worktree copy loses the credential; the pinned commit still carries it.
+    write(
+        fixture.repo(),
+        "config/prod.env",
+        "AWS_ACCESS_KEY_ID=redacted-in-the-worktree\n",
+    );
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        secrets.findings.len(),
+        1,
+        "the committed blob is read, not the dirty worktree"
+    );
+
+    // And a credential that only exists in the worktree is not read at all.
+    let clean = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("lib.ts", "export function value() { return 3; }\n")],
+    );
+    let mut database = Database::open(clean.repo()).expect("open the clean store");
+    write(clean.repo(), "config/prod.env", &env_file());
+    let runs = database
+        .run_analysis(&clean.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert!(
+        secrets.findings.is_empty(),
+        "an untracked worktree file never participates (D4): {:?}",
+        secrets.findings
+    );
+}
+
+#[test]
+fn an_unchanged_credential_is_not_reported_again() {
+    let fixture = repository(
+        &[
+            ("lib.ts", "export function value() { return 1; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+        &[("lib.ts", "export function value() { return 3; }\n")],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    let scan = secrets
+        .scan
+        .as_ref()
+        .expect("a completed run states what it read");
+    assert_eq!((scan.files_read, scan.findings), (1, 0));
+    assert!(secrets.findings.is_empty());
+    assert!(
+        finding_rows(&path).is_empty(),
+        "the unchanged file is not scanned, so it reports nothing"
+    );
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("a clean scan is still a judgement");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("passed")
+    );
+}
+
+#[test]
+fn a_disabled_module_reports_skipped_and_records_nothing() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .set_module_enabled("secrets", false)
+        .expect("disable the secrets module");
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Skipped);
+    assert!(secrets.scan.is_none(), "a skipped module did not scan");
+    assert!(secrets.findings.is_empty());
+    assert!(finding_rows(&path).is_empty(), "no finding appears");
+    assert_eq!(recorded_result(&path, "secrets"), (None, None));
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units")
+            .is_empty(),
+        "the checks stay unreviewed"
+    );
+}
+
+#[test]
+fn a_change_with_no_scannable_kind_reports_unsupported_and_names_it() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("README.md", "# notes\n")],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Unsupported);
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(
+        reason.contains("source") && reason.contains("config") && reason.contains("artifact"),
+        "the reason names the kinds it reads: {reason}"
+    );
+    assert_eq!(secrets.scan.as_ref().map(|scan| scan.files_read), Some(0));
+    assert!(finding_rows(&path).is_empty());
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units")
+            .is_empty(),
+        "nothing was judged, so nothing passes by silence"
+    );
+    assert_eq!(
+        recorded_result(&path, "secrets").0.as_deref(),
+        Some("unsupported"),
+        "the result is recorded so the close report shows it"
+    );
+}
+
+#[test]
+fn a_rerun_at_the_same_commit_adds_no_finding_and_states_what_it_did() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let first = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let first = run_of(&first, ModuleId::Secrets).clone();
+    assert_eq!(first.scan.as_ref().map(|scan| scan.new_findings), Some(1));
+
+    let second = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    let second = run_of(&second, ModuleId::Secrets).clone();
+    assert_eq!(second.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        second
+            .scan
+            .as_ref()
+            .map(|scan| (scan.findings, scan.new_findings)),
+        Some((1, 0)),
+        "the second run finds the same hit and writes nothing"
+    );
+    assert_eq!(finding_rows(&path).len(), 1, "the key deduplicates it");
+    let reason = second.module.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("0 new"), "the outcome is honest: {reason}");
+    assert_eq!(
+        first.findings[0].identifier, second.findings[0].identifier,
+        "the masked identifier is stable for the same value at the same place"
     );
 }

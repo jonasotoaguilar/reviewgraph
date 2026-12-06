@@ -136,17 +136,31 @@ fn the_status_set_is_exactly_the_five_the_field_states() {
 
 #[test]
 fn a_module_with_no_analyzer_reports_unsupported_and_names_itself() {
-    let secrets = module(ModuleId::Secrets);
-    let computed = result(secrets, &unrecorded(secrets));
+    let dependencies = module(ModuleId::Dependencies);
+    let computed = result(dependencies, &unrecorded(dependencies));
     assert_eq!(computed.status, ModuleStatus::Unsupported);
     assert!(computed.enabled);
-    assert_eq!(computed.version, secrets.version());
+    assert_eq!(computed.version, dependencies.version());
     let reason = computed.reason.expect("an unsupported module states why");
     assert!(reason.contains("no analyzer"), "{reason}");
-    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("dependencies"), "{reason}");
     assert!(
         computed.judgements.is_empty(),
         "a module with no analyzer produces no judgement"
+    );
+}
+
+#[test]
+fn a_supported_module_that_has_not_run_does_not_claim_it_has_no_analyzer() {
+    let secrets = module(ModuleId::Secrets);
+    assert!(secrets.has_analyzer());
+    let computed = result(secrets, &unrecorded(secrets));
+    assert_eq!(computed.status, ModuleStatus::Unsupported);
+    let reason = computed.reason.expect("an unsupported module states why");
+    assert!(reason.contains("has not run"), "{reason}");
+    assert!(
+        !reason.contains("no analyzer"),
+        "the build ships the analyzer, so the reason does not deny it: {reason}"
     );
 }
 
@@ -205,4 +219,286 @@ fn a_result_recorded_at_the_declared_version_reports_itself() {
         Some("the pinned tree carries no readable test root")
     );
     assert_eq!(computed.version, tests.version());
+}
+
+// ---------------------------------------------------------------------------
+// The secrets module: S4, S5, D3 and D4.
+// ---------------------------------------------------------------------------
+
+use reviewgraph_core::native::secrets::{
+    MASK_HEX_LENGTH, RULE_SET_VERSION, RULES, SecretFileKind, file_kind, mask, scan_file,
+};
+
+/// The documented rule set, in the order S4 and the task state it.
+const DOCUMENTED_RULES: &[&str] = &[
+    "secrets/private_key_block",
+    "secrets/aws_access_key_id",
+    "secrets/gcp_api_key",
+    "secrets/azure_storage_key",
+    "secrets/bearer_token",
+    "secrets/jwt",
+    "secrets/password_assignment",
+    "secrets/high_entropy_token",
+];
+
+const AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+const GCP_KEY: &str = "AIzaSyD1234567890abcdefghijklmnopqrstuv";
+const AZURE_KEY: &str = "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4";
+const BEARER_TOKEN: &str = "abcdefghijklmnopqrstuvwxyz012345";
+const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlLXZhbHVl";
+const PASSWORD: &str = "s3cr3t-pa55w0rd";
+const ENTROPY_TOKEN: &str = "Zx8Qm2Lp7Rt4Vw9Yb1Nc6Kd3Hf5Jg0Sa";
+const PRIVATE_KEY_BODY: &str = "MIIEowIBAAKCAQEA0fakeprivatematerial0notarealkey0example";
+
+/// One configuration file carrying every shape the rule set names, one per line.
+fn every_shape() -> String {
+    format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n\
+         {PRIVATE_KEY_BODY}\n\
+         -----END RSA PRIVATE KEY-----\n\
+         aws_access_key_id = {AWS_KEY}\n\
+         gcp_api_key = {GCP_KEY}\n\
+         account = AccountKey={AZURE_KEY}\n\
+         authorization = Bearer {BEARER_TOKEN}\n\
+         session = {JWT}\n\
+         password = \"{PASSWORD}\"\n\
+         token_value = \"{ENTROPY_TOKEN}\"\n"
+    )
+}
+
+#[test]
+fn the_secret_rule_set_is_fixed_documented_and_carries_the_module_version() {
+    assert_eq!(
+        RULES.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+        DOCUMENTED_RULES,
+        "the rule set is the documented list, in order"
+    );
+    assert_eq!(
+        RULE_SET_VERSION, 2,
+        "the rule set this module ships is version two"
+    );
+    assert_eq!(
+        module(ModuleId::Secrets).version(),
+        RULE_SET_VERSION,
+        "the module version is the rule set version, so a rule change is a module change (D7)"
+    );
+    for rule in RULES {
+        assert!(
+            !rule.description.is_empty(),
+            "`{}` says what it matches",
+            rule.id
+        );
+        assert!(
+            matches!(rule.severity, "critical" | "high" | "medium"),
+            "`{}` has a documented severity",
+            rule.id
+        );
+        assert!(
+            matches!(rule.confidence, "high" | "medium" | "low"),
+            "`{}` has a documented confidence",
+            rule.id
+        );
+    }
+    assert_eq!(
+        RULES
+            .iter()
+            .filter(|rule| rule.config_only)
+            .map(|rule| rule.id)
+            .collect::<Vec<_>>(),
+        ["secrets/password_assignment"],
+        "only the assignment rule reads configuration files alone"
+    );
+}
+
+#[test]
+fn every_rule_reports_the_rule_id_the_path_and_its_line_range() {
+    let hits = scan_file("config/prod.env", SecretFileKind::Config, &every_shape());
+    let found: Vec<(&str, usize, usize)> = hits
+        .iter()
+        .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("secrets/private_key_block", 1, 3),
+            ("secrets/aws_access_key_id", 4, 4),
+            ("secrets/gcp_api_key", 5, 5),
+            ("secrets/azure_storage_key", 6, 6),
+            ("secrets/bearer_token", 7, 7),
+            ("secrets/jwt", 8, 8),
+            ("secrets/password_assignment", 9, 9),
+            ("secrets/high_entropy_token", 10, 10),
+        ],
+        "each shape is one hit on its own line range"
+    );
+    for hit in &hits {
+        assert_eq!(hit.path, "config/prod.env");
+        assert_eq!(hit.file_kind, SecretFileKind::Config);
+        let kind = hit.rule_id().trim_start_matches("secrets/");
+        assert!(
+            hit.masked.starts_with(&format!("{kind}#")),
+            "the mask names the kind: {}",
+            hit.masked
+        );
+    }
+}
+
+#[test]
+fn a_hit_carries_no_part_of_the_value_it_masks() {
+    let hits = scan_file("config/prod.env", SecretFileKind::Config, &every_shape());
+    for (hit, secret) in hits.iter().zip([
+        PRIVATE_KEY_BODY,
+        AWS_KEY,
+        GCP_KEY,
+        AZURE_KEY,
+        BEARER_TOKEN,
+        JWT,
+        PASSWORD,
+        ENTROPY_TOKEN,
+    ]) {
+        let (kind, digest) = hit.masked.rsplit_once('#').expect("a mask names its kind");
+        assert_eq!(
+            digest.len(),
+            MASK_HEX_LENGTH,
+            "the mask is {MASK_HEX_LENGTH} hex characters: {}",
+            hit.masked
+        );
+        assert!(
+            digest
+                .chars()
+                .all(|character| character.is_ascii_hexdigit()),
+            "the digest of `{kind}` is hex: {digest}"
+        );
+        for written in [
+            hit.masked.clone(),
+            hit.title(),
+            hit.detail(2),
+            hit.deduplication_key(),
+        ] {
+            assert!(
+                !written.contains(secret),
+                "no finding field carries the value"
+            );
+            assert!(
+                !written.contains(&secret[..4.min(secret.len())]),
+                "no field carries the value's first characters: {written}"
+            );
+            assert!(
+                !written.contains(&secret.len().to_string()),
+                "no field states a length that narrows the value: {written}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_masked_identifier_is_stable_for_one_value_and_differs_for_another() {
+    let stable = mask("aws_access_key_id", AWS_KEY);
+    assert_eq!(stable, mask("aws_access_key_id", AWS_KEY));
+    assert_ne!(stable, mask("aws_access_key_id", "AKIAIOSFODNN7EXAMPLF"));
+    assert_eq!(
+        mask("password", "abc"),
+        "password#ba7816bf8f01cfea",
+        "the digest is SHA-256 truncated to {MASK_HEX_LENGTH} hex characters"
+    );
+    assert!(!stable.contains("AKIA"), "{stable}");
+    // The same value at the same place is the same finding on every scan.
+    let first = scan_file("config/prod.env", SecretFileKind::Config, &every_shape());
+    let second = scan_file("config/prod.env", SecretFileKind::Config, &every_shape());
+    assert_eq!(first, second);
+    assert_eq!(
+        first
+            .iter()
+            .map(|hit| hit.deduplication_key())
+            .collect::<Vec<_>>(),
+        second
+            .iter()
+            .map(|hit| hit.deduplication_key())
+            .collect::<Vec<_>>(),
+        "a re-run at the same commit names the same findings"
+    );
+}
+
+#[test]
+fn a_finding_states_its_provenance_in_the_words_the_store_keeps() {
+    let hits = scan_file("config/prod.env", SecretFileKind::Config, &every_shape());
+    let aws = hits
+        .iter()
+        .find(|hit| hit.rule_id() == "secrets/aws_access_key_id")
+        .expect("the AWS shape is a hit");
+    let detail = aws.detail(2);
+    for line in [
+        "origin: native",
+        "module: secrets version 2",
+        "rule_set: 2",
+        "rule: secrets/aws_access_key_id",
+        "path: config/prod.env",
+        "lines: 4-4",
+        "file_kind: config",
+        "severity: critical",
+        "confidence: high",
+    ] {
+        assert!(detail.contains(line), "`{detail}` carries `{line}`");
+    }
+    assert!(
+        detail.contains(&format!("identifier: {}", aws.masked)),
+        "the detail carries the mask: {detail}"
+    );
+    assert_eq!(
+        aws.title(),
+        "secrets/aws_access_key_id: config/prod.env:4",
+        "the title names the rule and the path"
+    );
+    assert_eq!(
+        aws.deduplication_key(),
+        format!(
+            "native:secrets:secrets/aws_access_key_id:config/prod.env:{}:4-4",
+            aws.masked
+        ),
+        "the key binds the rule, the path, the mask and the lines"
+    );
+}
+
+#[test]
+fn the_module_reads_source_config_and_artifact_files_and_nothing_else() {
+    for (path, expected) in [
+        ("lib.ts", Some(SecretFileKind::Source)),
+        ("src/deep/module.rs", Some(SecretFileKind::Source)),
+        ("config/settings.yaml", Some(SecretFileKind::Config)),
+        (".env", Some(SecretFileKind::Config)),
+        ("deploy/prod.env", Some(SecretFileKind::Config)),
+        ("certs/server.pem", Some(SecretFileKind::Artifact)),
+        ("infra/state.tfstate", Some(SecretFileKind::Artifact)),
+        ("artifacts/export.jsonl", Some(SecretFileKind::Artifact)),
+        ("README.md", None),
+        ("docs/guide.txt", None),
+    ] {
+        assert_eq!(
+            file_kind(path),
+            expected,
+            "`{path}` is read as {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn an_assignment_rule_reads_configuration_only_and_placeholders_are_not_hits() {
+    let source = format!("const password = \"{PASSWORD}\";\n");
+    assert!(
+        scan_file("src/lib.ts", SecretFileKind::Source, &source).is_empty(),
+        "an assignment in source code is not the rule's shape"
+    );
+    let placeholders = "api_key = \"${API_KEY}\"\npassword = \"changeme\"\ntoken = abc\n";
+    let hits = scan_file("config/app.env", SecretFileKind::Config, placeholders);
+    assert!(
+        hits.is_empty(),
+        "a reference, a placeholder and a short value are not credentials: {hits:?}"
+    );
+    let entropy = format!("value = \"{ENTROPY_TOKEN}\"\n");
+    assert!(
+        scan_file("artifacts/export.jsonl", SecretFileKind::Artifact, &entropy)
+            .iter()
+            .any(|hit| hit.rule_id() == "secrets/high_entropy_token"),
+        "an artifact is read for a high-entropy token"
+    );
 }

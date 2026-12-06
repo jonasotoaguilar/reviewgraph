@@ -95,7 +95,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
-use reviewgraph_core::native::{self, ModuleId, ModuleResult, ModuleState, ModuleStatus};
+use reviewgraph_core::native::{
+    self, ModuleId, ModuleJudgement, ModuleResult, ModuleState, ModuleStatus,
+};
 use reviewgraph_core::paths::{PathKind, path_kinds};
 use reviewgraph_core::reconcile::{
     ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
@@ -783,10 +785,19 @@ CREATE INDEX verification_runs_by_attempt
 /// until a person asks for them, because documentation retrieval is a network question
 /// (S8) and test associations are a project-code question (S9).
 ///
+/// The seeded version is the one this build declares, so a repository that arrives with
+/// this schema holds no judgement from an earlier build and none of its modules is
+/// `stale` on arrival. The version moves with the module ([`native::MODULES`]) and is
+/// the one the build that last ran or configured it declared; a later build that
+/// declares another one reports the module `stale` (D7). A module version bump
+/// therefore also updates the literal below, which is the maintenance step a version
+/// move carries.
+///
 /// The status column holds exactly the five statuses FR-15 names. `enabled` is a
 /// boolean flag stored as one so a row cannot hold a third answer. The reason is
-/// nullable because a `completed` module has nothing to state; every other status has
-/// one, and the store refuses a result that omits it.
+/// nullable because a `completed` module may state nothing; every other status has one,
+/// and the store refuses a result that omits it. A completed run may state the counts it
+/// read, so its scope is visible instead of implied clean.
 ///
 /// The table is a registry, not a log: a module's last result replaces its previous
 /// one, and the judgements a module produced are coverage units, where every
@@ -814,7 +825,7 @@ CREATE TABLE analysis_modules (
 );
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'secrets', 1, 1, datetime('now') FROM repositories;
+    SELECT id, 'secrets', 1, 2, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'dependencies', 1, 1, datetime('now') FROM repositories;
@@ -1463,6 +1474,62 @@ pub struct ModuleChange {
     pub module: ModuleResult,
     /// True when the write moved the row; a repeat of the stored state writes nothing.
     pub changed: bool,
+}
+
+/// What one native analysis module did at one candidate's pinned commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeAnalysisRun {
+    /// The result the module reports after the run.
+    pub module: ModuleResult,
+    /// The pinned commit the module read.
+    pub commit: String,
+    /// What the run read and found; absent when the module did not scan.
+    pub scan: Option<NativeScan>,
+    /// The redacted findings the run reported, in path and line order.
+    pub findings: Vec<NativeFinding>,
+}
+
+/// How much one module read, and how much of it the store did not already hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeScan {
+    /// Files of a kind the module reads that the change added or modified.
+    pub files_read: usize,
+    /// Of those, source files.
+    pub source_files: usize,
+    /// Of those, configuration and environment files.
+    pub config_files: usize,
+    /// Of those, data artifacts.
+    pub artifact_files: usize,
+    /// Credential hits the scan found.
+    pub findings: usize,
+    /// Hits the store did not already hold.
+    pub new_findings: usize,
+}
+
+/// One redacted finding a native module reported.
+///
+/// It carries what the finding row carries and nothing of the value: the rule, the
+/// place, the mask and the two dimensions (D3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeFinding {
+    /// The stable rule identifier that matched.
+    pub rule: String,
+    /// Repository-relative path of the file.
+    pub path: String,
+    /// First line of the hit, 1-based.
+    pub line_start: usize,
+    /// Last line of the hit, 1-based.
+    pub line_end: usize,
+    /// The masked identifier: the kind and a short digest of the value.
+    pub identifier: String,
+    /// How bad the hit is.
+    pub severity: String,
+    /// How sure the shape is.
+    pub confidence: String,
+    /// The key the store deduplicated it by.
+    pub deduplication_key: String,
+    /// True when this run wrote the finding; false when the store already held it.
+    pub new: bool,
 }
 
 /// The analysis one claim attempt recorded, as the store persisted it.
@@ -4370,6 +4437,211 @@ impl Database {
             .ok_or_else(|| Error::UnknownAnalysisModule {
                 module: module.as_str().to_owned(),
             })
+    }
+
+    /// Run every native analysis module this build ships against one candidate's
+    /// pinned commit, and report what each one did.
+    ///
+    /// Each module reports for itself: a disabled module is `skipped` and reads
+    /// nothing, and a module this build has no analyzer for is `unsupported` with the
+    /// reason its result already states. The secrets module scans the change's
+    /// committed content and records what it found:
+    ///
+    /// - each hit becomes a finding through [`Self::record_finding`], so it is
+    ///   `proposed`, carries `origin: native` in its detail, and appears as unverified
+    ///   in the close report instead of being published (D2, W7 D4);
+    /// - the module records its judgement of `security/secret_exposure` through
+    ///   [`Self::record_coverage`], so it passes the same gate a reviewer's does: a hit
+    ///   is `failed` and a clean scan `passed`, each resting on the check's own
+    ///   evidence label;
+    /// - the result — including the counts it read — is recorded with the module's
+    ///   version, so the coverage unit is current rather than stale (D7).
+    ///
+    /// The order is findings, then the result, then the judgement. A store failure
+    /// part-way therefore never leaves a `completed` module with no finding behind it:
+    /// the run reports the error and the module keeps the result it had.
+    ///
+    /// A closed candidate is refused before anything is written: closing freezes a
+    /// candidate's findings for reporting, and a run is not reconciliation.
+    pub fn run_analysis(&mut self, candidate: &str) -> Result<Vec<NativeAnalysisRun>, Error> {
+        let stored = self
+            .candidate(candidate)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate.to_owned(),
+            })?;
+        if candidate_closed(&self.connection, self.repository.id, &stored.id)? {
+            return Err(Error::CandidateAlreadyClosed { id: stored.id });
+        }
+        let head = self.pinned_head(&stored)?;
+        let mut runs = Vec::new();
+        for result in self.analysis()? {
+            let run = if result.enabled && native::module(result.module).has_analyzer() {
+                match result.module {
+                    ModuleId::Secrets => self.run_secrets(&stored, &head)?,
+                    // Every module whose analyzer this build ships is handled above;
+                    // a module without one never reaches this arm.
+                    _ => NativeAnalysisRun {
+                        module: result,
+                        commit: head.clone(),
+                        scan: None,
+                        findings: Vec::new(),
+                    },
+                }
+            } else {
+                NativeAnalysisRun {
+                    module: result,
+                    commit: head.clone(),
+                    scan: None,
+                    findings: Vec::new(),
+                }
+            };
+            runs.push(run);
+        }
+        Ok(runs)
+    }
+
+    /// Scan one candidate's change at `head` with the secrets module and record what it
+    /// found.
+    fn run_secrets(
+        &mut self,
+        candidate: &Candidate,
+        head: &str,
+    ) -> Result<NativeAnalysisRun, Error> {
+        let definition = native::module(ModuleId::Secrets);
+        let scan = match native::secrets::scan_change(
+            self.repository.common_dir(),
+            &candidate.base_commit,
+            head,
+        ) {
+            Ok(scan) => scan,
+            Err(error) => {
+                // A Git failure is the one real error this module can hit: the pinned
+                // commit cannot be resolved, the diff cannot be attributed, or the
+                // committed blobs cannot be read. Nothing about the change is claimed.
+                let module = self.record_analysis_result(
+                    ModuleId::Secrets.as_str(),
+                    ModuleStatus::Failed.as_str(),
+                    Some(&format!("the committed-tree reader failed: {error}")),
+                )?;
+                return Ok(NativeAnalysisRun {
+                    module,
+                    commit: head.to_owned(),
+                    scan: None,
+                    findings: Vec::new(),
+                });
+            }
+        };
+        if scan.files().is_empty() {
+            // D4: nothing of a kind the module reads, or nothing it can read as text.
+            // That is a statement, not a failure, and no judgement is recorded.
+            let reason = scan.unsupported_reason();
+            let module = self.record_analysis_result(
+                ModuleId::Secrets.as_str(),
+                ModuleStatus::Unsupported.as_str(),
+                Some(&reason),
+            )?;
+            return Ok(NativeAnalysisRun {
+                module,
+                commit: scan.commit().to_owned(),
+                scan: Some(NativeScan {
+                    files_read: 0,
+                    source_files: 0,
+                    config_files: 0,
+                    artifact_files: 0,
+                    findings: 0,
+                    new_findings: 0,
+                }),
+                findings: Vec::new(),
+            });
+        }
+        let mut findings = Vec::with_capacity(scan.hits().len());
+        let mut new_findings = 0;
+        for hit in scan.hits() {
+            let key = hit.deduplication_key();
+            let existing =
+                finding_by_key(&self.connection, self.repository.id, &candidate.id, &key)?;
+            let created = existing.is_none();
+            if created {
+                let title = hit.title();
+                let detail = hit.detail(definition.version());
+                let recorded = self.record_finding(&NewFinding {
+                    candidate: &candidate.id,
+                    deduplication_key: &key,
+                    state: "open",
+                    first_seen_commit: scan.commit(),
+                    evidence_fingerprint: "",
+                    title: &title,
+                    detail: &detail,
+                    symbols: &[],
+                })?;
+                // The fingerprint is the store's own, bound to the identifier it
+                // minted, so a reviewer can echo it but cannot compute it.
+                let fingerprint = finding_fingerprint(&recorded.id, recorded.revision, "open", &[]);
+                self.connection.execute(
+                    "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
+                    params![fingerprint, recorded.id],
+                )?;
+                new_findings += 1;
+            }
+            findings.push(NativeFinding {
+                rule: hit.rule_id().to_owned(),
+                path: hit.path.clone(),
+                line_start: hit.line_start,
+                line_end: hit.line_end,
+                identifier: hit.masked.clone(),
+                severity: hit.rule.severity.to_owned(),
+                confidence: hit.rule.confidence.to_owned(),
+                deduplication_key: key,
+                new: created,
+            });
+        }
+        let outcome = if scan.hits().is_empty() {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        };
+        // The judgement is the module's own: its check, its outcome and the evidence its
+        // record declares, so it passes the same gate a reviewer's submission does.
+        let judgement = ModuleJudgement {
+            check: "security/secret_exposure".to_owned(),
+            outcome,
+            evidence: vec!["assets-and-config".to_owned()],
+            reason: None,
+            missing: None,
+        };
+        let reason = scan.summary(new_findings);
+        let mut module = self.record_analysis_result(
+            ModuleId::Secrets.as_str(),
+            ModuleStatus::Completed.as_str(),
+            Some(&reason),
+        )?;
+        let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
+        self.record_coverage(
+            &candidate.id,
+            &judgement.check,
+            scan.commit(),
+            CoverageSubmission {
+                outcome: outcome.as_str(),
+                evidence: &evidence,
+                reason: None,
+                missing: None,
+                historical: false,
+            },
+        )?;
+        module.judgements = vec![judgement];
+        Ok(NativeAnalysisRun {
+            module,
+            commit: scan.commit().to_owned(),
+            scan: Some(NativeScan {
+                files_read: scan.files().len(),
+                source_files: scan.count(native::secrets::SecretFileKind::Source),
+                config_files: scan.count(native::secrets::SecretFileKind::Config),
+                artifact_files: scan.count(native::secrets::SecretFileKind::Artifact),
+                findings: scan.hits().len(),
+                new_findings,
+            }),
+            findings,
+        })
     }
 
     /// The commit the candidate's branch is pinned at now, resolved to an immutable

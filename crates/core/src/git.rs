@@ -33,6 +33,37 @@ impl CommittedSources {
     }
 }
 
+/// Read the exact committed text of the named paths in one commit.
+///
+/// This is the path-scoped half of [`read_committed_sources`]: a caller that already
+/// knows which files it needs reads exactly those, through the same `ls-tree` and
+/// `cat-file blob` primitives, so staged, unstaged and untracked worktree state never
+/// participates. A path the commit does not carry, a directory, a symlink and a
+/// submodule are absent from the result; so is a blob that is not UTF-8 text, because
+/// there is no text to read. A path Git reports under another name is not a match for
+/// the one asked for.
+pub fn read_committed_files(
+    repo: &Path,
+    rev: &str,
+    paths: &[String],
+) -> Result<CommittedSources, Error> {
+    let commit = resolve_commit(repo, rev)?;
+    let mut files = BTreeMap::new();
+    for path in paths {
+        let Some(entry) = commit_entry(repo, &commit, path)? else {
+            continue;
+        };
+        if !entry.is_regular_file() || entry.path != *path {
+            continue;
+        }
+        let blob = git_output(repo, &["cat-file", "blob", &entry.oid])?;
+        if let Ok(text) = String::from_utf8(blob) {
+            files.insert(path.clone(), text);
+        }
+    }
+    Ok(CommittedSources { commit, files })
+}
+
 /// Read the exact blobs of `rev` for every file whose extension is listed.
 ///
 /// The sources come from `git ls-tree` plus `git cat-file blob`, so staged,

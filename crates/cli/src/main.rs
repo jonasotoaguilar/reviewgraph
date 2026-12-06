@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
 use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
-use reviewgraph_core::native::ModuleResult;
+use reviewgraph_core::native::{ModuleResult, ModuleStatus};
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::verify;
@@ -783,14 +783,32 @@ struct AnalysisArgs {
 enum AnalysisAction {
     /// Report every module, its documented default, its version and its result.
     ///
-    /// A module with no analyzer reports `unsupported`, a disabled one `skipped`, and a
-    /// module whose recorded version is not the one this build declares `stale`. None of
-    /// those is a clean run, and the reason each one states says which it is.
+    /// A module this build has no analyzer for reports `unsupported`, a disabled one
+    /// `skipped`, and a module whose recorded version is not the one this build declares
+    /// `stale`. None of those is a clean run, and the reason each one states says which
+    /// it is.
     Status(JobTargetArgs),
+    /// Run every module this build ships against one candidate's pinned commit.
+    ///
+    /// The change's added and modified files are read from the pinned commit, never the
+    /// worktree. A module that reports a finding publishes it `proposed`, so it appears
+    /// as unverified instead of being taken as a finding. A module that finds nothing is
+    /// still `completed`, and says what it read.
+    Run(AnalysisRunArgs),
     /// Enable one module, recording the change for this repository.
     Enable(AnalysisModuleArgs),
     /// Disable one module; its next result is `skipped` and its checks stay unreviewed.
     Disable(AnalysisModuleArgs),
+}
+
+#[derive(Debug, Args)]
+struct AnalysisRunArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Candidate whose pinned commit the modules read.
+    #[arg(long, value_name = "ID")]
+    candidate: String,
 }
 
 #[derive(Debug, Args)]
@@ -1251,6 +1269,7 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 }
                 Ok(())
             }
+            AnalysisAction::Run(args) => analysis_run(args),
             AnalysisAction::Enable(args) => analysis_change(args, true),
             AnalysisAction::Disable(args) => analysis_change(args, false),
         },
@@ -1270,6 +1289,42 @@ fn analysis_status(target: &JobTargetArgs) -> Result<NativeAnalysisReport, Failu
             .map(NativeModuleReport::from)
             .collect(),
     })
+}
+
+/// Run every native analysis module this build ships at one candidate's pinned commit.
+///
+/// The report states each module's own result, what it read and what it reported, so a
+/// module that found nothing is still visible as a completed run with its counts. A
+/// module that reports `failed` is a real error — the committed tree could not be read —
+/// so the report is printed and the command exits as a runtime failure instead of
+/// looking like a clean run.
+fn analysis_run(args: &AnalysisRunArgs) -> Result<(), Failure> {
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let runs = database
+        .run_analysis(&args.candidate)
+        .map_err(native_analysis_failure)?;
+    let failed = runs
+        .iter()
+        .any(|run| run.module.status == ModuleStatus::Failed);
+    let report = NativeAnalysisRunReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        candidate_id: args.candidate.clone(),
+        commit: runs
+            .first()
+            .map(|run| run.commit.clone())
+            .unwrap_or_default(),
+        modules: runs.iter().map(NativeModuleRunReport::from).collect(),
+    };
+    if args.target.json {
+        print_json(&report, &[]);
+    } else {
+        print_analysis_run_human(&report);
+    }
+    if failed {
+        return Err(Failure::reported(EXIT_RUNTIME_FAILURE));
+    }
+    Ok(())
 }
 
 /// Enable or disable one native analysis module, reporting its state afterwards.
@@ -2866,6 +2921,44 @@ fn print_analysis_change_human(report: &NativeAnalysisChangeReport) {
     print_module_human(&report.module);
 }
 
+/// One run of every module, in readable form.
+///
+/// Each module prints its own result line and, beneath it, what it read and the redacted
+/// findings it reported. Nothing here prints a value: a finding is named by its rule, its
+/// path, its line range and its mask (D3).
+fn print_analysis_run_human(report: &NativeAnalysisRunReport) {
+    println!("repository {}", report.repository);
+    println!("database {}", report.database);
+    println!("candidate {}", report.candidate_id);
+    println!("commit {}", report.commit);
+    for row in &report.modules {
+        print_module_human(&row.module);
+        if let Some(scan) = &row.scan {
+            println!(
+                "    scan {} file(s) read: {} source, {} config, {} artifact; {} finding(s), {} new",
+                scan.files_read,
+                scan.source_files,
+                scan.config_files,
+                scan.artifact_files,
+                scan.findings,
+                scan.new_findings,
+            );
+        }
+        for finding in &row.findings {
+            println!(
+                "    finding {} {}:{}-{} {} {}/{}",
+                finding.rule,
+                finding.path,
+                finding.line_start,
+                finding.line_end,
+                finding.identifier,
+                finding.severity,
+                finding.confidence,
+            );
+        }
+    }
+}
+
 /// One module line and, beneath it, the reason it is not `completed`.
 ///
 /// The enablement is printed with the documented default beside it, so a module
@@ -4354,7 +4447,8 @@ struct NativeAnalysisChangeReport {
 /// result.
 ///
 /// `status` is one of the five statuses FR-15 names and `reason` states why it is not
-/// `completed`, so an absent module result is visible here instead of implied clean.
+/// `completed`, so an absent module result is visible here instead of implied clean. A
+/// completed run may state the counts it read.
 #[derive(Serialize)]
 struct NativeModuleReport {
     module: &'static str,
@@ -4374,6 +4468,98 @@ impl From<&ModuleResult> for NativeModuleReport {
             version: result.version,
             status: result.status.as_str(),
             reason: result.reason.clone(),
+        }
+    }
+}
+
+/// What every native analysis module did at one candidate's pinned commit.
+#[derive(Serialize)]
+struct NativeAnalysisRunReport {
+    repository: String,
+    database: String,
+    candidate_id: String,
+    /// The pinned commit the modules read, never the worktree.
+    commit: String,
+    modules: Vec<NativeModuleRunReport>,
+}
+
+/// One module after a run: its result beside what it read and what it reported.
+///
+/// `scan` is absent when the module did not scan — it is disabled or this build has no
+/// analyzer for it — so a zero count never stands for a scan that did not happen.
+#[derive(Serialize)]
+struct NativeModuleRunReport {
+    #[serde(flatten)]
+    module: NativeModuleReport,
+    scan: Option<NativeScanReport>,
+    /// The redacted findings the run reported, in path and line order.
+    findings: Vec<NativeFindingReport>,
+}
+
+impl From<&reviewgraph_storage::NativeAnalysisRun> for NativeModuleRunReport {
+    fn from(run: &reviewgraph_storage::NativeAnalysisRun) -> Self {
+        Self {
+            module: NativeModuleReport::from(&run.module),
+            scan: run.scan.map(NativeScanReport::from),
+            findings: run.findings.iter().map(NativeFindingReport::from).collect(),
+        }
+    }
+}
+
+/// How much one module read, and how much of it the store did not already hold.
+#[derive(Serialize)]
+struct NativeScanReport {
+    files_read: usize,
+    source_files: usize,
+    config_files: usize,
+    artifact_files: usize,
+    findings: usize,
+    new_findings: usize,
+}
+
+impl From<reviewgraph_storage::NativeScan> for NativeScanReport {
+    fn from(scan: reviewgraph_storage::NativeScan) -> Self {
+        Self {
+            files_read: scan.files_read,
+            source_files: scan.source_files,
+            config_files: scan.config_files,
+            artifact_files: scan.artifact_files,
+            findings: scan.findings,
+            new_findings: scan.new_findings,
+        }
+    }
+}
+
+/// One redacted finding a native module reported.
+///
+/// It carries the rule, the place, the mask and the two dimensions, which is everything
+/// the stored finding carries and nothing of the value (D3).
+#[derive(Serialize)]
+struct NativeFindingReport {
+    rule: String,
+    path: String,
+    line_start: usize,
+    line_end: usize,
+    identifier: String,
+    severity: String,
+    confidence: String,
+    deduplication_key: String,
+    /// True when this run wrote the finding, false when the store already held it.
+    new: bool,
+}
+
+impl From<&reviewgraph_storage::NativeFinding> for NativeFindingReport {
+    fn from(finding: &reviewgraph_storage::NativeFinding) -> Self {
+        Self {
+            rule: finding.rule.clone(),
+            path: finding.path.clone(),
+            line_start: finding.line_start,
+            line_end: finding.line_end,
+            identifier: finding.identifier.clone(),
+            severity: finding.severity.clone(),
+            confidence: finding.confidence.clone(),
+            deduplication_key: finding.deduplication_key.clone(),
+            new: finding.new,
         }
     }
 }
