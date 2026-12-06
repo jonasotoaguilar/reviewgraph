@@ -569,3 +569,33 @@ fn neither_non_pass_outcome_reads_as_passed_in_the_reports() {
         "neither non-pass outcome is written as a pass: {text}"
     );
 }
+
+#[test]
+fn a_shared_label_repeated_twice_cannot_supply_missing_evidence() {
+    let fixture = fixture();
+    for (check, missing) in [
+        (
+            "correctness/test_implementation_coupling",
+            "assertions, production-symbols",
+        ),
+        (
+            "correctness/test_determinism",
+            "uncontrolled-inputs, seeding-isolation",
+        ),
+    ] {
+        let output = record_with(
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source", "test-source"],
+        );
+        let message = format!(
+            "coverage for `{check}` is refused: evidence_required_missing:{check}: missing {missing}"
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(stderr(&output), format!("{message}\n"));
+        assert_eq!(envelope(&output)["error"]["message"], message);
+        assert_eq!(list(&fixture)["data"]["units"], serde_json::json!([]));
+    }
+}
