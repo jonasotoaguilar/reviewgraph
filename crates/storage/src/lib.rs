@@ -1760,19 +1760,42 @@ pub struct RelatedFindings {
 
 /// The finalization report one candidate's close carries.
 ///
-/// The report states what the engine recorded, not that a finding was challenged:
-/// publication and the independent challenge of resolved findings (FR-23) belong to
-/// W7. This store has no human-action closure seam; every applied transition is
-/// written by a reviewer claim's reconciliation. A finding whose latest applied
-/// closure has no reconciliation row behind it is therefore omitted from both
-/// sections, and a seam added later must give it its own section here.
+/// The findings are partitioned by verification state, and publication is derived
+/// from it instead of stored twice (D4): `pending` is the published findings — the
+/// ones a verifier confirmed statically or at runtime — `unverified` the ones nobody
+/// has challenged yet, `triage` the ones a challenge could not decide, and
+/// `rejected_count` how many challenges refuted. A finding that is not published is
+/// never counted in `pending`.
+///
+/// Every applied transition is written by a reviewer claim's reconciliation. A
+/// finding whose latest applied closure has no reconciliation row behind it is
+/// therefore omitted from both sections, and a seam added later must give it its own
+/// section here. A resolved finding's own challenge is FR-27's, carried by W7b, so a
+/// closure is reported as the reconciliation stated it and never re-judged by the
+/// verification state beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateFinalization {
     /// One row per check in scope: a stored unit with the state it has now, or a
     /// routed check nobody judged, which is `unreviewed` and never a pass.
     pub coverage: Vec<FinalizationCoverage>,
-    /// Findings in `open` or `needs_revalidation`, ordered by deduplication key.
+    /// Published findings in `open` or `needs_revalidation`, ordered by
+    /// deduplication key. Published means `static_verified` or `runtime_confirmed`.
     pub pending: Vec<FinalizationEntry>,
+    /// Findings in `open` or `needs_revalidation` that nobody has challenged yet, or
+    /// whose challenge is queued or running, ordered by deduplication key.
+    ///
+    /// These are not findings yet: `proposed` was never handed to a verifier and
+    /// `pending` is waiting for one, so a reader must not take them for confirmed.
+    pub unverified: Vec<FinalizationEntry>,
+    /// Findings in `open` or `needs_revalidation` whose challenge was `inconclusive`,
+    /// ordered by deduplication key: the triage section FR-23 S6 asks for.
+    pub triage: Vec<FinalizationEntry>,
+    /// How many lifecycle-open findings a challenge refuted: `rejected`, and
+    /// `runtime_refuted`, which is the runtime form of the same conclusion and is
+    /// counted with it instead of being shown as a finding. Their rows stay in the
+    /// store with the counterevidence that decided them; D4 forbids showing them as
+    /// findings, so this count is all the report says about them.
+    pub rejected_count: usize,
     /// Findings whose latest applied transition was an automatic `resolve` or
     /// `obsolete`, ordered by deduplication key.
     pub resolved: Vec<FinalizationEntry>,
@@ -2877,27 +2900,37 @@ impl Database {
         Ok(related)
     }
 
-    /// The finalization report of one candidate: what remains pending and what a
-    /// reconciliation closed automatically, each with the transition behind it.
+    /// The finalization report of one candidate: the published findings that remain
+    /// open, the ones nobody has challenged or a challenge could not decide, how many
+    /// a challenge refuted, and what a reconciliation closed automatically, each with
+    /// the transition behind it.
     ///
-    /// Pending means the finding is `open` or `needs_revalidation`. Automatically
-    /// resolved means its latest applied transition was `resolve` or `obsolete` and
-    /// that transition belongs to a reviewer claim's recorded reconciliation. A
-    /// refused `create` that names another candidate's finding is reported beside
-    /// them, because that candidate owns no row here and the orchestrator still has
-    /// to know the problem is tracked elsewhere.
+    /// A finding is lifecycle-open when it is `open` or `needs_revalidation`;
+    /// publication is derived from its verification state and never stored twice (D4).
+    /// An open finding that is `static_verified` or `runtime_confirmed` is published
+    /// and is `pending`; `proposed` and `pending` are `unverified`, because nobody has
+    /// challenged them or the challenge is still queued or running; `inconclusive` is
+    /// `triage` (FR-23 S6); and `rejected` and `runtime_refuted` are counted and shown
+    /// in no section. Automatically resolved means its latest applied transition was
+    /// `resolve` or `obsolete` and that transition belongs to a reviewer claim's
+    /// recorded reconciliation. A refused `create` that names another candidate's
+    /// finding is reported beside them, because that candidate owns no row here and
+    /// the orchestrator still has to know the problem is tracked elsewhere.
     ///
-    /// The report states what the engine recorded, not that a finding was
-    /// challenged: publication and the independent challenge of resolved findings
-    /// (FR-23) belong to W7. There is no human-action closure seam in this store, so
-    /// a finding closed by anything other than a reconciliation is omitted from both
-    /// sections; a later seam must give it its own section rather than counting it
-    /// as automatic.
+    /// The lifecycle side is unchanged: a closed finding is reported by its closure
+    /// whatever its verification state says, and the challenge a resolution itself
+    /// deserves is FR-27's, carried by W7b. There is no human-action closure seam in
+    /// this store, so a finding closed by anything other than a reconciliation is
+    /// omitted from the report's finding sections; a later seam must give it its own
+    /// section rather than counting it as automatic.
     pub fn finalization(&self, candidate: &str) -> Result<CandidateFinalization, Error> {
         let repository_id = self.repository.id;
         candidate_generation(&self.connection, repository_id, candidate)?;
         let coverage = self.finalization_coverage(repository_id, candidate)?;
         let mut pending = Vec::new();
+        let mut unverified = Vec::new();
+        let mut triage = Vec::new();
+        let mut rejected_count = 0;
         let mut resolved = Vec::new();
         for finding in candidate_findings(&self.connection, repository_id, candidate)? {
             let transition = latest_applied_transition(&self.connection, &finding.id)?;
@@ -2918,17 +2951,34 @@ impl Database {
                     transition,
                 });
             } else if matches!(finding.state.as_str(), "open" | "needs_revalidation") {
-                pending.push(FinalizationEntry {
+                let entry = FinalizationEntry {
                     finding,
                     transition,
-                });
+                };
+                match entry.finding.verification_status {
+                    VerificationStatus::StaticVerified | VerificationStatus::RuntimeConfirmed => {
+                        pending.push(entry);
+                    }
+                    VerificationStatus::Proposed | VerificationStatus::Pending => {
+                        unverified.push(entry);
+                    }
+                    VerificationStatus::Inconclusive => triage.push(entry),
+                    VerificationStatus::Rejected | VerificationStatus::RuntimeRefuted => {
+                        rejected_count += 1;
+                    }
+                }
             }
         }
         pending.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        unverified.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        triage.sort_by(|left, right| key_order(&left.finding, &right.finding));
         resolved.sort_by(|left, right| key_order(&left.finding, &right.finding));
         Ok(CandidateFinalization {
             coverage,
             pending,
+            unverified,
+            triage,
+            rejected_count,
             resolved,
             duplicates: candidate_duplicates(&self.connection, repository_id, candidate)?,
         })

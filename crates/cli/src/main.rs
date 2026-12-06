@@ -2346,11 +2346,27 @@ fn print_candidate_human(candidate: &CandidateReport) {
 
 /// The finalization report in readable form: how many findings each section holds,
 /// with the deduplication keys that identify them.
+///
+/// The two sections that are not findings say so in their own label, so a reader
+/// cannot take an unchallenged or inconclusive hypothesis for a confirmed finding. A
+/// rejected one is only counted: D4 forbids showing it as a finding.
 fn print_findings_human(report: &FindingsReport) {
-    println!("pending {}", report.pending.len());
+    println!("published {}", report.pending.len());
     for entry in &report.pending {
         println!("  {}", entry.deduplication_key);
     }
+    println!(
+        "unverified {} (not yet challenged: not findings)",
+        report.unverified.len()
+    );
+    for entry in &report.unverified {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!("triage {} (challenge inconclusive)", report.triage.len());
+    for entry in &report.triage {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!("rejected {}", report.rejected_count);
     println!(
         "resolved automatically {}",
         report.resolved_automatically.len()
@@ -3328,10 +3344,19 @@ impl From<&FinalizationCoverage> for FinalizationCoverageReport {
     }
 }
 
-/// The findings that remain pending and the ones reconciliation closed by itself.
+/// The findings a closed candidate's finalization reports, partitioned by whether a
+/// challenge published them.
+///
+/// `pending` holds only published findings; `unverified` holds the ones nobody has
+/// challenged yet, which are not findings yet; `triage` holds the ones a challenge
+/// could not decide; and `rejected_count` says how many a challenge refuted without
+/// showing any of them as a finding (D4).
 #[derive(Serialize)]
 struct FindingsReport {
     pending: Vec<FinalizationEntryReport>,
+    unverified: Vec<FinalizationEntryReport>,
+    triage: Vec<FinalizationEntryReport>,
+    rejected_count: usize,
     resolved_automatically: Vec<FinalizationEntryReport>,
     already_recorded_elsewhere: Vec<DuplicateElsewhereReport>,
 }
@@ -3344,6 +3369,17 @@ impl From<CandidateFinalization> for FindingsReport {
                 .into_iter()
                 .map(FinalizationEntryReport::from)
                 .collect(),
+            unverified: finalization
+                .unverified
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            triage: finalization
+                .triage
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            rejected_count: finalization.rejected_count,
             resolved_automatically: finalization
                 .resolved
                 .into_iter()
@@ -3360,15 +3396,18 @@ impl From<CandidateFinalization> for FindingsReport {
 
 /// One finding of the finalization report.
 ///
-/// The transition fields are null for a pending finding nothing was applied to. A
-/// finding that has one reports the operation, evidence, reason, commit and claim
-/// attempt of its latest applied transition; for a resolved or obsolete finding that
-/// transition is the one that closed it.
+/// `verification_status` is the state the report's section is derived from, so a
+/// reader of `pending`, `unverified` or `triage` sees why the entry is there. The
+/// transition fields are null for a finding nothing was applied to. A finding that
+/// has one reports the operation, evidence, reason, commit and claim attempt of its
+/// latest applied transition; for a resolved or obsolete finding that transition is
+/// the one that closed it.
 #[derive(Serialize)]
 struct FinalizationEntryReport {
     finding_id: String,
     deduplication_key: String,
     state: String,
+    verification_status: &'static str,
     title: String,
     symbols: Vec<String>,
     operation: Option<String>,
@@ -3394,6 +3433,7 @@ impl From<FinalizationEntry> for FinalizationEntryReport {
             finding_id: entry.finding.id,
             deduplication_key: entry.finding.deduplication_key,
             state: entry.finding.state,
+            verification_status: entry.finding.verification_status.as_str(),
             title: entry.finding.title,
             symbols: entry.finding.symbols,
             operation,

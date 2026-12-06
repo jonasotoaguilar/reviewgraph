@@ -913,6 +913,7 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
             "finding_id",
             "deduplication_key",
             "state",
+            "verification_status",
             "title",
             "symbols",
             "operation",
@@ -933,5 +934,222 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
         stored_verification(&database, &fixture.finding),
         "static_verified",
         "the stored verification state is what the report will read once it partitions"
+    );
+}
+
+/// Close the fixture's candidate and return the report body.
+fn close(fixture: &Fixture) -> Value {
+    let output = run(
+        fixture.path(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--reason",
+            "reporting",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    envelope(&output)
+}
+
+/// The close report's human form, for the same candidate and reason.
+fn close_human(fixture: &Fixture) -> String {
+    let output = run(
+        fixture.path(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--reason",
+            "reporting",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    stdout(&output)
+}
+
+/// The keys one finalization entry carries, in the order the report documents.
+fn entry_keys() -> BTreeSet<&'static str> {
+    BTreeSet::from([
+        "finding_id",
+        "deduplication_key",
+        "state",
+        "verification_status",
+        "title",
+        "symbols",
+        "operation",
+        "evidence_ids",
+        "reason",
+        "commit",
+        "attempt",
+    ])
+}
+
+/// Submit one decision and assert it was applied.
+fn apply(fixture: &Fixture, document: &Value) -> Value {
+    let output = verify(
+        fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    hypothesis_report(&output)
+}
+
+#[test]
+fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one_as_published() {
+    // A finding a create staged and nobody challenged is not a published finding.
+    let unverified = fixture();
+    let body = close(&unverified);
+    let findings = &body["data"]["findings"];
+    assert_eq!(
+        keys(findings),
+        BTreeSet::from([
+            "pending",
+            "unverified",
+            "triage",
+            "rejected_count",
+            "resolved_automatically",
+            "already_recorded_elsewhere",
+        ]),
+        "the findings report carries exactly the documented sections"
+    );
+    assert_eq!(findings["pending"], json!([]));
+    assert_eq!(findings["triage"], json!([]));
+    assert_eq!(findings["rejected_count"], json!(0));
+    let staged = findings["unverified"]
+        .as_array()
+        .expect("unverified findings");
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    assert_eq!(keys(&staged[0]), entry_keys());
+    assert_eq!(staged[0]["deduplication_key"], KEY);
+    assert_eq!(staged[0]["state"], "open");
+    assert_eq!(
+        staged[0]["verification_status"], "pending",
+        "a created finding is queued for its verify job"
+    );
+
+    // The human report labels the block so it cannot be taken for confirmed findings.
+    let text = close_human(&unverified);
+    for line in [
+        "published 0",
+        "unverified 1 (not yet challenged: not findings)",
+        "  missing-ownership-check",
+        "triage 0 (challenge inconclusive)",
+        "rejected 0",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+
+    // A confirmation through the real verify path publishes it.
+    let published = fixture();
+    let confirmation = decision(
+        &published.finding,
+        "confirmed",
+        &[&citation(&published.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let applied = apply(&published, &confirmation);
+    assert_eq!(applied["verification_status"], "static_verified");
+
+    let body = close(&published);
+    let findings = &body["data"]["findings"];
+    let pending = findings["pending"].as_array().expect("pending findings");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(keys(&pending[0]), entry_keys());
+    assert_eq!(pending[0]["deduplication_key"], KEY);
+    assert_eq!(pending[0]["verification_status"], "static_verified");
+    assert_eq!(findings["unverified"], json!([]));
+    assert_eq!(findings["triage"], json!([]));
+    assert_eq!(findings["rejected_count"], json!(0));
+
+    let text = close_human(&published);
+    for line in [
+        "published 1",
+        "  missing-ownership-check",
+        "unverified 0 (not yet challenged: not findings)",
+        "triage 0 (challenge inconclusive)",
+        "rejected 0",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+}
+
+#[test]
+fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
+    // FR-23 S6: what a verifier could not decide is triage, not a finding.
+    let undecided = fixture();
+    let inconclusive = decision(
+        &undecided.finding,
+        "inconclusive",
+        &[],
+        &[],
+        "no isolation backend is configured, so the runtime path cannot be tested",
+    );
+    let applied = apply(&undecided, &inconclusive);
+    assert_eq!(applied["verification_status"], "inconclusive");
+
+    let body = close(&undecided);
+    let findings = &body["data"]["findings"];
+    let triage = findings["triage"].as_array().expect("triage findings");
+    assert_eq!(triage.len(), 1, "{triage:?}");
+    assert_eq!(keys(&triage[0]), entry_keys());
+    assert_eq!(triage[0]["deduplication_key"], KEY);
+    assert_eq!(triage[0]["verification_status"], "inconclusive");
+    assert_eq!(findings["pending"], json!([]));
+    assert_eq!(findings["unverified"], json!([]));
+    assert_eq!(findings["rejected_count"], json!(0));
+
+    let text = close_human(&undecided);
+    for line in [
+        "published 0",
+        "unverified 0 (not yet challenged: not findings)",
+        "triage 1 (challenge inconclusive)",
+        "  missing-ownership-check",
+        "rejected 0",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+
+    // D4: a rejected hypothesis is retained in the store and shown nowhere.
+    let refused = fixture();
+    let rejection = decision(
+        &refused.finding,
+        "rejected",
+        &[],
+        &[&citation(&refused.head, "src/middleware.ts")],
+        "the global middleware enforces ownership before this handler",
+    );
+    let applied = apply(&refused, &rejection);
+    assert_eq!(applied["verification_status"], "rejected");
+
+    let body = close(&refused);
+    let findings = &body["data"]["findings"];
+    assert_eq!(findings["rejected_count"], json!(1));
+    assert_eq!(findings["pending"], json!([]));
+    assert_eq!(findings["unverified"], json!([]));
+    assert_eq!(findings["triage"], json!([]));
+    assert!(
+        !body["data"].to_string().contains(KEY),
+        "a rejected finding is shown nowhere in the report: {body}"
+    );
+    assert_eq!(
+        stored_verification(&database_path(&refused), &refused.finding),
+        "rejected",
+        "the rejected hypothesis is retained with its counterevidence"
+    );
+
+    let text = close_human(&refused);
+    assert!(text.contains("rejected 1"), "{text}");
+    assert!(
+        !text.contains(KEY),
+        "the human report shows no rejected finding: {text}"
     );
 }

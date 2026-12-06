@@ -13,8 +13,8 @@ use std::time::Duration;
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::symbol_id;
 use reviewgraph_storage::{
-    Candidate, Claim, Database, Error, Finding, Job, NewFinding, OpenCandidate, Reconciliation,
-    SCHEMA_VERSION, VerificationStatus, database_path,
+    Candidate, CandidateFinalization, Claim, Database, Error, Finding, Job, NewFinding,
+    OpenCandidate, Reconciliation, SCHEMA_VERSION, VerificationStatus, database_path,
 };
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -307,7 +307,8 @@ fn a_schema_fourteen_store_upgrades_in_place_and_proposes_its_legacy_findings() 
         "the store was upgraded where it lives instead of being replaced"
     );
 
-    // D7: a finding nobody challenged is `proposed`, never `static_verified`.
+    // D7: a finding nobody challenged is `proposed`, never `static_verified`, and the
+    // report shows it as unverified because it is not a published finding.
     let status: String = connection
         .query_row(
             "SELECT verification_status FROM findings WHERE deduplication_key = 'legacy'",
@@ -319,11 +320,15 @@ fn a_schema_fourteen_store_upgrades_in_place_and_proposes_its_legacy_findings() 
     let report = database
         .finalization(&fixture.candidate.id)
         .expect("read the finalization report");
-    assert_eq!(report.pending.len(), 1);
+    assert_eq!(report.unverified.len(), 1);
     assert_eq!(
-        report.pending[0].finding.verification_status,
+        report.unverified[0].finding.verification_status,
         VerificationStatus::Proposed,
         "the read type carries the status the migration gave the legacy row"
+    );
+    assert!(
+        report.pending.is_empty(),
+        "an unchallenged finding is never one of the published ones"
     );
 }
 
@@ -1260,4 +1265,546 @@ fn a_legacy_recorded_finding_stays_proposed_with_no_target() {
         "a finding nobody challenged was never handed to a job"
     );
     assert!(verify_jobs(&path).is_empty());
+}
+
+/// One `rg_verify_submit` document stating one decision about one hypothesis.
+fn decision<'a>(
+    hypothesis: &'a str,
+    settled: &'a str,
+    evidence: &[&'a str],
+    counterevidence: &[&'a str],
+    rationale: &'a str,
+) -> Document<'a> {
+    Document::Object(vec![
+        ("hypothesis_id", Document::Text(hypothesis)),
+        ("decision", Document::Text(settled)),
+        (
+            "evidence_ids",
+            Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()),
+        ),
+        ("preconditions", Document::Array(Vec::new())),
+        (
+            "counterevidence",
+            Document::Array(
+                counterevidence
+                    .iter()
+                    .map(|id| Document::Text(id))
+                    .collect(),
+            ),
+        ),
+        ("rationale", Document::Text(rationale)),
+    ])
+}
+
+/// One `resolve` of an existing finding, echoing the fingerprint it was shown.
+fn resolve<'a>(finding: &'a str, fingerprint: &'a str, evidence: &'a str) -> Document<'a> {
+    Document::Object(vec![
+        ("operation", Document::Text("resolve")),
+        ("finding", Document::Text(finding)),
+        ("fingerprint", Document::Text(fingerprint)),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text(evidence)]),
+        ),
+        ("reason", Document::Text("the guard is in place now")),
+    ])
+}
+
+/// Claim the next due job — the verify job a create queued — and check it is one.
+fn claim_verify(database: &mut Database) -> (Job, String) {
+    let (job, token) = claim_of(database);
+    assert_eq!(job.kind.split(':').next(), Some("verify"), "{job:?}");
+    (job, token)
+}
+
+/// Submit one decision about one hypothesis to the claimed verify job.
+fn submit_decision(
+    database: &mut Database,
+    review: &Review,
+    job: &Job,
+    token: &str,
+    document: &Document<'_>,
+) -> reviewgraph_storage::Verification {
+    database
+        .verify(review.repo(), &job.id, token, document)
+        .expect("apply the verifier decision")
+}
+
+/// The deduplication keys one finalization section holds, in report order.
+fn keys_of(report: &CandidateFinalization, section: &str) -> Vec<String> {
+    let entries = match section {
+        "pending" => &report.pending,
+        "unverified" => &report.unverified,
+        "triage" => &report.triage,
+        "resolved" => &report.resolved,
+        other => panic!("no finalization section `{other}`"),
+    };
+    entries
+        .iter()
+        .map(|entry| entry.finding.deduplication_key.clone())
+        .collect()
+}
+
+#[test]
+fn a_created_finding_is_unverified_until_a_verifier_confirms_it() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("hypothesis", &symbol, &cited)],
+    );
+
+    // D4: a finding nobody has challenged yet is not published, so it is not one of
+    // the report's `pending` findings either.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert!(report.pending.is_empty(), "{:?}", report.pending);
+    assert_eq!(keys_of(&report, "unverified"), ["hypothesis"]);
+    assert_eq!(
+        report.unverified[0].finding.verification_status,
+        VerificationStatus::Pending,
+        "a created finding is queued for its verify job"
+    );
+    assert!(report.triage.is_empty());
+    assert_eq!(report.rejected_count, 0);
+
+    // The real verify path is what publishes it.
+    let published = report.unverified[0].finding.id.clone();
+    let (job, token) = claim_verify(&mut database);
+    let verification = submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &published,
+            "confirmed",
+            &[&cited],
+            &[],
+            "the ownership check covers every path the change reaches",
+        ),
+    );
+    assert_eq!(
+        verification.outcomes[0].outcome,
+        reviewgraph_storage::VerificationOutcome::Applied
+    );
+
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization again");
+    assert_eq!(keys_of(&report, "pending"), ["hypothesis"]);
+    assert_eq!(report.pending[0].finding.id, published);
+    assert_eq!(
+        report.pending[0].finding.verification_status,
+        VerificationStatus::StaticVerified
+    );
+    assert!(report.unverified.is_empty(), "{:?}", report.unverified);
+    assert!(report.triage.is_empty());
+    assert_eq!(report.rejected_count, 0);
+}
+
+#[test]
+fn an_inconclusive_challenge_is_reported_as_triage() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("undecided", &symbol, &cited)],
+    );
+    let finding = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization")
+        .unverified[0]
+        .finding
+        .id
+        .clone();
+    let (job, token) = claim_verify(&mut database);
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &finding,
+            "inconclusive",
+            &[],
+            &[],
+            "no runtime harness exists, so the guard cannot be observed",
+        ),
+    );
+
+    // FR-23 S6: an inconclusive hypothesis is triage, never a confirmed finding.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(keys_of(&report, "triage"), ["undecided"]);
+    assert_eq!(
+        report.triage[0].finding.verification_status,
+        VerificationStatus::Inconclusive
+    );
+    assert!(report.pending.is_empty(), "{:?}", report.pending);
+    assert!(report.unverified.is_empty(), "{:?}", report.unverified);
+    assert_eq!(report.rejected_count, 0);
+}
+
+#[test]
+fn a_rejected_or_runtime_refuted_finding_is_counted_and_shown_nowhere() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("refused", &symbol, &cited)],
+    );
+    let rejected = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization")
+        .unverified[0]
+        .finding
+        .id
+        .clone();
+    let (job, token) = claim_verify(&mut database);
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &rejected,
+            "rejected",
+            &[],
+            &[&cited],
+            "the global middleware enforces ownership before this handler",
+        ),
+    );
+
+    // D4: a rejected finding stays in the store with its counterevidence and is
+    // shown in no section; only its count is reported.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(report.rejected_count, 1);
+    assert!(report.pending.is_empty(), "{:?}", report.pending);
+    assert!(report.unverified.is_empty(), "{:?}", report.unverified);
+    assert!(report.triage.is_empty(), "{:?}", report.triage);
+    assert!(report.resolved.is_empty(), "{:?}", report.resolved);
+    assert_eq!(
+        stored_status(&database, &rejected),
+        VerificationStatus::Rejected,
+        "the refused hypothesis is retained, not deleted"
+    );
+
+    // `runtime_refuted` is the runtime form of a rejection. D6 keeps the engine from
+    // writing it, so the report's read of it is measured through the column itself.
+    let refuted = database
+        .record_finding(&NewFinding {
+            candidate: &review.candidate.id,
+            deduplication_key: "refuted-at-runtime",
+            state: "open",
+            first_seen_commit: &review.head,
+            evidence_fingerprint: "fingerprint-refuted-at-runtime",
+            title: "refuted at runtime finding",
+            detail: "evidence for refuted-at-runtime",
+            symbols: &[symbol.as_str()],
+        })
+        .expect("record the finding");
+    {
+        let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+        connection
+            .execute(
+                "UPDATE findings SET verification_status = 'runtime_refuted' WHERE id = ?1",
+                [&refuted.id],
+            )
+            .expect("set the runtime state the engine cannot write yet");
+    }
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(
+        report.rejected_count, 2,
+        "a runtime refutation is counted with a rejection and shown nowhere"
+    );
+    assert!(report.pending.is_empty(), "{:?}", report.pending);
+    assert!(report.unverified.is_empty(), "{:?}", report.unverified);
+    assert!(report.triage.is_empty(), "{:?}", report.triage);
+}
+
+/// The verification state one finding row holds.
+fn stored_status(database: &Database, finding: &str) -> VerificationStatus {
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store");
+    let verification: String = connection
+        .query_row(
+            "SELECT verification_status FROM findings WHERE id = ?1",
+            [finding],
+            |row| row.get(0),
+        )
+        .expect("read the finding row");
+    VerificationStatus::parse(&verification).expect("a schema value parses")
+}
+
+#[test]
+fn a_recorded_finding_nobody_challenged_is_unverified() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let mut database = Database::open(review.repo()).expect("open store");
+    // D7: a finding stored without a challenge was never verified, so it is shown
+    // as unverified with the state the store recorded for it.
+    let recorded = database
+        .record_finding(&NewFinding {
+            candidate: &review.candidate.id,
+            deduplication_key: "legacy",
+            state: "open",
+            first_seen_commit: &review.head,
+            evidence_fingerprint: "fingerprint-legacy",
+            title: "legacy finding",
+            detail: "evidence for legacy",
+            symbols: &[symbol.as_str()],
+        })
+        .expect("record the finding");
+    assert_eq!(recorded.verification_status, VerificationStatus::Proposed);
+
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(keys_of(&report, "unverified"), ["legacy"]);
+    assert_eq!(
+        report.unverified[0].finding.verification_status,
+        VerificationStatus::Proposed
+    );
+    assert!(report.pending.is_empty(), "{:?}", report.pending);
+    assert!(report.triage.is_empty(), "{:?}", report.triage);
+    assert_eq!(report.rejected_count, 0);
+}
+
+#[test]
+fn a_verified_finding_a_reconciliation_resolves_stays_in_the_resolved_section() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("settled", &symbol, &cited)],
+    );
+    let settled = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization")
+        .unverified[0]
+        .finding
+        .id
+        .clone();
+    let (job, token) = claim_verify(&mut database);
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &settled,
+            "confirmed",
+            &[&cited],
+            &[],
+            "the ownership check covers every path the change reaches",
+        ),
+    );
+
+    // A later reviewer resolves the finding the read showed it, at a commit that
+    // moved the definition the finding was recorded against.
+    write(review.repo(), "src/api.ts", REVIEW_HEAD_AGAIN);
+    let head = commit(review.repo(), "second head");
+    let closing = citation(&head);
+    let (job, token) = claim_lens(
+        &mut database,
+        review.repo(),
+        &review.candidate.id,
+        &head,
+        "review.correctness",
+    );
+    let related = database
+        .related_findings(review.repo(), &job.id, &token)
+        .expect("read the related history");
+    let shown = related
+        .findings
+        .iter()
+        .find(|finding| finding.deduplication_key == "settled")
+        .expect("the verified finding is history this read shows")
+        .evidence_fingerprint
+        .clone();
+    let reconciliation = reconcile_as(
+        &mut database,
+        review.repo(),
+        &job,
+        &token,
+        vec![resolve("settled", &shown, &closing)],
+    );
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
+
+    // The resolved section keeps exactly the logic it had: lifecycle closure is
+    // reported as itself, and the verification state rides along unread.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(keys_of(&report, "resolved"), ["settled"]);
+    assert_eq!(report.resolved[0].finding.state, "resolved");
+    assert_eq!(
+        report.resolved[0].finding.verification_status,
+        VerificationStatus::StaticVerified
+    );
+    assert_eq!(
+        report.resolved[0]
+            .transition
+            .as_ref()
+            .expect("the closure transition")
+            .operation,
+        "resolve"
+    );
+    assert!(report.pending.is_empty(), "{:?}", report.pending);
+    assert!(report.unverified.is_empty(), "{:?}", report.unverified);
+    assert!(report.triage.is_empty(), "{:?}", report.triage);
+    assert_eq!(report.rejected_count, 0);
+}
+
+#[test]
+fn each_finalization_section_is_ordered_by_deduplication_key() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    let id_of = |database: &Database, key: &str| {
+        database
+            .finalization(&review.candidate.id)
+            .expect("read the finalization")
+            .unverified
+            .iter()
+            .find(|entry| entry.finding.deduplication_key == key)
+            .unwrap_or_else(|| panic!("no unverified finding keyed `{key}`"))
+            .finding
+            .id
+            .clone()
+    };
+
+    // Every decision is submitted in an order that is not the key order.
+    reconcile(
+        &mut database,
+        &review,
+        vec![
+            create("zeta", &symbol, &cited),
+            create("alpha", &symbol, &cited),
+        ],
+    );
+    let (zeta, alpha) = (id_of(&database, "zeta"), id_of(&database, "alpha"));
+    let (job, token) = claim_verify(&mut database);
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &zeta,
+            "confirmed",
+            &[&cited],
+            &[],
+            "the ownership check covers every path the change reaches",
+        ),
+    );
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &alpha,
+            "inconclusive",
+            &[],
+            &[],
+            "no runtime harness exists, so the guard cannot be observed",
+        ),
+    );
+
+    let (job, token) = claim_lens(
+        &mut database,
+        review.repo(),
+        &review.candidate.id,
+        &review.head,
+        "review.correctness",
+    );
+    reconcile_as(
+        &mut database,
+        review.repo(),
+        &job,
+        &token,
+        vec![
+            create("mike", &symbol, &cited),
+            create("bravo", &symbol, &cited),
+        ],
+    );
+    let (mike, bravo) = (id_of(&database, "mike"), id_of(&database, "bravo"));
+    let (job, token) = claim_verify(&mut database);
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &mike,
+            "confirmed",
+            &[&cited],
+            &[],
+            "the ownership check covers every path the change reaches",
+        ),
+    );
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &bravo,
+            "rejected",
+            &[],
+            &[&cited],
+            "the global middleware enforces ownership before this handler",
+        ),
+    );
+
+    let (job, token) = claim_lens(
+        &mut database,
+        review.repo(),
+        &review.candidate.id,
+        &review.head,
+        "review.resilience",
+    );
+    reconcile_as(
+        &mut database,
+        review.repo(),
+        &job,
+        &token,
+        vec![
+            create("echo", &symbol, &cited),
+            create("delta", &symbol, &cited),
+        ],
+    );
+
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(keys_of(&report, "pending"), ["mike", "zeta"]);
+    assert_eq!(keys_of(&report, "unverified"), ["delta", "echo"]);
+    assert_eq!(keys_of(&report, "triage"), ["alpha"]);
+    assert_eq!(report.rejected_count, 1);
 }
