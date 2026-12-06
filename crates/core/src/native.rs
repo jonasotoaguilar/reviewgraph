@@ -731,8 +731,9 @@ pub mod secrets {
             );
             if !self.unreadable.is_empty() {
                 summary.push_str(&format!(
-                    "; {} of the change's scannable file(s) carry no readable text",
-                    self.unreadable.len()
+                    "; {} of the change's scannable file(s) carry no readable text: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", ")
                 ));
             }
             summary
@@ -756,7 +757,9 @@ pub mod secrets {
     /// Scan the committed text of one file, reporting each shape once.
     ///
     /// The value itself never leaves this function: a hit keeps the rule, the place and
-    /// the mask.
+    /// the mask. A private key header with no `END` line is itself the finding — the
+    /// block claims a key and never closes it — so its hit covers the header line alone
+    /// and the scan carries on after it.
     pub fn scan_file(path: &str, file_kind: SecretFileKind, text: &str) -> Vec<SecretHit> {
         let lines: Vec<&str> = text
             .lines()
@@ -773,11 +776,16 @@ pub mod secrets {
             let end = (index + 1..lines.len())
                 .find(|&other| is_private_key_end(lines[other]))
                 .unwrap_or(index);
-            let body: Vec<&str> = lines[index + 1..end]
-                .iter()
-                .map(|line| line.trim())
-                .filter(|line| !line.is_empty())
-                .collect();
+            let body: Vec<&str> = if end > index {
+                lines[index + 1..end]
+                    .iter()
+                    .map(|line| line.trim())
+                    .filter(|line| !line.is_empty())
+                    .collect()
+            } else {
+                // No `END` line follows the header inside this file.
+                Vec::new()
+            };
             // The digest is over the key material, so the same key block keeps its
             // mask wherever its header and footer sit.
             let material = if body.is_empty() {

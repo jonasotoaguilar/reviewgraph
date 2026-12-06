@@ -903,3 +903,112 @@ fn a_second_run_at_the_same_commit_adds_no_finding_and_says_so() {
         "the deduplication key keeps one row per hit"
     );
 }
+
+/// Bytes that are not UTF-8 text, so the committed-tree reader cannot read the file.
+const NOT_TEXT: &[u8] = b"\x00\x01\x02binary\xff\xfe";
+
+fn write_bytes(repo: &Path, path: &str, contents: &[u8]) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+#[test]
+fn an_unreadable_file_leaves_the_run_a_successful_report() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\n// one more line\n",
+    );
+    write(
+        repo,
+        "config/prod.env",
+        &format!("AWS_ACCESS_KEY_ID={FAKE_AWS_KEY}\n"),
+    );
+    git(repo, &["add", "-f", "--", "config/prod.env"]);
+    commit(repo, "add a credential");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let first = run(
+        repo,
+        &["analysis", "run", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+
+    // The branch moves on and the change grows a file that is not text at all.
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\n// two more lines\n",
+    );
+    write_bytes(repo, "data.bin", NOT_TEXT);
+    git(repo, &["add", "-f", "--", "data.bin"]);
+    commit(repo, "add a binary file");
+    let second = run(
+        repo,
+        &["analysis", "run", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "a successful report with an unreadable file is not a runtime failure: {}",
+        stderr(&second)
+    );
+    assert_eq!(stderr(&second), "");
+    let report = envelope(&second);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["warnings"], json!([]));
+    let secrets = modules(&report)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "completed");
+    assert_eq!(secrets["scan"]["findings"], json!(1));
+    assert_eq!(secrets["scan"]["new_findings"], json!(0));
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("the run states what it did");
+    assert!(reason.contains("data.bin"), "{reason}");
+    let findings = secrets["findings"]
+        .as_array()
+        .expect("the run lists its findings");
+    assert_eq!(findings.len(), 1, "the credential is still reported");
+    assert_eq!(findings[0]["path"], "config/prod.env");
+    assert_eq!(findings[0]["new"], false);
+
+    // The close report shows the module honestly instead of a failed run.
+    let closed = run(
+        repo,
+        &["candidate", "close", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let printed = closed.stdout.clone();
+    let closed = envelope(&closed);
+    let secrets = closed["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(secrets["status"], "completed");
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("the close report states what the module did");
+    assert!(reason.contains("data.bin"), "{reason}");
+    assert!(
+        !String::from_utf8_lossy(&printed).contains("missing_finding"),
+        "no judgement is refused: {}",
+        String::from_utf8_lossy(&printed)
+    );
+}

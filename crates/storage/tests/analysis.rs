@@ -1091,3 +1091,284 @@ fn a_rerun_at_the_same_commit_adds_no_finding_and_states_what_it_did() {
         "the masked identifier is stable for the same value at the same place"
     );
 }
+
+/// Bytes that are not UTF-8 text, so the committed-tree reader cannot read the file.
+const NOT_TEXT: &[u8] = b"\x00\x01\x02binary\xff\xfe";
+
+/// One file a change commits: text, or raw bytes the module cannot read.
+enum Change<'a> {
+    Text(&'a str, &'a str),
+    Bytes(&'a str, &'a [u8]),
+}
+
+fn write_bytes(repo: &Path, path: &str, contents: &[u8]) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+/// Commit `changed` on top of the current head, and report the new head.
+fn commit_changes(repo: &Path, changed: &[Change<'_>]) -> String {
+    for change in changed {
+        match change {
+            Change::Text(path, contents) => {
+                write(repo, path, contents);
+                git(repo, &["add", "-f", "--", path]);
+            }
+            Change::Bytes(path, contents) => {
+                write_bytes(repo, path, contents);
+                git(repo, &["add", "-f", "--", path]);
+            }
+        }
+    }
+    commit(repo, "change")
+}
+
+/// A repository whose base carries `base` and whose change commits exactly `changed`.
+fn repository_of(base: &[(&str, &str)], changed: &[Change<'_>]) -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    for (path, contents) in base {
+        write(repo, path, contents);
+        git(repo, &["add", "-f", "--", path]);
+    }
+    let base = commit(repo, "base");
+    let head = commit_changes(repo, changed);
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_change_whose_only_scannable_file_is_unreadable_reports_unsupported_and_names_it() {
+    let fixture = repository_of(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[Change::Bytes("data.bin", NOT_TEXT)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("an unreadable file is reported, not a runtime failure");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Unsupported);
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(
+        reason.contains("data.bin"),
+        "the reason names the unreadable path: {reason}"
+    );
+    assert!(reason.contains("no readable text"), "{reason}");
+    assert_eq!(secrets.scan.as_ref().map(|scan| scan.files_read), Some(0));
+    assert!(
+        secrets.module.judgements.is_empty(),
+        "nothing was read, so nothing is judged"
+    );
+    assert!(finding_rows(&path).is_empty());
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units")
+            .is_empty(),
+        "an unreadable path keeps its check unreviewed instead of passing it"
+    );
+    assert_eq!(
+        recorded_result(&path, "secrets").0.as_deref(),
+        Some("unsupported"),
+        "the result is recorded so the close report shows it"
+    );
+}
+
+#[test]
+fn a_scan_that_cannot_rest_on_a_finding_does_not_claim_a_failure() {
+    // The credential arrives with the first change and the branch moves on: the next
+    // run still hits it, but its finding was first seen at the earlier commit, so a
+    // `failed` judgement at the new head has no finding of its own to rest on.
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    let credential = commit_changes(
+        repo,
+        &[
+            Change::Text(
+                "lib.ts",
+                "export function value() { return 1; }\n// one more line\n",
+            ),
+            Change::Text("config/prod.env", &env_file()),
+        ],
+    );
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    let mut database = Database::open(repo).expect("open store");
+    let path = database.path().to_path_buf();
+    let first = database
+        .run_analysis(&candidate.id)
+        .expect("run the analysis at the first change");
+    let first = run_of(&first, ModuleId::Secrets);
+    assert_eq!(
+        first.scan.as_ref().map(|scan| scan.new_findings),
+        Some(1),
+        "the credential is reported at the commit that added it"
+    );
+
+    // The branch moves on and the change grows a file the reader cannot read.
+    let head = commit_changes(
+        repo,
+        &[
+            Change::Text(
+                "lib.ts",
+                "export function value() { return 1; }\n// two more lines\n",
+            ),
+            Change::Bytes("data.bin", NOT_TEXT),
+        ],
+    );
+    let runs = database
+        .run_analysis(&candidate.id)
+        .expect("the run reports instead of refusing its own judgement");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert_eq!(secrets.commit, head);
+    let scan = secrets
+        .scan
+        .as_ref()
+        .expect("a completed run states what it read");
+    assert_eq!(
+        (scan.findings, scan.new_findings),
+        (1, 0),
+        "the credential is still hit and is not reported again"
+    );
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("data.bin"),
+        "the reason names the unreadable path: {reason}"
+    );
+    assert!(
+        reason.contains("earlier commit"),
+        "the reason states why no judgement was recorded: {reason}"
+    );
+    assert!(
+        secrets.module.judgements.is_empty(),
+        "a failure the store cannot rest on is not claimed"
+    );
+
+    // The finding is unchanged: it still belongs to the commit that introduced it.
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "one finding per hit: {rows:?}");
+    assert_eq!(rows[0].4, credential, "the finding keeps its first commit");
+    // And the judgement recorded at that commit still stands.
+    let units = database
+        .coverage_state(&candidate.id)
+        .expect("read the coverage units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the earlier judgement is still the unit");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(
+        unit.judgement.judged_commit, credential,
+        "the unit keeps judging the commit its finding was first seen at"
+    );
+    assert_eq!(unit.state, CoverageState::Current);
+}
+
+#[test]
+fn a_credential_beside_an_unreadable_file_is_still_reported_unchanged() {
+    let fixture = repository_of(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            Change::Text("lib.ts", "export function value() { return 3; }\n"),
+            Change::Text("config/prod.env", &env_file()),
+            Change::Bytes("data.bin", NOT_TEXT),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("an unreadable file never fails the run");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("scanned 2 file(s) (1 source, 1 config, 0 artifact): 1 finding(s), 1 new"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("data.bin"),
+        "the reason names the unreadable path: {reason}"
+    );
+    assert_eq!(
+        secrets.findings.len(),
+        1,
+        "the credential is still reported"
+    );
+    assert_eq!(
+        secrets
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| (judgement.check.as_str(), judgement.outcome.as_str()))
+            .collect::<Vec<_>>(),
+        [("security/secret_exposure", "failed")]
+    );
+
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "one finding per hit: {rows:?}");
+    let (key, _title, detail, status, first_seen) = &rows[0];
+    assert!(key.contains("secrets/aws_access_key_id"), "{key}");
+    assert!(key.contains("config/prod.env"), "{key}");
+    assert_eq!(status, "proposed");
+    assert_eq!(first_seen, &fixture.head);
+    for line in [
+        "rule: secrets/aws_access_key_id",
+        "path: config/prod.env",
+        "lines: 1-1",
+        "identifier: aws_access_key_id#",
+    ] {
+        assert!(detail.contains(line), "`{detail}` carries `{line}`");
+    }
+    assert!(!detail.contains(FAKE_AWS_KEY), "{detail}");
+}

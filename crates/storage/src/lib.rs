@@ -4453,7 +4453,9 @@ impl Database {
     /// - the module records its judgement of `security/secret_exposure` through
     ///   [`Self::record_coverage`], so it passes the same gate a reviewer's does: a hit
     ///   is `failed` and a clean scan `passed`, each resting on the check's own
-    ///   evidence label;
+    ///   evidence label. A hit whose finding this candidate already carries from an
+    ///   earlier commit is reported, not judged again: a failure rests on a finding at
+    ///   the judged commit, and the module never states one it cannot rest on;
     /// - the result — including the counts it read — is recorded with the module's
     ///   version, so the coverage unit is current rather than stale (D7).
     ///
@@ -4601,7 +4603,13 @@ impl Database {
             Outcome::Failed
         };
         // The judgement is the module's own: its check, its outcome and the evidence its
-        // record declares, so it passes the same gate a reviewer's submission does.
+        // record declares, so it passes the same gate a reviewer's submission does. A
+        // failure states that a defect exists, so it rests on a finding of this candidate
+        // at the commit being judged: a hit whose finding was first seen at an earlier
+        // commit is already reported, and judging it again here is a claim the gate
+        // refuses (W7). The module states that rather than failing the run.
+        let rests_on_finding = outcome != Outcome::Failed
+            || self.candidate_has_finding(&candidate.id, scan.commit())?;
         let judgement = ModuleJudgement {
             check: "security/secret_exposure".to_owned(),
             outcome,
@@ -4609,26 +4617,33 @@ impl Database {
             reason: None,
             missing: None,
         };
-        let reason = scan.summary(new_findings);
+        let mut reason = scan.summary(new_findings);
+        if !rests_on_finding {
+            reason.push_str(
+                "; every hit is already recorded as a finding first seen at an earlier commit, so this run judges nothing",
+            );
+        }
         let mut module = self.record_analysis_result(
             ModuleId::Secrets.as_str(),
             ModuleStatus::Completed.as_str(),
             Some(&reason),
         )?;
-        let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
-        self.record_coverage(
-            &candidate.id,
-            &judgement.check,
-            scan.commit(),
-            CoverageSubmission {
-                outcome: outcome.as_str(),
-                evidence: &evidence,
-                reason: None,
-                missing: None,
-                historical: false,
-            },
-        )?;
-        module.judgements = vec![judgement];
+        if rests_on_finding {
+            let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
+            self.record_coverage(
+                &candidate.id,
+                &judgement.check,
+                scan.commit(),
+                CoverageSubmission {
+                    outcome: outcome.as_str(),
+                    evidence: &evidence,
+                    reason: None,
+                    missing: None,
+                    historical: false,
+                },
+            )?;
+            module.judgements = vec![judgement];
+        }
         Ok(NativeAnalysisRun {
             module,
             commit: scan.commit().to_owned(),

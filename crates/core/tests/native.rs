@@ -343,6 +343,73 @@ fn every_rule_reports_the_rule_id_the_path_and_its_line_range() {
     }
 }
 
+/// A header with no `END` line is itself the finding: the block claims a private key
+/// and never closes, so the hit is that one line and the scan continues after it.
+#[test]
+fn a_private_key_block_with_no_end_line_is_one_hit_on_its_own_line() {
+    let text = format!(
+        "export const a = 1;\n-----BEGIN RSA PRIVATE KEY-----\naws_access_key_id = {AWS_KEY}\n"
+    );
+    let hits = scan_file("src.ts", SecretFileKind::Source, &text);
+    assert_eq!(
+        hits.iter()
+            .filter(|hit| hit.rule_id() == "secrets/private_key_block")
+            .count(),
+        1,
+        "the unterminated header is one hit for its rule: {hits:?}"
+    );
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [
+            ("secrets/private_key_block", 2, 2),
+            ("secrets/aws_access_key_id", 3, 3),
+        ],
+        "the block covers its header line alone, and the scan continues after it"
+    );
+    assert_eq!(
+        hits[0].masked,
+        mask("private_key_block", "-----BEGIN RSA PRIVATE KEY-----"),
+        "the material is the header line"
+    );
+}
+
+#[test]
+fn an_unterminated_private_key_header_is_a_hit_wherever_it_ends_the_file() {
+    for (what, text, line) in [
+        (
+            "the header is the last line",
+            "export const a = 1;\n-----BEGIN RSA PRIVATE KEY-----\n",
+            2,
+        ),
+        (
+            "the header is the last line and carries no newline",
+            "export const a = 1;\n-----BEGIN RSA PRIVATE KEY-----",
+            2,
+        ),
+        (
+            "the file is only the header",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            1,
+        ),
+        (
+            "the file is only the header and carries no newline",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            1,
+        ),
+    ] {
+        let hits = scan_file("certs/server.pem", SecretFileKind::Source, text);
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+                .collect::<Vec<_>>(),
+            [("secrets/private_key_block", line, line)],
+            "{what}: one hit on the header's own line"
+        );
+    }
+}
+
 #[test]
 fn a_hit_carries_no_part_of_the_value_it_masks() {
     let hits = scan_file("config/prod.env", SecretFileKind::Config, &every_shape());
