@@ -862,3 +862,18 @@ fn a_value_repeated_on_one_line_is_one_finding_and_two_values_are_two() {
         "and therefore by their deduplication keys"
     );
 }
+
+/// A block whose footer sits on the header's own line, or on the next one, keeps
+/// an exact range: the footer is searched for, never assumed.
+#[test]
+fn bodyless_private_key_boundaries_have_exact_ranges() {
+    let header = "-----BEGIN RSA PRIVATE KEY-----";
+    let footer = "-----END RSA PRIVATE KEY-----";
+    for (separator, expected_end) in [(" ", 1), ("\n", 2)] {
+        let text = format!("{header}{separator}{footer}\n");
+        let hits = scan_file("certs/server.dat", SecretFileKind::Artifact, &text);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id(), "secrets/private_key_block");
+        assert_eq!((hits[0].line_start, hits[0].line_end), (1, expected_end));
+    }
+}

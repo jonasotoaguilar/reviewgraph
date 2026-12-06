@@ -69,6 +69,15 @@ Two deliveries.
 - T1 — delivered `62d6766`. Schema sixteen, the registry with the documented defaults, the five-status lifecycle, `analysis status|enable|disable`, and a module section in the close report. Three migration-rewind fixtures gained one `DROP TABLE` each, the project's own convention; no assertion changed.
 - T2 — delivered `96bc1f5`, then fixed in `b08875e` after the independent verification found two defects. A BEGIN header with no END line panicked the scanner: it is now one hit on its own line. A rescan whose every hit was found at an earlier commit recorded a failing judgement the coverage gate correctly refused, which turned the whole run into a runtime failure: the module now records that judgement only when it rests on a finding first seen at the scanned commit, and otherwise reports `completed` and says why. The unreadable paths are named in the reason, not only counted.
 
+## Verification
+
+- Round 1 (behaviour, binaries built from `git archive`): lifecycle rows and a redacted finding; found two defects — a panic on an unterminated key header, and a rescan of already-recorded hits producing a coverage refusal.
+- Round 2: found four — PEM labels not matching, assignment rule ignoring artifacts and quoted JSON keys, a module reporting `completed` while its scan was stale, and a disabled module keeping its verdict current.
+- Round 3: found two — a later matching footer rescuing a mismatched one, and a change to source or data not staling the judgement (only configuration did).
+- Round 4: found two — a non-private-key footer being skipped, and another candidate's run reviving this one's invalidated verdict; the fix moved the module facts onto the coverage unit.
+- Round 5: found three — the close report using the repository's module status, a unit with unrecorded module facts reading current, and a store from an earlier build of schema sixteen failing with a bare SQL error.
+- Final round: every row passed, including a store from the earlier build refused at open with the missing column, the claimed version and the file to delete.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.

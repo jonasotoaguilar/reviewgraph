@@ -1526,3 +1526,65 @@ fn a_store_from_an_earlier_build_of_sixteen_is_refused_with_the_remedy_not_a_sql
         "the refusal wrote nothing to the store it could not open"
     );
 }
+
+/// A close reads its own candidate's unit version, never another candidate's
+/// result, and an unknown version is never current.
+#[test]
+fn a_close_reads_its_own_unit_version_after_another_candidate_runs() {
+    let fixture = two_candidates();
+    let repo = fixture.repo();
+    for id in [&fixture.a, &fixture.b] {
+        let result = run(repo, &["analysis", "run", "--candidate", id, "--json"]);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert_eq!(coverage_state_of(repo, id).0, "current");
+    }
+
+    let store = reviewgraph_storage::database_path(fixture.repo()).expect("resolve the store");
+    let connection = rusqlite::Connection::open(&store).expect("open the store");
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE coverage_units SET module_version = module_version - 1 \
+                 WHERE candidate_id = ?1",
+                [&fixture.a],
+            )
+            .expect("age one candidate's unit version"),
+        1
+    );
+    drop(connection);
+
+    assert_eq!(coverage_state_of(repo, &fixture.b).0, "current");
+    let (state, reason) = coverage_state_of(repo, &fixture.a);
+    assert_eq!(state, "stale", "{reason}");
+    assert!(
+        reason.contains("version 4 is declared, 3 was recorded"),
+        "{reason}"
+    );
+    for (id, expected) in [(&fixture.a, "stale"), (&fixture.b, "completed")] {
+        let result = run(repo, &["candidate", "close", "--candidate", id, "--json"]);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        let row = close_module(&envelope(&result), "secrets");
+        assert_eq!(row["status"], expected, "{row}");
+        assert_eq!(row["repository"]["status"], "completed", "{row}");
+        if expected == "stale" {
+            assert!(
+                row["reason"]
+                    .as_str()
+                    .expect("a stale module states why")
+                    .ends_with(&reason),
+                "{row}"
+            );
+        }
+    }
+
+    let connection = rusqlite::Connection::open(&store).expect("open the store");
+    connection
+        .execute(
+            "UPDATE coverage_units SET module_version = NULL, module_invalidated_reason = NULL \
+             WHERE candidate_id = ?1",
+            [&fixture.a],
+        )
+        .expect("forget the unit's module facts");
+    drop(connection);
+    assert_eq!(coverage_state_of(repo, &fixture.a).0, "stale");
+}
