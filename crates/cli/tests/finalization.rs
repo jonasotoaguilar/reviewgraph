@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::symbol_id;
-use reviewgraph_storage::{Candidate, Claim, Database, Finding, Job, NewFinding, OpenCandidate};
+use reviewgraph_storage::{
+    Candidate, Claim, CoverageSubmission, Database, Finding, Job, NewFinding, OpenCandidate,
+};
 use serde_json::Value;
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -50,6 +52,11 @@ fn write(repo: &Path, path: &str, contents: &str) {
     let path = repo.join(path);
     fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
     fs::write(path, contents).expect("write fixture file");
+}
+
+/// The commit a branch is pinned at now.
+fn latest_commit(repo: &Path) -> String {
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
 }
 
 fn run(repo: &Path, args: &[&str]) -> Output {
@@ -642,6 +649,138 @@ fn close_reports_pending_and_automatically_resolved_findings_with_evidence() {
 }
 
 #[test]
+fn close_reports_each_checks_coverage_beside_the_findings() {
+    let fixture = fixture();
+    let seeded = seed(&fixture);
+    {
+        let mut database = fixture.database();
+        database
+            .record_coverage(
+                &fixture.candidate.id,
+                "correctness/behavior_contract",
+                &fixture.head,
+                CoverageSubmission {
+                    outcome: "passed",
+                    evidence: &["intended-vs-observed"],
+                    reason: None,
+                    missing: None,
+                    historical: false,
+                },
+            )
+            .expect("record a passing judgement");
+    }
+
+    // A later commit changes the symbol the passing judgement depended on, so that
+    // unit is stale at the pinned head. The SLO judgement is made at the new head,
+    // so it is current and states why it does not apply.
+    write(
+        fixture.repo(),
+        "src/api.ts",
+        "import { helper } from './dependency';\nexport function target() { return helper() + 2; }\nexport function other() { return 2; }\n",
+    );
+    commit(fixture.repo(), "change the judged definition again");
+    {
+        let mut database = fixture.database();
+        database
+            .record_coverage(
+                &fixture.candidate.id,
+                "resilience/slo_compliance",
+                &latest_commit(fixture.repo()),
+                CoverageSubmission {
+                    outcome: "not_applicable",
+                    evidence: &["slo-definition"],
+                    reason: Some("the repository declares no SLO"),
+                    missing: None,
+                    historical: false,
+                },
+            )
+            .expect("record the SLO judgement at the pinned head");
+    }
+
+    let output = close(&fixture, true);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = envelope(&output);
+    let coverage = report["data"]["coverage"]
+        .as_array()
+        .expect("the close report carries one row per check");
+    assert_eq!(coverage.len(), 2, "both judged checks are reported");
+    assert_eq!(
+        coverage
+            .iter()
+            .map(|row| row["check"].as_str().expect("a check"))
+            .collect::<Vec<_>>(),
+        ["correctness/behavior_contract", "resilience/slo_compliance"],
+        "the coverage section is in check order"
+    );
+    assert_eq!(
+        keys(&coverage[0]),
+        BTreeSet::from([
+            "check",
+            "check_version",
+            "evidence",
+            "judged_commit",
+            "missing",
+            "outcome",
+            "reason",
+            "stale_reason",
+            "state",
+        ])
+    );
+    assert_eq!(coverage[0]["outcome"], "passed");
+    assert_eq!(coverage[0]["state"], "stale");
+    assert!(
+        coverage[0]["stale_reason"].as_str().is_some(),
+        "a stale unit reports what moved: {}",
+        coverage[0]
+    );
+    assert_eq!(
+        coverage[0]["evidence"],
+        serde_json::json!(["intended-vs-observed"])
+    );
+    assert_eq!(coverage[1]["outcome"], "not_applicable");
+    assert_eq!(coverage[1]["state"], "current");
+    assert_eq!(coverage[1]["reason"], "the repository declares no SLO");
+    assert_eq!(coverage[1]["missing"], Value::Null);
+    assert!(
+        coverage.iter().all(
+            |row| row["outcome"] != "passed" || row["check"] == "correctness/behavior_contract"
+        ),
+        "no non-pass outcome is written as a pass: {coverage:?}"
+    );
+
+    // The findings the close already reported are unchanged by the coverage section.
+    assert_eq!(keys_of(&report, "pending"), ["alpha", "beta"]);
+    assert_eq!(
+        keys_of(&report, "resolved_automatically"),
+        ["delta", "gamma"]
+    );
+    let gamma = entry(&report, "resolved_automatically", "gamma");
+    assert_eq!(
+        gamma["evidence_ids"],
+        serde_json::json!([format!("{}:src/api.ts", fixture.head)])
+    );
+
+    let human = close(&fixture, false);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains("coverage 2"), "{text}");
+    assert!(
+        text.contains("  correctness/behavior_contract passed stale"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  resilience/slo_compliance not_applicable current"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    reason the repository declares no SLO"),
+        "{text}"
+    );
+    assert!(!text.contains("already recorded elsewhere 0"), "{text}");
+    assert_eq!(seeded.side.id.len(), 36);
+}
+
+#[test]
 fn a_candidate_without_findings_reports_empty_sections_and_exits_zero() {
     let fixture = empty_fixture();
     let output = close(&fixture, true);
@@ -655,6 +794,11 @@ fn a_candidate_without_findings_reports_empty_sections_and_exits_zero() {
     assert_eq!(
         report["data"]["findings"]["already_recorded_elsewhere"],
         serde_json::json!([])
+    );
+    assert_eq!(
+        report["data"]["coverage"],
+        serde_json::json!([]),
+        "a candidate with nothing routed or judged reports no coverage"
     );
 
     let human = close(&fixture, false);

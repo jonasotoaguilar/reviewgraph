@@ -52,10 +52,20 @@
 //! The router refuses a plan that names a stale check, because an old verdict is not
 //! a current one.
 //!
-//! Three things this model deliberately does not do. Reading a reviewer's submission
-//! into coverage — validating the evidence a judgement claims — is the T5 outcome
-//! gate. The independent challenge of a resolved finding is W7. Promotion of coverage
-//! across candidates, and its conservative invalidation on merge, is W10.
+//! A judgement only becomes coverage through the outcome gate in
+//! [`Database::record_coverage`], and a refused submission writes nothing at all. A
+//! pass has to name evidence; evidence has to resolve to something real — a name the
+//! judged check's record declares, a citation of the judged commit, or an identifier
+//! this candidate's findings carry — and a bare assertion is refused with a reason
+//! naming it. `not_applicable` has to state why the check does not apply and
+//! `inconclusive` what it is missing; both are stored, reported, and never a pass. A
+//! `failed` outcome has to have a finding behind it, because a failure with no
+//! finding is a claim about nothing.
+//!
+//! Three things this model deliberately does not do. The independent challenge of a
+//! finding before it is published is W7; native analyzers, secrets and dependency
+//! advisories are W8; Deep Scan is W9. Promotion of coverage across candidates, and
+//! its conservative invalidation on merge, is W10.
 
 pub mod daemon;
 mod error;
@@ -590,12 +600,18 @@ CREATE INDEX routing_refusals_by_job
 ///
 /// This version is still unmerged and is written in place: a store created by an
 /// earlier schema-14 build of this slice stores `catalog_version` or file paths where
-/// this build stores `check_version` and path kinds, and must be recreated.
+/// this build stores `check_version` and path kinds, and lacks the `reason` and
+/// `missing` columns this build writes, so it must be recreated.
 ///
 /// The history tables keep every superseded judgement with the dependencies and
 /// evidence it rested on, so replacing a verdict never erases what was believed
 /// before. A history row with a NULL `superseded_by` is a judgement the caller
 /// recorded as historical: it was never the current verdict.
+///
+/// `reason` and `missing` carry what the two non-pass outcomes have to state:
+/// why a `not_applicable` check does not apply, and what an `inconclusive` one is
+/// missing. They are stored beside the outcome rather than derived, because a
+/// reader has to be able to tell the two apart and neither may read as a pass.
 const MIGRATION_14: &str = "
 CREATE TABLE coverage_units (
     id INTEGER PRIMARY KEY,
@@ -605,6 +621,8 @@ CREATE TABLE coverage_units (
     check_version TEXT NOT NULL,
     judged_commit TEXT NOT NULL,
     outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
+    reason TEXT,
+    missing TEXT,
     recorded_at TEXT NOT NULL,
     UNIQUE (repository_id, candidate_id, check_id)
 );
@@ -632,6 +650,8 @@ CREATE TABLE coverage_history (
     check_version TEXT NOT NULL,
     judged_commit TEXT NOT NULL,
     outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
+    reason TEXT,
+    missing TEXT,
     recorded_at TEXT NOT NULL,
     superseded_by INTEGER,
     superseded_at TEXT
@@ -1014,6 +1034,44 @@ pub struct RouteRefusal {
     pub recorded_at: String,
 }
 
+/// The stable reason a coverage submission is refused for passing with no evidence.
+///
+/// An uncited pass is the inheritance FR-28 S1 forbids, so the store refuses it
+/// instead of recording a verdict that every read would treat as success.
+pub const COVERAGE_MISSING_EVIDENCE_REASON: &str = "missing_evidence";
+
+/// The stable reason a coverage submission is refused for failing with no finding.
+///
+/// A failure states that a defect exists; without a stored finding of this
+/// candidate at the judged commit, there is nothing the verdict is about.
+pub const COVERAGE_MISSING_FINDING_REASON: &str = "missing_finding";
+
+/// The stable reason a coverage submission is refused for not saying why a check
+/// does not apply.
+pub const COVERAGE_MISSING_REASON_REASON: &str = "missing_reason";
+
+/// The stable reason a coverage submission is refused for not saying what an
+/// inconclusive check is missing.
+pub const COVERAGE_MISSING_GAP_REASON: &str = "missing_gap";
+
+/// Prefix of the reason an evidence id earns when nothing resolves it.
+///
+/// The reason carries the id itself, so the reviewer learns which citation named
+/// nothing instead of only that one of them did.
+pub const COVERAGE_UNKNOWN_EVIDENCE_PREFIX: &str = "evidence_not_found:";
+
+/// Prefix of the reason an evidence id earns when it belongs to another candidate.
+pub const COVERAGE_EVIDENCE_OTHER_CANDIDATE_PREFIX: &str = "evidence_other_candidate:";
+
+/// Prefix of the reason a commit citation earns when it names another revision.
+pub const COVERAGE_EVIDENCE_NOT_AT_COMMIT_PREFIX: &str = "evidence_not_at_commit:";
+
+/// Prefix of the reason an evidence id earns when only another check declares it.
+///
+/// Evidence names are declared per check, so an id another check's row owns is a
+/// check the submission does not name, and it cannot justify this verdict.
+pub const COVERAGE_EVIDENCE_OTHER_CHECK_PREFIX: &str = "evidence_other_check:";
+
 /// What a coverage unit's recorded judgement currently means for the candidate.
 ///
 /// The state is derived on every read from the stored row, the check's catalog
@@ -1132,6 +1190,10 @@ pub struct CoverageJudgement {
     pub judged_commit: String,
     /// The recorded outcome; `None` is an unreviewed unit.
     pub outcome: Option<Outcome>,
+    /// Why a `not_applicable` check does not apply; `None` for every other outcome.
+    pub reason: Option<String>,
+    /// What an `inconclusive` check is missing; `None` for every other outcome.
+    pub missing: Option<String>,
     /// The evidence ids the judgement rests on, in recorded order.
     pub evidence: Vec<String>,
     /// The `{file}#{name}` symbols the judgement depends on, in recorded order.
@@ -1140,6 +1202,25 @@ pub struct CoverageJudgement {
     pub path_kinds: Vec<String>,
     /// When the store recorded the judgement.
     pub recorded_at: String,
+}
+
+/// One reviewer submission's judgement of one check, as it reaches the gate.
+///
+/// This is the only shape that becomes coverage. The evidence ids are the citations
+/// the reviewer's submission holds for the check; `reason` and `missing` are the
+/// statements the two non-pass outcomes cannot omit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageSubmission<'a> {
+    /// Outcome the check reached, as the catalog spells it.
+    pub outcome: &'a str,
+    /// Evidence ids the judgement rests on.
+    pub evidence: &'a [&'a str],
+    /// Why a `not_applicable` check does not apply; required for that outcome.
+    pub reason: Option<&'a str>,
+    /// What an `inconclusive` check is missing; required for that outcome.
+    pub missing: Option<&'a str>,
+    /// True when the caller states the judgement is history, never the current verdict.
+    pub historical: bool,
 }
 
 /// One current coverage unit and the state its row has now.
@@ -1352,6 +1433,9 @@ pub struct RelatedFindings {
 /// sections, and a seam added later must give it its own section here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateFinalization {
+    /// One row per check in scope: a stored unit with the state it has now, or a
+    /// routed check nobody judged, which is `unreviewed` and never a pass.
+    pub coverage: Vec<FinalizationCoverage>,
     /// Findings in `open` or `needs_revalidation`, ordered by deduplication key.
     pub pending: Vec<FinalizationEntry>,
     /// Findings whose latest applied transition was an automatic `resolve` or
@@ -1360,6 +1444,35 @@ pub struct CandidateFinalization {
     /// Creates refused because another candidate already records the finding, in
     /// deduplication-key order.
     pub duplicates: Vec<DuplicateElsewhere>,
+}
+
+/// One check's coverage in a candidate's finalization report.
+///
+/// The state and outcome are reported exactly as the coverage read derives them, so
+/// `not_applicable` and `inconclusive` stay visible as themselves. A check the router
+/// asked for and nobody judged is `unreviewed`: FR-28 S1 forbids reading that as a
+/// pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizationCoverage {
+    /// The check this row reports.
+    pub check: String,
+    /// The recorded outcome; `None` is an unreviewed check.
+    pub outcome: Option<Outcome>,
+    /// The state derived for the candidate's pinned head.
+    pub state: CoverageState,
+    /// The commit the judgement was made at, absent when nothing was judged.
+    pub judged_commit: Option<String>,
+    /// The check's own version the judgement was made under, absent when nothing
+    /// was judged.
+    pub check_version: Option<String>,
+    /// Why a current judgement is stale, absent when it is not.
+    pub staleness: Option<Staleness>,
+    /// The evidence ids the judgement rests on.
+    pub evidence: Vec<String>,
+    /// Why a `not_applicable` check does not apply.
+    pub reason: Option<String>,
+    /// What an `inconclusive` check is missing.
+    pub missing: Option<String>,
 }
 
 /// One finding of a finalization report, with the latest applied transition that
@@ -1400,6 +1513,30 @@ pub struct ProtocolViolation {
     pub reason: String,
     /// When the store recorded the refusal, in the form the store dates rows.
     pub recorded_at: String,
+}
+
+/// The checks the router asked a reviewer to judge for one candidate.
+///
+/// A routing decision stores the checks of every review it selected; deduplicated
+/// and sorted, that is the review scope the finalization report can call unreviewed
+/// when no judgement exists for it.
+fn routed_checks(
+    connection: &Connection,
+    repository_id: i64,
+    candidate: &str,
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT routing_checks.check_id
+           FROM routing_checks
+           JOIN routing_decisions ON routing_decisions.id = routing_checks.decision_id
+          WHERE routing_decisions.repository_id = ?1
+            AND routing_decisions.candidate_id = ?2
+          ORDER BY routing_checks.check_id",
+    )?;
+    let rows = statement.query_map(params![repository_id, candidate], |row| {
+        row.get::<_, String>(0)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// Whether the stored decision is exactly the plan submitted again.
@@ -2410,6 +2547,7 @@ impl Database {
     pub fn finalization(&self, candidate: &str) -> Result<CandidateFinalization, Error> {
         let repository_id = self.repository.id;
         candidate_generation(&self.connection, repository_id, candidate)?;
+        let coverage = self.finalization_coverage(repository_id, candidate)?;
         let mut pending = Vec::new();
         let mut resolved = Vec::new();
         for finding in candidate_findings(&self.connection, repository_id, candidate)? {
@@ -2440,10 +2578,59 @@ impl Database {
         pending.sort_by(|left, right| key_order(&left.finding, &right.finding));
         resolved.sort_by(|left, right| key_order(&left.finding, &right.finding));
         Ok(CandidateFinalization {
+            coverage,
             pending,
             resolved,
             duplicates: candidate_duplicates(&self.connection, repository_id, candidate)?,
         })
+    }
+
+    /// Every check the finalization report has to state something about, in check
+    /// order.
+    ///
+    /// A check is in scope when this candidate has a stored unit for it or when the
+    /// router asked a reviewer to judge it. The first supplies the judgement and the
+    /// state it has now; the second is what makes an unjudged check visible as
+    /// `unreviewed` instead of disappearing from the report. Nothing is written here:
+    /// the state is the same derivation [`Self::coverage_state`] reports.
+    fn finalization_coverage(
+        &self,
+        repository_id: i64,
+        candidate: &str,
+    ) -> Result<Vec<FinalizationCoverage>, Error> {
+        let mut coverage: Vec<FinalizationCoverage> = self
+            .coverage_state(candidate)?
+            .into_iter()
+            .map(|unit| FinalizationCoverage {
+                check: unit.judgement.check,
+                outcome: unit.judgement.outcome,
+                state: unit.state,
+                judged_commit: Some(unit.judgement.judged_commit),
+                check_version: Some(unit.judgement.check_version),
+                staleness: unit.staleness,
+                evidence: unit.judgement.evidence,
+                reason: unit.judgement.reason,
+                missing: unit.judgement.missing,
+            })
+            .collect();
+        for check in routed_checks(&self.connection, repository_id, candidate)? {
+            if coverage.iter().any(|row| row.check == check) {
+                continue;
+            }
+            coverage.push(FinalizationCoverage {
+                check,
+                outcome: None,
+                state: CoverageState::Unreviewed,
+                judged_commit: None,
+                check_version: None,
+                staleness: None,
+                evidence: Vec::new(),
+                reason: None,
+                missing: None,
+            });
+        }
+        coverage.sort_by(|left, right| left.check.cmp(&right.check));
+        Ok(coverage)
     }
 
     /// Validate a reviewer's proposals and apply the ones that hold.
@@ -3078,18 +3265,29 @@ impl Database {
         Ok(units)
     }
 
-    /// Record one judgement of `check` for `candidate`, or supersede the previous
-    /// one at the same unit.
+    /// Record one reviewer submission's judgement of `check` for `candidate`, or
+    /// supersede the previous one at the same unit.
     ///
-    /// The outcome must be one the check's record defines: `not_applicable` and
-    /// `inconclusive` are stored as themselves and are never a pass. The evidence
-    /// ids are recorded as submitted; reading a reviewer's submission into coverage
-    /// is the T5 evidence gate, not this method's job.
+    /// This is the outcome gate: the one place a reviewer's submission becomes
+    /// coverage, and every refusal below writes nothing — no unit, no history row and
+    /// no evidence row — so a refused submission leaves the store as it was found.
+    ///
+    /// - A `passed` outcome has to name at least one evidence id.
+    /// - Every evidence id has to resolve: to a name the judged check's record
+    ///   declares, to a citation of the judged commit, or to an identifier a finding
+    ///   of this candidate carries. An id only another check declares, or one another
+    ///   candidate's finding carries, names something this submission may not use,
+    ///   and a citation of another revision is refused with the id it named.
+    /// - A `failed` outcome has to have a finding behind it: at least one finding of
+    ///   this candidate first seen at the judged commit.
+    /// - `not_applicable` has to state why the check does not apply, and
+    ///   `inconclusive` what it is missing. Both are stored and reported as
+    ///   themselves; neither is ever a pass.
     ///
     /// The dependencies recorded are what the judgement rested on, at the scope the
     /// check's `invalidation` field declares: the symbols and files the change shows
     /// between the candidate's base and `commit`. A commit other than the candidate's
-    /// pinned head is refused unless `historical` states that the judgement is
+    /// pinned head is refused unless the submission states that the judgement is
     /// history; a historical record never becomes the current verdict.
     ///
     /// The same judgement recorded twice writes nothing. A different one at the same
@@ -3100,17 +3298,16 @@ impl Database {
         candidate: &str,
         check: &str,
         commit: &str,
-        outcome: &str,
-        evidence: &[&str],
-        historical: bool,
+        submission: CoverageSubmission<'_>,
     ) -> Result<RecordedCoverage, Error> {
         let record = catalog::get(check).ok_or_else(|| Error::UnknownCheck {
             check: check.to_owned(),
         })?;
-        let outcome = Outcome::from_name(outcome).ok_or_else(|| Error::UnknownOutcome {
-            check: check.to_owned(),
-            outcome: outcome.to_owned(),
-        })?;
+        let outcome =
+            Outcome::from_name(submission.outcome).ok_or_else(|| Error::UnknownOutcome {
+                check: check.to_owned(),
+                outcome: submission.outcome.to_owned(),
+            })?;
         let stored = self
             .candidate(candidate)?
             .ok_or_else(|| Error::CandidateNotFound {
@@ -3120,13 +3317,17 @@ impl Database {
         // A judgement is a statement about the pinned head; anything older is
         // history, and the caller has to say so instead of silently counting an
         // old verdict as current.
-        if !historical && commit != head {
+        if !submission.historical && commit != head {
             return Err(Error::CoverageCommitNotHead {
                 candidate: candidate.to_owned(),
                 commit: commit.to_owned(),
                 head,
             });
         }
+        // The gate reads the store and Git but writes nothing, so a refusal leaves no
+        // transaction behind either.
+        let (reason, missing) =
+            self.coverage_gate(record, commit, candidate, outcome, &submission)?;
         let surface = change_surface(self.repository.common_dir(), &stored.base_commit, commit)?;
         let (symbols, path_kinds) = declared_dependencies(record, &surface);
         let mut judgement = CoverageJudgement {
@@ -3135,12 +3336,17 @@ impl Database {
             check_version: record.version(),
             judged_commit: commit.to_owned(),
             outcome: Some(outcome),
-            evidence: evidence.iter().map(|id| (*id).to_owned()).collect(),
+            reason,
+            missing,
+            evidence: submission
+                .evidence
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
             symbols,
             path_kinds,
             recorded_at: String::new(),
         };
-
         let repository_id = self.repository.id;
         let transaction = self
             .connection
@@ -3152,7 +3358,7 @@ impl Database {
                 duplicate_of = Some(stored_judgement.clone());
             }
         }
-        if duplicate_of.is_none() && historical {
+        if duplicate_of.is_none() && submission.historical {
             // A repeated historical submission is the same judgement, so it does
             // not grow the history either, whichever judgement superseded it.
             duplicate_of = matching_coverage_history(
@@ -3165,23 +3371,25 @@ impl Database {
         }
         if let Some(stored) = duplicate_of {
             transaction.commit()?;
-            return self.stored_coverage(candidate, check, stored, true, historical);
+            return self.stored_coverage(candidate, check, stored, true, submission.historical);
         }
         judgement.recorded_at =
             transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
-        if historical {
+        if submission.historical {
             insert_coverage_history(&transaction, repository_id, None, &judgement)?;
         } else if let Some((unit_id, previous)) = existing {
             insert_coverage_history(&transaction, repository_id, Some(unit_id), &previous)?;
             transaction.execute(
                 "UPDATE coverage_units
                     SET check_version = ?1, judged_commit = ?2, outcome = ?3,
-                        recorded_at = ?4
-                  WHERE id = ?5",
+                        reason = ?4, missing = ?5, recorded_at = ?6
+                  WHERE id = ?7",
                 params![
                     judgement.check_version,
                     judgement.judged_commit,
                     judgement.outcome.map(Outcome::as_str),
+                    judgement.reason,
+                    judgement.missing,
                     judgement.recorded_at,
                     unit_id
                 ],
@@ -3191,8 +3399,8 @@ impl Database {
             transaction.execute(
                 "INSERT INTO coverage_units
                     (repository_id, candidate_id, check_id, check_version, judged_commit,
-                     outcome, recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     outcome, reason, missing, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     repository_id,
                     judgement.candidate_id,
@@ -3200,6 +3408,8 @@ impl Database {
                     judgement.check_version,
                     judgement.judged_commit,
                     judgement.outcome.map(Outcome::as_str),
+                    judgement.reason,
+                    judgement.missing,
                     judgement.recorded_at
                 ],
             )?;
@@ -3207,7 +3417,7 @@ impl Database {
             replace_coverage_children(&transaction, unit_id, &judgement)?;
         }
         transaction.commit()?;
-        self.stored_coverage(candidate, check, judgement, false, historical)
+        self.stored_coverage(candidate, check, judgement, false, submission.historical)
     }
 
     /// What the store now holds for one unit after [`Self::record_coverage`] wrote
@@ -3242,6 +3452,139 @@ impl Database {
     /// id.
     fn pinned_head(&self, candidate: &Candidate) -> Result<String, Error> {
         pinned_head(self.repository.common_dir(), candidate)
+    }
+
+    /// Refuse a submission that cannot become coverage, and report what it stated.
+    ///
+    /// This reads the store and the commits and writes nothing, so every refusal it
+    /// reports leaves no unit, history row or evidence row behind. The checks run in
+    /// submission order — the fields the outcome cannot omit first, then each
+    /// evidence id — so the reason a reader sees is the first thing that made the
+    /// submission unusable rather than an arbitrary one.
+    fn coverage_gate(
+        &self,
+        record: &reviewgraph_core::catalog::CheckRecord,
+        commit: &str,
+        candidate: &str,
+        outcome: Outcome,
+        submission: &CoverageSubmission<'_>,
+    ) -> Result<(Option<String>, Option<String>), Error> {
+        let refuse = |reason: String| Error::CoverageRefused {
+            check: record.id.to_owned(),
+            reason,
+        };
+        let stated = |text: Option<&str>| {
+            text.map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let reason = stated(submission.reason);
+        let missing = stated(submission.missing);
+        match outcome {
+            Outcome::Passed if submission.evidence.is_empty() => {
+                return Err(refuse(COVERAGE_MISSING_EVIDENCE_REASON.to_owned()));
+            }
+            Outcome::Failed if !self.candidate_has_finding(candidate, commit)? => {
+                return Err(refuse(COVERAGE_MISSING_FINDING_REASON.to_owned()));
+            }
+            Outcome::NotApplicable if reason.is_none() => {
+                return Err(refuse(COVERAGE_MISSING_REASON_REASON.to_owned()));
+            }
+            Outcome::Inconclusive if missing.is_none() => {
+                return Err(refuse(COVERAGE_MISSING_GAP_REASON.to_owned()));
+            }
+            _ => {}
+        }
+        for evidence_id in submission.evidence {
+            if let Some(reason) = self.evidence_refusal(record, commit, candidate, evidence_id)? {
+                return Err(refuse(reason));
+            }
+        }
+        Ok((reason, missing))
+    }
+
+    /// Why one evidence id cannot justify a judgement, if it cannot.
+    ///
+    /// An id resolves when it is a name the judged check's record declares, a
+    /// citation of the judged commit, or an identifier a finding of this candidate
+    /// carries. Nothing else is evidence this store can check, so the reason names
+    /// the id instead of accepting it as opaque text.
+    fn evidence_refusal(
+        &self,
+        record: &reviewgraph_core::catalog::CheckRecord,
+        commit: &str,
+        candidate: &str,
+        evidence_id: &str,
+    ) -> Result<Option<String>, Error> {
+        let repo = self.repository.common_dir();
+        // The shape decides first: `<sha>` and `<sha>:<path>` are citations of a
+        // revision, and a citation of anything but the judged commit is refused with
+        // the id it named. Anything else is a name, decided by the rows below.
+        let citation = match commit_path_shape(evidence_id) {
+            Some((sha, path)) if commit_reference(sha) => Some((sha, Some(path))),
+            _ if commit_reference(evidence_id) => Some((evidence_id, None)),
+            _ => None,
+        };
+        if let Some((sha, path)) = citation {
+            if !bound_to_pin(repo, sha, commit)? {
+                return Ok(Some(format!(
+                    "{COVERAGE_EVIDENCE_NOT_AT_COMMIT_PREFIX}{evidence_id}"
+                )));
+            }
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
+            if !plain_path(path)
+                || !entry.is_some_and(|entry| entry.path == path && entry.is_regular_file())
+            {
+                return Ok(Some(format!(
+                    "{COVERAGE_UNKNOWN_EVIDENCE_PREFIX}{evidence_id}"
+                )));
+            }
+            return Ok(None);
+        }
+        let declared = |check: &reviewgraph_core::catalog::CheckRecord| {
+            check
+                .evidence_required
+                .iter()
+                .any(|evidence| evidence.id == evidence_id)
+        };
+        if declared(record) {
+            return Ok(None);
+        }
+        let carriers =
+            stored_evidence_candidates(&self.connection, self.repository.id, evidence_id)?;
+        if carriers.iter().any(|owner| owner == candidate) {
+            return Ok(None);
+        }
+        if !carriers.is_empty() {
+            return Ok(Some(format!(
+                "{COVERAGE_EVIDENCE_OTHER_CANDIDATE_PREFIX}{evidence_id}"
+            )));
+        }
+        if catalog::CHECKS
+            .iter()
+            .any(|other| other.id != record.id && declared(other))
+        {
+            return Ok(Some(format!(
+                "{COVERAGE_EVIDENCE_OTHER_CHECK_PREFIX}{evidence_id}"
+            )));
+        }
+        Ok(Some(format!(
+            "{COVERAGE_UNKNOWN_EVIDENCE_PREFIX}{evidence_id}"
+        )))
+    }
+
+    /// Whether this candidate has a finding first seen at `commit`.
+    fn candidate_has_finding(&self, candidate: &str, commit: &str) -> Result<bool, Error> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM findings
+                             WHERE repository_id = ?1 AND candidate_id = ?2
+                               AND first_seen_commit = ?3)",
+            params![self.repository.id, candidate, commit],
+            |row| row.get::<_, bool>(0),
+        )?)
     }
 
     /// Mark a job failed, releasing its lease and recording why.
@@ -5915,6 +6258,8 @@ fn same_judgement(stored: &CoverageJudgement, submitted: &CoverageJudgement) -> 
     stored.check_version == submitted.check_version
         && stored.judged_commit == submitted.judged_commit
         && stored.outcome == submitted.outcome
+        && stored.reason == submitted.reason
+        && stored.missing == submitted.missing
         && stored.evidence == submitted.evidence
         && stored.symbols == submitted.symbols
         && stored.path_kinds == submitted.path_kinds
@@ -5927,7 +6272,8 @@ fn select_coverage_judgements(
     candidate_id: &str,
 ) -> Result<Vec<(i64, CoverageJudgement)>, Error> {
     let mut statement = connection.prepare(
-        "SELECT id, check_id, check_version, judged_commit, outcome, recorded_at
+        "SELECT id, check_id, check_version, judged_commit, outcome, reason, missing,
+                recorded_at
            FROM coverage_units
           WHERE repository_id = ?1 AND candidate_id = ?2
           ORDER BY check_id",
@@ -5940,12 +6286,16 @@ fn select_coverage_judgements(
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
-                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut judgements = Vec::with_capacity(rows.len());
-    for (unit_id, check, check_version, judged_commit, outcome, recorded_at) in rows {
+    for (unit_id, check, check_version, judged_commit, outcome, reason, missing, recorded_at) in
+        rows
+    {
         let symbols = stored_coverage_dependencies(connection, unit_id)?;
         let path_kinds = stored_coverage_path_kinds(connection, unit_id)?;
         let evidence = stored_coverage_evidence(connection, "coverage_evidence", unit_id)?;
@@ -5957,6 +6307,8 @@ fn select_coverage_judgements(
                 check_version,
                 judged_commit,
                 outcome: stored_outcome(outcome),
+                reason,
+                missing,
                 evidence,
                 symbols,
                 path_kinds,
@@ -6001,7 +6353,7 @@ fn matching_coverage_history(
     submitted: &CoverageJudgement,
 ) -> Result<Option<CoverageJudgement>, Error> {
     let mut statement = connection.prepare(
-        "SELECT id, check_version, judged_commit, outcome, recorded_at
+        "SELECT id, check_version, judged_commit, outcome, reason, missing, recorded_at
            FROM coverage_history
           WHERE repository_id = ?1 AND candidate_id = ?2 AND check_id = ?3
           ORDER BY id",
@@ -6013,15 +6365,19 @@ fn matching_coverage_history(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (history_id, check_version, judged_commit, outcome, recorded_at) in rows {
+    for (history_id, check_version, judged_commit, outcome, reason, missing, recorded_at) in rows {
         let outcome = stored_outcome(outcome);
         if check_version != submitted.check_version
             || judged_commit != submitted.judged_commit
             || outcome != submitted.outcome
+            || reason != submitted.reason
+            || missing != submitted.missing
         {
             continue;
         }
@@ -6041,6 +6397,8 @@ fn matching_coverage_history(
             check_version,
             judged_commit,
             outcome,
+            reason,
+            missing,
             evidence,
             symbols,
             path_kinds,
@@ -6147,9 +6505,9 @@ fn insert_coverage_history(
     connection.execute(
         "INSERT INTO coverage_history
             (repository_id, candidate_id, check_id, check_version, judged_commit, outcome,
-             recorded_at, superseded_by, superseded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                 CASE WHEN ?8 IS NULL THEN NULL ELSE datetime('now') END)",
+             reason, missing, recorded_at, superseded_by, superseded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                 CASE WHEN ?10 IS NULL THEN NULL ELSE datetime('now') END)",
         params![
             repository_id,
             judgement.candidate_id,
@@ -6157,6 +6515,8 @@ fn insert_coverage_history(
             judgement.check_version,
             judgement.judged_commit,
             judgement.outcome.map(Outcome::as_str),
+            judgement.reason,
+            judgement.missing,
             judgement.recorded_at,
             superseded_by
         ],
@@ -6195,6 +6555,29 @@ fn replace_coverage_children(
         unit_id,
         judgement,
     )
+}
+
+/// The candidates whose findings carry one evidence identifier.
+///
+/// An identifier is owned by the candidate whose finding was recorded with it, so
+/// this is what tells this candidate's evidence apart from another candidate's
+/// citation of the same text.
+fn stored_evidence_candidates(
+    connection: &Connection,
+    repository_id: i64,
+    evidence_id: &str,
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT findings.candidate_id
+           FROM finding_evidence
+           JOIN findings ON findings.id = finding_evidence.finding_id
+          WHERE findings.repository_id = ?1 AND finding_evidence.evidence_id = ?2
+          ORDER BY findings.candidate_id",
+    )?;
+    let rows = statement.query_map(params![repository_id, evidence_id], |row| {
+        row.get::<_, String>(0)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// Insert the dependency and evidence rows of one coverage or history row.

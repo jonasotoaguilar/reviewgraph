@@ -25,9 +25,10 @@ use reviewgraph_core::{
 use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
-    Candidate, CandidateFinalization, Claim, Database, DuplicateElsewhere, Error as StorageError,
-    FinalizationEntry, Finding, Job, OpenCandidate, RecordedEvent, ResultOutcome, RetentionPreview,
-    RouteObservation, RouteRefusal, Staleness, Transition,
+    Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
+    Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, Job, OpenCandidate,
+    RecordedEvent, ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, Staleness,
+    Transition,
 };
 use serde::Serialize;
 
@@ -683,6 +684,9 @@ struct CoverageRecordArgs {
     commit: String,
 
     /// Evidence id the judgement rests on; repeat for each one.
+    ///
+    /// It has to resolve: a name the judged check's record declares, a citation of
+    /// the judged commit, or an identifier this candidate's findings carry.
     #[arg(long = "evidence", value_name = "ID")]
     evidence: Vec<String>,
 
@@ -692,6 +696,14 @@ struct CoverageRecordArgs {
     /// late result stays visible instead of replacing newer coverage.
     #[arg(long)]
     historical: bool,
+
+    /// Why a `not_applicable` check does not apply; required for that outcome.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+
+    /// What an `inconclusive` check is missing; required for that outcome.
+    #[arg(long, value_name = "TEXT")]
+    missing: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1405,6 +1417,11 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
     Ok(CloseReport {
         repository: path_text(database.repository().common_dir()),
         candidate: CandidateReport::from(candidate),
+        coverage: findings
+            .coverage
+            .iter()
+            .map(FinalizationCoverageReport::from)
+            .collect(),
         findings: FindingsReport::from(findings),
     })
 }
@@ -1860,21 +1877,22 @@ fn coverage_report(target: &JobTargetArgs, candidate: &str) -> Result<CoverageRe
 
 /// Record one check's judgement of a candidate.
 ///
-/// The store validates the outcome against the check's record, records the
-/// dependencies the check declares and refuses a judgement at a commit that is
-/// not the candidate's pinned head unless the caller states it is historical.
+/// The store gates the submission before it writes anything: a pass without
+/// evidence, evidence that resolves to nothing this candidate owns, a failure with
+/// no finding behind it and a non-pass outcome that states no reason or gap are all
+/// refused with a stable reason and an invalid-usage exit.
 fn record_coverage(args: &CoverageRecordArgs) -> Result<CoverageRecordReport, Failure> {
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let evidence: Vec<&str> = args.evidence.iter().map(String::as_str).collect();
+    let submission = CoverageSubmission {
+        outcome: &args.outcome,
+        evidence: &evidence,
+        reason: args.reason.as_deref(),
+        missing: args.missing.as_deref(),
+        historical: args.historical,
+    };
     let recorded = database
-        .record_coverage(
-            &args.candidate,
-            &args.check,
-            &args.commit,
-            &args.outcome,
-            &evidence,
-            args.historical,
-        )
+        .record_coverage(&args.candidate, &args.check, &args.commit, submission)
         .map_err(coverage_failure)?;
     Ok(CoverageRecordReport {
         repository: path_text(database.repository().common_dir()),
@@ -1888,6 +1906,8 @@ fn record_coverage(args: &CoverageRecordArgs) -> Result<CoverageRecordReport, Fa
         check_version: recorded.judgement.check_version,
         judged_commit: recorded.judgement.judged_commit,
         evidence: recorded.judgement.evidence,
+        reason: recorded.judgement.reason,
+        missing: recorded.judgement.missing,
         symbols: recorded.judgement.symbols,
         path_kinds: recorded.judgement.path_kinds,
         recorded_at: recorded.judgement.recorded_at,
@@ -1904,7 +1924,8 @@ fn coverage_failure(error: StorageError) -> Failure {
     match error {
         StorageError::UnknownCheck { .. }
         | StorageError::UnknownOutcome { .. }
-        | StorageError::CoverageCommitNotHead { .. } => Failure::invalid_usage(error.to_string()),
+        | StorageError::CoverageCommitNotHead { .. }
+        | StorageError::CoverageRefused { .. } => Failure::invalid_usage(error.to_string()),
         other => Failure::runtime(other),
     }
 }
@@ -2192,7 +2213,31 @@ fn print_close_human(report: &CloseReport) {
     if let Some(reason) = &report.candidate.closed_reason {
         println!("reason {reason}");
     }
+    print_finalization_coverage_human(&report.coverage);
     print_findings_human(&report.findings);
+}
+
+/// The coverage section in readable form: one line per check and, beneath it, what
+/// the judgement stated beyond its outcome.
+fn print_finalization_coverage_human(coverage: &[FinalizationCoverageReport]) {
+    println!("coverage {}", coverage.len());
+    for unit in coverage {
+        println!(
+            "  {} {} {}",
+            unit.check,
+            unit.outcome.unwrap_or("unreviewed"),
+            unit.state
+        );
+        if let Some(reason) = &unit.stale_reason {
+            println!("    stale {reason}");
+        }
+        if let Some(reason) = &unit.reason {
+            println!("    reason {reason}");
+        }
+        if let Some(missing) = &unit.missing {
+            println!("    missing {missing}");
+        }
+    }
 }
 
 fn print_open_human(report: &OpenReport) {
@@ -2449,6 +2494,12 @@ fn print_coverage_human(report: &CoverageReport) {
         if let Some(reason) = &unit.stale_reason {
             println!("  stale {reason}");
         }
+        if let Some(reason) = &unit.reason {
+            println!("  reason {reason}");
+        }
+        if let Some(missing) = &unit.missing {
+            println!("  missing {missing}");
+        }
     }
     println!("units {}", report.units.len());
 }
@@ -2470,6 +2521,12 @@ fn print_coverage_record_human(report: &CoverageRecordReport) {
     println!("judged {}", report.judged_commit);
     if let Some(reason) = &report.stale_reason {
         println!("stale {reason}");
+    }
+    if let Some(reason) = &report.reason {
+        println!("reason {reason}");
+    }
+    if let Some(missing) = &report.missing {
+        println!("missing {missing}");
     }
 }
 
@@ -3118,7 +3175,45 @@ struct OpenReport {
 struct CloseReport {
     repository: String,
     candidate: CandidateReport,
+    /// One row per check in scope: its coverage now, never a pass by inheritance.
+    coverage: Vec<FinalizationCoverageReport>,
     findings: FindingsReport,
+}
+
+/// One check's coverage in a finalization report.
+///
+/// `outcome` is null for an unreviewed check, which is never a pass; `reason` and
+/// `missing` report the statement a `not_applicable` or `inconclusive` outcome had
+/// to make.
+#[derive(Serialize)]
+struct FinalizationCoverageReport {
+    check: String,
+    outcome: Option<&'static str>,
+    state: &'static str,
+    judged_commit: Option<String>,
+    check_version: Option<String>,
+    stale_reason: Option<String>,
+    evidence: Vec<String>,
+    reason: Option<String>,
+    missing: Option<String>,
+}
+
+impl From<&FinalizationCoverage> for FinalizationCoverageReport {
+    fn from(coverage: &FinalizationCoverage) -> Self {
+        Self {
+            check: coverage.check.clone(),
+            outcome: coverage
+                .outcome
+                .map(reviewgraph_core::catalog::Outcome::as_str),
+            state: coverage.state.name(),
+            judged_commit: coverage.judged_commit.clone(),
+            check_version: coverage.check_version.clone(),
+            stale_reason: coverage.staleness.as_ref().map(Staleness::message),
+            evidence: coverage.evidence.clone(),
+            reason: coverage.reason.clone(),
+            missing: coverage.missing.clone(),
+        }
+    }
 }
 
 /// The findings that remain pending and the ones reconciliation closed by itself.
@@ -3664,6 +3759,10 @@ struct CoverageUnitReport {
     state: &'static str,
     stale_reason: Option<String>,
     evidence: Vec<String>,
+    /// Why a `not_applicable` check does not apply.
+    reason: Option<String>,
+    /// What an `inconclusive` check is missing.
+    missing: Option<String>,
     symbols: Vec<String>,
     path_kinds: Vec<String>,
     recorded_at: String,
@@ -3682,6 +3781,8 @@ impl From<reviewgraph_storage::CoverageUnit> for CoverageUnitReport {
             state: unit.state.name(),
             stale_reason: unit.staleness.as_ref().map(Staleness::message),
             evidence: unit.judgement.evidence,
+            reason: unit.judgement.reason,
+            missing: unit.judgement.missing,
             symbols: unit.judgement.symbols,
             path_kinds: unit.judgement.path_kinds,
             recorded_at: unit.judgement.recorded_at,
@@ -3700,6 +3801,10 @@ struct CoverageRecordReport {
     check_version: String,
     judged_commit: String,
     evidence: Vec<String>,
+    /// Why a `not_applicable` check does not apply.
+    reason: Option<String>,
+    /// What an `inconclusive` check is missing.
+    missing: Option<String>,
     symbols: Vec<String>,
     path_kinds: Vec<String>,
     recorded_at: String,
