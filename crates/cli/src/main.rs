@@ -800,9 +800,10 @@ enum AnalysisAction {
     /// than thirty days reports `stale` with the path or the age, and a change that
     /// names no resolved version reports `unsupported`, so neither is a clean run. The
     /// rules module matches its catalog against the change's committed TypeScript,
-    /// JavaScript and Rust source: a match becomes one `proposed` finding only when the
-    /// base commit's version of the same file did not already hold that rule, so the
-    /// module reports what the change introduced, and a change whose source is in another
+    /// JavaScript and Rust source: a match becomes one `proposed` finding only while the
+    /// change holds more occurrences of it — the rule and the line's text — than the base
+    /// commit's version of the same file did, so a second match is never hidden behind an
+    /// older one of the same shape, and a change whose source is in another
     /// language reports `unsupported` naming that language. Its other checks stay
     /// unreviewed rather than passing, and a match is a shape, not a proven defect.
     Run(AnalysisRunArgs),

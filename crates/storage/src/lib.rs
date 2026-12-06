@@ -850,7 +850,7 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
     SELECT id, 'dependencies', 1, 3, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'rules', 1, 2, datetime('now') FROM repositories;
+    SELECT id, 'rules', 1, 3, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'documentation', 0, 1, datetime('now') FROM repositories;
@@ -4879,8 +4879,8 @@ impl Database {
     /// consults the engine's own advisory cache ([`Self::run_dependencies`]).
     ///
     /// The rules module matches its catalog against the change's committed source and
-    /// reports only the matches the base commit did not already hold, judging the check
-    /// each rule maps to ([`Self::run_rules`]).
+    /// reports only the occurrences the base commit's version of the same file did not
+    /// already hold, judging the check each rule maps to ([`Self::run_rules`]).
     ///
     /// The order is findings, then the result, then the judgement. A store failure
     /// part-way therefore never leaves a `completed` module with no finding behind it:
@@ -5320,20 +5320,21 @@ impl Database {
     /// - `unsupported` when the change adds or changes no source in a language the rule
     ///   set covers, with the languages it did hold named in the reason (D4), and when the
     ///   covered source it holds cannot be read at the head commit or at the base commit —
-    ///   a match with no readable baseline establishes nothing the predicate asks for.
+    ///   with no readable base version no occurrence can be compared.
     ///   Nothing is judged, so the checks the module owns stay unreviewed;
     /// - `failed` only for a real read error — the committed tree — quoted in the reason;
     /// - `completed` otherwise, with the counts it read.
     ///
-    /// A rule match the base commit's version of the same file did not already hold
-    /// becomes a `proposed` finding through the same record path the secrets module uses,
-    /// stating its rule, the one check that rule maps to, its path and line range, the
-    /// fragments it matched and the baseline that made it a finding. The check that rule
-    /// maps to is then judged `failed`; a check whose rules this run evaluated and which
-    /// introduced no match is judged `passed`, with the pre-existing matches stated in the
-    /// module's reason; a check with no rule for the languages this change holds records no
-    /// judgement at all, so its coverage stays `unreviewed` instead of passing by silence
-    /// (D1).
+    /// A rule match the base commit's version of the same file did not already hold —
+    /// compared by occurrence, the rule and its line's normalized text, never by the
+    /// presence of the rule alone — becomes a `proposed` finding through the same record
+    /// path the secrets module uses, stating its rule, the one check that rule maps to, its
+    /// path and line range, the fragments it matched and the baseline that made it a
+    /// finding. The check that rule maps to is then judged `failed`; a check whose rules
+    /// this run evaluated and which introduced no match is judged `passed`, with the
+    /// pre-existing matches stated in the module's reason; a check with no rule for the
+    /// languages this change holds records no judgement at all, so its coverage stays
+    /// `unreviewed` instead of passing by silence (D1).
     ///
     /// A `failed` judgement rests on a finding exactly as the other modules' do: on one of
     /// this module's own that this scan re-found at the commit being judged and this

@@ -155,7 +155,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
         let version = match id.as_str() {
             "secrets" => 4,
             "dependencies" => 3,
-            "rules" => 2,
+            "rules" => 3,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{id}");
@@ -342,7 +342,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
         let version = match module {
             "secrets" => 4,
             "dependencies" => 3,
-            "rules" => 2,
+            "rules" => 3,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{module}");
@@ -2180,7 +2180,7 @@ fn a_rule_match_is_reported_by_the_run_with_its_rule_check_path_and_lines() {
         .expect("the rules module is reported")
         .1;
     assert_eq!(rules["status"], "completed");
-    assert_eq!(rules["version"], 2);
+    assert_eq!(rules["version"], 3);
     assert_eq!(rules["scan"]["source_files"], 1);
     assert_eq!(rules["findings"].as_array().map(Vec::len), Some(1));
     let finding = &rules["findings"][0];
@@ -2216,7 +2216,7 @@ fn a_rule_match_is_reported_by_the_run_with_its_rule_check_path_and_lines() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "  rules enabled (default) version 2 status completed",
+        "  rules enabled (default) version 3 status completed",
         "    finding rules/js/sql_injection/interpolated_query query.ts:1-1 security/sql_injection",
         "judged 7 of 7 check(s)",
     ] {

@@ -3197,12 +3197,19 @@ pub mod dependencies {
 /// `unsupported` with the languages it did hold named (D4). A mix runs on the covered
 /// files and states the uncovered ones, so a partial scan is visible, never silent.
 ///
-/// **The before/after baseline (S7).** A finding is minted only when a rule matches at
-/// the head commit's version of a file the change added or modified *and* the same rule
-/// matched nowhere in the base commit's version of that same file. A rule that matches
-/// at both ends is the pre-existing state: the module reports what the change did, so
-/// the base match is counted and stated in the reason and never published as a finding.
-/// A match only at the base, a deleted file, and a file that is not covered source are
+/// **The before/after baseline (S7).** The baseline compares occurrences, not the
+/// presence of a rule, so a change cannot hide behind an older match of the same shape.
+/// A match is keyed by its rule and the text of its line with whitespace runs collapsed
+/// and the ends trimmed; the base commit's version of the same file is counted the same
+/// way, and a head occurrence becomes a finding only while it exceeds its count at the
+/// base. Three identical matches at the head against one at the base are therefore two
+/// findings, a second match on a line of its own is a finding even when the rule already
+/// matched elsewhere in that file, and a match that merely moved — same normalized line,
+/// the file changed elsewhere — is none of them. The head occurrences consume the base's
+/// in document order, so the surplus, the later ones, is what the change introduced. An
+/// added file has no base version, so every match in it is a finding. The base
+/// occurrences a file consumed are counted and stated in the reason and never published;
+/// a match only at the base, a deleted file, and a file that is not covered source are
 /// not findings either.
 ///
 /// **One span is one finding.** Two rules can match the same line — a coerced request
@@ -3217,7 +3224,7 @@ pub mod dependencies {
 /// the rule set, the covered languages or the baseline rule re-judges: a judgement made
 /// under an earlier set is stale (D7).
 pub mod rules {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
     use crate::Error;
@@ -3230,9 +3237,10 @@ pub mod rules {
     /// covers everything that decides a judgement: the catalog, the languages it reads,
     /// the sources of the checks it maps to and the baseline rule. It moved to two when
     /// the analyzer shipped — an earlier store's `rules` result was recorded by a build
-    /// that read no source at all — so a judgement made under one describes less than
-    /// what this build reads (D7).
-    pub const RULE_SET_VERSION: u32 = 2;
+    /// that read no source at all — and to three when the baseline started comparing
+    /// occurrences rather than the presence of a rule, so a judgement made under an
+    /// earlier set describes less than what this build reads (D7).
+    pub const RULE_SET_VERSION: u32 = 3;
 
     /// The file classes this module reads, declared once for the registry.
     ///
@@ -3610,6 +3618,13 @@ pub mod rules {
         /// The store deduplicates one span by one rule, so the precedence keeps them
         /// out of the store and states them here instead.
         pub also_matched: Vec<&'static str>,
+        /// How many matches of this rule the same normalized line already held in the
+        /// file's base version.
+        ///
+        /// Zero for a hit [`scan_file`] mints, because it reads one version of a file.
+        /// [`scan_change`] states it for the findings it keeps, so a finding the base
+        /// already held the same line for says so instead of claiming the line was new.
+        pub base_occurrences: usize,
     }
 
     impl RuleHit {
@@ -3649,6 +3664,15 @@ pub mod rules {
         /// fragments that matched, the baseline that made it a finding, and what a match
         /// does and does not say.
         pub fn detail(&self, module_version: u32, base: &str, head: &str) -> String {
+            let baseline = if self.base_occurrences == 0 {
+                format!("absent at the base commit {base}, so this match is introduced at {head}")
+            } else {
+                format!(
+                    "{} occurrence(s) of this same line at the base commit {base}, and the \
+                     change holds more, so this match is introduced at {head}",
+                    self.base_occurrences
+                )
+            };
             let mut detail = format!(
                 "origin: native\n\
                  module: rules version {module_version}\n\
@@ -3660,7 +3684,7 @@ pub mod rules {
                  lines: {}-{}\n\
                  language: {}\n\
                  matched: {}\n\
-                 baseline: absent at the base commit {base}, so this match is introduced at {head}",
+                 baseline: {baseline}",
                 self.rule.id,
                 self.rule.check,
                 self.rule.description,
@@ -3744,21 +3768,20 @@ pub mod rules {
         /// The covered source paths whose base-commit version carries no readable text.
         ///
         /// Nothing in such a file can be baselined, so no match in it becomes a finding:
-        /// the predicate requires that the same rule did not match the base version of
-        /// that file, and that cannot be established here. The path is stated rather than
-        /// read as "no match at the base".
+        /// the comparison needs that version's occurrences, and it cannot be established
+        /// here. The path is stated rather than read as "no match at the base".
         pub fn unbaselined(&self) -> &[String] {
             &self.unbaselined
         }
 
-        /// The matches the base commit did not already hold, in path and line order.
-        /// Every one of them becomes a finding.
+        /// The matches that exceed what the base commit's version of the same file
+        /// already held, in path and line order. Every one of them becomes a finding.
         pub fn hits(&self) -> &[RuleHit] {
             &self.hits
         }
 
-        /// How many matches the base commit's version of the same file already held, and
-        /// which are therefore stated but never published.
+        /// How many head occurrences the base commit's version of the same file already
+        /// held, and which are therefore counted and stated but never published.
         pub fn pre_existing(&self) -> usize {
             self.pre_existing
         }
@@ -3922,6 +3945,8 @@ pub mod rules {
                 line_end: number,
                 matched: shape.join(" and "),
                 also_matched: others.iter().map(|(rule, _)| rule.id).collect(),
+                // One version of one file is read here, so nothing is pre-existing in it.
+                base_occurrences: 0,
             });
         }
         hits
@@ -3931,9 +3956,12 @@ pub mod rules {
     ///
     /// The change is the committed delta of `base..head` — never worktree state — and
     /// the text comes from [`read_committed_files`], the committed-tree reader. The
-    /// baseline is the base commit's version of the same file: a rule that matches
-    /// anywhere in it is pre-existing, so only a match the change introduced is kept. A
-    /// path the change deleted is not read. A renamed path is read at its head path and
+    /// baseline is the base commit's version of the same file, compared by occurrence: a
+    /// match is keyed by its rule and the normalized text of its line, the base's matches
+    /// are counted the same way, and a head occurrence is kept only while it exceeds its
+    /// count there. A match that merely moved is therefore pre-existing, while a second,
+    /// different match of a rule the base already carried is a finding of its own. A path
+    /// the change deleted is not read. A renamed path is read at its head path and
     /// its baseline at its base path, because Git's rename record does not say whether
     /// the content changed too. Only a source path of a covered language is asked for; a
     /// path the head commit does not carry as UTF-8 text is reported as unreadable, and a
@@ -3994,20 +4022,38 @@ pub mod rules {
                 .as_ref()
                 .and_then(|baseline_path| baseline.files().get(baseline_path));
             if file.needs_baseline && base_text.is_none() {
-                // The predicate needs the base version to say this rule did not match it;
-                // an unreadable base version establishes nothing, so nothing in this file
-                // is reported instead of reading silence as a clean baseline.
+                // The comparison needs the base version's occurrences; an unreadable base
+                // version establishes nothing, so nothing in this file is reported
+                // instead of reading silence as a clean baseline.
                 unbaselined.push(file.path);
                 continue;
             }
-            let already: BTreeSet<&'static str> = base_text
-                .map(|text| matched_rules(file.language, text))
-                .unwrap_or_default();
-            for hit in scan_file(&file.path, file.language, text) {
-                if already.contains(hit.rule.id) {
-                    pre_existing += 1;
-                } else {
-                    hits.push(hit);
+            // The base version's matches, counted by the rule and the line's normalized
+            // text. A file the change adds has no base version, so nothing in it is
+            // pre-existing and every match is a finding.
+            let base_counts = match (file.baseline.as_deref(), base_text) {
+                (Some(baseline_path), Some(base_text)) => {
+                    occurrences(baseline_path, file.language, base_text)
+                }
+                _ => BTreeMap::new(),
+            };
+            let mut unconsumed = base_counts.clone();
+            let lines: Vec<&str> = text.lines().collect();
+            // In document order, so the base occurrences consume the earliest head ones
+            // and the surplus the change introduced is reported at its own lines.
+            for mut hit in scan_file(&file.path, file.language, text) {
+                let line = lines.get(hit.line_start - 1).copied().unwrap_or_default();
+                let key = (hit.rule.id, normalized_line(line));
+                match unconsumed.get_mut(&key) {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        pre_existing += 1;
+                        continue;
+                    }
+                    _ => {
+                        hit.base_occurrences = base_counts.get(&key).copied().unwrap_or(0);
+                        hits.push(hit);
+                    }
                 }
             }
             files.push(RuleFile {
@@ -4036,17 +4082,33 @@ pub mod rules {
         needs_baseline: bool,
     }
 
-    /// Every rule of `language` that matches anywhere in `text`.
-    fn matched_rules(language: Language, text: &str) -> BTreeSet<&'static str> {
-        let mut matched = BTreeSet::new();
-        for line in text.lines() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            for rule in RULES.iter().filter(|rule| rule.reads(language)) {
-                if rule.matches(line).is_some() {
-                    matched.insert(rule.id);
-                }
-            }
+    /// The matches one version of a file holds, counted by the rule that matched and the
+    /// text of the line it matched.
+    ///
+    /// [`scan_file`] applies the catalog precedence, so a line two rules match is counted
+    /// under the rule that is minted for it; the two versions of a file are therefore
+    /// counted by the same key and a moved line compares equal.
+    fn occurrences(
+        path: &str,
+        language: Language,
+        text: &str,
+    ) -> BTreeMap<(&'static str, String), usize> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut counts: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
+        for hit in scan_file(path, language, text) {
+            let line = lines.get(hit.line_start - 1).copied().unwrap_or_default();
+            *counts
+                .entry((hit.rule.id, normalized_line(line)))
+                .or_insert(0) += 1;
         }
-        matched
+        counts
+    }
+
+    /// The text a match is compared by: its whitespace runs collapsed and its ends
+    /// trimmed, so a line that only moved or was re-indented is the same occurrence. It
+    /// states no judgement of its own — two lines that differ in anything but whitespace
+    /// are different occurrences.
+    fn normalized_line(line: &str) -> String {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }

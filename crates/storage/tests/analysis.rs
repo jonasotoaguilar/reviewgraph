@@ -3727,6 +3727,14 @@ const INTERPOLATED_COMMAND: &str =
 /// rule). The catalog order decides which one is minted.
 const TWO_RULES_ONE_LINE: &str = "const limit = Number(req.query.limit); const rows = db.query(`SELECT * FROM t LIMIT ${limit}`);\n";
 
+/// A second line the `security/sql_injection` rule matches whose text is its own: the same
+/// shape over a different statement.
+const INTERPOLATED_QUERY_BY_KEY: &str = "export function findById(req) { return db.query(`SELECT * FROM users WHERE key = ${req.query.key}`); }\n";
+
+/// A line the `security/xss` rule matches: an HTML sink assigned a value.
+const INNER_HTML_ASSIGNMENT: &str =
+    "export function render(node, label) { node.innerHTML = label; }\n";
+
 /// Rust source no rule of the catalog matches.
 const PLAIN_RUST: &str = "pub fn answer() -> u32 {\n    41 + 1\n}\n";
 
@@ -3776,7 +3784,7 @@ fn an_introduced_rule_match_is_one_proposed_finding_with_its_rule_check_and_line
         .expect("run the analysis");
     let rules = run_of(&runs, ModuleId::Rules);
     assert_eq!(rules.module.status, ModuleStatus::Completed);
-    assert_eq!(rules.module.version, 2);
+    assert_eq!(rules.module.version, 3);
     assert_eq!(rules.commit, fixture.head);
     let scan = rules.scan.expect("a completed run states what it read");
     assert_eq!(
@@ -3830,8 +3838,8 @@ fn an_introduced_rule_match_is_one_proposed_finding_with_its_rule_check_and_line
     assert!(title.contains("query.ts:1"), "{title}");
     for line in [
         "origin: native",
-        "module: rules version 2",
-        "rule_set: 2",
+        "module: rules version 3",
+        "rule_set: 3",
         "rule: rules/js/sql_injection/interpolated_query",
         "check: security/sql_injection",
         "path: query.ts",
@@ -3856,7 +3864,7 @@ fn an_introduced_rule_match_is_one_proposed_finding_with_its_rule_check_and_line
     );
     assert_eq!(unit.judgement.evidence, ["source-to-sink".to_owned()]);
     assert_eq!(unit.state, CoverageState::Current);
-    assert_eq!(unit.judgement.module_version, Some(2));
+    assert_eq!(unit.judgement.module_version, Some(3));
     assert_eq!(
         rules
             .module
@@ -3919,6 +3927,258 @@ fn a_match_the_base_commit_already_held_is_not_a_finding_and_a_new_one_beside_it
     );
     assert_eq!(
         judged_outcome(&database, &fixture, "security/command_injection"),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn a_second_different_match_of_a_rule_the_base_already_carried_is_a_finding_of_its_own_line() {
+    // The base already holds one interpolated query and the change adds a second one
+    // whose line is its own. The rule was present before; the occurrence was not, and a
+    // review engine that hides a second sink behind an older one of the same shape is
+    // silent about the sink the change introduced.
+    let changed = format!("{INTERPOLATED_QUERY}{INTERPOLATED_QUERY_BY_KEY}");
+    let fixture = repository(
+        &[("query.ts", INTERPOLATED_QUERY)],
+        &[("query.ts", changed.as_str())],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "1 rule match(es) introduced",
+        "1 pre-existing match(es) at the base",
+        "1 new finding(s)",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    assert_eq!(
+        rules
+            .findings
+            .iter()
+            .map(|finding| (finding.rule.as_str(), finding.line_start))
+            .collect::<Vec<_>>(),
+        [("rules/js/sql_injection/interpolated_query", 2)],
+        "the second occurrence is a finding at its own line, and the first is not"
+    );
+    assert!(rules.findings[0].new);
+
+    let rows = finding_rows(&path);
+    assert_eq!(
+        rows.len(),
+        1,
+        "the pre-existing occurrence is not a finding"
+    );
+    assert_eq!(
+        rows[0].0, "native:rules:rules/js/sql_injection/interpolated_query:query.ts:2-2",
+        "the finding names the line of the occurrence the change introduced"
+    );
+    assert!(
+        rows[0].2.contains("baseline: absent at the base commit"),
+        "the line the change introduced was not at the base: {}",
+        rows[0].2
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn a_pre_existing_match_that_moved_is_not_an_introduced_match() {
+    // The matched line is the same text at the base and at the head; the change moved it
+    // and edited another line of the same file. A moved pre-existing match is not an
+    // introduction, so nothing is reported and the base occurrence is counted.
+    let base = format!("{INTERPOLATED_QUERY}export const value = 1;\n");
+    let head = format!("export const value = 2;\n{INTERPOLATED_QUERY}");
+    let fixture = repository(&[("lib.ts", base.as_str())], &[("lib.ts", head.as_str())]);
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert!(
+        rules.findings.is_empty(),
+        "a moved pre-existing match is not introduced: {:?}",
+        rules.findings
+    );
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "0 rule match(es) introduced",
+        "1 pre-existing match(es) at the base",
+        "0 new finding(s)",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    assert!(finding_rows(&path).is_empty(), "nothing is stored");
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("passed".to_owned(), CoverageState::Current)),
+        "the check is judged for the match it re-found at the base"
+    );
+}
+
+#[test]
+fn three_identical_matches_against_one_at_the_base_are_two_findings_in_document_order() {
+    // Three identical occurrences at the head against one at the base: exactly two of them
+    // exceed what the base held. The base occurrences consume the earliest head ones, so
+    // the surplus is the later ones, reported in document order.
+    let changed = format!("{INTERPOLATED_QUERY}{INTERPOLATED_QUERY}{INTERPOLATED_QUERY}");
+    let fixture = repository(
+        &[("query.ts", INTERPOLATED_QUERY)],
+        &[("query.ts", changed.as_str())],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        rules
+            .findings
+            .iter()
+            .map(|finding| (finding.rule.as_str(), finding.line_start))
+            .collect::<Vec<_>>(),
+        [
+            ("rules/js/sql_injection/interpolated_query", 2),
+            ("rules/js/sql_injection/interpolated_query", 3),
+        ],
+        "head count 3 against base count 1 is two findings, in document order"
+    );
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "2 rule match(es) introduced",
+        "1 pre-existing match(es) at the base",
+        "2 new finding(s)",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+
+    let rows = finding_rows(&path);
+    assert_eq!(
+        rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
+        [
+            "native:rules:rules/js/sql_injection/interpolated_query:query.ts:2-2",
+            "native:rules:rules/js/sql_injection/interpolated_query:query.ts:3-3",
+        ],
+        "each surplus occurrence is stored at its own line"
+    );
+    for row in &rows {
+        assert!(
+            row.2
+                .contains("baseline: 1 occurrence(s) of this same line at the base commit")
+                && row.2.contains("the change holds more"),
+            "a surplus finding states how many occurrences the base held: {}",
+            row.2
+        );
+    }
+}
+
+#[test]
+fn a_rule_match_only_the_base_carried_is_not_a_finding() {
+    // The change drops the shape: the rule matched at the base and nothing at the head, so
+    // there is no occurrence to report and the check is judged on what the run read.
+    let parameterized = "export function find(req) { return db.query(\"SELECT * FROM users WHERE id = ?\", [req.query.id]); }\n";
+    let fixture = repository(
+        &[("query.ts", INTERPOLATED_QUERY)],
+        &[("query.ts", parameterized)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert!(rules.findings.is_empty(), "a base-only match is no finding");
+    assert_eq!(finding_rows(&path).len(), 0);
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "0 rule match(es) introduced",
+        "0 pre-existing match(es) at the base",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("passed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn an_added_file_yields_every_match_it_holds() {
+    // A file the change adds has no base version, so no occurrence of it is pre-existing
+    // and every match is a finding.
+    let added = format!("{INTERPOLATED_QUERY}{INNER_HTML_ASSIGNMENT}{INTERPOLATED_QUERY_BY_KEY}");
+    let fixture = repository(
+        &[("lib.ts", "export const value = 1;\n")],
+        &[("added.ts", added.as_str())],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        rules
+            .findings
+            .iter()
+            .map(|finding| (finding.rule.as_str(), finding.line_start))
+            .collect::<Vec<_>>(),
+        [
+            ("rules/js/sql_injection/interpolated_query", 1),
+            ("rules/js/xss/inner_html", 2),
+            ("rules/js/sql_injection/interpolated_query", 3),
+        ],
+        "every match of an added file is a finding"
+    );
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "3 rule match(es) introduced",
+        "0 pre-existing match(es) at the base",
+        "3 new finding(s)",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    assert_eq!(finding_rows(&path).len(), 3);
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/xss"),
         Some(("failed".to_owned(), CoverageState::Current))
     );
 }
@@ -4219,10 +4479,10 @@ fn a_rules_judgement_recorded_under_an_earlier_rule_set_reports_stale_with_the_r
         .find(|result| result.module == ModuleId::Rules)
         .expect("the rules module is reported");
     assert_eq!(rules.status, ModuleStatus::Stale);
-    assert_eq!(rules.version, 2);
+    assert_eq!(rules.version, 3);
     let reason = rules.reason.as_deref().expect("a stale module states why");
     assert!(
-        reason.contains("moved from 1 to 2"),
+        reason.contains("moved from 1 to 3"),
         "the reason states the move: {reason}"
     );
     assert!(
@@ -4240,7 +4500,7 @@ fn a_rules_judgement_recorded_under_an_earlier_rule_set_reports_stale_with_the_r
         .expect("a stale unit states why")
         .message();
     assert!(
-        moved.contains("rules") && moved.contains("version 2"),
+        moved.contains("rules") && moved.contains("version 3"),
         "the unit states the module version move: {moved}"
     );
 }

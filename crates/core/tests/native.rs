@@ -1869,7 +1869,7 @@ fn a_rule_hit_states_the_baseline_that_made_it_a_finding_and_what_a_match_is() {
     for line in [
         "origin: native",
         "module: rules version 2",
-        "rule_set: 2",
+        "rule_set: 3",
         "rule: rules/js/sql_injection/interpolated_query",
         "check: security/sql_injection",
         "path: query.ts",
@@ -1884,5 +1884,20 @@ fn a_rule_hit_states_the_baseline_that_made_it_a_finding_and_what_a_match_is() {
     assert!(
         !detail.contains("const") && !detail.contains("SELECT"),
         "the finding carries no text of the line: {detail}"
+    );
+
+    // A finding whose occurrence count at the base was lower than at the head states how
+    // many occurrences of the same line the base held, instead of claiming it held none.
+    let surplus = RuleHit {
+        base_occurrences: 2,
+        ..hit
+    };
+    let stated = surplus.detail(3, "base-commit", "head-commit");
+    assert!(
+        stated.contains(
+            "baseline: 2 occurrence(s) of this same line at the base commit base-commit, \
+             and the change holds more, so this match is introduced at head-commit"
+        ),
+        "`{stated}` states the occurrences the base held"
     );
 }
