@@ -264,3 +264,38 @@ fn malformed_worker_bindings_do_not_inherit_permissions() {
         })
     ));
 }
+
+#[test]
+fn a_batch_suffixed_verify_kind_binds_the_verifier_role() {
+    // One commit hands a batch of hypotheses to one verify job, and the job
+    // identity is unique per kind, so a second batch of the same snapshot carries
+    // its batch number: `verify`, `verify:2`, `verify:3`. The batch number is not a
+    // work family, so the role is read from the part before the first colon.
+    let verifier = role("rg-verify").expect("the verifier role is defined");
+    assert_eq!(
+        job_role("verify").expect("the plain kind is bound").name(),
+        "rg-verify"
+    );
+    for kind in ["verify:2", "verify:3", "verify:17"] {
+        assert_eq!(
+            job_role(kind).expect("a batch kind is bound").name(),
+            verifier.name(),
+            "`{kind}` is verify work"
+        );
+        authorize_job_tool(kind, "rg_verify_submit").expect("the verifier may submit its decision");
+        assert!(matches!(
+            authorize_job_tool(kind, "rg_submit"),
+            Err(Error::ToolNotInRole {
+                role: "rg-verify",
+                ..
+            })
+        ));
+    }
+    // Only the kind's own name decides the role: a suffixed name that binds none
+    // is still refused, and the refusal names the kind as it was asked for.
+    for kind in ["mystery:2", "verifyx:2", ":2"] {
+        let error = job_role(kind).expect_err("a kind no role covers is refused");
+        assert!(matches!(error, Error::UnknownJobKind { .. }), "{error:?}");
+        assert!(error.to_string().contains(kind), "{error}");
+    }
+}

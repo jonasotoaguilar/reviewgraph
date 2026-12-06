@@ -75,7 +75,8 @@
 //! independent challenge of a finding is W7.
 //!
 //! Three things this model deliberately does not do. The independent challenge of a
-//! finding before it is published is W7; native analyzers, secrets and dependency
+//! finding before it is published is W7, and this store only hands a created finding
+//! to it; native analyzers, secrets and dependency
 //! advisories are W8; Deep Scan is W9. Promotion of coverage across candidates, and
 //! its conservative invalidation on merge, is W10.
 
@@ -114,6 +115,13 @@ pub use error::Error;
 
 /// The schema version this build writes and understands.
 pub const SCHEMA_VERSION: u32 = 15;
+
+/// The default number of findings one verify job is handed (FR-23 S7).
+///
+/// A batch of closely related hypotheses is a review-efficiency target, so it is a
+/// configurable number rather than a fixed one: [`Database::set_verification_batch_limit`]
+/// is where a caller reads its own target in.
+pub const DEFAULT_VERIFICATION_BATCH_LIMIT: usize = 5;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -1453,7 +1461,8 @@ pub struct Finding {
     /// Verification state, separate from the lifecycle state above.
     ///
     /// A finding is published only when this is `static_verified` or
-    /// `runtime_confirmed`; a finding this store records is `proposed`.
+    /// `runtime_confirmed`; a finding the finding slice records is `proposed`, and a
+    /// finding a reconciliation creates is `pending` for its verify job.
     pub verification_status: VerificationStatus,
     /// Commit the finding was first seen at.
     pub first_seen_commit: String,
@@ -1828,6 +1837,8 @@ pub struct Database {
     connection: Connection,
     path: PathBuf,
     repository: Repository,
+    /// How many findings one verify job may be handed (FR-23 S7).
+    verification_batch_limit: usize,
 }
 
 impl Database {
@@ -1845,12 +1856,23 @@ impl Database {
             connection,
             path,
             repository,
+            verification_batch_limit: DEFAULT_VERIFICATION_BATCH_LIMIT,
         })
     }
 
     /// Absolute path of this repository's database file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The number of findings one verify job is handed, `one` at the least.
+    ///
+    /// FR-23 S7 makes the batch a configurable target, so a caller that needs a
+    /// different one reads it in here instead of relying on the default. The value
+    /// belongs to this handle only; a store reopened without it uses
+    /// [`DEFAULT_VERIFICATION_BATCH_LIMIT`] again.
+    pub fn set_verification_batch_limit(&mut self, limit: usize) {
+        self.verification_batch_limit = limit.max(1);
     }
 
     /// The repository this store belongs to.
@@ -1904,6 +1926,7 @@ impl Database {
             connection,
             path,
             repository,
+            verification_batch_limit: DEFAULT_VERIFICATION_BATCH_LIMIT,
         })
     }
 
@@ -2839,14 +2862,22 @@ impl Database {
     /// happens here, at reconcile time, not at claim time, so a queued job never
     /// fails merely because its candidate closed while it waited.
     ///
+    /// An applied `create` is staged, not published: the finding is written
+    /// `pending`, a `verification_targets` row records the revision and the evidence
+    /// fingerprint it holds at that moment, and a `verify` job for the same
+    /// candidate, commit and generation is submitted in this same transaction. A
+    /// finding joins the snapshot's open batch while that batch is queued and holds
+    /// fewer than [`DEFAULT_VERIFICATION_BATCH_LIMIT`] findings (or the limit this
+    /// handle was given); otherwise the next batch of the same commit and generation
+    /// is submitted. A refused `create` writes no finding, no target and no job.
+    ///
     /// Named limits of this slice, recorded rather than built here:
     ///
     /// - The `passed` check outcome a `resolve` should unlock belongs to the
     ///   coverage slice (W6); this store changes the finding's state and nothing
     ///   else.
-    /// - FR-23's independent challenge before a created finding or a resolution is
-    ///   published belongs to W7, so a created finding is stored `open` and is not
-    ///   marked challenged.
+    /// - Only the hand-over of a created finding is here. The verifier's decision
+    ///   and the report that derives publication from it belong to the rest of W7.
     /// - The evidence grammar proves that evidence names the pinned commit and, for
     ///   `obsolete`, that a symbol is gone from it. A `create` additionally requires
     ///   its evidence to touch the reviewed change at the pinned revision, so a
@@ -2855,7 +2886,7 @@ impl Database {
     ///   the reviewer's judgement and the independent challenge of W7.
     /// - The `findings` array a submission also carries is left to the finding
     ///   slice; a `create` operation is the only new finding this store writes
-    ///   from a reconciliation, and it is written `open`.
+    ///   from a reconciliation, and it is written `open` and `pending`.
     pub fn reconcile(
         &mut self,
         repo: &Path,
@@ -2959,6 +2990,7 @@ impl Database {
             current_generation,
             shown: &shown,
             surface: surface.as_ref(),
+            verification_batch_limit: self.verification_batch_limit,
         };
         for operation in &operations {
             apply_operation(&transaction, &context, operation)?;
@@ -3033,7 +3065,13 @@ impl Database {
             finding.symbols,
             SYMBOL_PRIMARY,
         );
-        let recorded = insert_finding(&transaction, repository_id, finding, &symbols)?;
+        let recorded = insert_finding(
+            &transaction,
+            repository_id,
+            finding,
+            &symbols,
+            VerificationStatus::Proposed,
+        )?;
         transaction.commit()?;
         Ok(recorded)
     }
@@ -4102,19 +4140,23 @@ fn select_analysis(
 ///
 /// This is the one insert path for a finding: the finding slice's own entry point
 /// and the `create` operation of a reconciliation both write it, so the row's
-/// shape, its scope positions and its deduplication key cannot drift apart.
+/// shape, its scope positions and its deduplication key cannot drift apart. The
+/// verification status is a parameter because the two callers differ here: a
+/// reconciliation stages what it proposes as `pending` for its verify job, while
+/// the finding slice records a finding nobody has challenged yet as `proposed`.
 fn insert_finding(
     connection: &Connection,
     repository_id: i64,
     finding: &NewFinding<'_>,
     symbols: &[SymbolRow],
+    verification: VerificationStatus,
 ) -> Result<Finding, Error> {
     let id = mint_uuid(connection)?;
     connection.execute(
         "INSERT INTO findings
             (id, repository_id, candidate_id, deduplication_key, state,
-             first_seen_commit, evidence_fingerprint, title, detail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             first_seen_commit, evidence_fingerprint, title, detail, verification_status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             repository_id,
@@ -4125,6 +4167,7 @@ fn insert_finding(
             finding.evidence_fingerprint,
             finding.title,
             finding.detail,
+            verification.as_str(),
         ],
     )?;
     for (position, row) in symbols.iter().enumerate() {
@@ -4766,6 +4809,8 @@ struct ProposalContext<'a> {
     /// The reviewed change between the candidate's base and the job's commit, read
     /// only when a `create` needs it: a finding's evidence has to touch it.
     surface: Option<&'a ChangeSurface>,
+    /// How many findings one verify job may be handed (FR-23 S7).
+    verification_batch_limit: usize,
 }
 
 /// Validate and apply one proposal, recording the transition either way.
@@ -4986,6 +5031,9 @@ fn apply_operation(
                 symbols: &[scope.as_str()],
             },
             &symbols,
+            // A proposed finding is staged for the independent challenge: nobody
+            // has judged it yet, so it is `pending`, not `proposed`.
+            VerificationStatus::Pending,
         )?;
         attach_evidence(connection, &created.id, &operation.evidence_ids)?;
         // The value is the store's own state, never a formula a reviewer could
@@ -4995,6 +5043,20 @@ fn apply_operation(
         connection.execute(
             "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
             params![fingerprint, created.id],
+        )?;
+        // The hand-over is written beside the finding, in this same transaction,
+        // so a verify job never exists without what it was handed and a finding is
+        // never published before a verifier judged it.
+        let handed =
+            select_finding(connection, &created.id)?.ok_or_else(|| Error::FindingNotFound {
+                id: created.id.clone(),
+            })?;
+        hand_over_verification(
+            connection,
+            repository_id,
+            job,
+            &handed,
+            context.verification_batch_limit,
         )?;
         return record(
             Some(created.id),
@@ -6158,6 +6220,132 @@ fn insert_job(
         job,
         duplicate: inserted == 0,
     })
+}
+
+/// The kind the `batch`-th verify job of one snapshot carries.
+///
+/// The job identity is unique per candidate, commit, generation and kind, so a
+/// second batch at one commit cannot reuse `verify`. The batch number follows the
+/// kind's own name instead, and [`reviewgraph_core::worker::job_role`] resolves the
+/// role from the part before the colon.
+fn verify_job_kind(batch: usize) -> String {
+    if batch <= 1 {
+        "verify".to_owned()
+    } else {
+        format!("verify:{batch}")
+    }
+}
+
+/// The queued verify job of this snapshot that has room for one more finding.
+///
+/// A batch never crosses a commit or a generation, and a job that was claimed,
+/// finished, failed or filled cannot take another finding: the caller starts the
+/// next batch instead.
+fn open_verify_job(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    limit: usize,
+) -> Result<Option<String>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT jobs.id FROM jobs
+              WHERE jobs.repository_id = ?1 AND jobs.candidate_id = ?2
+                AND jobs.commit_sha = ?3 AND jobs.generation = ?4
+                AND jobs.state = 'queued'
+                AND (jobs.kind = 'verify' OR jobs.kind LIKE 'verify:%')
+                AND (SELECT count(*) FROM verification_targets
+                      WHERE verification_targets.job_id = jobs.id) < ?5
+              ORDER BY jobs.created_at, jobs.rowid
+              LIMIT 1",
+            params![
+                repository_id,
+                job.candidate_id,
+                job.commit,
+                job.generation,
+                limit as i64
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The kind the next verify batch of this commit carries.
+///
+/// The first unused batch number is chosen, so a batch opened after the earlier
+/// one was claimed never collides with the identity the queue already holds.
+fn next_verify_job_kind(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+) -> Result<String, Error> {
+    let mut batch = 1;
+    loop {
+        let kind = verify_job_kind(batch);
+        let taken: bool = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM jobs
+                  WHERE repository_id = ?1 AND candidate_id = ?2 AND commit_sha = ?3
+                    AND generation = ?4 AND kind = ?5)",
+            params![
+                repository_id,
+                job.candidate_id,
+                job.commit,
+                job.generation,
+                kind
+            ],
+            |row| row.get(0),
+        )?;
+        if !taken {
+            return Ok(kind);
+        }
+        batch += 1;
+    }
+}
+
+/// Hand one finding to a verify job, in the transaction that created it.
+///
+/// The target row records the revision and the fingerprint the finding holds now,
+/// so a decision is judged against what the verifier was given rather than against
+/// rows that may have moved since. The finding joins the open batch of its own
+/// commit and generation while that batch is queued and has room; otherwise the
+/// next batch is submitted for the same candidate, commit and generation as the
+/// reviewer job that proposed the finding.
+fn hand_over_verification(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    finding: &Finding,
+    limit: usize,
+) -> Result<(), Error> {
+    let verify_job = match open_verify_job(connection, repository_id, job, limit)? {
+        Some(id) => id,
+        None => {
+            let kind = next_verify_job_kind(connection, repository_id, job)?;
+            insert_job(
+                connection,
+                repository_id,
+                &job.candidate_id,
+                &job.commit,
+                job.generation,
+                &kind,
+            )?
+            .job
+            .id
+        }
+    };
+    connection.execute(
+        "INSERT INTO verification_targets (job_id, finding_id, revision, evidence_fingerprint)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (job_id, finding_id) DO NOTHING",
+        params![
+            verify_job,
+            finding.id,
+            finding.revision,
+            finding.evidence_fingerprint
+        ],
+    )?;
+    Ok(())
 }
 
 /// Accept or reject one job's result, exactly as [`Database::finish_job`] reports it.

@@ -217,10 +217,16 @@ pub fn authorize_tool(name: &str, tool: &str) -> Result<(), Error> {
 }
 
 /// The role one job kind binds a worker to, refusing a kind no role covers.
+///
+/// A kind may carry a suffix after its first `:`, which is how a second batch of
+/// the same snapshot's work keeps a distinct job identity: `verify` and
+/// `verify:2` are both verifier work, so the role is read from the part before the
+/// first colon. The suffix names no work family of its own.
 pub fn job_role(kind: &str) -> Result<&'static Role, Error> {
+    let family = kind.split(':').next().unwrap_or(kind);
     let (_, name) = JOB_ROLES
         .iter()
-        .find(|(candidate, _)| *candidate == kind)
+        .find(|(candidate, _)| *candidate == family)
         .ok_or_else(|| Error::UnknownJobKind {
             kind: kind.to_owned(),
             known: JOB_ROLES.iter().map(|(kind, _)| *kind).collect(),

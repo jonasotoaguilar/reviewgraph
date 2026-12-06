@@ -8,11 +8,13 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
+use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::symbol_id;
 use reviewgraph_storage::{
-    Candidate, Database, Finding, NewFinding, OpenCandidate, SCHEMA_VERSION, VerificationStatus,
-    database_path,
+    Candidate, Claim, Database, Error, Finding, Job, NewFinding, OpenCandidate, Reconciliation,
+    SCHEMA_VERSION, VerificationStatus, database_path,
 };
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -410,4 +412,852 @@ fn record_finding_stores_a_new_finding_proposed() {
         recorded, "proposed",
         "the column's default is what wrote it"
     );
+}
+
+/// The reviewed change's base: `target` changes at the head, `other` does not.
+const REVIEW_BASE: &str =
+    "export function target() { return 1; }\nexport function other() { return 2; }\n";
+/// The reviewed head: only `target`'s own definition text changes.
+const REVIEW_HEAD: &str =
+    "export function target() { return 9; }\nexport function other() { return 2; }\n";
+/// A second reviewed head, for the commit boundary a batch never crosses.
+const REVIEW_HEAD_AGAIN: &str =
+    "export function target() { return 10; }\nexport function other() { return 2; }\n";
+
+/// A repository whose candidate reviews a committed change, with one claimed
+/// reviewer job that has recorded its analysis and read its related history.
+struct Review {
+    dir: tempfile::TempDir,
+    candidate: Candidate,
+    head: String,
+    job: Job,
+    token: String,
+}
+
+impl Review {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn review() -> Review {
+    build_review(REVIEW_HEAD)
+}
+
+fn build_review(head_api: &str) -> Review {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", REVIEW_BASE);
+    let base = commit(repo, "base");
+    let mut database = Database::open(repo).expect("open store");
+    let candidate = database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: None,
+                intent: None,
+            },
+        )
+        .expect("open candidate");
+    write(repo, "src/api.ts", head_api);
+    let head = commit(repo, "head");
+    let (job, token) = claim_lens(&mut database, repo, &candidate.id, &head, "review.security");
+    Review {
+        dir,
+        candidate,
+        head,
+        job,
+        token,
+    }
+}
+
+/// A validated `rg_analysis` payload, with one judged check.
+fn judged_analysis() -> Document<'static> {
+    Document::Object(vec![
+        (
+            "checks",
+            Document::Array(vec![Document::Object(vec![
+                ("id", Document::Text("security/authorization")),
+                ("status", Document::Text("passed")),
+            ])]),
+        ),
+        ("findings", Document::Array(Vec::new())),
+    ])
+}
+
+/// Submit and claim one lens's review job, then record the analysis and read the
+/// related history a reconciliation is gated on.
+fn claim_lens(
+    database: &mut Database,
+    repo: &Path,
+    candidate: &str,
+    commit: &str,
+    lens: &str,
+) -> (Job, String) {
+    let submitted = database
+        .submit_job(candidate, commit, lens)
+        .expect("submit the review job");
+    let (job, token) = match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the job")
+    {
+        Claim::Claimed { job, token } => (job, token),
+        other => panic!("expected a claimed job, got {other:?}"),
+    };
+    assert_eq!(
+        job.id, submitted.job.id,
+        "the job this lens submitted is the one claimed"
+    );
+    database
+        .record_analysis(&job.id, &token, &judged_analysis())
+        .expect("record the analysis");
+    database
+        .related_findings(repo, &job.id, &token)
+        .expect("read the related history");
+    (job, token)
+}
+
+/// One `create` operation, stating the finding it proposes.
+fn create<'a>(key: &'a str, symbol: &'a str, citation: &'a str) -> Document<'a> {
+    Document::Object(vec![
+        ("operation", Document::Text("create")),
+        ("deduplication_key", Document::Text(key)),
+        ("check_id", Document::Text("security/authorization")),
+        ("category", Document::Text("authorization")),
+        ("severity", Document::Text("high")),
+        ("confidence", Document::Text("high")),
+        ("symbol_id", Document::Text(symbol)),
+        ("path", Document::Text("src/api.ts")),
+        ("line_start", Document::Number(1.0)),
+        ("line_end", Document::Number(2.0)),
+        ("title", Document::Text("Missing ownership check")),
+        (
+            "evidence_ids",
+            Document::Array(vec![
+                Document::Text("identity-paths"),
+                Document::Text(citation),
+            ]),
+        ),
+        ("causal_explanation", Document::Text("The sink runs first")),
+        ("suggestion", Document::Text("Validate ownership")),
+    ])
+}
+
+/// An `rg_submit` payload carrying exactly `operations`.
+fn submission(operations: Vec<Document<'_>>) -> Document<'_> {
+    Document::Object(vec![
+        ("verdict", Document::Text("passed")),
+        ("operations", Document::Array(operations)),
+    ])
+}
+
+/// A `<commit>:<path>` citation of the reviewed file.
+fn citation(commit: &str) -> String {
+    format!("{commit}:src/api.ts")
+}
+
+fn reconcile(
+    database: &mut Database,
+    review: &Review,
+    operations: Vec<Document<'_>>,
+) -> Reconciliation {
+    reconcile_as(
+        database,
+        review.repo(),
+        &review.job,
+        &review.token,
+        operations,
+    )
+}
+
+fn reconcile_as(
+    database: &mut Database,
+    repo: &Path,
+    job: &Job,
+    token: &str,
+    operations: Vec<Document<'_>>,
+) -> Reconciliation {
+    database
+        .reconcile(repo, &job.id, token, &submission(operations))
+        .expect("apply the reconciliation")
+}
+
+/// Open the store as a reader when nobody holds it open.
+///
+/// `immutable=1` is what makes a read-only reader possible at all: the store keeps
+/// its contents in WAL mode, and a read-only connection may neither recover a log
+/// nor create the shared-memory file a live one needs. The flag is the promise
+/// that the file nobody holds open is complete, which is exactly the state these
+/// assertions measure.
+fn read_only(path: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
+        format!("file:{}?immutable=1", path.display()),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("open the closed store read-only")
+}
+
+/// How many findings, hand-overs and jobs a store holds.
+#[derive(Debug, PartialEq, Eq)]
+struct Counts {
+    findings: i64,
+    targets: i64,
+    jobs: i64,
+}
+
+fn counts(path: &Path) -> Counts {
+    let connection = read_only(path);
+    let count = |table: &str| {
+        connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("count the rows")
+    };
+    Counts {
+        findings: count("findings"),
+        targets: count("verification_targets"),
+        jobs: count("jobs"),
+    }
+}
+
+/// The finding keyed `key`, exactly as its own row holds it.
+#[derive(Debug, PartialEq, Eq)]
+struct Stored {
+    id: String,
+    revision: i64,
+    fingerprint: String,
+    verification: String,
+}
+
+fn stored(path: &Path, key: &str) -> Stored {
+    let connection = read_only(path);
+    connection
+        .query_row(
+            "SELECT id, revision, evidence_fingerprint, verification_status
+               FROM findings WHERE deduplication_key = ?1",
+            [key],
+            |row| {
+                Ok(Stored {
+                    id: row.get(0)?,
+                    revision: row.get(1)?,
+                    fingerprint: row.get(2)?,
+                    verification: row.get(3)?,
+                })
+            },
+        )
+        .expect("read the finding row")
+}
+
+/// One `verification_targets` row.
+#[derive(Debug, PartialEq, Eq)]
+struct Target {
+    job: String,
+    finding: String,
+    revision: i64,
+    fingerprint: String,
+}
+
+fn targets(path: &Path) -> Vec<Target> {
+    let connection = read_only(path);
+    connection
+        .prepare(
+            "SELECT job_id, finding_id, revision, evidence_fingerprint
+               FROM verification_targets ORDER BY rowid",
+        )
+        .expect("prepare the target query")
+        .query_map([], |row| {
+            Ok(Target {
+                job: row.get(0)?,
+                finding: row.get(1)?,
+                revision: row.get(2)?,
+                fingerprint: row.get(3)?,
+            })
+        })
+        .expect("query the targets")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the targets")
+}
+
+/// One verify job, with how many findings it holds.
+#[derive(Debug, PartialEq, Eq)]
+struct VerifyJob {
+    id: String,
+    kind: String,
+    state: String,
+    candidate: String,
+    commit: String,
+    generation: i64,
+    targets: i64,
+}
+
+fn verify_jobs(path: &Path) -> Vec<VerifyJob> {
+    let connection = read_only(path);
+    connection
+        .prepare(
+            "SELECT jobs.id, jobs.kind, jobs.state, jobs.candidate_id, jobs.commit_sha,
+                    jobs.generation,
+                    (SELECT count(*) FROM verification_targets
+                      WHERE verification_targets.job_id = jobs.id)
+               FROM jobs
+              WHERE jobs.kind = 'verify' OR jobs.kind LIKE 'verify:%'
+              ORDER BY jobs.created_at, jobs.rowid",
+        )
+        .expect("prepare the job query")
+        .query_map([], |row| {
+            Ok(VerifyJob {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                state: row.get(2)?,
+                candidate: row.get(3)?,
+                commit: row.get(4)?,
+                generation: row.get(5)?,
+                targets: row.get(6)?,
+            })
+        })
+        .expect("query the verify jobs")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the verify jobs")
+}
+
+/// A hash over every finding, hand-over and job row of a store nobody holds open.
+fn state_hash(path: &Path) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let connection = read_only(path);
+    let mut hasher = DefaultHasher::new();
+    for table in ["findings", "verification_targets", "jobs"] {
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .expect("prepare the table read");
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).expect("query the table");
+        while let Some(row) = rows.next().expect("read the row") {
+            table.hash(&mut hasher);
+            for index in 0..columns {
+                format!("{:?}", row.get_ref(index).expect("read the value")).hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// Run `attempt` against a freshly opened store, reporting what the store held
+/// when it was opened and what it holds once it is closed again.
+fn closed_store_effect<F>(repo: &Path, attempt: F) -> (Counts, Counts, u64, u64)
+where
+    F: FnOnce(&mut Database),
+{
+    let path = database_path(repo).expect("resolve the database path");
+    let before = counts(&path);
+    let before_hash = state_hash(&path);
+    {
+        let mut database = Database::open(repo).expect("reopen the store");
+        attempt(&mut database);
+    }
+    (before, counts(&path), before_hash, state_hash(&path))
+}
+
+/// Claim the next due job, refusing anything but a claim.
+fn claim_of(database: &mut Database) -> (Job, String) {
+    match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the job")
+    {
+        Claim::Claimed { job, token } => (job, token),
+        other => panic!("expected a claimed job, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_create_is_pending_and_hands_the_finding_to_one_queued_verify_job() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let path = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        let reconciliation = reconcile(
+            &mut database,
+            &review,
+            vec![create("new-key", &symbol, &citation(&review.head))],
+        );
+        assert_eq!(
+            (
+                reconciliation.applied,
+                reconciliation.refused,
+                reconciliation.stale
+            ),
+            (1, 0, 0)
+        );
+        database.path().to_path_buf()
+    };
+
+    // The finding is staged, not proposed: nobody has challenged it yet.
+    let created = stored(&path, "new-key");
+    assert_eq!(created.verification, "pending");
+    assert_eq!(created.revision, 0);
+
+    // One hand-over, carrying the revision and the fingerprint the finding holds.
+    let hand_overs = targets(&path);
+    assert_eq!(hand_overs.len(), 1, "{hand_overs:?}");
+    assert_eq!(hand_overs[0].finding, created.id);
+    assert_eq!(hand_overs[0].revision, created.revision);
+    assert_eq!(hand_overs[0].fingerprint, created.fingerprint);
+
+    // One queued verify job for the reviewer job's own candidate, commit, generation.
+    let jobs = verify_jobs(&path);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(
+        jobs[0].id, hand_overs[0].job,
+        "the target points at that job"
+    );
+    assert_eq!(jobs[0].kind, "verify");
+    assert_eq!(jobs[0].state, "queued");
+    assert_eq!(jobs[0].candidate, review.candidate.id);
+    assert_eq!(jobs[0].commit, review.head);
+    assert_eq!(jobs[0].generation, review.job.generation);
+    assert_eq!(jobs[0].targets, 1);
+}
+
+#[test]
+fn two_creates_in_one_reconciliation_share_one_verify_job() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let path = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![
+                create("first-key", &symbol, &cited),
+                create("second-key", &symbol, &cited),
+            ],
+        );
+        database.path().to_path_buf()
+    };
+
+    let jobs = verify_jobs(&path);
+    assert_eq!(jobs.len(), 1, "one snapshot batch is one job: {jobs:?}");
+    assert_eq!(jobs[0].targets, 2);
+    let hand_overs = targets(&path);
+    assert_eq!(hand_overs.len(), 2);
+    assert!(
+        hand_overs.iter().all(|target| target.job == jobs[0].id),
+        "both findings were handed to that one job: {hand_overs:?}"
+    );
+    let keys: Vec<Stored> = ["first-key", "second-key"]
+        .iter()
+        .map(|key| stored(&path, key))
+        .collect();
+    assert!(
+        keys.iter().all(|row| row.verification == "pending"),
+        "{keys:?}"
+    );
+}
+
+#[test]
+fn the_batch_holds_exactly_the_limit_and_the_limit_is_configurable() {
+    /// Six creates at one commit, over the jobs they are handed to.
+    fn six_creates(limit: Option<usize>) -> Vec<VerifyJob> {
+        let review = review();
+        let symbol = symbol_id("src/api.ts", "target");
+        let cited = citation(&review.head);
+        let keys: Vec<String> = (1..=6).map(|n| format!("key-{n}")).collect();
+        let path = {
+            let mut database = Database::open(review.repo()).expect("open store");
+            if let Some(limit) = limit {
+                database.set_verification_batch_limit(limit);
+            }
+            let operations = keys
+                .iter()
+                .map(|key| create(key, &symbol, &cited))
+                .collect();
+            reconcile(&mut database, &review, operations);
+            database.path().to_path_buf()
+        };
+        assert_eq!(targets(&path).len(), 6, "every create is handed over once");
+        verify_jobs(&path)
+    }
+
+    // The default batch is five (FR-23 S7), so six creates are two jobs.
+    let jobs = six_creates(None);
+    assert_eq!(
+        jobs.iter().map(|job| job.kind.as_str()).collect::<Vec<_>>(),
+        ["verify", "verify:2"],
+        "{jobs:?}"
+    );
+    assert_eq!(
+        jobs.iter().map(|job| job.targets).collect::<Vec<_>>(),
+        [5, 1],
+        "the first batch holds exactly the limit: {jobs:?}"
+    );
+
+    // A store configured with a smaller target reads it instead of the default.
+    let jobs = six_creates(Some(2));
+    assert_eq!(
+        jobs.iter().map(|job| job.kind.as_str()).collect::<Vec<_>>(),
+        ["verify", "verify:2", "verify:3"],
+        "{jobs:?}"
+    );
+    assert_eq!(
+        jobs.iter().map(|job| job.targets).collect::<Vec<_>>(),
+        [2, 2, 2],
+        "the configured limit decides the batch: {jobs:?}"
+    );
+}
+
+#[test]
+fn a_create_after_the_verify_job_was_claimed_opens_a_new_job() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let path = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![create("first-key", &symbol, &cited)],
+        );
+        // The verify job is the only work left in the queue, and its claimant
+        // holds the finding it was handed.
+        let (claimed, _token) = claim_of(&mut database);
+        assert_eq!(claimed.kind, "verify");
+        assert_eq!(claimed.state, "claimed");
+
+        let (job, token) = claim_lens(
+            &mut database,
+            review.repo(),
+            &review.candidate.id,
+            &review.head,
+            "review.correctness",
+        );
+        reconcile_as(
+            &mut database,
+            review.repo(),
+            &job,
+            &token,
+            vec![create("second-key", &symbol, &cited)],
+        );
+        database.path().to_path_buf()
+    };
+
+    let jobs = verify_jobs(&path);
+    assert_eq!(jobs.len(), 2, "a claimed batch cannot take another finding");
+    assert_eq!(jobs[0].state, "claimed");
+    assert_eq!(
+        jobs[0].targets, 1,
+        "the claimed job never gains a target: {jobs:?}"
+    );
+    assert_eq!(jobs[1].kind, "verify:2");
+    assert_eq!(jobs[1].state, "queued");
+    assert_eq!(jobs[1].targets, 1);
+    let hand_overs = targets(&path);
+    assert_eq!(
+        hand_overs
+            .iter()
+            .find(|target| target.job == jobs[1].id)
+            .expect("the second finding was handed to the new job")
+            .finding,
+        stored(&path, "second-key").id
+    );
+}
+
+#[test]
+fn a_batch_never_crosses_the_commit_it_was_opened_at() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let path = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![create("first-key", &symbol, &citation(&review.head))],
+        );
+
+        // A second commit the same candidate is reviewed at.
+        write(review.repo(), "src/api.ts", REVIEW_HEAD_AGAIN);
+        let head = commit(review.repo(), "second head");
+        // The queued verify job of the first commit is the next due job; claim it
+        // so the lens job of the second commit is the one this test claims.
+        let (first, _token) = claim_of(&mut database);
+        assert_eq!(first.kind, "verify");
+        assert_eq!(first.commit, review.head);
+
+        let (job, token) = claim_lens(
+            &mut database,
+            review.repo(),
+            &review.candidate.id,
+            &head,
+            "review.correctness",
+        );
+        reconcile_as(
+            &mut database,
+            review.repo(),
+            &job,
+            &token,
+            vec![create("second-key", &symbol, &citation(&head))],
+        );
+        database.path().to_path_buf()
+    };
+
+    let jobs = verify_jobs(&path);
+    assert_eq!(jobs.len(), 2, "a second commit opens its own job: {jobs:?}");
+    assert_eq!(jobs[0].commit, review.head);
+    assert_ne!(jobs[0].commit, jobs[1].commit, "one job per commit");
+    assert_eq!(jobs[0].targets, 1);
+    assert_eq!(jobs[1].targets, 1);
+    let hand_overs = targets(&path);
+    assert_eq!(hand_overs.len(), 2);
+    // Neither finding crosses to the other commit's job.
+    assert_eq!(
+        hand_overs
+            .iter()
+            .find(|target| target.finding == stored(&path, "first-key").id)
+            .expect("the first finding was handed over")
+            .job,
+        jobs[0].id
+    );
+    assert_eq!(
+        hand_overs
+            .iter()
+            .find(|target| target.finding == stored(&path, "second-key").id)
+            .expect("the second finding was handed over")
+            .job,
+        jobs[1].id
+    );
+}
+
+#[test]
+fn a_refused_create_writes_no_finding_target_or_verify_job() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let repo = review.repo().to_path_buf();
+    let path = database_path(&repo).expect("resolve the database path");
+    let applied = {
+        let mut database = Database::open(&repo).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![create("shared", &symbol, &cited)],
+        );
+        // The first finding's verify job is the next due job; claim it so the lens
+        // job this test submits is the one claimed next.
+        let (verify, _token) = claim_of(&mut database);
+        assert_eq!(verify.kind, "verify");
+        claim_lens(
+            &mut database,
+            &repo,
+            &review.candidate.id,
+            &review.head,
+            "review.correctness",
+        )
+    };
+
+    // A key this candidate already holds is refused as a duplicate.
+    let (job, token) = applied;
+    let (before, after, _, _) = closed_store_effect(&repo, |database| {
+        let refused = reconcile_as(
+            database,
+            &repo,
+            &job,
+            &token,
+            vec![create("shared", &symbol, &cited)],
+        );
+        assert_eq!((refused.applied, refused.refused), (0, 1));
+        assert!(
+            refused.transitions[0]
+                .rejection_reason
+                .as_deref()
+                .expect("the refusal states why")
+                .starts_with("duplicate_of:"),
+            "{refused:?}"
+        );
+    });
+    assert_eq!(
+        after, before,
+        "a duplicate create writes no finding, target or verify job"
+    );
+
+    // A create whose claim generation is no longer current is stale.
+    let (job, token) = {
+        let mut database = Database::open(&repo).expect("open store");
+        claim_lens(
+            &mut database,
+            &repo,
+            &review.candidate.id,
+            &review.head,
+            "review.resilience",
+        )
+    };
+    {
+        let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+        connection
+            .execute("UPDATE candidates SET generation = generation + 1", [])
+            .expect("supersede the candidate generation");
+    }
+    let (before, after, _, _) = closed_store_effect(&repo, |database| {
+        let refused = reconcile_as(
+            database,
+            &repo,
+            &job,
+            &token,
+            vec![create("stale-key", &symbol, &cited)],
+        );
+        assert_eq!(refused.stale, 1, "{refused:?}");
+    });
+    assert_eq!(
+        after, before,
+        "a stale create writes no finding, target or verify job"
+    );
+}
+
+#[test]
+fn a_create_on_a_closed_candidate_leaves_the_closed_store_unchanged() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let repo = review.repo().to_path_buf();
+    let (job, token) = {
+        let mut database = Database::open(&repo).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![create("first-key", &symbol, &cited)],
+        );
+        // The first finding's verify job is the next due job; claim it so the lens
+        // job this test submits is the one claimed next.
+        let (verify, _token) = claim_of(&mut database);
+        assert_eq!(verify.kind, "verify");
+        let (job, token) = claim_lens(
+            &mut database,
+            &repo,
+            &review.candidate.id,
+            &review.head,
+            "review.correctness",
+        );
+        database
+            .close_candidate(&review.candidate.id, Some("finalizing"))
+            .expect("close the candidate");
+        (job, token)
+    };
+
+    let (before, after, before_hash, after_hash) = closed_store_effect(&repo, |database| {
+        let refused = reconcile_as(
+            database,
+            &repo,
+            &job,
+            &token,
+            vec![create("late-key", &symbol, &cited)],
+        );
+        assert_eq!((refused.applied, refused.refused), (0, 1));
+        assert_eq!(
+            refused.transitions[0].rejection_reason.as_deref(),
+            Some(reviewgraph_core::reconcile::CANDIDATE_CLOSED_REASON)
+        );
+    });
+    assert_eq!(
+        after, before,
+        "a create on a closed candidate writes no finding, target or verify job"
+    );
+    assert_eq!(
+        after_hash, before_hash,
+        "the closed store's findings, hand-overs and jobs are untouched"
+    );
+}
+
+#[test]
+fn a_create_before_the_analysis_gate_is_refused_and_writes_nothing() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let repo = review.repo().to_path_buf();
+    // A second claim that has not recorded its own analysis yet.
+    let (job, token) = {
+        let mut database = Database::open(&repo).expect("open store");
+        database
+            .submit_job(&review.candidate.id, &review.head, "review.correctness")
+            .expect("submit the review job");
+        claim_of(&mut database)
+    };
+
+    let (before, after, _, _) = closed_store_effect(&repo, |database| {
+        match database.reconcile(
+            &repo,
+            &job.id,
+            &token,
+            &submission(vec![create("gated-key", &symbol, &cited)]),
+        ) {
+            Err(Error::AnalysisNotRecorded { id }) => assert_eq!(id, job.id),
+            other => panic!("expected the analysis gate to refuse, got {other:?}"),
+        }
+    });
+    assert_eq!(
+        after, before,
+        "a gated create writes no finding, target or verify job"
+    );
+}
+
+#[test]
+fn an_identical_replay_adds_no_job_and_no_target() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    {
+        let mut database = Database::open(review.repo()).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![create("replayed-key", &symbol, &cited)],
+        );
+    }
+    let path = database_path(review.repo()).expect("resolve the database path");
+    let after_first = counts(&path);
+    assert_eq!(
+        after_first,
+        Counts {
+            findings: 1,
+            targets: 1,
+            jobs: 2,
+        },
+        "one finding, one hand-over and the reviewer's own job plus the verify job"
+    );
+
+    {
+        let mut database = Database::open(review.repo()).expect("reopen the store");
+        let replay = database
+            .reconcile(
+                review.repo(),
+                &review.job.id,
+                &review.token,
+                &submission(vec![create("replayed-key", &symbol, &cited)]),
+            )
+            .expect("an identical replay is a replay");
+        assert!(replay.duplicate, "the second submission is a replay");
+    }
+    assert_eq!(
+        counts(&path),
+        after_first,
+        "a replay adds no finding, no target and no verify job"
+    );
+}
+
+#[test]
+fn a_legacy_recorded_finding_stays_proposed_with_no_target() {
+    let fixture = fixture();
+    let path = {
+        let mut database = Database::open(fixture.dir.path()).expect("open store");
+        let recorded = finding(&mut database, &fixture, "legacy-path");
+        assert_eq!(recorded.verification_status, VerificationStatus::Proposed);
+        database.path().to_path_buf()
+    };
+
+    assert_eq!(stored(&path, "legacy-path").verification, "proposed");
+    assert!(
+        targets(&path).is_empty(),
+        "a finding nobody challenged was never handed to a job"
+    );
+    assert!(verify_jobs(&path).is_empty());
 }
