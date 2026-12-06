@@ -850,7 +850,7 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
     SELECT id, 'dependencies', 1, 3, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'rules', 1, 3, datetime('now') FROM repositories;
+    SELECT id, 'rules', 1, 4, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'documentation', 0, 1, datetime('now') FROM repositories;
@@ -5336,6 +5336,14 @@ impl Database {
     /// languages this change holds records no judgement at all, so its coverage stays
     /// `unreviewed` instead of passing by silence (D1).
     ///
+    /// Precedence decides only how many findings are written. Each check is judged from
+    /// what its own rules matched *before* that precedence
+    /// ([`native::rules::RuleHit::matched_checks`]), so a line two rules match fails both
+    /// of their checks from the one finding, and a check's failure may rest on the same
+    /// finding another check also rests on. A `passed` check after one of its own rules
+    /// matched a line the baseline does not account for is the false clean this rule
+    /// exists to prevent.
+    ///
     /// A `failed` judgement rests on a finding exactly as the other modules' do: on one of
     /// this module's own that this scan re-found at the commit being judged and this
     /// candidate still holds open ([`FailedSupport::re_found_scan`]), offered as the keys
@@ -5394,15 +5402,16 @@ impl Database {
         }
         let mut findings = Vec::with_capacity(scan.hits().len());
         let mut new_findings = 0;
-        // The keys each check's own matches produced, so a `failed` judgement can only
-        // rest on the hits of the check it judges.
+        // The keys each check's own rules matched, so a `failed` judgement can only rest
+        // on the hits of the check it judges. A line two rules match is one finding but
+        // two checks' evidence: the contention is over the store row, never over what a
+        // check found, so a passed-over rule still fails its own check.
         let mut keys_by_check: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
         for hit in scan.hits() {
             let key = hit.deduplication_key();
-            keys_by_check
-                .entry(hit.rule.check)
-                .or_default()
-                .push(key.clone());
+            for check in hit.matched_checks() {
+                keys_by_check.entry(check).or_default().push(key.clone());
+            }
             let existing =
                 finding_by_key(&self.connection, self.repository.id, &candidate.id, &key)?;
             let created = existing.is_none();

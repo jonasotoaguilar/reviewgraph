@@ -3190,6 +3190,14 @@ pub mod dependencies {
 /// matched, and it is published `proposed` (D2): a reader, or a challenge, decides
 /// whether it is a defect (S12).
 ///
+/// **What a finding says.** The stored detail states only what the scan established: the
+/// rule, the check it maps to, the literal fragments that appeared on that line, the path
+/// and the line range, the baseline occurrence count, and a standing note that a match
+/// states the shape is present and not that the value is untrusted, unsanitized or
+/// reachable. No phrase names where the value came from, whether it is safe, or whether
+/// anything reaches it: the rule, its fragments and their place are the whole claim, and
+/// the catalog's own summaries are held to the same wording rule ([`RuleHit::detail`]).
+///
 /// **What it covers.** The two languages the corpus this project reviews is written in
 /// — TypeScript and JavaScript, by the repository's one source classifier — plus Rust,
 /// and nothing else. A source file of another language is named in the result's reason
@@ -3212,13 +3220,22 @@ pub mod dependencies {
 /// a match only at the base, a deleted file, and a file that is not covered source are
 /// not findings either.
 ///
-/// **One span is one finding.** Two rules can match the same line — a coerced request
-/// value reaching a query matches both the `input_validation` and the `sql_injection`
-/// rule. Exactly one finding is minted for the span: the rule listed first in
-/// [`RULES`] wins, [`RULES`] is ordered by the check's position in the module's `checks`
-/// list and then by rule id, and the finding states the rule the precedence passed over
-/// ([`RuleHit::detail`]). That keeps the store's deduplication key, which binds a rule
-/// to a place, from recording one line twice.
+/// **One span is one finding.** Two rules can match the same line — a coercion beside a
+/// `req.` fragment and a query beside a template-interpolation fragment match both the
+/// `input_validation` and the `sql_injection` rule. Exactly one finding is minted for the
+/// span: the rule listed first in [`RULES`] wins, [`RULES`] is ordered by the check's
+/// position in the module's `checks` list and then by rule id, and the finding states the
+/// rule the precedence passed over ([`RuleHit::detail`]). That keeps the store's
+/// deduplication key, which binds a rule to a place, from recording one line twice.
+///
+/// **Precedence decides findings, never a check's outcome.** The catalog order decides how
+/// many findings one line yields, and nothing else. Each check is judged from what its own
+/// rules matched *before* that precedence: it is `failed` when a rule of it matched a line
+/// at the head the baseline does not account for, and `passed` only when none did
+/// ([`RuleHit::matched_checks`]). A line two rules match therefore fails both checks while
+/// producing one finding, and one check's failure may rest on the same finding another
+/// check also rests on. A `passed` check after one of its rules matched would be a false
+/// clean, which is the one outcome this engine must never produce.
 ///
 /// **Versioning.** [`RULE_SET_VERSION`] is the module's own version, so any change to
 /// the rule set, the covered languages or the baseline rule re-judges: a judgement made
@@ -3239,8 +3256,11 @@ pub mod rules {
     /// the analyzer shipped — an earlier store's `rules` result was recorded by a build
     /// that read no source at all — and to three when the baseline started comparing
     /// occurrences rather than the presence of a rule, so a judgement made under an
-    /// earlier set describes less than what this build reads (D7).
-    pub const RULE_SET_VERSION: u32 = 3;
+    /// earlier set describes less than what this build reads (D7). It moved to four when
+    /// a check's outcome stopped following the catalog precedence: a judgement made under
+    /// three could read a check `passed` although one of its own rules had matched the
+    /// same line another check's rule was minted for.
+    pub const RULE_SET_VERSION: u32 = 4;
 
     /// The file classes this module reads, declared once for the registry.
     ///
@@ -3399,7 +3419,12 @@ pub mod rules {
         pub check: &'static str,
         /// The languages this rule reads.
         pub languages: &'static [Language],
-        /// What the rule matches, in the words a finding's detail uses.
+        /// What the rule matches, stated as the shape and nothing about the value.
+        ///
+        /// It is the catalog summary a reader sees and it travels into a finding's
+        /// detail, so it is held to the same wording rule as [`RuleHit::detail`]: it names
+        /// the fragments and their arrangement, never a value's provenance, its safety or
+        /// its reachability, because the fragments prove none of them.
         pub description: &'static str,
         /// How bad a match is when it is a defect: `critical`, `high` or `medium`.
         pub severity: &'static str,
@@ -3430,8 +3455,8 @@ pub mod rules {
         id: "rules/js/command_injection/dynamic_shell",
         check: "security/command_injection",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a shell exec or spawn call whose command text is built by \
-                      interpolating a value into it",
+        description: "an `exec`, `execSync` or `spawn` call on a line that also carries \
+                      a template-interpolation or concatenation fragment",
         severity: "critical",
         confidence: "medium",
         shapes: &[
@@ -3446,8 +3471,8 @@ pub mod rules {
         id: "rules/rust/command_injection/formatted_command",
         check: "security/command_injection",
         languages: &[Language::Rust],
-        description: "a process spawned with a command line built by `format!`, or a \
-                      shell invoked with a command string",
+        description: "a `Command::new` call on a line that also carries `format!`, or \
+                      `Command::new(\"sh\")` with `\"-c\"` on the same line",
         severity: "critical",
         confidence: "medium",
         shapes: &[
@@ -3460,8 +3485,8 @@ pub mod rules {
         id: "rules/js/input_validation/unvalidated_request_value",
         check: "security/input_validation",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a request field coerced with `Number`/`parseInt`, or cast with \
-                      `as`, instead of being validated",
+        description: "a `Number(` or `parseInt(` call on a line that also carries `req.`, \
+                      or a line holding `req.body` beside ` as `",
         severity: "medium",
         confidence: "low",
         shapes: &[
@@ -3475,8 +3500,8 @@ pub mod rules {
         id: "rules/js/path_traversal/request_path",
         check: "security/path_traversal",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a file read whose path is built by joining or interpolating a \
-                      value into it",
+        description: "a `readFile`, `sendFile` or `createReadStream` call on a line that \
+                      also carries `path.join(` or a template-interpolation fragment",
         severity: "high",
         confidence: "medium",
         shapes: &[
@@ -3491,7 +3516,8 @@ pub mod rules {
         id: "rules/rust/path_traversal/formatted_path",
         check: "security/path_traversal",
         languages: &[Language::Rust],
-        description: "a file or path opened from a path built by `format!`",
+        description: "a `File::open` or `Path::new` call on a line that also carries \
+                      `format!`",
         severity: "high",
         confidence: "medium",
         shapes: &[&["File::open", "format!"], &["Path::new", "format!"]],
@@ -3501,8 +3527,8 @@ pub mod rules {
         id: "rules/js/sql_injection/interpolated_query",
         check: "security/sql_injection",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a query call whose statement text is built by interpolating a \
-                      value into it",
+        description: "a `query(` or `execute(` call on a line that also carries a \
+                      template-interpolation or concatenation fragment",
         severity: "critical",
         confidence: "medium",
         shapes: &[&["query(", "${"], &["query(", " + "], &["execute(", "${"]],
@@ -3512,7 +3538,7 @@ pub mod rules {
         id: "rules/rust/sql_injection/formatted_query",
         check: "security/sql_injection",
         languages: &[Language::Rust],
-        description: "a query executed from a statement built by `format!`",
+        description: "a `query(` or `execute(` call on a line that also carries `format!`",
         severity: "critical",
         confidence: "medium",
         shapes: &[&["query(", "format!"], &["execute(", "format!"]],
@@ -3522,8 +3548,8 @@ pub mod rules {
         id: "rules/js/ssrf/request_url",
         check: "security/ssrf",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "an HTTP client call whose URL is built by interpolating a \
-                      request value into it",
+        description: "a `fetch(` or `axios.get(` call on a line that also carries a \
+                      template-interpolation fragment or `req.`",
         severity: "high",
         confidence: "medium",
         shapes: &[
@@ -3537,7 +3563,8 @@ pub mod rules {
         id: "rules/js/unsafe_deserialization/untrusted_parse",
         check: "security/unsafe_deserialization",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "a parse or unserialize call whose input is request data",
+        description: "a `JSON.parse(` or `unserialize(` call on a line that also carries \
+                      the second fragment of one of its shapes",
         severity: "high",
         confidence: "low",
         shapes: &[
@@ -3551,7 +3578,8 @@ pub mod rules {
         id: "rules/rust/unsafe_deserialization/untrusted_deserialize",
         check: "security/unsafe_deserialization",
         languages: &[Language::Rust],
-        description: "a deserialization call over a byte slice or string",
+        description: "a line carrying `serde_json::from_str`, `serde_json::from_slice` or \
+                      `bincode::deserialize`",
         severity: "high",
         confidence: "low",
         shapes: &[
@@ -3565,7 +3593,8 @@ pub mod rules {
         id: "rules/js/xss/inner_html",
         check: "security/xss",
         languages: &[Language::TypeScript, Language::JavaScript],
-        description: "an HTML sink assigned a value, or a dynamic document write",
+        description: "a line carrying `innerHTML` beside `=`, `dangerouslySetInnerHTML`, \
+                      or `document.write(` beside a template-interpolation fragment",
         severity: "high",
         confidence: "medium",
         shapes: &[
@@ -3616,7 +3645,8 @@ pub mod rules {
         pub matched: String,
         /// The rules that matched the same span and are not minted, in catalog order.
         /// The store deduplicates one span by one rule, so the precedence keeps them
-        /// out of the store and states them here instead.
+        /// out of the store and states them here instead; the checks they map to are still
+        /// judged from what they matched ([`RuleHit::matched_checks`]).
         pub also_matched: Vec<&'static str>,
         /// How many matches of this rule the same normalized line already held in the
         /// file's base version.
@@ -3636,6 +3666,24 @@ pub mod rules {
         /// The catalog check this match maps to.
         pub fn check(&self) -> &'static str {
             self.rule.check
+        }
+
+        /// The checks whose own rules matched this line, in catalog order, the minted
+        /// rule's check first.
+        ///
+        /// Precedence decides which rule is minted for a span, never what a check's rules
+        /// matched: this is every check of a rule that matched the line, including the
+        /// ones the precedence passed over ([`RuleHit::also_matched`]). A check is judged
+        /// from this set, so a line two rules match fails both checks while producing one
+        /// finding.
+        pub fn matched_checks(&self) -> Vec<&'static str> {
+            let mut checks = vec![self.rule.check];
+            for rule in RULES {
+                if self.also_matched.contains(&rule.id) && !checks.contains(&rule.check) {
+                    checks.push(rule.check);
+                }
+            }
+            checks
         }
 
         /// The key the store deduplicates this finding by within one candidate.
@@ -3663,6 +3711,15 @@ pub mod rules {
         /// The stored detail: provenance, the rule, the check it maps to, the place, the
         /// fragments that matched, the baseline that made it a finding, and what a match
         /// does and does not say.
+        ///
+        /// It states only what the scan established, because a rule match establishes only
+        /// that: the rule, the check it maps to, the literal fragments that appeared on
+        /// that line, the path, the line range and the baseline occurrence count, with the
+        /// rule's own summary describing the shape and a standing note saying that
+        /// presence is not proof. No phrase here names where the value came from, whether
+        /// it is safe, or whether anything reaches it — the catalog's summaries are held to
+        /// the same rule (see [`Rule::description`]) — because a stored detail is what a
+        /// challenge and an independent reader see (S12).
         pub fn detail(&self, module_version: u32, base: &str, head: &str) -> String {
             let baseline = if self.base_occurrences == 0 {
                 format!("absent at the base commit {base}, so this match is introduced at {head}")
@@ -3922,7 +3979,10 @@ pub mod rules {
     /// Every line is matched on its own: all fragments of a shape must appear on that
     /// line, so a hit's range is that line. When several rules match one line, the one
     /// listed first in [`RULES`] is minted and the rest are stated on its hit
-    /// ([`RuleHit::also_matched`]), which is the precedence the module documents.
+    /// ([`RuleHit::also_matched`]), which is the precedence the module documents. That
+    /// precedence decides the finding and never a check's outcome: every rule that
+    /// matched is still stated by [`RuleHit::matched_checks`], so each check is judged
+    /// from what its own rules found.
     pub fn scan_file(path: &str, language: Language, text: &str) -> Vec<RuleHit> {
         let mut hits = Vec::new();
         for (index, line) in text.lines().enumerate() {

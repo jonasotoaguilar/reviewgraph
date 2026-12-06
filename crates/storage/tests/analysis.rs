@@ -3713,25 +3713,25 @@ fn a_javascript_lockfile_is_read_and_matched_the_same_way() {
 
 use reviewgraph_core::native::module;
 
-/// A line the `security/sql_injection` rule matches: a query built by interpolating a
-/// request field into the statement.
+/// A line the `security/sql_injection` rule matches: a `query(` beside a
+/// template-interpolation fragment.
 const INTERPOLATED_QUERY: &str = "export function find(req) { return db.query(`SELECT * FROM users WHERE id = ${req.query.id}`); }\n";
 
-/// A line the `security/command_injection` rule matches: a shell command built by
-/// interpolating a request field into it.
+/// A line the `security/command_injection` rule matches: an `exec(` beside a
+/// template-interpolation fragment.
 const INTERPOLATED_COMMAND: &str =
     "export function run(req) { return exec(`ls ${req.query.dir}`); }\n";
 
-/// One line two rules match: the request field is coerced without validation (the
-/// `input_validation` rule) and the coerced value reaches a query (the `sql_injection`
-/// rule). The catalog order decides which one is minted.
+/// One line two rules match: the `input_validation` rule's `Number(` beside `req.`, and
+/// the `sql_injection` rule's `query(` beside a template-interpolation fragment. The
+/// catalog order decides which one is minted.
 const TWO_RULES_ONE_LINE: &str = "const limit = Number(req.query.limit); const rows = db.query(`SELECT * FROM t LIMIT ${limit}`);\n";
 
 /// A second line the `security/sql_injection` rule matches whose text is its own: the same
 /// shape over a different statement.
 const INTERPOLATED_QUERY_BY_KEY: &str = "export function findById(req) { return db.query(`SELECT * FROM users WHERE key = ${req.query.key}`); }\n";
 
-/// A line the `security/xss` rule matches: an HTML sink assigned a value.
+/// A line the `security/xss` rule matches: `innerHTML` beside `=`.
 const INNER_HTML_ASSIGNMENT: &str =
     "export function render(node, label) { node.innerHTML = label; }\n";
 
@@ -3784,7 +3784,7 @@ fn an_introduced_rule_match_is_one_proposed_finding_with_its_rule_check_and_line
         .expect("run the analysis");
     let rules = run_of(&runs, ModuleId::Rules);
     assert_eq!(rules.module.status, ModuleStatus::Completed);
-    assert_eq!(rules.module.version, 3);
+    assert_eq!(rules.module.version, 4);
     assert_eq!(rules.commit, fixture.head);
     let scan = rules.scan.expect("a completed run states what it read");
     assert_eq!(
@@ -3838,8 +3838,8 @@ fn an_introduced_rule_match_is_one_proposed_finding_with_its_rule_check_and_line
     assert!(title.contains("query.ts:1"), "{title}");
     for line in [
         "origin: native",
-        "module: rules version 3",
-        "rule_set: 3",
+        "module: rules version 4",
+        "rule_set: 4",
         "rule: rules/js/sql_injection/interpolated_query",
         "check: security/sql_injection",
         "path: query.ts",
@@ -3864,7 +3864,7 @@ fn an_introduced_rule_match_is_one_proposed_finding_with_its_rule_check_and_line
     );
     assert_eq!(unit.judgement.evidence, ["source-to-sink".to_owned()]);
     assert_eq!(unit.state, CoverageState::Current);
-    assert_eq!(unit.judgement.module_version, Some(3));
+    assert_eq!(unit.judgement.module_version, Some(4));
     assert_eq!(
         rules
             .module
@@ -4402,7 +4402,7 @@ fn a_source_change_stales_the_rules_judgement_and_a_rescan_adds_no_duplicate() {
 }
 
 #[test]
-fn two_rules_matching_one_span_yield_one_finding_by_the_documented_precedence() {
+fn two_rules_matching_one_span_yield_one_finding_and_fail_both_checks() {
     let fixture = repository(
         &[("lib.ts", "export const value = 1;\n")],
         &[("query.ts", TWO_RULES_ONE_LINE)],
@@ -4440,10 +4440,175 @@ fn two_rules_matching_one_span_yield_one_finding_by_the_documented_precedence() 
         judged_outcome(&database, &fixture, "security/input_validation"),
         Some(("failed".to_owned(), CoverageState::Current))
     );
+    // Precedence decided which finding was written, never what the checks found: a rule of
+    // `security/sql_injection` matched this very line, so that check is failed too, from
+    // the one finding the other check also rests on.
     assert_eq!(
         judged_outcome(&database, &fixture, "security/sql_injection"),
-        Some(("passed".to_owned(), CoverageState::Current))
+        Some(("failed".to_owned(), CoverageState::Current)),
+        "a check whose own rule matched the line is never passed because another rule was minted"
     );
+}
+
+#[test]
+fn a_one_rule_match_fails_its_own_check_and_passes_only_the_checks_whose_rules_matched_nothing() {
+    let fixture = repository(
+        &[("lib.ts", "export const value = 1;\n")],
+        &[("query.ts", INTERPOLATED_QUERY), ("src/lib.rs", PLAIN_RUST)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        rules
+            .findings
+            .iter()
+            .map(|finding| finding.rule.as_str())
+            .collect::<Vec<_>>(),
+        ["rules/js/sql_injection/interpolated_query"],
+        "the change holds one match, of one rule"
+    );
+
+    // One check's rule matched, so it is failed; every other check of the module has a
+    // rule that read one of the two languages present and matched nothing, so it is
+    // passed. Being passed rests on having read, never on precedence.
+    let mut judged = Vec::new();
+    for unit in units_of(&database, &fixture) {
+        let check = unit.judgement.check.as_str();
+        if !module(ModuleId::Rules).checks().contains(&check) {
+            continue;
+        }
+        judged.push(check.to_owned());
+        let expected = if check == "security/sql_injection" {
+            "failed"
+        } else {
+            "passed"
+        };
+        assert_eq!(
+            unit.judgement.outcome.map(|outcome| outcome.as_str()),
+            Some(expected),
+            "`{check}` is judged from what its own rules matched"
+        );
+        assert_eq!(unit.state, CoverageState::Current, "`{check}` is current");
+    }
+    judged.sort();
+    let mut owned = module(ModuleId::Rules).checks().to_vec();
+    owned.sort();
+    assert_eq!(
+        judged, owned,
+        "a TypeScript and a Rust file together give every check a rule to read"
+    );
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("judged 7 of 7 check(s)"),
+        "the reason states what it judged: {reason}"
+    );
+}
+
+#[test]
+fn no_check_reads_passed_when_one_of_its_rules_matched_a_line_the_change_introduced() {
+    // The general form of the precedence defect: a check whose own rules matched a line of
+    // the change is never `passed`, whatever the precedence minted for that line. Each
+    // shape is its own change, so a rule the precedence passes over is never rescued by a
+    // finding another check's rule minted elsewhere in the same delta. Every path here is
+    // added, so the base commit accounts for no occurrence and every match at the head is
+    // one the change introduced.
+    let owned = module(ModuleId::Rules).checks();
+    for (path, source) in [
+        ("a_sql.ts", INTERPOLATED_QUERY),
+        ("b_command.ts", INTERPOLATED_COMMAND),
+        ("c_two_rules.ts", TWO_RULES_ONE_LINE),
+        ("d_xss.ts", INNER_HTML_ASSIGNMENT),
+        ("e_ssrf.ts", FETCH_WITH_LITERAL_URL),
+        ("f_parse.ts", PARSE_OF_PARAMETER),
+        ("g_path.ts", READ_FILE_INTERPOLATED),
+        ("h_command.rs", FORMATTED_COMMAND),
+    ] {
+        let language = RuleLanguage::of_path(path).expect("the fixture is covered source");
+        let fixture = repository(
+            &[("lib.ts", "export const value = 1;\n")],
+            &[(path, source)],
+        );
+        let mut database = Database::open(fixture.repo()).expect("open store");
+        let runs = database
+            .run_analysis(&fixture.candidate.id)
+            .expect("run the analysis");
+        assert_eq!(
+            run_of(&runs, ModuleId::Rules).module.status,
+            ModuleStatus::Completed,
+            "`{path}` is a covered file"
+        );
+
+        let mut judged = 0;
+        let mut matched_a_check = 0;
+        for unit in units_of(&database, &fixture) {
+            let check = unit.judgement.check.as_str();
+            if !owned.contains(&check) {
+                continue;
+            }
+            judged += 1;
+            // Every rule of this check, against every line of the change it reads.
+            let matched = RULE_CATALOG.iter().any(|rule| {
+                rule.check == check
+                    && rule.reads(language)
+                    && source.lines().any(|line| rule.matches(line).is_some())
+            });
+            let outcome = unit.judgement.outcome.map(|outcome| outcome.as_str());
+            if matched {
+                matched_a_check += 1;
+                assert_eq!(
+                    outcome,
+                    Some("failed"),
+                    "`{check}` has a rule that matched `{path}`, so it is never a pass"
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    Some("passed"),
+                    "`{check}` is passed only because none of its rules matched `{path}`"
+                );
+            }
+        }
+        let evaluable = owned
+            .iter()
+            .filter(|check| {
+                RULE_CATALOG
+                    .iter()
+                    .any(|rule| rule.check == **check && rule.reads(language))
+            })
+            .count();
+        assert_eq!(
+            judged, evaluable,
+            "every check with a rule for `{path}` is judged, and no other"
+        );
+        assert!(
+            matched_a_check > 0,
+            "the change of `{path}` holds a match, so the case is meaningful"
+        );
+        if path == "c_two_rules.ts" {
+            // The two-rule line is the case that used to read one failure and one false
+            // clean: the precedence mints one finding and both checks are failed from it.
+            let rules = run_of(&runs, ModuleId::Rules);
+            assert_eq!(
+                rules.findings.len(),
+                1,
+                "one span is one finding: {:?}",
+                rules.findings
+            );
+            assert_eq!(
+                matched_a_check, 2,
+                "both rules of the line count for their check"
+            );
+        }
+    }
 }
 
 #[test]
@@ -4479,10 +4644,10 @@ fn a_rules_judgement_recorded_under_an_earlier_rule_set_reports_stale_with_the_r
         .find(|result| result.module == ModuleId::Rules)
         .expect("the rules module is reported");
     assert_eq!(rules.status, ModuleStatus::Stale);
-    assert_eq!(rules.version, 3);
+    assert_eq!(rules.version, 4);
     let reason = rules.reason.as_deref().expect("a stale module states why");
     assert!(
-        reason.contains("moved from 1 to 3"),
+        reason.contains("moved from 1 to 4"),
         "the reason states the move: {reason}"
     );
     assert!(
@@ -4500,7 +4665,7 @@ fn a_rules_judgement_recorded_under_an_earlier_rule_set_reports_stale_with_the_r
         .expect("a stale unit states why")
         .message();
     assert!(
-        moved.contains("rules") && moved.contains("version 3"),
+        moved.contains("rules") && moved.contains("version 4"),
         "the unit states the module version move: {moved}"
     );
 }
@@ -4594,4 +4759,244 @@ fn a_file_whose_base_version_cannot_be_read_is_not_baselined_and_says_so() {
         reason.contains("query.ts") && reason.contains("base commit"),
         "the reason names the file and the baseline it could not read: {reason}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The stored detail (D1): it states the shape that matched and never the value.
+// ---------------------------------------------------------------------------
+
+use std::collections::BTreeMap;
+
+use reviewgraph_core::native::rules::{Language as RuleLanguage, RULES as RULE_CATALOG};
+
+/// One line of the `security/ssrf` rule whose URL is a literal: the `fetch(` and the
+/// `req.` fragment are on one line, and the request field is a header, not the URL.
+const FETCH_WITH_LITERAL_URL: &str = "export async function load(req) {\n  const response = await fetch(\"/status\", { headers: { cookie: req.headers.cookie } });\n  return response.json();\n}\n";
+
+/// One line the `security/unsafe_deserialization` rule matches over a plain parameter:
+/// the argument is the text `input`, which says nothing about where the value came from.
+const PARSE_OF_PARAMETER: &str =
+    "export function read(input) {\n  return JSON.parse(input).value;\n}\n";
+
+/// One line the `security/input_validation` rule matches beside an explicit guard: the
+/// coercion is guarded by `Number.isFinite` on the next line.
+const GUARDED_COERCION: &str = "export function limit(req) {\n  const value = Number(req.query.limit);\n  if (!Number.isFinite(value)) { return 0; }\n  return value;\n}\n";
+
+/// One line the `security/path_traversal` rule matches: a file read whose path carries a
+/// template-interpolation fragment.
+const READ_FILE_INTERPOLATED: &str =
+    "export function read(name) { return fs.readFile(`/tmp/${name}`, \"utf8\"); }\n";
+
+/// One Rust line the `security/command_injection` rule matches.
+const FORMATTED_COMMAND: &str = "pub fn run(value: &str) { let out = Command::new(\"sh\").arg(\"-c\").arg(format!(\"ls {}\", value)).output(); }\n";
+
+/// The words a rule match may never state about a value.
+///
+/// A rule is a set of literal fragments on one line. It establishes that the shape is
+/// present, and nothing about where a value came from, whether it is safe, or whether
+/// anything reaches it. The list lives in one helper, used by every stored detail and by
+/// every catalog summary, so a new rule or a new detail line cannot quietly reintroduce
+/// the wording a pattern cannot support.
+const OVERREACH: &[&str] = &[
+    "request",
+    "user",
+    "input",
+    "untrusted",
+    "unvalidated",
+    "instead of being validated",
+    "unescaped",
+    "unsanitized",
+    "reachable",
+    "flows to",
+];
+
+/// The standing note every stored detail carries, verbatim.
+const STANDING_NOTE: &str = "a rule match states the shape is present, not that the value is \
+                             untrusted, unsanitized or reachable";
+
+/// Assert `what` states none of the [`OVERREACH`] wording.
+fn assert_no_overreach(stated: &str, what: &str) {
+    let lowered = stated.to_lowercase();
+    for word in OVERREACH {
+        assert!(
+            !lowered.contains(word),
+            "{what} states `{word}`, which the fragments a rule matched do not establish: \
+             {stated}"
+        );
+    }
+}
+
+/// Assert a stored detail states what the scan established and nothing about the value,
+/// and return its lines by key.
+///
+/// Three kinds of line are data rather than prose, so they are verified instead of being
+/// searched for words: `rule:` must name a catalog rule, `check:` must be that rule's
+/// check, and `matched:` must be exactly the fragments of one of that rule's shapes joined
+/// with ` and ` — a rule cannot smuggle a claim into the identifiers or the fragments it
+/// declares. `also_matched:` names catalog rules. `path:`, `lines:`, `language:` and the
+/// provenance lines quote what the scan read. Every other line — the rule's summary, the
+/// baseline, the standing note and any line a future build adds — is prose: the note must
+/// be the standing note verbatim, and the rest is held to [`OVERREACH`].
+fn detail_lines(detail: &str) -> BTreeMap<&str, &str> {
+    let mut lines = BTreeMap::new();
+    for line in detail.lines() {
+        let (key, value) = line
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("`{detail}` states every line as `key: value`"));
+        lines.insert(key, value);
+    }
+    let rule_id = *lines
+        .get("rule")
+        .unwrap_or_else(|| panic!("`{detail}` names the rule that matched"));
+    let rule = RULE_CATALOG
+        .iter()
+        .find(|rule| rule.id == rule_id)
+        .unwrap_or_else(|| panic!("`{rule_id}` is a catalog rule"));
+    assert_eq!(
+        lines.get("check"),
+        Some(&rule.check),
+        "`{detail}` names the check the rule maps to"
+    );
+    let matched = *lines
+        .get("matched")
+        .unwrap_or_else(|| panic!("`{detail}` states the fragments that matched"));
+    assert!(
+        rule.shapes
+            .iter()
+            .any(|shape| shape.join(" and ") == matched),
+        "`{detail}` states the fragments of one of `{rule_id}`'s shapes"
+    );
+    for also in lines
+        .get("also_matched")
+        .map(|ids| ids.split(", ").collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        assert!(
+            RULE_CATALOG.iter().any(|rule| rule.id == also),
+            "`{detail}` names catalog rules in `also_matched`: `{also}`"
+        );
+    }
+    assert_eq!(
+        lines.get("note").copied(),
+        Some(STANDING_NOTE),
+        "`{detail}` carries the standing note verbatim"
+    );
+    // The lines that quote the catalog or the scan itself, rather than describing a value.
+    const DATA: &[&str] = &[
+        "rule",
+        "check",
+        "matched",
+        "also_matched",
+        "path",
+        "lines",
+        "language",
+        "origin",
+        "module",
+        "rule_set",
+        "severity",
+        "confidence",
+        "note",
+    ];
+    for (key, value) in &lines {
+        if DATA.contains(key) {
+            continue;
+        }
+        assert_no_overreach(value, &format!("`{key}` in `{detail}`"));
+    }
+    lines
+}
+
+/// The stored detail of the one finding the run wrote for `changed`.
+fn only_stored_detail(base: &[(&str, &str)], changed: &[(&str, &str)]) -> String {
+    let fixture = repository(base, changed);
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(
+        rules.findings.len(),
+        1,
+        "the change holds one match: {:?}",
+        rules.findings
+    );
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "the match is one stored finding: {rows:?}");
+    rows[0].2.clone()
+}
+
+#[test]
+fn a_match_beside_a_finite_guard_states_the_fragments_and_never_a_validation_claim() {
+    let detail = only_stored_detail(
+        &[("lib.ts", "export const value = 1;\n")],
+        &[("guard.ts", GUARDED_COERCION)],
+    );
+    let stated = detail_lines(&detail);
+    assert_eq!(
+        stated["matched"], "Number( and req.",
+        "the detail names the fragments that matched: {detail}"
+    );
+    assert!(
+        stated["matched"].contains("Number(") && stated["matched"].contains("req."),
+        "both fragments of the shape are named: {detail}"
+    );
+    assert_eq!(stated["path"], "guard.ts", "{detail}");
+    assert_eq!(stated["lines"], "2-2", "{detail}");
+    assert!(
+        !detail.contains("being validated"),
+        "the line carries an explicit guard, so the detail claims no validation gap: {detail}"
+    );
+}
+
+#[test]
+fn a_fetch_with_a_literal_url_states_the_fragments_and_never_a_request_value_claim() {
+    let detail = only_stored_detail(
+        &[("lib.ts", "export const value = 1;\n")],
+        &[("fetch.ts", FETCH_WITH_LITERAL_URL)],
+    );
+    let stated = detail_lines(&detail);
+    assert_eq!(
+        stated["matched"], "fetch( and req.",
+        "the detail names the fragments that matched: {detail}"
+    );
+    assert_eq!(stated["path"], "fetch.ts", "{detail}");
+    assert_eq!(stated["lines"], "2-2", "{detail}");
+    assert!(
+        !detail.contains("request value"),
+        "the URL on the line is a literal, so the detail names no request value: {detail}"
+    );
+}
+
+#[test]
+fn a_parse_of_a_plain_parameter_states_the_fragments_and_never_request_data() {
+    let detail = only_stored_detail(
+        &[("lib.ts", "export const value = 1;\n")],
+        &[("parse.ts", PARSE_OF_PARAMETER)],
+    );
+    let stated = detail_lines(&detail);
+    assert_eq!(
+        stated["matched"], "JSON.parse( and input",
+        "the detail names the fragments that matched: {detail}"
+    );
+    assert_eq!(stated["path"], "parse.ts", "{detail}");
+    assert_eq!(stated["lines"], "2-2", "{detail}");
+    assert!(
+        !detail.contains("request data"),
+        "the argument is a plain parameter, so the detail names no request data: {detail}"
+    );
+}
+
+#[test]
+fn every_rule_summary_states_the_shape_and_never_the_value() {
+    // The catalog's summaries are published beside every finding and travel into a stored
+    // detail, so they are held to the wording rule the detail is held to.
+    for rule in RULE_CATALOG {
+        assert!(
+            !rule.description.trim().is_empty(),
+            "`{}` states what it matches",
+            rule.id
+        );
+        assert_no_overreach(rule.description, &format!("`{}`'s summary", rule.id));
+    }
 }

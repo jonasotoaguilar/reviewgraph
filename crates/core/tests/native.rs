@@ -1846,6 +1846,11 @@ fn one_line_two_rules_is_one_hit_that_states_the_rule_the_precedence_passed_over
         "security/input_validation",
         "the minted hit maps to the winning rule's check"
     );
+    assert_eq!(
+        hit.matched_checks(),
+        ["security/input_validation", "security/sql_injection"],
+        "every rule that matched counts for its own check, before precedence"
+    );
 }
 
 #[test]
@@ -1869,7 +1874,7 @@ fn a_rule_hit_states_the_baseline_that_made_it_a_finding_and_what_a_match_is() {
     for line in [
         "origin: native",
         "module: rules version 2",
-        "rule_set: 3",
+        "rule_set: 4",
         "rule: rules/js/sql_injection/interpolated_query",
         "check: security/sql_injection",
         "path: query.ts",

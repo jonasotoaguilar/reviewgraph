@@ -88,6 +88,8 @@ Two deliveries.
 
 - T4 baseline — the first delivery read "a rule that matches anywhere in the base file is pre-existing", which hid a second occurrence of the same rule in the same file: a change could add a sink and the module stayed silent. The baseline now compares occurrences as a multiset, so head 3 against base 1 yields exactly two findings at their own lines; the rule set moved to 3 because the baseline rule is part of its version.
 
+- T4 round 1 — the independent verification passed the baseline rows and found two defects. The stored detail asserted what a pattern cannot know (a value guarded by an explicit check described as "instead of being validated", a literal-only URL called a request value): the detail now states the fragments, the arrangement, the baseline count and the standing note, with a deny-list in the tests so a future rule cannot reintroduce provenance or safety wording. And precedence was deciding a check's outcome: a line two rules matched minted one finding and judged the passed-over rule's check `passed`. Each check is now judged from what its own rules matched before precedence, so that line fails both. Rule set moved to 4 for that reason.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.
