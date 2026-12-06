@@ -25,7 +25,7 @@ use reviewgraph_core::reconcile::{
 };
 use reviewgraph_storage::{
     Candidate, Claim, Database, Error, Finding, Job, NewFinding, OpenCandidate, RelatedFindings,
-    SCHEMA_VERSION, database_path,
+    SCHEMA_VERSION, VerificationStatus, database_path,
 };
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -514,7 +514,7 @@ fn stored_finding(path: &Path, key: &str) -> Finding {
     connection
         .query_row(
             "SELECT id, candidate_id, deduplication_key, state, first_seen_commit,
-                    evidence_fingerprint, title, detail, revision
+                    evidence_fingerprint, title, detail, revision, verification_status
                FROM findings WHERE deduplication_key = ?1",
             [key],
             |row| {
@@ -528,6 +528,8 @@ fn stored_finding(path: &Path, key: &str) -> Finding {
                     title: row.get(6)?,
                     detail: row.get(7)?,
                     revision: row.get(8)?,
+                    verification_status: VerificationStatus::parse(&row.get::<_, String>(9)?)
+                        .expect("a stored verification status is one of the seven"),
                     symbols: Vec::new(),
                 })
             },
@@ -2489,7 +2491,7 @@ fn a_schema_eleven_store_migrates_with_every_row_intact() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
     assert_eq!(
         legacy_rows(&connection),
         previous,
@@ -2550,7 +2552,10 @@ fn rewind_to_schema_eleven(path: &Path) {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
     connection
         .execute_batch(
-            "DROP TABLE finding_transitions;
+            "DROP TABLE verification_runs;
+             DROP TABLE verification_targets;
+             ALTER TABLE findings DROP COLUMN verification_status;
+             DROP TABLE finding_transitions;
              DROP TABLE finding_evidence;
              DROP TABLE reconciliations;
              DROP TABLE related_shown;

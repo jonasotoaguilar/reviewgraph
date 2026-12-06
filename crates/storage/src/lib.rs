@@ -113,7 +113,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -688,6 +688,78 @@ CREATE TABLE coverage_history_evidence (
 );
 ";
 
+/// Schema version fifteen: the independent challenge's state, its hand-over and
+/// every decision it made.
+///
+/// `findings.verification_status` is the verification state of FR-23 S2, and it is
+/// deliberately not the lifecycle state: `state` is what the reconciliation
+/// protocol moves and this is what an independent verifier concluded. The check
+/// constraint holds exactly the seven states FR-23 names. The column defaults to
+/// `proposed`, which is also what every row stored before this version becomes: a
+/// finding nobody challenged was never verified, and backfilling a verification is
+/// the same mistake as backfilling an existence claim in schema 12.
+///
+/// A `verification_targets` row is one finding this store handed to one verify job,
+/// carrying the `revision` and `evidence_fingerprint` the finding held at the
+/// moment it was handed over. It is written beside the finding, in the transaction
+/// that creates it, so a decision is judged against what the verifier was given
+/// rather than against rows that may have moved since. One row per job and finding
+/// makes the hand-over idempotent.
+///
+/// A `verification_runs` row is one decision attempt, applied or not, with the
+/// decision, the evidence, preconditions and counterevidence as canonical JSON
+/// text, the rationale, the pinned commit, and the revision and fingerprint the
+/// verifier saw beside the ones the finding held: a decision against moved evidence
+/// is therefore kept as history instead of overwriting newer state, exactly as a
+/// stale reconciliation is. `applied` with a `rejection_reason` is the same pair a
+/// finding transition records, so a refused decision stays readable without being
+/// mistaken for one that took effect.
+///
+/// This is a forward migration: a schema-fourteen store is upgraded in place by
+/// these statements, and no row it holds is rewritten.
+const MIGRATION_15: &str = "
+ALTER TABLE findings
+    ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'proposed'
+        CHECK (verification_status IN (
+            'proposed', 'pending', 'static_verified', 'rejected',
+            'inconclusive', 'runtime_confirmed', 'runtime_refuted'
+        ));
+
+CREATE TABLE verification_targets (
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    revision INTEGER NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    PRIMARY KEY (job_id, finding_id)
+);
+
+CREATE TABLE verification_runs (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    claim_attempt INTEGER NOT NULL,
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    decision TEXT NOT NULL CHECK (decision IN ('confirmed', 'rejected', 'inconclusive')),
+    evidence TEXT NOT NULL,
+    preconditions TEXT NOT NULL,
+    counterevidence TEXT NOT NULL,
+    rationale TEXT,
+    commit_sha TEXT NOT NULL,
+    revision_seen INTEGER,
+    fingerprint_seen TEXT,
+    revision_current INTEGER,
+    fingerprint_current TEXT,
+    applied INTEGER NOT NULL CHECK (applied IN (0, 1)),
+    rejection_reason TEXT,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX verification_runs_by_finding
+    ON verification_runs (finding_id, id);
+
+CREATE INDEX verification_runs_by_attempt
+    ON verification_runs (job_id, claim_attempt, id);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -704,6 +776,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_12,
     MIGRATION_13,
     MIGRATION_14,
+    MIGRATION_15,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -1313,6 +1386,59 @@ pub struct RecordedAnalysis {
 /// The states a finding may hold in its reconciliation lifecycle.
 pub const FINDING_STATES: &[&str] = &["open", "resolved", "obsolete", "needs_revalidation"];
 
+/// The verification state of a finding, from FR-23 S2.
+///
+/// It is not the finding's lifecycle: [`FINDING_STATES`] is what the reconciliation
+/// protocol moves, and this is what the independent challenge concluded. A state
+/// says whether a finding may be published, not whether the reviewer closed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationStatus {
+    /// Nobody has challenged the finding yet, which is every finding this slice
+    /// records and every finding stored before this state existed.
+    Proposed,
+    /// A verify job holds the finding and has not decided it.
+    Pending,
+    /// An independent verifier confirmed the finding from the evidence it read.
+    StaticVerified,
+    /// An independent verifier rejected the finding, citing counterevidence.
+    Rejected,
+    /// The evidence the verifier was given did not decide the hypothesis.
+    Inconclusive,
+    /// A runtime execution confirmed the claim in the environment it tested.
+    RuntimeConfirmed,
+    /// A runtime execution refuted the claim in the environment it tested.
+    RuntimeRefuted,
+}
+
+impl VerificationStatus {
+    /// The stable name the row and every report spell this state with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerificationStatus::Proposed => "proposed",
+            VerificationStatus::Pending => "pending",
+            VerificationStatus::StaticVerified => "static_verified",
+            VerificationStatus::Rejected => "rejected",
+            VerificationStatus::Inconclusive => "inconclusive",
+            VerificationStatus::RuntimeConfirmed => "runtime_confirmed",
+            VerificationStatus::RuntimeRefuted => "runtime_refuted",
+        }
+    }
+
+    /// The state `name` spells, or `None` when it spells none of them.
+    pub fn parse(name: &str) -> Option<VerificationStatus> {
+        match name {
+            "proposed" => Some(VerificationStatus::Proposed),
+            "pending" => Some(VerificationStatus::Pending),
+            "static_verified" => Some(VerificationStatus::StaticVerified),
+            "rejected" => Some(VerificationStatus::Rejected),
+            "inconclusive" => Some(VerificationStatus::Inconclusive),
+            "runtime_confirmed" => Some(VerificationStatus::RuntimeConfirmed),
+            "runtime_refuted" => Some(VerificationStatus::RuntimeRefuted),
+            _ => None,
+        }
+    }
+}
+
 /// One stored finding as the store persists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -1324,6 +1450,11 @@ pub struct Finding {
     pub deduplication_key: String,
     /// Lifecycle state: `open`, `resolved`, `obsolete` or `needs_revalidation`.
     pub state: String,
+    /// Verification state, separate from the lifecycle state above.
+    ///
+    /// A finding is published only when this is `static_verified` or
+    /// `runtime_confirmed`; a finding this store records is `proposed`.
+    pub verification_status: VerificationStatus,
     /// Commit the finding was first seen at.
     pub first_seen_commit: String,
     /// Fingerprint of the evidence the finding was last recorded with.
@@ -5347,15 +5478,17 @@ fn select_finding(connection: &Connection, id: &str) -> Result<Option<Finding>, 
     let finding = connection
         .query_row(
             "SELECT id, candidate_id, deduplication_key, state, first_seen_commit,
-                    evidence_fingerprint, title, detail, revision
+                    evidence_fingerprint, title, detail, revision, verification_status
                FROM findings WHERE id = ?1",
             [id],
             |row| {
+                let status: String = row.get(9)?;
                 Ok(Finding {
                     id: row.get(0)?,
                     candidate_id: row.get(1)?,
                     deduplication_key: row.get(2)?,
                     state: row.get(3)?,
+                    verification_status: stored_verification_status(&status),
                     first_seen_commit: row.get(4)?,
                     evidence_fingerprint: row.get(5)?,
                     title: row.get(6)?,
@@ -5601,7 +5734,8 @@ fn intersecting_findings(
     let statement = format!(
         "SELECT findings.id, findings.candidate_id, findings.deduplication_key,
                 findings.state, findings.first_seen_commit, findings.evidence_fingerprint,
-                findings.title, findings.detail, findings.revision
+                findings.title, findings.detail, findings.revision,
+                findings.verification_status
            FROM findings
           WHERE findings.repository_id = ?1
             AND EXISTS (
@@ -5618,11 +5752,13 @@ fn intersecting_findings(
         values.push(symbol);
     }
     let rows = query.query_map(values.as_slice(), |row| {
+        let status: String = row.get(9)?;
         Ok(Finding {
             id: row.get(0)?,
             candidate_id: row.get(1)?,
             deduplication_key: row.get(2)?,
             state: row.get(3)?,
+            verification_status: stored_verification_status(&status),
             first_seen_commit: row.get(4)?,
             evidence_fingerprint: row.get(5)?,
             title: row.get(6)?,
@@ -6394,6 +6530,15 @@ fn select_coverage_judgement(
             .into_iter()
             .find(|(_, judgement)| judgement.check == check),
     )
+}
+
+/// The verification state a stored row spells.
+///
+/// The column's check constraint keeps the value closed, exactly as it keeps a
+/// coverage outcome closed, so a row this build wrote always parses.
+fn stored_verification_status(name: &str) -> VerificationStatus {
+    VerificationStatus::parse(name)
+        .expect("the store's check constraint keeps the verification status closed")
 }
 
 /// The outcome a stored row spells, or `None` for an unreviewed unit.
