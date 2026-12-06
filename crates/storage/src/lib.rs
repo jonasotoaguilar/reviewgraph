@@ -1430,6 +1430,10 @@ pub const CONFLICTING_RESUBMISSION_REASON: &str = "conflicting_resubmission";
 /// The recorded reason a decision is refused because the finding left `pending`.
 pub const ALREADY_DECIDED_REASON: &str = "already_decided";
 
+/// The transition reason an applied `enrich` records when the finding already spent
+/// its one further challenge (D9), so no third hand-over was written.
+pub const RECHALLENGE_EXHAUSTED_REASON: &str = "rechallenge_exhausted";
+
 /// The verification state of a finding, from FR-23 S2.
 ///
 /// It is not the finding's lifecycle: [`FINDING_STATES`] is what the reconciliation
@@ -5214,7 +5218,7 @@ fn apply_operation(
     let job = context.job;
     let attempt = context.attempt;
     let shown = context.shown;
-    let evidence = evidence_json(&operation.evidence_ids);
+    let evidence_text = evidence_json(&operation.evidence_ids);
     let stale = job.generation < context.current_generation;
     let record = |finding_id: Option<String>,
                   from_state: Option<String>,
@@ -5233,7 +5237,7 @@ fn apply_operation(
                 to_state,
                 applied,
                 rejection_reason,
-                evidence: evidence.clone(),
+                evidence: evidence_text.clone(),
                 reason: operation.reason.clone(),
                 commit: job.commit.clone(),
                 fingerprint_seen: operation.fingerprint.clone(),
@@ -5643,6 +5647,62 @@ fn apply_operation(
           WHERE id = ?5",
         params![to_state, fingerprint, revision, detail, finding.id],
     )?;
+    // New evidence is the one thing that re-opens a decided hypothesis, and D9 allows
+    // it once per hypothesis: an enrichment that cites evidence the finding did not
+    // hold returns a `pending`, `inconclusive` or `rejected` finding to `pending` and
+    // hands it to a verify job again. The hand-over `create` wrote is the first
+    // challenge, so one further target is the whole bound.
+    let mut exhausted = false;
+    if operation.kind == OperationKind::Enrich
+        && !new_evidence.is_empty()
+        && matches!(
+            finding.verification_status,
+            VerificationStatus::Pending
+                | VerificationStatus::Inconclusive
+                | VerificationStatus::Rejected
+        )
+    {
+        if verification_target_count(connection, &finding.id)? >= RECHALLENGE_TARGET_LIMIT {
+            exhausted = true;
+        } else {
+            let current =
+                select_finding(connection, &finding.id)?.ok_or_else(|| Error::FindingNotFound {
+                    id: finding.id.clone(),
+                })?;
+            rechallenge_verification(
+                connection,
+                repository_id,
+                job,
+                &current,
+                context.verification_batch_limit,
+            )?;
+        }
+    }
+    if exhausted {
+        // The enrichment applies — its evidence is kept and its revision moves — and
+        // the transition's reason carries the store's answer that no third challenge
+        // was opened. Refusing the proposal instead would drop evidence a reviewer
+        // really did gather, which is not what the bound is about; the proposal's own
+        // reason stays in the stored reconciliation payload.
+        return record_transition(
+            connection,
+            &NewTransition {
+                finding_id: Some(finding.id.clone()),
+                job_id: job.id.clone(),
+                attempt,
+                operation: operation.kind.name().to_owned(),
+                from_state: Some(finding.state.clone()),
+                to_state: Some(to_state),
+                applied: true,
+                rejection_reason: None,
+                evidence: evidence_text.clone(),
+                reason: Some(RECHALLENGE_EXHAUSTED_REASON.to_owned()),
+                commit: job.commit.clone(),
+                fingerprint_seen: operation.fingerprint.clone(),
+                fingerprint_current: Some(finding.evidence_fingerprint.clone()),
+            },
+        );
+    }
     record(
         Some(finding.id.clone()),
         Some(finding.state.clone()),
@@ -6657,15 +6717,19 @@ fn verify_job_kind(batch: usize) -> String {
     }
 }
 
-/// The queued verify job of this snapshot that has room for one more finding.
+/// The queued verify job of this snapshot that has room for `finding`.
 ///
 /// A batch never crosses a commit or a generation, and a job that was claimed,
 /// finished, failed or filled cannot take another finding: the caller starts the
-/// next batch instead.
+/// next batch instead. A job that already holds `finding` is passed over as well,
+/// because its target row is the record of the hand-over it was given: a second
+/// challenge writes a row of its own rather than rewriting the revision that job
+/// would judge against.
 fn open_verify_job(
     connection: &Connection,
     repository_id: i64,
     job: &Job,
+    finding: &str,
     limit: usize,
 ) -> Result<Option<String>, Error> {
     Ok(connection
@@ -6677,6 +6741,9 @@ fn open_verify_job(
                 AND (jobs.kind = 'verify' OR jobs.kind LIKE 'verify:%')
                 AND (SELECT count(*) FROM verification_targets
                       WHERE verification_targets.job_id = jobs.id) < ?5
+                AND NOT EXISTS (SELECT 1 FROM verification_targets
+                      WHERE verification_targets.job_id = jobs.id
+                        AND verification_targets.finding_id = ?6)
               ORDER BY jobs.created_at, jobs.rowid
               LIMIT 1",
             params![
@@ -6684,7 +6751,8 @@ fn open_verify_job(
                 job.candidate_id,
                 job.commit,
                 job.generation,
-                limit as i64
+                limit as i64,
+                finding
             ],
             |row| row.get(0),
         )
@@ -6729,9 +6797,9 @@ fn next_verify_job_kind(
 /// The target row records the revision and the fingerprint the finding holds now,
 /// so a decision is judged against what the verifier was given rather than against
 /// rows that may have moved since. The finding joins the open batch of its own
-/// commit and generation while that batch is queued and has room; otherwise the
-/// next batch is submitted for the same candidate, commit and generation as the
-/// reviewer job that proposed the finding.
+/// commit and generation while that batch is queued, has room and does not already
+/// hold it; otherwise the next batch is submitted for the same candidate, commit and
+/// generation as the reviewer job that proposed the finding.
 fn hand_over_verification(
     connection: &Connection,
     repository_id: i64,
@@ -6739,7 +6807,7 @@ fn hand_over_verification(
     finding: &Finding,
     limit: usize,
 ) -> Result<(), Error> {
-    let verify_job = match open_verify_job(connection, repository_id, job, limit)? {
+    let verify_job = match open_verify_job(connection, repository_id, job, &finding.id, limit)? {
         Some(id) => id,
         None => {
             let kind = next_verify_job_kind(connection, repository_id, job)?;
@@ -6772,6 +6840,43 @@ fn hand_over_verification(
 /// One target row a verify job was handed: the revision and fingerprint the
 /// finding held when it was handed over.
 type VerificationTarget = (i64, String);
+
+/// The most hand-overs one hypothesis may be given in this delivery: the one
+/// `create` wrote and the one further challenge new evidence earns (D9).
+const RECHALLENGE_TARGET_LIMIT: usize = 2;
+
+/// How many hand-overs one finding has been given.
+fn verification_target_count(connection: &Connection, finding_id: &str) -> Result<usize, Error> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM verification_targets WHERE finding_id = ?1",
+        [finding_id],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+/// Return a finding to `pending` and hand it to a verify job again.
+///
+/// This is D9's one further challenge: `verification_status` is the only column it
+/// changes, because the lifecycle state, the revision and the fingerprint are what
+/// the reconciliation that added the evidence already set. The new target records
+/// the revision and fingerprint the finding has now, so the verifier — and the
+/// staleness check that judges its decision — see the evidence the challenge rests
+/// on. Every earlier `verification_runs` row is left as it was: the decision it
+/// records is history, not a superseded truth.
+fn rechallenge_verification(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    finding: &Finding,
+    limit: usize,
+) -> Result<(), Error> {
+    connection.execute(
+        "UPDATE findings SET verification_status = ?1 WHERE id = ?2",
+        params![VerificationStatus::Pending.as_str(), finding.id],
+    )?;
+    hand_over_verification(connection, repository_id, job, finding, limit)
+}
 
 /// The target row this job holds for `finding_id`, when it holds one.
 fn verification_target(
