@@ -25,6 +25,64 @@
 //! completed run, and neither is a pass.
 
 use crate::catalog::Outcome;
+use crate::paths::{PathKind, is_source_code, path_kinds};
+
+/// One class of file a module reads, and therefore one class of change that stales
+/// every judgement the module made (D7).
+///
+/// **How the declaration is made.** A module declares its reads by filling in the
+/// `reads` field of its [`ModuleDefinition`] in this file, next to the analyzer that
+/// performs them: [`SECRETS`] declares [`secrets::READS`], and a module whose analyzer
+/// this build does not ship yet declares none (W8b declares its own there). The
+/// declaration is a promise about the module's analyzer, so a test pins it against the
+/// analyzer's own file classifier ([`secrets::file_kind`]).
+///
+/// **What uses it.** The store records one dependency per declared read on every
+/// judgement the module makes, so a change to any of those classes stales the coverage
+/// unit and the module itself ([`ModuleStatus::Stale`]), with the reason naming the
+/// class and the files that moved. A module that declares none keeps exactly the
+/// dependencies its catalog checks declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ModuleRead {
+    /// Source code, by [`is_source_code`].
+    ///
+    /// Source is not a [`PathKind`]: the classifier keeps a source file out of every
+    /// kind so a reviewed source file is never also data, so the read names source
+    /// itself rather than a kind.
+    Source,
+    /// Every file of one [`PathKind`].
+    ///
+    /// A configuration read covers environment files too: the classifier reads a
+    /// `.env` file as both kinds, and a module that reads configuration reads them
+    /// both.
+    Kind(PathKind),
+}
+
+impl ModuleRead {
+    /// The stable name the store records this read under and a stale reason states.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ModuleRead::Source => "source",
+            ModuleRead::Kind(kind) => kind.name(),
+        }
+    }
+
+    /// The read `name` spells, or `None` when it names none.
+    pub fn from_name(name: &str) -> Option<ModuleRead> {
+        if name == "source" {
+            return Some(ModuleRead::Source);
+        }
+        PathKind::from_name(name).map(ModuleRead::Kind)
+    }
+
+    /// Whether `path` is a file of this class.
+    pub fn matches(self, path: &str) -> bool {
+        match self {
+            ModuleRead::Source => is_source_code(path),
+            ModuleRead::Kind(kind) => path_kinds(path).contains(&kind),
+        }
+    }
+}
 
 /// One native analysis module, from FR-15.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -136,6 +194,7 @@ pub struct ModuleDefinition {
     enabled_by_default: bool,
     has_analyzer: bool,
     checks: &'static [&'static str],
+    reads: &'static [ModuleRead],
 }
 
 impl ModuleDefinition {
@@ -179,6 +238,17 @@ impl ModuleDefinition {
     pub const fn checks(&self) -> &'static [&'static str] {
         self.checks
     }
+
+    /// The classes of file this module reads, which is what every judgement it makes
+    /// depends on ([`ModuleRead`] states how the declaration is made).
+    ///
+    /// The store records one dependency per declared read, so a change of any of them
+    /// between the judged commit and the head stales the unit and the module (D7). An
+    /// empty declaration adds no dependency of its own: the judgement keeps exactly
+    /// what its catalog check's `invalidation` field declares.
+    pub const fn reads(&self) -> &'static [ModuleRead] {
+        self.reads
+    }
 }
 
 const SECRETS: ModuleDefinition = ModuleDefinition {
@@ -187,6 +257,7 @@ const SECRETS: ModuleDefinition = ModuleDefinition {
     enabled_by_default: true,
     has_analyzer: true,
     checks: &["security/secret_exposure"],
+    reads: secrets::READS,
 };
 
 const DEPENDENCIES: ModuleDefinition = ModuleDefinition {
@@ -195,6 +266,7 @@ const DEPENDENCIES: ModuleDefinition = ModuleDefinition {
     enabled_by_default: true,
     has_analyzer: false,
     checks: &["security/dependency_risk"],
+    reads: &[],
 };
 
 const RULES: ModuleDefinition = ModuleDefinition {
@@ -211,6 +283,7 @@ const RULES: ModuleDefinition = ModuleDefinition {
         "security/unsafe_deserialization",
         "security/xss",
     ],
+    reads: &[],
 };
 
 const DOCUMENTATION: ModuleDefinition = ModuleDefinition {
@@ -219,6 +292,7 @@ const DOCUMENTATION: ModuleDefinition = ModuleDefinition {
     enabled_by_default: false,
     has_analyzer: false,
     checks: &["maintainability/documentation_contract"],
+    reads: &[],
 };
 
 const TESTS: ModuleDefinition = ModuleDefinition {
@@ -227,6 +301,7 @@ const TESTS: ModuleDefinition = ModuleDefinition {
     enabled_by_default: false,
     has_analyzer: false,
     checks: &["correctness/regression_tests"],
+    reads: &[],
 };
 
 /// Every native analysis module this build knows, in [`ModuleId::ALL`] order.
@@ -427,6 +502,7 @@ pub mod secrets {
 
     use crate::Error;
     use crate::git::{DeltaChange, read_commit_delta, read_committed_files};
+    use crate::native::ModuleRead;
     use crate::paths::{PathKind, is_source_code, path_kinds};
 
     /// The version of the rule set this module ships.
@@ -434,7 +510,7 @@ pub mod secrets {
     /// It is the module's own version ([`super::ModuleDefinition::version`]), so a
     /// rule-set change is a module change and a judgement made under the earlier set
     /// is stale (D7).
-    pub const RULE_SET_VERSION: u32 = 3;
+    pub const RULE_SET_VERSION: u32 = 4;
 
     /// How many hex characters of the digest a masked identifier keeps.
     ///
@@ -478,9 +554,34 @@ pub mod secrets {
                 SecretFileKind::Artifact => "artifact",
             }
         }
+
+        /// The class of file this kind is, as a judgement's dependency names it.
+        pub const fn read(self) -> ModuleRead {
+            match self {
+                SecretFileKind::Source => ModuleRead::Source,
+                SecretFileKind::Config => ModuleRead::Kind(PathKind::Configuration),
+                SecretFileKind::Artifact => ModuleRead::Kind(PathKind::Data),
+            }
+        }
     }
 
+    /// The file classes this module reads, declared once for the registry.
+    ///
+    /// [`super::SECRETS`] names this list as its `reads` field, which is what makes a
+    /// change to a source, configuration or artifact file stale the unit and the module
+    /// ([`ModuleRead`] states the mechanism). It is exactly the set of kinds
+    /// [`file_kind`] reports, because each kind names its own read, so the scan and the
+    /// judgement's dependencies cannot disagree.
+    pub const READS: &[ModuleRead] = &[
+        SecretFileKind::Source.read(),
+        SecretFileKind::Config.read(),
+        SecretFileKind::Artifact.read(),
+    ];
+
     /// The kind the module reads `path` as, or `None` when it does not read it.
+    ///
+    /// The read this reports is the dependency the judgement records ([`READS`]), kind
+    /// by kind, so a file the scan reads is a file the judgement depends on.
     ///
     /// S4 names source, config and artifacts, so the three kinds are the whole set and
     /// the repository's one path classifier decides them: a source file is
@@ -770,10 +871,12 @@ pub mod secrets {
     /// Scan the committed text of one file, reporting each shape once.
     ///
     /// The value itself never leaves this function: a hit keeps the rule, the place and
-    /// the mask. A private key block runs from its `BEGIN` line to the `END` line that
-    /// names the same key; a header with no such `END` line — because the file ends, or
-    /// because the next `END` names another key — is itself the finding, so its hit
-    /// covers the header line alone and the scan carries on after it.
+    /// the mask. A private key block runs from its `BEGIN` line to the first `END` line
+    /// that follows it, and only when that line names the same key: no `END` line of any
+    /// kind is searched past, so a later `END` of the right kind never rescues a
+    /// mismatched one. A header with no such `END` line — because the file ends, or
+    /// because the first `END` after it names another key — is itself the finding, so
+    /// its hit covers the header line alone and the scan carries on after it.
     pub fn scan_file(path: &str, file_kind: SecretFileKind, text: &str) -> Vec<SecretHit> {
         let lines: Vec<&str> = text
             .lines()
@@ -787,12 +890,22 @@ pub mod secrets {
                 index += 1;
                 continue;
             };
-            // Only the `END` line naming the same key closes the block. Another key's
-            // `END` leaves this header unterminated, so what sits between the two
-            // stays scannable instead of disappearing into a block that never closed.
-            let end = (index + 1..lines.len())
-                .find(|&other| private_key_label(lines[other], "END").as_deref() == Some(&label))
-                .unwrap_or(index);
+            // The block closes on the first `END` line after the header and only when
+            // that line names the same key. No `END` line of any kind is stepped over:
+            // a later `END` naming the right key must not swallow the lines an earlier,
+            // mismatched `END` already ended. A mismatched first `END` leaves this header
+            // unterminated, so it is one hit on its own line and what sits between the
+            // two `END` lines stays scannable.
+            let mut end = index;
+            for (following, line) in lines.iter().enumerate().skip(index + 1) {
+                let Some(found) = private_key_label(line, "END") else {
+                    continue;
+                };
+                if found == label {
+                    end = following;
+                }
+                break;
+            }
             let body: Vec<&str> = if end > index {
                 lines[index + 1..end]
                     .iter()

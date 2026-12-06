@@ -226,7 +226,7 @@ fn a_result_recorded_at_the_declared_version_reports_itself() {
 // ---------------------------------------------------------------------------
 
 use reviewgraph_core::native::secrets::{
-    MASK_HEX_LENGTH, RULE_SET_VERSION, RULES, SecretFileKind, file_kind, mask, scan_file,
+    MASK_HEX_LENGTH, READS, RULE_SET_VERSION, RULES, SecretFileKind, file_kind, mask, scan_file,
 };
 
 /// The documented rule set, in the order S4 and the task state it.
@@ -274,8 +274,8 @@ fn the_secret_rule_set_is_fixed_documented_and_carries_the_module_version() {
         "the rule set is the documented list, in order"
     );
     assert_eq!(
-        RULE_SET_VERSION, 3,
-        "the rule set this module ships is version three"
+        RULE_SET_VERSION, 4,
+        "the rule set this module ships is version four"
     );
     assert_eq!(
         module(ModuleId::Secrets).version(),
@@ -420,6 +420,72 @@ fn a_private_key_block_closed_by_another_label_does_not_swallow_what_it_wraps() 
     );
 }
 
+/// A block closes on the first `END` line that follows its header, and only when that
+/// line names the same key. No later `END` line rescues a mismatched one: the header is
+/// an unterminated hit on its own line and the scan carries on from the next line, so
+/// neither credential between the two `END` lines disappears into a block.
+#[test]
+fn a_later_matching_end_line_does_not_rescue_a_mismatched_one() {
+    let text = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n\
+         aws_access_key_id = {AWS_KEY}\n\
+         -----END EC PRIVATE KEY-----\n\
+         aws_access_key_id = {AWS_KEY}\n\
+         -----END RSA PRIVATE KEY-----\n"
+    );
+    let hits = scan_file("src/fx.dat", SecretFileKind::Artifact, &text);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [
+            ("secrets/private_key_block", 1, 1),
+            ("secrets/aws_access_key_id", 2, 2),
+            ("secrets/aws_access_key_id", 4, 4),
+        ],
+        "the header is one hit and both credentials are found on their own lines: {hits:?}"
+    );
+    assert_eq!(
+        hits[0].masked,
+        mask("private_key_block", "-----BEGIN RSA PRIVATE KEY-----"),
+        "the unterminated header alone is the block's material"
+    );
+    assert_eq!(
+        hits[1].masked, hits[2].masked,
+        "two lines carry the same value, told apart by their lines"
+    );
+    assert_ne!(
+        hits[1].deduplication_key(),
+        hits[2].deduplication_key(),
+        "each line is its own finding"
+    );
+}
+
+/// A first `END` line that does name the header's key closes the block: the block covers
+/// its own lines and nothing inside it is reported as a separate hit.
+#[test]
+fn a_matching_first_end_line_closes_the_block_and_hides_what_it_wraps() {
+    let text = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{AWS_KEY}\n{PRIVATE_KEY_BODY}\n-----END RSA PRIVATE KEY-----\n"
+    );
+    let hits = scan_file("certs/server.pem", SecretFileKind::Artifact, &text);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [("secrets/private_key_block", 1, 4)],
+        "one block over its own four lines: {hits:?}"
+    );
+    assert_eq!(
+        hits[0].masked,
+        mask(
+            "private_key_block",
+            &format!("{AWS_KEY}\n{PRIVATE_KEY_BODY}")
+        ),
+        "the material is the block's body"
+    );
+}
+
 #[test]
 fn an_unterminated_private_key_header_is_a_hit_wherever_it_ends_the_file() {
     for (what, text, line) in [
@@ -538,11 +604,11 @@ fn a_finding_states_its_provenance_in_the_words_the_store_keeps() {
         .iter()
         .find(|hit| hit.rule_id() == "secrets/aws_access_key_id")
         .expect("the AWS shape is a hit");
-    let detail = aws.detail(3);
+    let detail = aws.detail(4);
     for line in [
         "origin: native",
-        "module: secrets version 3",
-        "rule_set: 3",
+        "module: secrets version 4",
+        "rule_set: 4",
         "rule: secrets/aws_access_key_id",
         "path: config/prod.env",
         "lines: 4-4",
@@ -569,6 +635,70 @@ fn a_finding_states_its_provenance_in_the_words_the_store_keeps() {
         ),
         "the key binds the rule, the path, the mask and the lines"
     );
+}
+
+/// A module's judgement depends on every file class its module declares it reads, and
+/// the declaration is the module's own: the secrets module declares the three classes
+/// `file_kind` scans, and a module whose analyzer this build does not ship declares
+/// none, so it keeps exactly the dependencies its catalog checks declare (D7).
+#[test]
+fn the_secrets_module_declares_the_three_classes_it_reads_and_no_other_module_does() {
+    let secrets = module(ModuleId::Secrets);
+    assert_eq!(
+        secrets
+            .reads()
+            .iter()
+            .map(|read| read.name())
+            .collect::<Vec<_>>(),
+        ["source", "configuration", "data"],
+        "the secrets module reads source, config and artifacts (S4)"
+    );
+    assert_eq!(
+        secrets.reads(),
+        READS,
+        "the registry names the module's own declaration"
+    );
+    for path in [
+        "lib.ts",
+        "config/settings.yaml",
+        ".env",
+        "certs/server.pem",
+        "data/app.json",
+        "README.md",
+        "db/schema.sql",
+    ] {
+        assert_eq!(
+            secrets.reads().iter().any(|read| read.matches(path)),
+            file_kind(path).is_some(),
+            "`{path}` is a dependency exactly when the scan reads it"
+        );
+        assert_eq!(
+            READS.iter().any(|read| read.matches(path)),
+            file_kind(path).is_some(),
+            "the declared reads are the kinds `file_kind` reports"
+        );
+    }
+    for kind in [
+        SecretFileKind::Source,
+        SecretFileKind::Config,
+        SecretFileKind::Artifact,
+    ] {
+        assert!(
+            READS.contains(&kind.read()),
+            "`{}` names the read it is a dependency of",
+            kind.name()
+        );
+    }
+    for definition in MODULES
+        .iter()
+        .filter(|definition| definition.id() != ModuleId::Secrets)
+    {
+        assert!(
+            definition.reads().is_empty(),
+            "`{}` declares no read until its analyzer ships (W8b)",
+            definition.id().as_str()
+        );
+    }
 }
 
 #[test]

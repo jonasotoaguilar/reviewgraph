@@ -43,10 +43,11 @@
 //! Coverage is tracked per check and candidate: one current unit per pair, with the
 //! check's own version (the digest of its definition), judged commit, outcome,
 //! evidence and the dependencies the check's `invalidation` field declares at judging
-//! time. A symbol dependency is the reviewed change's changed definition; a file
-//! dependency is a path kind, so any file of a declared kind that changes
-//! invalidates the unit. The state a read reports is derived, never written: a unit
-//! is stale when the check's definition version moved or a recorded dependency
+//! time, plus the file classes the native module that owns the check declares it reads.
+//! A symbol dependency is the reviewed change's changed definition; a file dependency
+//! is a path kind or the source class, so any file of a declared dependency that
+//! changes invalidates the unit. The state a read reports is derived, never written: a
+//! unit is stale when the check's definition version moved or a recorded dependency
 //! changed between the judged commit and the candidate's head, and a superseded
 //! judgement is kept in history instead of being overwritten.
 //! The router refuses a plan that names a stale check, because an old verdict is not
@@ -96,7 +97,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::native::{
-    self, ModuleId, ModuleJudgement, ModuleResult, ModuleState, ModuleStatus,
+    self, ModuleId, ModuleJudgement, ModuleRead, ModuleResult, ModuleState, ModuleStatus,
 };
 use reviewgraph_core::paths::{PathKind, path_kinds};
 use reviewgraph_core::reconcile::{
@@ -825,7 +826,7 @@ CREATE TABLE analysis_modules (
 );
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'secrets', 1, 3, datetime('now') FROM repositories;
+    SELECT id, 'secrets', 1, 4, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'dependencies', 1, 1, datetime('now') FROM repositories;
@@ -1336,6 +1337,17 @@ pub enum Staleness {
         /// Every changed file of that kind, sorted.
         files: Vec<String>,
     },
+    /// Source code the judgement depends on changed after it was judged.
+    ///
+    /// Source is not a [`PathKind`]: the classifier keeps a reviewed source file out of
+    /// every kind so it is never also data, so a native module that declares it reads
+    /// source names the files themselves rather than a kind. A judgement depends on it
+    /// only when its module declares the read (D7), and the reason names every changed
+    /// file for the same reason a kind does.
+    SourceFiles {
+        /// Every changed source file, sorted.
+        files: Vec<String>,
+    },
     /// The module that owns the judged check moved to another version.
     ///
     /// A module's own status being `stale` (D7) is the module-level statement of this;
@@ -1381,6 +1393,10 @@ impl Staleness {
                 kind.name(),
                 files.join(", ")
             ),
+            Staleness::SourceFiles { files } => format!(
+                "source code changed after the judgement: {}",
+                files.join(", ")
+            ),
             Staleness::ModuleVersion {
                 module,
                 recorded,
@@ -1400,22 +1416,26 @@ impl Staleness {
     }
 }
 
-/// How narrow a kind is, so a stale reason names the scope that moved rather than the
-/// broadest one that also covers it. `configuration` is last because it covers whole
-/// families of files and therefore says the least about a specific change; `data` is
-/// just above it for the same reason.
-fn specificity(kind: PathKind) -> u8 {
-    match kind {
-        PathKind::Slo => 10,
-        PathKind::Migration => 9,
-        PathKind::Fixture => 8,
-        PathKind::Environment => 7,
-        PathKind::Benchmark => 6,
-        PathKind::Test => 5,
-        PathKind::Format => 4,
-        PathKind::Documentation => 3,
-        PathKind::Data => 2,
-        PathKind::Configuration => 1,
+/// How narrow a file dependency is, so a stale reason names the scope that moved rather
+/// than the broadest one that also covers it. `source` is the narrowest, because a
+/// source file is exactly what a module read; `configuration` is last because it covers
+/// whole families of files and therefore says the least about a specific change; `data`
+/// is just above it for the same reason.
+fn specificity(read: ModuleRead) -> u8 {
+    match read {
+        ModuleRead::Source => 11,
+        ModuleRead::Kind(kind) => match kind {
+            PathKind::Slo => 10,
+            PathKind::Migration => 9,
+            PathKind::Fixture => 8,
+            PathKind::Environment => 7,
+            PathKind::Benchmark => 6,
+            PathKind::Test => 5,
+            PathKind::Format => 4,
+            PathKind::Documentation => 3,
+            PathKind::Data => 2,
+            PathKind::Configuration => 1,
+        },
     }
 }
 
@@ -1424,9 +1444,10 @@ fn specificity(kind: PathKind) -> u8 {
 /// The outcome is `None` for a unit that exists but was never judged; that is
 /// `unreviewed`, and it is never a pass. `symbols` and `path_kinds` are the concrete
 /// dependencies of the reviewed change at the scope the check's `invalidation` field
-/// declares at judging time. A symbol dependency is the changed definition; a file
-/// dependency is a path kind, so `not_applicable` and `inconclusive` rest on the same
-/// evidence a `passed` would.
+/// declares at judging time, plus the file classes the native module that owns the check
+/// declares it reads. A symbol dependency is the changed definition; a file dependency
+/// is a path kind or the source class, so `not_applicable` and `inconclusive` rest on
+/// the same evidence a `passed` would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageJudgement {
     /// Candidate the judgement belongs to.
@@ -1447,7 +1468,8 @@ pub struct CoverageJudgement {
     pub evidence: Vec<String>,
     /// The `{file}#{name}` symbols the judgement depends on, in recorded order.
     pub symbols: Vec<String>,
-    /// The path kinds the judgement depends on, as stable names in sorted order.
+    /// The file dependencies the judgement depends on, as stable names in sorted order:
+    /// a path kind, or `source` for the source class a native module declares it reads.
     pub path_kinds: Vec<String>,
     /// When the store recorded the judgement.
     pub recorded_at: String,
@@ -8245,7 +8267,8 @@ fn change_surface(repo: &Path, from: &str, to: &str) -> Result<ChangeSurface, Er
 }
 
 /// The dependencies a judgement records: the reviewed change at the scope the
-/// check's `invalidation` field declares.
+/// check's `invalidation` field declares, plus the file classes the native module that
+/// owns the check declares it reads.
 ///
 /// A symbol dependency selects from the reviewed change and nothing else, so
 /// `Symbols` means the changed definitions a reader would judge, not every definition
@@ -8256,6 +8279,12 @@ fn change_surface(repo: &Path, from: &str, to: &str) -> Result<ChangeSurface, Er
 /// scanner that guessed kept leaving stale verdicts current. A kind-wide dependency
 /// costs one re-review, and [`Staleness::PathKind`] reports the kind and the files
 /// that moved so that cost is visible.
+///
+/// A check a native module owns reads more than its catalog record declares: the
+/// module's own `reads` field names the file classes its analyzer scans (see
+/// [`native::ModuleRead`]), and each one becomes a dependency of the judgement, so a
+/// scanned source, configuration or artifact file that moves stales the unit instead of
+/// leaving the scan current (D7). A module that declares none adds nothing here.
 fn declared_dependencies(
     record: &catalog::CheckRecord,
     surface: &ChangeSurface,
@@ -8267,11 +8296,14 @@ fn declared_dependencies(
         .filter(|id| symbol_selected(&kinds, id))
         .cloned()
         .collect();
-    let path_kinds: BTreeSet<&'static str> = kinds
+    let mut path_kinds: BTreeSet<&'static str> = kinds
         .iter()
         .flat_map(|kind| kind.path_kinds())
         .map(|kind| kind.name())
         .collect();
+    if let Some(definition) = native::module_of_check(record.id) {
+        path_kinds.extend(definition.reads().iter().map(|read| read.name()));
+    }
     (symbols, path_kinds.into_iter().map(str::to_owned).collect())
 }
 
@@ -8930,12 +8962,13 @@ fn insert_coverage_children(
 /// behind a completed run, or when a recorded dependency changed between the commit it
 /// was judged at and `head`.
 ///
-/// A symbol dependency is the exact identity that changed. A file dependency is a
-/// path kind, so it is stale as soon as any changed file shows a kind the unit
-/// records, whether or not the judged change contained it and whether or not any code
-/// reads it. The first recorded kind that moved is reported — kinds are recorded in
-/// name order, so the answer is stable between reads — together with every changed
-/// file of that kind, so a reader sees the whole cost of the dependency.
+/// A symbol dependency is the exact identity that changed. A file dependency is a path
+/// kind or, for a native module that reads source code, the source class itself, so it
+/// is stale as soon as any changed file shows what the unit records, whether or not the
+/// judged change contained it and whether or not any code reads it. The first recorded
+/// dependency that moved is reported — dependencies are recorded in name order, so the
+/// answer is stable between reads — together with every changed file of it, so a reader
+/// sees the whole cost of the dependency.
 fn coverage_staleness(
     repo: &Path,
     judgement: &CoverageJudgement,
@@ -8994,28 +9027,32 @@ fn coverage_staleness(
         surfaces.insert(judgement.judged_commit.clone(), surface);
     }
     let surface = &surfaces[&judgement.judged_commit];
-    let mut moved: Vec<(PathKind, Vec<String>)> = Vec::new();
+    let mut moved: Vec<(ModuleRead, Vec<String>)> = Vec::new();
     for recorded in &judgement.path_kinds {
-        let Some(kind) = PathKind::from_name(recorded) else {
-            // A kind this build no longer knows cannot match a changed file; a stored
+        let Some(read) = ModuleRead::from_name(recorded) else {
+            // A name this build no longer knows cannot match a changed file; a stored
             // row from an older build is stale through its check version instead.
             continue;
         };
         let files: Vec<String> = surface
             .files
             .iter()
-            .filter(|path| path_kinds(path).contains(&kind))
+            .filter(|path| read.matches(path))
             .cloned()
             .collect();
         if !files.is_empty() {
-            moved.push((kind, files));
+            moved.push((read, files));
         }
     }
-    // A file carries several kinds, so `config/slo.yaml` moves `slo` and
-    // `configuration` at once. Report the most specific one, because naming the
-    // broad kind alone hides which scope the judgement actually lost.
-    if let Some((kind, files)) = moved.into_iter().max_by_key(|(kind, _)| specificity(*kind)) {
-        return Ok(Some(Staleness::PathKind { kind, files }));
+    // A file carries several dependencies, so `config/slo.yaml` moves `slo` and
+    // `configuration` at once and a source file that is also a fixture moves `source`
+    // and `fixture`. Report the most specific one, because naming the broad dependency
+    // alone hides which scope the judgement actually lost.
+    if let Some((read, files)) = moved.into_iter().max_by_key(|(read, _)| specificity(*read)) {
+        return Ok(Some(match read {
+            ModuleRead::Source => Staleness::SourceFiles { files },
+            ModuleRead::Kind(kind) => Staleness::PathKind { kind, files },
+        }));
     }
     if let Some(id) = surface
         .symbols

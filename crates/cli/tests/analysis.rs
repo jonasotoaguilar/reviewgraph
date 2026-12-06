@@ -152,7 +152,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
         let enabled_by_default = matches!(id.as_str(), "secrets" | "dependencies" | "rules");
         assert_eq!(row["enabled"], json!(enabled_by_default), "{id}");
         assert_eq!(row["enabled_by_default"], json!(enabled_by_default), "{id}");
-        let version = if id == "secrets" { 3 } else { 1 };
+        let version = if id == "secrets" { 4 } else { 1 };
         assert_eq!(row["version"], json!(version), "{id}");
         let reason = row["reason"].as_str().expect("a status states why");
         if id == "secrets" {
@@ -177,7 +177,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
     let text = stdout(&human);
     for line in [
         "modules 5",
-        "  secrets enabled (default) version 3 status unsupported",
+        "  secrets enabled (default) version 4 status unsupported",
         "    reason module `secrets` has not run for this repository yet",
         "  documentation disabled (default) version 1 status skipped",
         "    reason module `documentation` is disabled",
@@ -259,7 +259,7 @@ fn disabling_a_module_reports_skipped_and_leaves_its_checks_unreviewed() {
     let text = stdout(&human);
     for line in [
         "analysis 5 modules",
-        "  secrets disabled (not the default) version 3 status skipped",
+        "  secrets disabled (not the default) version 4 status skipped",
         "    reason module `secrets` is disabled",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
@@ -334,7 +334,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
     for row in analysis {
         let module = row["module"].as_str().expect("module id");
         assert!(row["enabled_by_default"].is_boolean(), "{module}");
-        let version = if module == "secrets" { 3 } else { 1 };
+        let version = if module == "secrets" { 4 } else { 1 };
         assert_eq!(row["version"], json!(version), "{module}");
         assert!(
             row["reason"].as_str().is_some(),
@@ -658,7 +658,7 @@ fn a_credential_in_the_change_is_reported_redacted_and_never_stored_or_printed()
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "  secrets enabled (default) version 3 status completed",
+        "  secrets enabled (default) version 4 status completed",
         "    finding secrets/aws_access_key_id config/prod.env:1-1",
         "    finding secrets/private_key_block certs/server.pem:1-3",
     ] {
@@ -674,7 +674,7 @@ fn a_credential_in_the_change_is_reported_redacted_and_never_stored_or_printed()
         .expect("the secrets module is reported")
         .1;
     assert_eq!(secrets["status"], "completed");
-    assert_eq!(secrets["version"], json!(3));
+    assert_eq!(secrets["version"], json!(4));
     let reason = secrets["reason"]
         .as_str()
         .expect("a result states its counts");
@@ -932,7 +932,7 @@ fn close_reports_the_module_stale_after_its_scanned_configuration_changes() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     assert!(
-        text.contains("  secrets enabled (default) version 3 status stale"),
+        text.contains("  secrets enabled (default) version 4 status stale"),
         "{text}"
     );
 }
@@ -1023,7 +1023,7 @@ fn disabling_a_module_after_a_run_invalidates_the_judgement_it_made() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     assert!(
-        text.contains("  secrets disabled (not the default) version 3 status skipped"),
+        text.contains("  secrets disabled (not the default) version 4 status skipped"),
         "{text}"
     );
     assert!(text.contains("stale"), "{text}");
@@ -1198,11 +1198,18 @@ fn an_unreadable_file_leaves_the_run_a_successful_report() {
         .find(|row| row["module"] == "secrets")
         .expect("the secrets module is reported")
         .clone();
-    assert_eq!(secrets["status"], "completed");
+    assert_eq!(
+        secrets["status"], "stale",
+        "the close report states that the scan no longer describes the head the change grew: \
+         {secrets}"
+    );
     let reason = secrets["reason"]
         .as_str()
         .expect("the close report states what the module did");
-    assert!(reason.contains("data.bin"), "{reason}");
+    assert!(
+        reason.contains("lib.ts"),
+        "the reason names the source file the scan read that moved: {reason}"
+    );
     assert!(
         !String::from_utf8_lossy(&printed).contains("missing_finding"),
         "no judgement is refused: {}",

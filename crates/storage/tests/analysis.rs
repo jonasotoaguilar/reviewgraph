@@ -778,7 +778,7 @@ fn the_secrets_module_reads_the_committed_change_and_stores_a_redacted_finding()
         .expect("run the analysis");
     let secrets = run_of(&runs, ModuleId::Secrets);
     assert_eq!(secrets.module.status, ModuleStatus::Completed);
-    assert_eq!(secrets.module.version, 3);
+    assert_eq!(secrets.module.version, 4);
     assert_eq!(secrets.commit, fixture.head);
     let scan = secrets
         .scan
@@ -824,7 +824,7 @@ fn the_secrets_module_reads_the_committed_change_and_stores_a_redacted_finding()
         assert_eq!(status, "proposed", "{key}");
         assert_eq!(first_seen, &fixture.head, "{key}");
         assert!(detail.contains("origin: native"), "{detail}");
-        assert!(detail.contains("rule_set: 3"), "{detail}");
+        assert!(detail.contains("rule_set: 4"), "{detail}");
         assert!(
             !title.contains(FAKE_AWS_KEY) && !detail.contains(FAKE_AWS_KEY),
             "no finding field carries the value"
@@ -1307,7 +1307,13 @@ fn a_scan_that_cannot_rest_on_a_finding_does_not_claim_a_failure() {
         unit.judgement.judged_commit, credential,
         "the unit keeps judging the commit its finding was first seen at"
     );
-    assert_eq!(unit.state, CoverageState::Current);
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "the change grew a source file the scan read after the judgement, so the unit no \
+         longer describes the pinned head: {:?}",
+        unit.staleness
+    );
 }
 
 #[test]
@@ -1453,6 +1459,107 @@ fn a_module_whose_scanned_configuration_moved_reports_stale() {
         recorded.unwrap_or_default().contains("1 finding(s)"),
         "the recorded scan keeps its counts"
     );
+}
+
+/// A native judgement depends on every file class its module declares it reads, not
+/// only on the class its catalog check declares (D7). The secrets module reads source,
+/// configuration and artifact files, so removing the very source or artifact file the
+/// scan hit stales the unit and the module, naming the path that moved.
+#[test]
+fn a_module_whose_scanned_source_or_artifact_file_was_removed_reports_stale() {
+    for (path, contents) in [
+        (
+            "src/main.ts",
+            format!("export const key = \"{FAKE_AWS_KEY}\";\n"),
+        ),
+        (
+            "data/app.json",
+            format!("{{\"aws_access_key_id\":\"{FAKE_AWS_KEY}\"}}\n"),
+        ),
+    ] {
+        let fixture = repository_of(
+            &[("lib.ts", "export function value() { return 1; }\n")],
+            &[Change::Text(path, &contents)],
+        );
+        let mut database = Database::open(fixture.repo()).expect("open store");
+        let runs = database
+            .run_analysis(&fixture.candidate.id)
+            .expect("run the analysis");
+        let secrets = run_of(&runs, ModuleId::Secrets);
+        assert_eq!(
+            secrets.module.status,
+            ModuleStatus::Completed,
+            "`{path}`: {secrets:?}"
+        );
+        assert_eq!(
+            secrets.scan.as_ref().map(|scan| scan.findings),
+            Some(1),
+            "`{path}` carries one hit"
+        );
+        let current = database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage units");
+        assert_eq!(
+            current
+                .iter()
+                .find(|unit| unit.judgement.check == "security/secret_exposure")
+                .expect("the module-owned check is reported")
+                .state,
+            CoverageState::Current,
+            "`{path}`: the run judged the commit it read"
+        );
+
+        // The branch removes the file the scan read, and the judgement moves with it.
+        fs::remove_file(fixture.repo().join(path)).expect("remove the scanned file");
+        let removed = commit(fixture.repo(), "remove the scanned file");
+        assert_ne!(removed, fixture.head, "the fixture really committed");
+
+        let units = database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the moved units");
+        let unit = units
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported");
+        assert_eq!(
+            unit.state,
+            CoverageState::Stale,
+            "`{path}`: the scan no longer describes the pinned head: {:?}",
+            unit.staleness
+        );
+        let reason = unit
+            .staleness
+            .as_ref()
+            .expect("a stale unit states why")
+            .message();
+        assert!(
+            reason.contains(path),
+            "`{path}`: the reason names the path that moved: {reason}"
+        );
+
+        let results = database.analysis().expect("read the module results");
+        let secrets = results
+            .iter()
+            .find(|result| result.module == ModuleId::Secrets)
+            .expect("the secrets module is reported");
+        assert_eq!(
+            secrets.status,
+            ModuleStatus::Stale,
+            "`{path}`: a module whose scan is stale reports stale, not completed: {secrets:?}"
+        );
+        let reason = secrets
+            .reason
+            .as_deref()
+            .expect("a stale module states why");
+        assert!(
+            reason.contains("security/secret_exposure"),
+            "`{path}`: {reason}"
+        );
+        assert!(
+            reason.contains(path),
+            "`{path}`: the reason names the path that moved: {reason}"
+        );
+    }
 }
 
 #[test]
