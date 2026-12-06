@@ -685,8 +685,10 @@ struct CoverageRecordArgs {
 
     /// Evidence id the judgement rests on; repeat for each one.
     ///
-    /// It has to resolve: a name the judged check's record declares, a citation of
-    /// the judged commit, or an identifier this candidate's findings carry.
+    /// It has to touch the reviewed change: a name the judged check's record declares,
+    /// a citation of the judged revision (or one in the candidate's range) for a path
+    /// the change shows or a kind the check declares, or an identifier recorded at the
+    /// judged commit on a symbol or file the change shows.
     #[arg(long = "evidence", value_name = "ID")]
     evidence: Vec<String>,
 
@@ -1878,9 +1880,9 @@ fn coverage_report(target: &JobTargetArgs, candidate: &str) -> Result<CoverageRe
 /// Record one check's judgement of a candidate.
 ///
 /// The store gates the submission before it writes anything: a pass without
-/// evidence, evidence that resolves to nothing this candidate owns, a failure with
-/// no finding behind it and a non-pass outcome that states no reason or gap are all
-/// refused with a stable reason and an invalid-usage exit.
+/// evidence, evidence that does not touch the reviewed change at the judged revision,
+/// a failure with no finding behind it and a non-pass outcome that states no reason or
+/// gap are all refused with a stable reason and an invalid-usage exit.
 fn record_coverage(args: &CoverageRecordArgs) -> Result<CoverageRecordReport, Failure> {
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let evidence: Vec<&str> = args.evidence.iter().map(String::as_str).collect();

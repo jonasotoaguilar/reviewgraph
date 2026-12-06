@@ -471,6 +471,18 @@ fn finding_symbols(path: &Path, id: &str) -> Vec<String> {
         .expect("collect the symbols")
 }
 
+/// How many stored findings carry one deduplication key.
+fn stored_keys(path: &Path, key: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .query_row(
+            "SELECT count(*) FROM findings WHERE deduplication_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .expect("count the findings")
+}
+
 fn stored_finding(path: &Path, key: &str) -> Finding {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
     connection
@@ -4537,8 +4549,9 @@ fn a_closure_needs_a_citation_the_engine_can_verify() {
     );
     assert_eq!(finding_state(database.path(), &target.id).0, "resolved");
 
-    // A create needs no citation: an opaque identifier with a reason is enough, while
-    // a malformed citation is still a malformed citation for every operation.
+    // A create rests on evidence that touches the reviewed change: an opaque
+    // identifier is refused even beside a reason, and a malformed citation is still a
+    // malformed citation for every operation.
     let token = next_claim(&mut database, &fixture.job);
     read_history(&mut database, &fixture, &fixture.job, &token);
     let reconciliation = database
@@ -4554,15 +4567,26 @@ fn a_closure_needs_a_citation_the_engine_can_verify() {
                 "the sink runs before the check in this new code",
             )]),
         )
-        .expect("a create needs no citation");
+        .expect("the refusal is data");
     assert_eq!(
         (reconciliation.applied, reconciliation.refused),
-        (1, 0),
+        (0, 1),
         "{:#?}",
         reconciliation.transitions
     );
-    let created = stored_finding(database.path(), "opaque-key");
-    assert_eq!(finding_state(database.path(), &created.id).0, "open");
+    let reason = reconciliation.transitions[0]
+        .rejection_reason
+        .as_deref()
+        .expect("the create is refused with a reason");
+    assert!(
+        reason.starts_with("evidence_not_in_change:source-fragment-7"),
+        "an identifier recorded at another revision touches nothing this change shows: {reason}"
+    );
+    assert_eq!(
+        stored_keys(database.path(), "opaque-key"),
+        0,
+        "no finding becomes pending from opaque evidence"
+    );
 
     let token = next_claim(&mut database, &fixture.job);
     read_history(&mut database, &fixture, &fixture.job, &token);
@@ -4581,8 +4605,58 @@ fn a_closure_needs_a_citation_the_engine_can_verify() {
         .expect("the refusal is data");
     assert_eq!(
         reconciliation.transitions[0].rejection_reason.as_deref(),
-        Some(EVIDENCE_NOT_AT_COMMIT_REASON),
-        "a colon makes a citation, and this one names no commit"
+        Some(format!("{EVIDENCE_NOT_AT_COMMIT_REASON}::src/api.ts").as_str()),
+        "a colon makes a citation, this one names no commit, and the refusal names it"
+    );
+}
+
+#[test]
+fn a_style_only_create_with_an_opaque_id_never_becomes_pending() {
+    let fixture = fixture();
+    let mut database = fixture.database();
+    read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    // The reviewer's only evidence is its own word: no citation of the change, no
+    // catalog label its check declares and no stored identifier the change shows.
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![create_operation_with_reason(
+                "style-only",
+                "src/api.ts",
+                "target",
+                &["local-proof"],
+                "the style is inconsistent with its neighbours",
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (0, 1),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    let reason = reconciliation.transitions[0]
+        .rejection_reason
+        .as_deref()
+        .expect("the create is refused with a reason");
+    assert!(
+        reason.starts_with("evidence_not_found:local-proof"),
+        "the refusal names the identifier that touches nothing: {reason}"
+    );
+    assert_eq!(
+        stored_keys(database.path(), "style-only"),
+        0,
+        "an opaque label never writes a finding"
+    );
+    let finalization = database
+        .finalization(&fixture.candidate.id)
+        .expect("read the finalization");
+    assert!(
+        finalization.pending.is_empty(),
+        "a style preference never reaches finalization as pending: {:?}",
+        finalization.pending
     );
 }
 

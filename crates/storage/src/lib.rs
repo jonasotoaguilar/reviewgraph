@@ -54,13 +54,20 @@
 //!
 //! A judgement only becomes coverage through the outcome gate in
 //! [`Database::record_coverage`], and a refused submission writes nothing at all. A
-//! pass has to name evidence; evidence has to resolve to something real — a name the
-//! judged check's record declares, a citation of the judged commit, or an identifier
-//! this candidate's findings carry — and a bare assertion is refused with a reason
-//! naming it. `not_applicable` has to state why the check does not apply and
-//! `inconclusive` what it is missing; both are stored, reported, and never a pass. A
-//! `failed` outcome has to have a finding behind it, because a failure with no
-//! finding is a claim about nothing.
+//! pass has to name evidence, and evidence has to touch the reviewed change: it is a
+//! name the judged check's record declares, a citation of the judged revision or one
+//! in the candidate's range for a path the change shows (or a kind the check
+//! declares), or an identifier recorded at the judged commit and bound to a symbol or
+//! file the change shows. An unrelated file, an older revision or an opaque label is
+//! refused with a reason naming it, at the coverage gate and at `create` alike.
+//! `not_applicable` has to state why the check does not apply and `inconclusive` what
+//! it is missing; both are stored, reported, and never a pass. A `failed` outcome has
+//! to have a finding behind it, because a failure with no finding is a claim about
+//! nothing.
+//!
+//! That rule checks that evidence touches the change, never that it proves the claim.
+//! Sufficiency is the reviewer's judgement, and the independent challenge of a
+//! finding is W7.
 //!
 //! Three things this model deliberately does not do. The independent challenge of a
 //! finding before it is published is W7; native analyzers, secrets and dependency
@@ -1071,6 +1078,15 @@ pub const COVERAGE_EVIDENCE_NOT_AT_COMMIT_PREFIX: &str = "evidence_not_at_commit
 /// Evidence names are declared per check, so an id another check's row owns is a
 /// check the submission does not name, and it cannot justify this verdict.
 pub const COVERAGE_EVIDENCE_OTHER_CHECK_PREFIX: &str = "evidence_other_check:";
+
+/// Prefix of the reason an evidence id earns when it resolves but does not touch the
+/// reviewed change.
+///
+/// The reason carries the id and, after it, what makes it irrelevant: a citation of a
+/// path the change does not show, a stored identifier recorded at another revision, or
+/// a stored finding bound to no symbol the change shows. The engine checks that
+/// evidence *touches* the change, never that it proves the claim.
+pub const COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX: &str = "evidence_not_in_change:";
 
 /// What a coverage unit's recorded judgement currently means for the candidate.
 ///
@@ -2674,8 +2690,11 @@ impl Database {
     ///   published belongs to W7, so a created finding is stored `open` and is not
     ///   marked challenged.
     /// - The evidence grammar proves that evidence names the pinned commit and, for
-    ///   `obsolete`, that a symbol is gone from it. It does not prove that a fix is
-    ///   correct, and an opaque evidence identifier proves nothing at all.
+    ///   `obsolete`, that a symbol is gone from it. A `create` additionally requires
+    ///   its evidence to touch the reviewed change at the pinned revision, so a
+    ///   finding cannot rest on an opaque label or an unrelated file. None of this
+    ///   proves that a fix is correct or that the evidence is sufficient: that stays
+    ///   the reviewer's judgement and the independent challenge of W7.
     /// - The `findings` array a submission also carries is left to the finding
     ///   slice; a `create` operation is the only new finding this store writes
     ///   from a reconciliation, and it is written `open`.
@@ -2760,6 +2779,20 @@ impl Database {
                 text
             ],
         )?;
+        // Only a `create` reads the reviewed change, and reading it parses two
+        // committed trees, so it is read once and only when a finding is proposed.
+        let surface = if operations
+            .iter()
+            .any(|operation| operation.kind == OperationKind::Create)
+        {
+            let candidate = select_candidate(&transaction, repository_id, &job.candidate_id)?
+                .ok_or_else(|| Error::CandidateNotFound {
+                    id: job.candidate_id.clone(),
+                })?;
+            Some(change_surface(repo, &candidate.base_commit, &job.commit)?)
+        } else {
+            None
+        };
         let context = ProposalContext {
             repo,
             repository_id,
@@ -2767,6 +2800,7 @@ impl Database {
             attempt,
             current_generation,
             shown: &shown,
+            surface: surface.as_ref(),
         };
         for operation in &operations {
             apply_operation(&transaction, &context, operation)?;
@@ -3273,11 +3307,17 @@ impl Database {
     /// no evidence row — so a refused submission leaves the store as it was found.
     ///
     /// - A `passed` outcome has to name at least one evidence id.
-    /// - Every evidence id has to resolve: to a name the judged check's record
-    ///   declares, to a citation of the judged commit, or to an identifier a finding
-    ///   of this candidate carries. An id only another check declares, or one another
-    ///   candidate's finding carries, names something this submission may not use,
-    ///   and a citation of another revision is refused with the id it named.
+    /// - Every evidence id has to touch the reviewed change at `commit`: a name the
+    ///   judged check's record declares, a citation of the judged revision or one in
+    ///   the candidate's range for a path the change shows (or a kind the check
+    ///   declares), or an identifier recorded at the judged commit and bound to a
+    ///   symbol or file the change shows. An unrelated path, an older revision, an
+    ///   identifier only another check declares or another candidate's finding
+    ///   carries, and an opaque label are refused with the id they named.
+    ///
+    ///   Touching the change is all this establishes: the engine does not and cannot
+    ///   check that the evidence proves the claim. Sufficiency stays the reviewer's
+    ///   judgement and the independent challenge is W7.
     /// - A `failed` outcome has to have a finding behind it: at least one finding of
     ///   this candidate first seen at the judged commit.
     /// - `not_applicable` has to state why the check does not apply, and
@@ -3324,11 +3364,12 @@ impl Database {
                 head,
             });
         }
-        // The gate reads the store and Git but writes nothing, so a refusal leaves no
+        // The reviewed change is what every evidence id has to touch, so it is read
+        // before the gate. The gate itself writes nothing, so a refusal leaves no
         // transaction behind either.
-        let (reason, missing) =
-            self.coverage_gate(record, commit, candidate, outcome, &submission)?;
         let surface = change_surface(self.repository.common_dir(), &stored.base_commit, commit)?;
+        let (reason, missing) =
+            self.coverage_gate(record, &stored, commit, outcome, &submission, &surface)?;
         let (symbols, path_kinds) = declared_dependencies(record, &surface);
         let mut judgement = CoverageJudgement {
             candidate_id: candidate.to_owned(),
@@ -3464,10 +3505,11 @@ impl Database {
     fn coverage_gate(
         &self,
         record: &reviewgraph_core::catalog::CheckRecord,
+        candidate: &Candidate,
         commit: &str,
-        candidate: &str,
         outcome: Outcome,
         submission: &CoverageSubmission<'_>,
+        surface: &ChangeSurface,
     ) -> Result<(Option<String>, Option<String>), Error> {
         let refuse = |reason: String| Error::CoverageRefused {
             check: record.id.to_owned(),
@@ -3484,7 +3526,7 @@ impl Database {
             Outcome::Passed if submission.evidence.is_empty() => {
                 return Err(refuse(COVERAGE_MISSING_EVIDENCE_REASON.to_owned()));
             }
-            Outcome::Failed if !self.candidate_has_finding(candidate, commit)? => {
+            Outcome::Failed if !self.candidate_has_finding(&candidate.id, commit)? => {
                 return Err(refuse(COVERAGE_MISSING_FINDING_REASON.to_owned()));
             }
             Outcome::NotApplicable if reason.is_none() => {
@@ -3495,85 +3537,22 @@ impl Database {
             }
             _ => {}
         }
+        let evidence = EvidenceScope {
+            connection: &self.connection,
+            repository_id: self.repository.id,
+            repo: self.repository.common_dir(),
+            candidate: &candidate.id,
+            base: &candidate.base_commit,
+            commit,
+            surface,
+            record: Some(record),
+        };
         for evidence_id in submission.evidence {
-            if let Some(reason) = self.evidence_refusal(record, commit, candidate, evidence_id)? {
+            if let Some(reason) = evidence.refusal(evidence_id)? {
                 return Err(refuse(reason));
             }
         }
         Ok((reason, missing))
-    }
-
-    /// Why one evidence id cannot justify a judgement, if it cannot.
-    ///
-    /// An id resolves when it is a name the judged check's record declares, a
-    /// citation of the judged commit, or an identifier a finding of this candidate
-    /// carries. Nothing else is evidence this store can check, so the reason names
-    /// the id instead of accepting it as opaque text.
-    fn evidence_refusal(
-        &self,
-        record: &reviewgraph_core::catalog::CheckRecord,
-        commit: &str,
-        candidate: &str,
-        evidence_id: &str,
-    ) -> Result<Option<String>, Error> {
-        let repo = self.repository.common_dir();
-        // The shape decides first: `<sha>` and `<sha>:<path>` are citations of a
-        // revision, and a citation of anything but the judged commit is refused with
-        // the id it named. Anything else is a name, decided by the rows below.
-        let citation = match commit_path_shape(evidence_id) {
-            Some((sha, path)) if commit_reference(sha) => Some((sha, Some(path))),
-            _ if commit_reference(evidence_id) => Some((evidence_id, None)),
-            _ => None,
-        };
-        if let Some((sha, path)) = citation {
-            if !bound_to_pin(repo, sha, commit)? {
-                return Ok(Some(format!(
-                    "{COVERAGE_EVIDENCE_NOT_AT_COMMIT_PREFIX}{evidence_id}"
-                )));
-            }
-            let Some(path) = path else {
-                return Ok(None);
-            };
-            let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
-            if !plain_path(path)
-                || !entry.is_some_and(|entry| entry.path == path && entry.is_regular_file())
-            {
-                return Ok(Some(format!(
-                    "{COVERAGE_UNKNOWN_EVIDENCE_PREFIX}{evidence_id}"
-                )));
-            }
-            return Ok(None);
-        }
-        let declared = |check: &reviewgraph_core::catalog::CheckRecord| {
-            check
-                .evidence_required
-                .iter()
-                .any(|evidence| evidence.id == evidence_id)
-        };
-        if declared(record) {
-            return Ok(None);
-        }
-        let carriers =
-            stored_evidence_candidates(&self.connection, self.repository.id, evidence_id)?;
-        if carriers.iter().any(|owner| owner == candidate) {
-            return Ok(None);
-        }
-        if !carriers.is_empty() {
-            return Ok(Some(format!(
-                "{COVERAGE_EVIDENCE_OTHER_CANDIDATE_PREFIX}{evidence_id}"
-            )));
-        }
-        if catalog::CHECKS
-            .iter()
-            .any(|other| other.id != record.id && declared(other))
-        {
-            return Ok(Some(format!(
-                "{COVERAGE_EVIDENCE_OTHER_CHECK_PREFIX}{evidence_id}"
-            )));
-        }
-        Ok(Some(format!(
-            "{COVERAGE_UNKNOWN_EVIDENCE_PREFIX}{evidence_id}"
-        )))
     }
 
     /// Whether this candidate has a finding first seen at `commit`.
@@ -4439,6 +4418,10 @@ fn duplicate_operation(
 /// somewhere real — at the pinned commit, and inside the finding it is cited for.
 /// An opaque identifier is accepted only beside a reason, because nothing about it
 /// can be checked at all, and it never counts as the citation a closure needs.
+///
+/// A `create` does not use this grammar: its caller holds every identifier to
+/// [`EvidenceScope`] instead, which requires the evidence to touch the reviewed change
+/// at the pinned revision. That rule checks touch, not sufficiency.
 fn evidence_check(
     repo: &Path,
     evidence: &[String],
@@ -4606,6 +4589,9 @@ struct ProposalContext<'a> {
     current_generation: i64,
     /// The snapshot this attempt was shown, finding id to fingerprint.
     shown: &'a BTreeMap<String, String>,
+    /// The reviewed change between the candidate's base and the job's commit, read
+    /// only when a `create` needs it: a finding's evidence has to touch it.
+    surface: Option<&'a ChangeSurface>,
 }
 
 /// Validate and apply one proposal, recording the transition either way.
@@ -4740,31 +4726,47 @@ fn apply_operation(
             );
         }
         let scope = proposed.scope.clone();
-        // A create proposes a finding rather than closing one, so it needs no
-        // citation; a malformed citation is still malformed for every operation.
-        let created = SymbolScope {
-            symbol: scope.clone(),
-            seen_commit: job.commit.clone(),
-            seen_hash: None,
-            origin: SYMBOL_PRIMARY.to_owned(),
+        // A create proposes a finding rather than closing one, so it needs no citation
+        // of the pin. Its evidence is held to the same one rule the coverage gate
+        // applies: it has to touch the reviewed change at the pinned revision. A
+        // finding resting on an opaque label or an unrelated file is a style
+        // preference with a citation on it, and FR-28 S3 forbids that. The finding's
+        // own check is what may declare a label.
+        let candidate = select_candidate(connection, repository_id, &job.candidate_id)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: job.candidate_id.clone(),
+            })?;
+        // The submission reads the reviewed change once for all its creates; a caller
+        // that reached a create without it still gets the same rule, not a skip.
+        let computed;
+        let surface = match context.surface {
+            Some(surface) => surface,
+            None => {
+                computed = change_surface(repo, &candidate.base_commit, &job.commit)?;
+                &computed
+            }
         };
-        let checked = evidence_check(
+        let evidence_scope = EvidenceScope {
+            connection,
+            repository_id,
             repo,
-            &operation.evidence_ids,
-            operation.reason.as_deref(),
-            &job.commit,
-            std::slice::from_ref(&created),
-            OperationKind::Create,
-        )?;
-        if let Some(rejection) = checked.refusal {
-            return record(
-                None,
-                None,
-                Some("open".to_owned()),
-                false,
-                Some(rejection.to_owned()),
-                None,
-            );
+            candidate: &candidate.id,
+            base: &candidate.base_commit,
+            commit: &job.commit,
+            surface,
+            record: catalog::get(&proposed.check_id),
+        };
+        for evidence_id in &operation.evidence_ids {
+            if let Some(rejection) = evidence_scope.refusal(evidence_id)? {
+                return record(
+                    None,
+                    None,
+                    Some("open".to_owned()),
+                    false,
+                    Some(rejection),
+                    None,
+                );
+            }
         }
         // A create names the symbol its finding lives in, so the pinned commit has
         // to define it: a finding scoped to a symbol that never existed describes
@@ -6212,13 +6214,7 @@ fn declared_dependencies(
     record: &catalog::CheckRecord,
     surface: &ChangeSurface,
 ) -> (Vec<String>, Vec<String>) {
-    let kinds: BTreeSet<DependencyKind> = record
-        .invalidation
-        .iter()
-        .filter_map(|dependency| catalog::dependency_kinds(dependency))
-        .flatten()
-        .copied()
-        .collect();
+    let kinds = declared_kinds(record);
     let symbols: Vec<String> = surface
         .symbols
         .iter()
@@ -6231,6 +6227,17 @@ fn declared_dependencies(
         .map(|kind| kind.name())
         .collect();
     (symbols, path_kinds.into_iter().map(str::to_owned).collect())
+}
+
+/// The dependency kinds one check's `invalidation` declarations resolve to.
+fn declared_kinds(record: &catalog::CheckRecord) -> BTreeSet<DependencyKind> {
+    record
+        .invalidation
+        .iter()
+        .filter_map(|dependency| catalog::dependency_kinds(dependency))
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// Whether one changed definition identity is a dependency of `kinds`.
@@ -6557,27 +6564,223 @@ fn replace_coverage_children(
     )
 }
 
-/// The candidates whose findings carry one evidence identifier.
+/// The reviewed change one piece of evidence has to touch.
 ///
-/// An identifier is owned by the candidate whose finding was recorded with it, so
-/// this is what tells this candidate's evidence apart from another candidate's
-/// citation of the same text.
-fn stored_evidence_candidates(
+/// This is the one rule every path that reads evidence applies, so a `passed`
+/// judgement or a new finding rests on something the change actually shows:
+///
+/// - a `<commit>` or `<commit>:<path>` citation names the judged revision (or one in
+///   the candidate's range) and, when it names a path, a path the change shows or a
+///   kind the check declares;
+/// - a stored identifier was recorded at the judged commit and is bound to a symbol
+///   or file the change shows;
+/// - a catalog label is accepted only when the check's own record declares it,
+///   because the catalog names it.
+///
+/// The engine checks that evidence *touches* the change, not that it proves the
+/// claim. Sufficiency stays the reviewer's judgement, and the independent challenge of
+/// a finding is W7.
+struct EvidenceScope<'a> {
+    /// Store the findings' own evidence is read from.
+    connection: &'a Connection,
+    /// Repository row the findings belong to.
+    repository_id: i64,
+    /// Repository the commits are read from.
+    repo: &'a Path,
+    /// Candidate the judgement or finding belongs to.
+    candidate: &'a str,
+    /// Commit the candidate is pinned at, which starts its reviewed range.
+    base: &'a str,
+    /// The revision the change is reviewed at.
+    commit: &'a str,
+    /// What the candidate's range changes.
+    surface: &'a ChangeSurface,
+    /// The check the evidence is judged for, when the submission names one.
+    record: Option<&'a catalog::CheckRecord>,
+}
+
+impl EvidenceScope<'_> {
+    /// Why this evidence id does not touch the reviewed change, if it does not.
+    fn refusal(&self, evidence_id: &str) -> Result<Option<String>, Error> {
+        // The shape decides first: an id with a colon claims a citation of a revision
+        // and a path, an id that is only hex is a citation of a revision, and anything
+        // else is a name the rows below decide. A colon-bearing id whose first half is
+        // not a commit is a citation that names no revision, so it is refused as one
+        // instead of being read as an opaque label.
+        let citation = match commit_path_shape(evidence_id) {
+            Some((sha, path)) => Some((sha, Some(path))),
+            None if commit_reference(evidence_id) => Some((evidence_id, None)),
+            None => None,
+        };
+        if let Some((sha, path)) = citation {
+            let Some(cited) = self.cited_commit(sha)? else {
+                return Ok(Some(format!(
+                    "{COVERAGE_EVIDENCE_NOT_AT_COMMIT_PREFIX}{evidence_id}"
+                )));
+            };
+            let Some(path) = path else {
+                // A bare revision citation names the reviewed revision itself.
+                return Ok(None);
+            };
+            let entry = commit_entry(self.repo, &cited, path).map_err(Error::CommittedTree)?;
+            if !plain_path(path)
+                || !entry.is_some_and(|entry| entry.path == path && entry.is_regular_file())
+            {
+                return Ok(Some(format!(
+                    "{COVERAGE_UNKNOWN_EVIDENCE_PREFIX}{evidence_id}"
+                )));
+            }
+            if self.touches_path(path) {
+                return Ok(None);
+            }
+            return Ok(Some(format!(
+                "{COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX}{evidence_id}: `{path}` is not part of the reviewed change and the check declares no such kind"
+            )));
+        }
+        let declared = |check: &catalog::CheckRecord| {
+            check
+                .evidence_required
+                .iter()
+                .any(|evidence| evidence.id == evidence_id)
+        };
+        if self.record.is_some_and(declared) {
+            return Ok(None);
+        }
+        let carriers = stored_evidence_rows(self.connection, self.repository_id, evidence_id)?;
+        let mine: Vec<&StoredEvidence> = carriers
+            .iter()
+            .filter(|row| row.candidate == self.candidate)
+            .collect();
+        if !mine.is_empty() {
+            let touching = mine.iter().any(|row| {
+                row.first_seen_commit == self.commit
+                    && row
+                        .symbol
+                        .as_deref()
+                        .is_some_and(|symbol| surface_contains_symbol(self.surface, symbol))
+            });
+            if touching {
+                return Ok(None);
+            }
+            return Ok(Some(format!(
+                "{COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX}{evidence_id}: {}",
+                self.stored_why(&mine)
+            )));
+        }
+        if !carriers.is_empty() {
+            return Ok(Some(format!(
+                "{COVERAGE_EVIDENCE_OTHER_CANDIDATE_PREFIX}{evidence_id}"
+            )));
+        }
+        let own = self.record.map(|record| record.id);
+        if catalog::CHECKS
+            .iter()
+            .any(|other| Some(other.id) != own && declared(other))
+        {
+            return Ok(Some(format!(
+                "{COVERAGE_EVIDENCE_OTHER_CHECK_PREFIX}{evidence_id}"
+            )));
+        }
+        Ok(Some(format!(
+            "{COVERAGE_UNKNOWN_EVIDENCE_PREFIX}{evidence_id}"
+        )))
+    }
+
+    /// The commit `sha` names, when it is the judged revision or one in the
+    /// candidate's range.
+    ///
+    /// A full-length id is compared with the judged revision directly. An
+    /// abbreviation is resolved as an object prefix and must name exactly one object,
+    /// and that object has to sit between the candidate's base and the judged
+    /// revision; an old revision outside the range names evidence this change never
+    /// showed.
+    fn cited_commit(&self, sha: &str) -> Result<Option<String>, Error> {
+        if !commit_reference(sha) {
+            return Ok(None);
+        }
+        if sha.len() >= self.commit.len() && sha.eq_ignore_ascii_case(self.commit) {
+            return Ok(Some(self.commit.to_owned()));
+        }
+        let named = objects(self.repo, sha).map_err(Error::CommittedTree)?;
+        if named.len() != 1 {
+            return Ok(None);
+        }
+        let named = named[0].clone();
+        let after_base = is_ancestor(self.repo, self.base, &named).map_err(Error::CommittedTree)?;
+        let before_judged =
+            is_ancestor(self.repo, &named, self.commit).map_err(Error::CommittedTree)?;
+        Ok((after_base && before_judged).then_some(named))
+    }
+
+    /// Whether `path` is the reviewed change or a kind the check declares.
+    fn touches_path(&self, path: &str) -> bool {
+        if self.surface.files.iter().any(|changed| changed == path) {
+            return true;
+        }
+        let Some(record) = self.record else {
+            return false;
+        };
+        let declared: BTreeSet<&'static str> = declared_kinds(record)
+            .iter()
+            .flat_map(|kind| kind.path_kinds())
+            .map(|kind| kind.name())
+            .collect();
+        reviewgraph_core::paths::path_kinds(path)
+            .iter()
+            .any(|kind| declared.contains(kind.name()))
+    }
+
+    /// Why a stored identifier of this candidate does not touch the change.
+    fn stored_why(&self, mine: &[&StoredEvidence]) -> String {
+        match mine.iter().find(|row| row.first_seen_commit != self.commit) {
+            Some(row) => format!(
+                "recorded at `{}`, not the judged commit `{}`",
+                row.first_seen_commit, self.commit
+            ),
+            None => "bound to no symbol or file the reviewed change shows".to_owned(),
+        }
+    }
+}
+
+/// One stored evidence identifier with the finding that carries it.
+struct StoredEvidence {
+    /// The candidate whose finding carries the identifier.
+    candidate: String,
+    /// The commit the finding was first seen at.
+    first_seen_commit: String,
+    /// One `{file}#{name}` scope of the finding, when it records any.
+    symbol: Option<String>,
+}
+
+/// Every stored row that carries one evidence identifier, with its finding's scope.
+fn stored_evidence_rows(
     connection: &Connection,
     repository_id: i64,
     evidence_id: &str,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<StoredEvidence>, Error> {
     let mut statement = connection.prepare(
-        "SELECT DISTINCT findings.candidate_id
+        "SELECT findings.candidate_id, findings.first_seen_commit, finding_symbols.symbol_id
            FROM finding_evidence
            JOIN findings ON findings.id = finding_evidence.finding_id
+           LEFT JOIN finding_symbols ON finding_symbols.finding_id = findings.id
           WHERE findings.repository_id = ?1 AND finding_evidence.evidence_id = ?2
-          ORDER BY findings.candidate_id",
+          ORDER BY findings.id, finding_symbols.position",
     )?;
     let rows = statement.query_map(params![repository_id, evidence_id], |row| {
-        row.get::<_, String>(0)
+        Ok(StoredEvidence {
+            candidate: row.get(0)?,
+            first_seen_commit: row.get(1)?,
+            symbol: row.get(2)?,
+        })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Whether `symbol` is a symbol or file the reviewed change shows.
+fn surface_contains_symbol(surface: &ChangeSurface, symbol: &str) -> bool {
+    surface.symbols.iter().any(|changed| changed == symbol)
+        || scope_file(symbol)
+            .is_some_and(|file| surface.files.iter().any(|changed| changed == file))
 }
 
 /// Insert the dependency and evidence rows of one coverage or history row.
