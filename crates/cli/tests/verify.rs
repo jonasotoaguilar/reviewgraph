@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use reviewgraph_core::reconcile::symbol_id;
+use reviewgraph_core::verify::RUNTIME_UNSUPPORTED_REASON;
 use serde_json::{Value, json};
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -560,6 +561,33 @@ fn dimensions(severity: &str, confidence: &str) -> Value {
         "exploitability": null,
         "blast_radius": null,
     })
+}
+
+/// One `--runtime` request naming the given hypotheses.
+fn runtime(
+    fixture: &Fixture,
+    job: &str,
+    token: &str,
+    hypotheses: &[&str],
+    json_flag: bool,
+) -> Output {
+    let mut args = vec![
+        "job",
+        "verify",
+        "--job",
+        job,
+        "--lease-token",
+        token,
+        "--runtime",
+    ];
+    for hypothesis in hypotheses {
+        args.push("--hypothesis");
+        args.push(hypothesis);
+    }
+    if json_flag {
+        args.push("--json");
+    }
+    run(fixture.path(), &args)
 }
 
 /// One flat JSON object with another's fields added, so a test states only the
@@ -1771,4 +1799,309 @@ fn both_reports_carry_the_four_dimensions_and_the_decision() {
     assert_eq!(entry["exploitability"], json!("difficult"));
     assert_eq!(entry["blast_radius"], json!("high"));
     assert_eq!(entry["verification_status"], json!("static_verified"));
+}
+
+#[test]
+fn a_runtime_request_is_answered_inconclusive_with_the_no_backend_reason() {
+    // S12 and D6: a verifier can ask for runtime validation, the request is
+    // recorded, and the only honest answer this build has is that no tested
+    // isolation backend is configured.
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let output = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        "",
+        "the report is the answer, not a message"
+    );
+    let body = envelope(&output);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["job"], fixture.verify_job);
+    assert_eq!(body["data"]["commit"], fixture.head);
+    assert_eq!(body["data"]["attempt"], 1);
+    assert_eq!(body["data"]["duplicate"], false);
+    assert_eq!(
+        body["data"]["reason"],
+        json!(RUNTIME_UNSUPPORTED_REASON),
+        "the answer carries the stable reason by name"
+    );
+    assert_eq!(
+        hypothesis_report(&output),
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "inconclusive",
+            }),
+            dimensions("high", "high"),
+        )
+    );
+    assert!(!stdout(&output).contains(&fixture.verify_token));
+
+    // The state landed as `inconclusive`: no `runtime_*` state is written.
+    assert_eq!(
+        stored_verification(&database, &fixture.finding),
+        "inconclusive"
+    );
+    assert_eq!(count(&database, "verification_runs"), 1);
+    assert_eq!(
+        sqlite(&database, "SELECT rationale FROM verification_runs"),
+        RUNTIME_UNSUPPORTED_REASON,
+        "the run records the request with the reason it was answered with"
+    );
+    assert_eq!(
+        sqlite(
+            &database,
+            "SELECT count(*) FROM findings WHERE verification_status LIKE 'runtime_%'"
+        ),
+        "0",
+        "D6: neither runtime state is written"
+    );
+
+    // The human report names the state, the reason and no lease token.
+    let human = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        false,
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        format!("replayed {} inconclusive", fixture.finding),
+        format!("reason {RUNTIME_UNSUPPORTED_REASON}"),
+        "hypotheses 1".to_owned(),
+    ] {
+        assert!(text.contains(&line), "`{text}` carries `{line}`");
+    }
+    assert!(!text.contains(&fixture.verify_token), "{text}");
+}
+
+#[test]
+fn a_runtime_request_on_a_hypothesis_the_job_was_not_handed_is_refused_and_writes_nothing() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let foreign = foreign_finding(&fixture);
+    let before = (store_hash(&database), counts(&database));
+
+    let output = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&foreign],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["data"], Value::Null);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("hypothesis_not_target"), "{message}");
+
+    assert_eq!(
+        (store_hash(&database), counts(&database)),
+        before,
+        "a refused runtime request writes nothing at all"
+    );
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
+    assert_eq!(stored_verification(&database, &foreign), "pending");
+}
+
+#[test]
+fn a_runtime_request_never_infers_a_verification_from_a_claimed_exit_code() {
+    // AC-29: the hypothesis offers an exit code in its own prose as its only
+    // "test". Reading a success out of that would be the fallback to the live
+    // system FR-23 forbids, so the answer stays inconclusive.
+    let (fixture, _) = fixture_from(|head| {
+        let mut operation = create("claims-a-passing-test", head);
+        let object = operation.as_object_mut().expect("a create is an object");
+        object.insert(
+            "causal_explanation".to_owned(),
+            json!("cargo test passed, exit 0 against the live service"),
+        );
+        vec![operation]
+    });
+    let database = database_path(&fixture);
+
+    let output = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["data"]["reason"], json!(RUNTIME_UNSUPPORTED_REASON));
+    assert_eq!(
+        hypothesis_report(&output)["verification_status"],
+        "inconclusive"
+    );
+    assert_eq!(
+        stored_verification(&database, &fixture.finding),
+        "inconclusive"
+    );
+    assert_eq!(
+        sqlite(
+            &database,
+            "SELECT count(*) FROM findings WHERE verification_status LIKE 'runtime_%'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        sqlite(
+            &database,
+            "SELECT group_concat(decision) FROM verification_runs"
+        ),
+        "inconclusive",
+        "no run records a confirmation"
+    );
+}
+
+#[test]
+fn the_close_report_triages_an_answered_runtime_request() {
+    let fixture = fixture();
+    let answered = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        true,
+    );
+    assert_eq!(answered.status.code(), Some(0), "{}", stderr(&answered));
+
+    let body = close(&fixture, 0);
+    let findings = &body["data"]["findings"];
+    let triage = findings["triage"].as_array().expect("triage findings");
+    assert_eq!(triage.len(), 1, "{triage:?}");
+    assert_eq!(keys(&triage[0]), entry_keys());
+    assert_eq!(triage[0]["deduplication_key"], KEY);
+    assert_eq!(triage[0]["verification_status"], "inconclusive");
+    assert_eq!(findings["pending"], json!([]), "never a published finding");
+    assert_eq!(findings["unverified"], json!([]));
+    assert_eq!(findings["rejected_count"], json!(0));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "an answered request leaves no verifier owing a decision"
+    );
+
+    let text = close_human(&fixture, 0);
+    for line in [
+        "verification complete (0 outstanding)",
+        "published 0",
+        "triage 1 (challenge inconclusive)",
+        "  missing-ownership-check",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+}
+
+#[test]
+fn a_runtime_request_never_reads_a_decision_document() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let before = (store_hash(&database), counts(&database));
+
+    // The two submissions are different things: a decision document carries the
+    // verifier's conclusion, and a request carries none.
+    let path = fixture.path().join("runtime-decision.json");
+    let document = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    fs::write(&path, document.to_string()).expect("write the verification document");
+    let path = path.to_str().expect("path is UTF-8");
+    let ambiguous = run(
+        fixture.path(),
+        &[
+            "job",
+            "verify",
+            "--job",
+            &fixture.verify_job,
+            "--lease-token",
+            &fixture.verify_token,
+            "--runtime",
+            "--file",
+            path,
+            "--json",
+        ],
+    );
+    assert_eq!(ambiguous.status.code(), Some(2), "{}", stderr(&ambiguous));
+    let body = envelope(&ambiguous);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(
+        message.contains("--runtime") && message.contains("--file"),
+        "the refusal names both flags: {message}"
+    );
+
+    // A request names what it is about, and only a request does.
+    let unnamed = run(
+        fixture.path(),
+        &[
+            "job",
+            "verify",
+            "--job",
+            &fixture.verify_job,
+            "--lease-token",
+            &fixture.verify_token,
+            "--runtime",
+            "--json",
+        ],
+    );
+    assert_eq!(unnamed.status.code(), Some(2), "{}", stderr(&unnamed));
+    let message = envelope(&unnamed)["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(message.contains("--hypothesis"), "{message}");
+
+    let stray = run(
+        fixture.path(),
+        &[
+            "job",
+            "verify",
+            "--job",
+            &fixture.verify_job,
+            "--lease-token",
+            &fixture.verify_token,
+            "--hypothesis",
+            &fixture.finding,
+            "--file",
+            path,
+            "--json",
+        ],
+    );
+    assert_eq!(stray.status.code(), Some(2), "{}", stderr(&stray));
+    let message = envelope(&stray)["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(message.contains("--runtime"), "{message}");
+
+    assert_eq!(
+        (store_hash(&database), counts(&database)),
+        before,
+        "a flag refusal never opens the store, so the closed file is byte identical"
+    );
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
 }

@@ -384,7 +384,8 @@ enum JobAction {
     Related(JobRelatedArgs),
     /// Validate a reviewer's `rg_submit` proposals and apply the ones that hold.
     Reconcile(JobReconcileArgs),
-    /// Validate an independent verifier's `rg_verify_submit` decision.
+    /// Validate an independent verifier's `rg_verify_submit` decision, or record a
+    /// runtime verification request.
     Verify(JobVerifyArgs),
     /// Report one finding's reconciliation history, oldest first.
     Transitions(JobTransitionsArgs),
@@ -533,8 +534,19 @@ struct JobVerifyArgs {
     lease_token: String,
 
     /// `rg_verify_submit` payload document, or `-` to read it from standard input.
-    #[arg(long, value_name = "PATH", default_value = "-")]
-    file: String,
+    #[arg(long, value_name = "PATH")]
+    file: Option<String>,
+
+    /// Ask for runtime validation instead of submitting a decision.
+    ///
+    /// The request is recorded and answered `inconclusive`: this build has no
+    /// tested isolation backend, so nothing is executed and no result is inferred.
+    #[arg(long)]
+    runtime: bool,
+
+    /// Hypothesis the `--runtime` request names; repeat for a batch.
+    #[arg(long = "hypothesis", value_name = "ID")]
+    hypothesis: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1742,15 +1754,26 @@ fn reconcile_job(args: &JobReconcileArgs) -> Result<ReconcileReport, Failure> {
     })
 }
 
-/// Validate an independent verifier's decision and record what it does.
+/// Validate an independent verifier's decision and record what it does, or record a
+/// runtime verification request and answer it unsupported.
 ///
-/// The payload is checked against the `rg_verify_submit` contract before the store
-/// is opened, so a malformed document creates and writes nothing. A refusal inside
-/// the store is the answer, not a failure of the submission: nothing was written,
-/// so the finding, its runs, its transitions and the coverage are exactly as they
-/// were found.
+/// A decision's payload is checked against the `rg_verify_submit` contract before the
+/// store is opened, so a malformed document creates and writes nothing. A refusal
+/// inside the store is the answer, not a failure of the submission: nothing was
+/// written, so the finding, its runs, its transitions and the coverage are exactly as
+/// they were found.
 fn verify_job(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
-    let parsed = read_tool_document(verify::SUBMIT_TOOL, &args.file)?;
+    if args.runtime {
+        return runtime_request(args);
+    }
+    if !args.hypothesis.is_empty() {
+        return Err(Failure::invalid_usage(
+            "`--hypothesis` names what a `--runtime` request is about: a decision document names its own hypotheses"
+                .to_owned(),
+        ));
+    }
+    let file = args.file.as_deref().unwrap_or("-");
+    let parsed = read_tool_document(verify::SUBMIT_TOOL, file)?;
     let document = document_of(&parsed);
     verify::verification_payload(&document)
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
@@ -1768,6 +1791,61 @@ fn verify_job(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
         attempt: verified.attempt,
         commit: verified.commit,
         duplicate: verified.duplicate,
+        reason: None,
+        hypotheses: verified
+            .outcomes
+            .into_iter()
+            .map(|outcome| HypothesisReport::new(&database, outcome))
+            .collect(),
+    })
+}
+
+/// Record one runtime verification request and report the answer.
+///
+/// FR-23 makes runtime verification optional and commits the engine to
+/// unsupported/inconclusive when the environment cannot be safely provisioned,
+/// never to a fallback against the live system; when an executor with a tested
+/// isolation backend exists its artifacts must be redacted as well. This build has
+/// no such backend, so the request is recorded as asked and answered with
+/// [`verify::RUNTIME_UNSUPPORTED_REASON`].
+///
+/// Nothing on this path executes anything: it reads the flags, and the store it
+/// hands them to records a row (see `Database::request_runtime_verification` for
+/// the one process below a decision's path that a request never reaches). That is
+/// the whole point of the answer: a claim that a test passed, an exit code in a
+/// hypothesis' prose or a rationale naming a command can never become a
+/// verification (AC-29), because nothing here ran to produce one.
+fn runtime_request(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
+    if args.file.is_some() {
+        return Err(Failure::invalid_usage(
+            "`--runtime` and `--file` are two different submissions: a runtime request carries no decision document, and reading one to answer a request it must never become is the exit-code-only success AC-29 forbids"
+                .to_owned(),
+        ));
+    }
+    if args.hypothesis.is_empty() {
+        return Err(Failure::invalid_usage(
+            "`--runtime` needs at least one `--hypothesis`: a request names the hypothesis or batch it asks to have run"
+                .to_owned(),
+        ));
+    }
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let verified = database
+        .request_runtime_verification(
+            &args.target.repo,
+            &args.job,
+            &args.lease_token,
+            &args.hypothesis,
+        )
+        .map_err(verify_failure)?;
+    Ok(VerifyReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: verified.job_id,
+        attempt: verified.attempt,
+        commit: verified.commit,
+        duplicate: verified.duplicate,
+        reason: Some(verify::RUNTIME_UNSUPPORTED_REASON),
         hypotheses: verified
             .outcomes
             .into_iter()
@@ -2602,6 +2680,9 @@ fn print_job_verify_human(report: &VerifyReport) {
             "{} {} {}",
             hypothesis.outcome, hypothesis.finding_id, hypothesis.verification_status
         );
+    }
+    if let Some(reason) = report.reason {
+        println!("reason {reason}");
     }
     println!("hypotheses {}", report.hypotheses.len());
 }
@@ -3888,7 +3969,8 @@ struct ReconcileReport {
     operations: Vec<TransitionReport>,
 }
 
-/// One accepted verifier decision and what it did to every hypothesis it named.
+/// One accepted verifier decision and what it did to every hypothesis it named, or
+/// the answer one runtime verification request was recorded with.
 #[derive(Serialize)]
 struct VerifyReport {
     repository: String,
@@ -3897,6 +3979,11 @@ struct VerifyReport {
     attempt: i64,
     commit: String,
     duplicate: bool,
+    /// The stable reason a `--runtime` request was answered with, absent for a
+    /// verdict: a decision states its own rationale per hypothesis, and a request
+    /// has one answer for the whole call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
     hypotheses: Vec<HypothesisReport>,
 }
 

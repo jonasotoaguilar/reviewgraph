@@ -109,7 +109,9 @@ use reviewgraph_core::reconcile::{
     symbol_sources,
 };
 use reviewgraph_core::route::{self, ChangeEvidence, RoutingPlan, SkippedLens};
-use reviewgraph_core::verify::{Decision, JOB_KIND, Submission, verification_payload};
+use reviewgraph_core::verify::{
+    Decision, JOB_KIND, Submission, runtime_submission, verification_payload,
+};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
 use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -3313,7 +3315,8 @@ impl Database {
     ///
     /// Nothing here writes a `runtime_*` state: D6 keeps both unreachable until an
     /// executor with a tested isolation backend exists, and the payload layer
-    /// refuses a document that names one.
+    /// refuses a document that names one. A runtime verification request is not a
+    /// decision document and is recorded by [`Self::request_runtime_verification`].
     pub fn verify(
         &mut self,
         repo: &Path,
@@ -3324,6 +3327,55 @@ impl Database {
         // The document is refused before the store is touched, so a bad shape
         // leaves no transaction and no row behind.
         let submission = verification_payload(payload).map_err(VerificationError::Payload)?;
+        self.verify_submission(repo, id, token, &submission)
+    }
+
+    /// Record a runtime verification request and answer it unsupported.
+    ///
+    /// FR-23 makes runtime verification optional and states what its absence must
+    /// report: an environment that cannot be safely provisioned yields
+    /// unsupported/inconclusive, never a fallback to the live system. An executor
+    /// with a tested isolation backend would also have to redact the artifacts it
+    /// stores, because a runtime transcript carries the environment it ran in. Until
+    /// one exists the request is recorded as it is asked (which hypothesis, under
+    /// which claim, in which attempt) and answered with
+    /// [`reviewgraph_core::verify::RUNTIME_UNSUPPORTED_REASON`], so a reader sees the
+    /// request, its reason and its answer in one row.
+    ///
+    /// Nothing here executes anything. The request is judged and applied by the same
+    /// path a verifier's decision is ([`Self::verify_submission`]): the same claim
+    /// gates, the same target check, the same staleness and idempotency rules, the
+    /// same single column changed. The one reader below that path which starts a
+    /// process is the verifier-citation check ([`reviewgraph_core::objects`], a
+    /// read-only `git rev-parse`), and a runtime submission never reaches it: it
+    /// cites no evidence and no counterevidence and asks for neither a confirmation
+    /// nor a rejection, so nothing it carries is resolved against the judged tree.
+    /// AC-29 is why the answer is not inferred from anything the caller states: the
+    /// decision is [`Decision::Inconclusive`] whether the hypothesis claims a passing
+    /// test or nothing at all, and no state but an existing one is written.
+    pub fn request_runtime_verification(
+        &mut self,
+        repo: &Path,
+        id: &str,
+        token: &str,
+        hypotheses: &[String],
+    ) -> Result<Verification, VerificationError> {
+        let submission = runtime_submission(hypotheses.to_vec());
+        self.verify_submission(repo, id, token, &submission)
+    }
+
+    /// Record one already-read verifier submission against a claimed verify job.
+    ///
+    /// Every rule [`Self::verify`] documents holds here unchanged; this is the body
+    /// both callers share, so a runtime request is judged by the gates a decision is
+    /// judged by instead of by a second copy of them.
+    fn verify_submission(
+        &mut self,
+        repo: &Path,
+        id: &str,
+        token: &str,
+        submission: &Submission,
+    ) -> Result<Verification, VerificationError> {
         if submission.hypotheses.is_empty() {
             return Err(refusal(MISSING_HYPOTHESIS_REASON));
         }
@@ -3370,7 +3422,7 @@ impl Database {
                     id: finding_id.clone(),
                 }
             })?;
-            if let Some(reason) = decision_refusal(&transaction, repo, &job, &finding, &submission)?
+            if let Some(reason) = decision_refusal(&transaction, repo, &job, &finding, submission)?
             {
                 return Err(refusal(reason));
             }
@@ -3385,7 +3437,7 @@ impl Database {
                 attempt,
                 finding_id,
                 target,
-                &submission,
+                submission,
             )?;
             if replayed {
                 replays += 1;

@@ -5,7 +5,10 @@
 
 use reviewgraph_core::catalog;
 use reviewgraph_core::contract::Document;
-use reviewgraph_core::verify::{DECISIONS, Decision, verification_payload, verifier_prompt};
+use reviewgraph_core::verify::{
+    DECISIONS, Decision, RUNTIME_UNSUPPORTED_REASON, runtime_submission, verification_payload,
+    verifier_prompt,
+};
 
 fn document<'a>(
     hypotheses: Option<&'a str>,
@@ -157,6 +160,33 @@ fn a_runtime_decision_is_refused_with_the_reason_d6_states() {
             "and not a contract decision"
         );
     }
+}
+
+#[test]
+fn a_runtime_request_is_an_inconclusive_submission_with_the_no_backend_reason() {
+    // S12, D6 and AC-29: a runtime request is answered with the one reason this
+    // build can honestly give, and that answer decides nothing about the claim.
+    let submission = runtime_submission(vec!["finding-a".to_owned(), "finding-b".to_owned()]);
+    assert_eq!(submission.hypotheses, ["finding-a", "finding-b"]);
+    assert_eq!(
+        submission.decision,
+        Decision::Inconclusive,
+        "no isolation backend means the hypothesis is undecided, not confirmed"
+    );
+    assert_eq!(submission.rationale, RUNTIME_UNSUPPORTED_REASON);
+    assert!(
+        submission.evidence_ids.is_empty(),
+        "a request cites nothing: nothing was executed to cite"
+    );
+    assert!(submission.counterevidence.is_empty());
+    assert!(submission.preconditions.is_empty());
+
+    // The reason is a stable constant, spelled here by name: every report and
+    // every run row carries this one text.
+    assert_eq!(
+        RUNTIME_UNSUPPORTED_REASON,
+        "runtime_requested: no tested isolation backend is configured, so runtime verification is unsupported and answered inconclusive; nothing was executed and no result is inferred"
+    );
 }
 
 #[test]

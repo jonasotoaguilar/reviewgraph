@@ -18,6 +18,7 @@ use reviewgraph_core::reconcile::{
     CANDIDATE_CLOSED_REASON, EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON,
     EVIDENCE_PATH_NOT_FOUND_REASON, MISSING_EVIDENCE_REASON, STALE_REASON, symbol_id,
 };
+use reviewgraph_core::verify::RUNTIME_UNSUPPORTED_REASON;
 use reviewgraph_storage::{
     ALREADY_DECIDED_REASON, BATCH_TOO_LARGE_REASON, CONFLICTING_RESUBMISSION_REASON,
     COUNTEREVIDENCE_NOT_CODE_REASON, Candidate, Claim, DUPLICATE_HYPOTHESIS_REASON, Database,
@@ -354,6 +355,20 @@ fn attempt(prepared: &Prepared, payload: &Document<'_>) -> Result<Verification, 
         &prepared.job.id,
         &prepared.token,
         payload,
+    )
+}
+
+/// Record one runtime verification request on a freshly opened store.
+fn request_runtime(
+    prepared: &Prepared,
+    hypotheses: &[String],
+) -> Result<Verification, VerificationError> {
+    let mut database = Database::open(prepared.review.repo()).expect("reopen the store");
+    database.request_runtime_verification(
+        prepared.review.repo(),
+        &prepared.job.id,
+        &prepared.token,
+        hypotheses,
     )
 }
 
@@ -702,6 +717,143 @@ fn an_inconclusive_decision_states_what_is_missing() {
             .is_some_and(|text| text.contains("runtime path")),
         "the gap is stored: {recorded:?}"
     );
+}
+
+#[test]
+fn a_runtime_request_is_recorded_inconclusive_with_the_no_backend_reason() {
+    // S12 and D6: the request is stored and answered `inconclusive`, with the
+    // reason this build can honestly give, and the state the request asked for is
+    // written nowhere. Nothing on this path executes a command.
+    let prepared = prepare(&["runtime-key"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let before = stored_by_key(&path, "runtime-key");
+    let before_snapshot = snapshot(&path);
+
+    let hypotheses = vec![prepared.id("runtime-key")];
+    let verification = request_runtime(&prepared, &hypotheses).expect("the request is accepted");
+    assert!(!verification.duplicate);
+    assert_eq!(verification.outcomes.len(), 1, "{verification:?}");
+    assert_eq!(
+        verification.outcomes[0].outcome,
+        VerificationOutcome::Applied
+    );
+    assert_eq!(
+        verification.outcomes[0].verification_status,
+        VerificationStatus::Inconclusive,
+        "no isolation backend is configured, so the answer is inconclusive"
+    );
+
+    let after = stored_by_key(&path, "runtime-key");
+    assert_eq!(after.verification, "inconclusive");
+    // D5: the request is not a decision about the hypothesis' lifecycle, and D3's
+    // hand-over pair is what it was judged against, so neither moved.
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.fingerprint, before.fingerprint);
+
+    let recorded = runs(&path);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert!(recorded[0].applied);
+    assert_eq!(recorded[0].rejection_reason, None);
+    assert_eq!(recorded[0].finding, prepared.id("runtime-key"));
+    assert_eq!(recorded[0].decision, "inconclusive");
+    assert_eq!(
+        recorded[0].rationale.as_deref(),
+        Some(RUNTIME_UNSUPPORTED_REASON),
+        "the run records the request and the reason it was answered with"
+    );
+    assert_eq!(recorded[0].evidence, "[]", "no evidence was produced");
+    assert_eq!(recorded[0].counterevidence, "[]");
+    assert_eq!(recorded[0].preconditions, "[]");
+    assert_eq!(recorded[0].commit, prepared.review.head);
+
+    let after_snapshot = snapshot(&path);
+    assert_eq!(after_snapshot.runs, before_snapshot.runs + 1);
+    assert_eq!(after_snapshot.transitions, before_snapshot.transitions);
+    assert_eq!(after_snapshot.coverage, before_snapshot.coverage);
+    assert_eq!(after_snapshot.targets, before_snapshot.targets);
+    assert_eq!(
+        after_snapshot.findings_evidence,
+        before_snapshot.findings_evidence
+    );
+}
+
+#[test]
+fn an_identical_runtime_request_is_a_replay_and_writes_one_run() {
+    let prepared = prepare(&["runtime-replay"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let hypotheses = vec![prepared.id("runtime-replay")];
+    let first = request_runtime(&prepared, &hypotheses).expect("the first request is accepted");
+    assert!(!first.duplicate);
+    assert_eq!(first.outcomes[0].outcome, VerificationOutcome::Applied);
+    let after_first = snapshot(&path);
+
+    let repeat = request_runtime(&prepared, &hypotheses).expect("the repeat is accepted");
+    assert!(repeat.duplicate, "the whole call replayed");
+    assert_eq!(repeat.outcomes[0].outcome, VerificationOutcome::Replayed);
+    assert_eq!(
+        repeat.outcomes[0].verification_status,
+        VerificationStatus::Inconclusive
+    );
+    assert_eq!(snapshot(&path), after_first, "a replay writes no row");
+    assert_eq!(runs(&path).len(), 1);
+}
+
+#[test]
+fn a_runtime_request_for_a_hypothesis_this_job_was_not_handed_writes_nothing() {
+    let prepared = prepare(&["held-key"]);
+    let repo = prepared.review.repo();
+    // A second finding at the same commit is handed to the next verify batch.
+    let foreign = {
+        let (job, token) = {
+            let mut database = Database::open(repo).expect("reopen the store");
+            claim_lens(
+                &mut database,
+                repo,
+                &prepared.review.candidate.id,
+                &prepared.review.head,
+                "review.correctness",
+            )
+        };
+        let symbol = symbol_id("src/api.ts", "target");
+        let cited = citation(&prepared.review.head, "src/api.ts");
+        let mut database = Database::open(repo).expect("reopen the store");
+        reconcile_as(
+            &mut database,
+            repo,
+            &job,
+            &token,
+            vec![create("foreign-key", &symbol, &cited)],
+        );
+        drop(database);
+        let path = database_path(repo).expect("resolve the database path");
+        let foreign = stored_by_key(&path, "foreign-key").id;
+        let foreign_job = targets(&path)
+            .into_iter()
+            .find(|target| target.finding == foreign)
+            .expect("the foreign finding is handed over")
+            .job;
+        assert_ne!(foreign_job, prepared.job.id, "it belongs to another job");
+        foreign
+    };
+
+    let path = database_path(repo).expect("resolve the database path");
+    let before = snapshot(&path);
+    for refused in [vec![foreign], vec!["no-such-finding".to_owned()]] {
+        match request_runtime(&prepared, &refused) {
+            Err(VerificationError::Refused { reason }) => {
+                assert_eq!(reason, HYPOTHESIS_NOT_TARGET_REASON);
+            }
+            other => panic!("expected a refused request, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        snapshot(&path),
+        before,
+        "a refused runtime request writes nothing"
+    );
+    assert_eq!(stored_by_key(&path, "held-key").verification, "pending");
+    assert_eq!(stored_by_key(&path, "foreign-key").verification, "pending");
 }
 
 #[test]

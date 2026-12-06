@@ -28,6 +28,9 @@
 //! - Nothing here reads a repository, opens a store or judges the code a
 //!   citation names: presence and contact are the store's read, and sufficiency
 //!   is the verifier's judgement (D1).
+//! - A runtime verification request is not a decision document and executes
+//!   nothing: [`runtime_submission`] turns it into the one answer this build can
+//!   honestly give, [`RUNTIME_UNSUPPORTED_REASON`].
 
 use crate::Error;
 use crate::catalog;
@@ -192,6 +195,40 @@ pub struct Submission {
     pub counterevidence: Vec<String>,
     /// The verifier's statement of why the decision holds or what is missing.
     pub rationale: String,
+}
+
+/// The reason a runtime verification request is recorded and answered with while
+/// this build has no tested isolation backend.
+///
+/// FR-23 makes runtime verification optional and states what its absence must
+/// report: an environment that cannot be safely provisioned yields
+/// unsupported/inconclusive, never a fallback to the live system. When an executor
+/// with a tested isolation backend exists its artifacts must be redacted as well,
+/// because a runtime transcript carries the environment it ran in. Until then this
+/// text is the whole answer, and AC-29 is why it is not derived from anything the
+/// requester claims: a successful verification is never inferred from an exit code,
+/// a log line or a rationale. Nothing on this path executes a command, spawns a
+/// process, copies a file or provisions an environment.
+pub const RUNTIME_UNSUPPORTED_REASON: &str = "runtime_requested: no tested isolation backend is configured, so runtime verification is unsupported and answered inconclusive; nothing was executed and no result is inferred";
+
+/// The [`Submission`] a runtime verification request is recorded as.
+///
+/// A request asks the engine to run something; this build cannot, so the request
+/// takes the same shape as any other submission and answers
+/// [`Decision::Inconclusive`] with [`RUNTIME_UNSUPPORTED_REASON`] as its statement
+/// of what is missing. It cites no evidence, because nothing was run to produce
+/// any, and it assumes no preconditions. What D6 forbids is unaffected: this
+/// function cannot reach `runtime_confirmed` or `runtime_refuted`, so a request
+/// never becomes the outcome it asked for.
+pub fn runtime_submission(hypotheses: Vec<String>) -> Submission {
+    Submission {
+        hypotheses,
+        decision: Decision::Inconclusive,
+        evidence_ids: Vec::new(),
+        preconditions: Vec::new(),
+        counterevidence: Vec::new(),
+        rationale: RUNTIME_UNSUPPORTED_REASON.to_owned(),
+    }
 }
 
 /// Read one `rg_verify_submit` document the contract has not yet checked.
