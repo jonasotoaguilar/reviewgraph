@@ -686,9 +686,9 @@ struct CoverageRecordArgs {
     /// Evidence id the judgement rests on; repeat for each one.
     ///
     /// It has to touch the reviewed change: a name the judged check's record declares,
-    /// a citation of the judged revision (or one in the candidate's range) for a path
-    /// the change shows or a kind the check declares, or an identifier recorded at the
-    /// judged commit on a symbol or file the change shows.
+    /// a `<commit>:<path>` citation of the judged revision for source code the change
+    /// shows or a kind the check declares, or an identifier recorded at the judged
+    /// commit on a symbol the change shows. A bare commit names no path and is refused.
     #[arg(long = "evidence", value_name = "ID")]
     evidence: Vec<String>,
 

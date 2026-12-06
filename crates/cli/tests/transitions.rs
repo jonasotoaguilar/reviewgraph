@@ -434,7 +434,12 @@ fn reconcile_applies_what_holds_and_reports_what_does_not() {
                     &["evidence-1"],
                     Some("the sink is reachable twice"),
                 ),
-                create("new-key", "src/api.ts", "target", &[&fixture.commit]),
+                create(
+                    "new-key",
+                    "src/api.ts",
+                    "target",
+                    &[&format!("{}:src/api.ts", fixture.commit)],
+                ),
                 operation(
                     "resolve",
                     "second-target",

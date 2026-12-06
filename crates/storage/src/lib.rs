@@ -55,11 +55,13 @@
 //! A judgement only becomes coverage through the outcome gate in
 //! [`Database::record_coverage`], and a refused submission writes nothing at all. A
 //! pass has to name evidence, and evidence has to touch the reviewed change: it is a
-//! name the judged check's record declares, a citation of the judged revision or one
-//! in the candidate's range for a path the change shows (or a kind the check
-//! declares), or an identifier recorded at the judged commit and bound to a symbol or
-//! file the change shows. An unrelated file, an older revision or an opaque label is
-//! refused with a reason naming it, at the coverage gate and at `create` alike.
+//! name the judged check's record declares, a `<commit>:<path>` citation of the judged
+//! revision alone whose path is source code the change shows or a kind the check
+//! declares, or an identifier recorded at the judged commit and bound to a symbol the
+//! change shows (or to a changed file of a declared kind). A bare revision, a different
+//! revision — the base included — an unrelated file, a touched file of a kind the check
+//! does not read, an unchanged neighbour of the change and an opaque label are refused
+//! with a reason naming them, at the coverage gate and at `create` alike.
 //! `not_applicable` has to state why the check does not apply and `inconclusive` what
 //! it is missing; both are stored, reported, and never a pass. A `failed` outcome has
 //! to have a finding behind it, because a failure with no finding is a claim about
@@ -1078,6 +1080,20 @@ pub const COVERAGE_EVIDENCE_NOT_AT_COMMIT_PREFIX: &str = "evidence_not_at_commit
 /// Evidence names are declared per check, so an id another check's row owns is a
 /// check the submission does not name, and it cannot justify this verdict.
 pub const COVERAGE_EVIDENCE_OTHER_CHECK_PREFIX: &str = "evidence_other_check:";
+
+/// Prefix of the reason a citation earns when it names a revision but no path.
+///
+/// A revision alone says where to look and nothing about what to read, so it is the
+/// same opacity an opaque label is: the rule refuses it instead of counting the
+/// reviewed commit as evidence.
+pub const COVERAGE_EVIDENCE_NO_PATH_PREFIX: &str = "evidence_no_path:";
+
+/// Prefix of the reason a citation earns when its path is not evidence for the check.
+///
+/// A path the change touched is still not evidence for a check unless it is source
+/// code or a kind the check's own record declares: a touched note is not what a
+/// behavior judgement reads.
+pub const COVERAGE_EVIDENCE_KIND_PREFIX: &str = "evidence_kind_not_declared:";
 
 /// Prefix of the reason an evidence id earns when it resolves but does not touch the
 /// reviewed change.
@@ -3308,12 +3324,14 @@ impl Database {
     ///
     /// - A `passed` outcome has to name at least one evidence id.
     /// - Every evidence id has to touch the reviewed change at `commit`: a name the
-    ///   judged check's record declares, a citation of the judged revision or one in
-    ///   the candidate's range for a path the change shows (or a kind the check
-    ///   declares), or an identifier recorded at the judged commit and bound to a
-    ///   symbol or file the change shows. An unrelated path, an older revision, an
-    ///   identifier only another check declares or another candidate's finding
-    ///   carries, and an opaque label are refused with the id they named.
+    ///   judged check's record declares, a `<commit>:<path>` citation of the judged
+    ///   revision alone whose path is source code the change shows or a kind the check
+    ///   declares, or an identifier recorded at the judged commit and bound to a symbol
+    ///   the change shows (or to a changed file of a declared kind). A bare revision,
+    ///   another revision including the base, an unrelated or undeclared path, an
+    ///   unchanged neighbour of the change, an identifier only another check declares
+    ///   or another candidate's finding carries, and an opaque label are refused with
+    ///   the id they named.
     ///
     ///   Touching the change is all this establishes: the engine does not and cannot
     ///   check that the evidence proves the claim. Sufficiency stays the reviewer's
@@ -3542,7 +3560,6 @@ impl Database {
             repository_id: self.repository.id,
             repo: self.repository.common_dir(),
             candidate: &candidate.id,
-            base: &candidate.base_commit,
             commit,
             surface,
             record: Some(record),
@@ -4751,7 +4768,6 @@ fn apply_operation(
             repository_id,
             repo,
             candidate: &candidate.id,
-            base: &candidate.base_commit,
             commit: &job.commit,
             surface,
             record: catalog::get(&proposed.check_id),
@@ -6569,13 +6585,17 @@ fn replace_coverage_children(
 /// This is the one rule every path that reads evidence applies, so a `passed`
 /// judgement or a new finding rests on something the change actually shows:
 ///
-/// - a `<commit>` or `<commit>:<path>` citation names the judged revision (or one in
-///   the candidate's range) and, when it names a path, a path the change shows or a
-///   kind the check declares;
+/// - a `<commit>:<path>` citation names the judged revision and no other, and a path
+///   that is source code the change shows or a kind the check declares; a bare
+///   `<commit>` names no path and is refused;
 /// - a stored identifier was recorded at the judged commit and is bound to a symbol
-///   or file the change shows;
+///   the change shows, or to a changed file of a kind the check declares;
 /// - a catalog label is accepted only when the check's own record declares it,
 ///   because the catalog names it.
+///
+/// A path of a declared kind is evidence even when this change does not show it, since
+/// the check's own record says it reads that kind. Anything else has to be source code
+/// the change shows: a touched note is not what a behavior judgement reads.
 ///
 /// The engine checks that evidence *touches* the change, not that it proves the
 /// claim. Sufficiency stays the reviewer's judgement, and the independent challenge of
@@ -6589,8 +6609,6 @@ struct EvidenceScope<'a> {
     repo: &'a Path,
     /// Candidate the judgement or finding belongs to.
     candidate: &'a str,
-    /// Commit the candidate is pinned at, which starts its reviewed range.
-    base: &'a str,
     /// The revision the change is reviewed at.
     commit: &'a str,
     /// What the candidate's range changes.
@@ -6603,24 +6621,15 @@ impl EvidenceScope<'_> {
     /// Why this evidence id does not touch the reviewed change, if it does not.
     fn refusal(&self, evidence_id: &str) -> Result<Option<String>, Error> {
         // The shape decides first: an id with a colon claims a citation of a revision
-        // and a path, an id that is only hex is a citation of a revision, and anything
-        // else is a name the rows below decide. A colon-bearing id whose first half is
-        // not a commit is a citation that names no revision, so it is refused as one
-        // instead of being read as an opaque label.
-        let citation = match commit_path_shape(evidence_id) {
-            Some((sha, path)) => Some((sha, Some(path))),
-            None if commit_reference(evidence_id) => Some((evidence_id, None)),
-            None => None,
-        };
-        if let Some((sha, path)) = citation {
+        // and a path, an id that is only hex claims a citation of a revision, and
+        // anything else is a name the rows below decide. A colon-bearing id whose
+        // first half is not a commit is a citation that names no revision, so it is
+        // refused as one instead of being read as an opaque label.
+        if let Some((sha, path)) = commit_path_shape(evidence_id) {
             let Some(cited) = self.cited_commit(sha)? else {
                 return Ok(Some(format!(
                     "{COVERAGE_EVIDENCE_NOT_AT_COMMIT_PREFIX}{evidence_id}"
                 )));
-            };
-            let Some(path) = path else {
-                // A bare revision citation names the reviewed revision itself.
-                return Ok(None);
             };
             let entry = commit_entry(self.repo, &cited, path).map_err(Error::CommittedTree)?;
             if !plain_path(path)
@@ -6630,11 +6639,12 @@ impl EvidenceScope<'_> {
                     "{COVERAGE_UNKNOWN_EVIDENCE_PREFIX}{evidence_id}"
                 )));
             }
-            if self.touches_path(path) {
-                return Ok(None);
-            }
+            return Ok(self.cited_path_refusal(evidence_id, path));
+        }
+        if commit_reference(evidence_id) {
+            // A revision with no path names where to look and nothing to read.
             return Ok(Some(format!(
-                "{COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX}{evidence_id}: `{path}` is not part of the reviewed change and the check declares no such kind"
+                "{COVERAGE_EVIDENCE_NO_PATH_PREFIX}{evidence_id}: a citation names a revision and a path, and this one names no path"
             )));
         }
         let declared = |check: &catalog::CheckRecord| {
@@ -6657,7 +6667,7 @@ impl EvidenceScope<'_> {
                     && row
                         .symbol
                         .as_deref()
-                        .is_some_and(|symbol| surface_contains_symbol(self.surface, symbol))
+                        .is_some_and(|symbol| self.binds_symbol(symbol))
             });
             if touching {
                 return Ok(None);
@@ -6686,14 +6696,13 @@ impl EvidenceScope<'_> {
         )))
     }
 
-    /// The commit `sha` names, when it is the judged revision or one in the
-    /// candidate's range.
+    /// The judged revision, when `sha` names it and nothing else.
     ///
-    /// A full-length id is compared with the judged revision directly. An
-    /// abbreviation is resolved as an object prefix and must name exactly one object,
-    /// and that object has to sit between the candidate's base and the judged
-    /// revision; an old revision outside the range names evidence this change never
-    /// showed.
+    /// A full-length id is compared with the judged revision directly. An abbreviation
+    /// is resolved as an object prefix and must name exactly one object, which has to
+    /// be the judged revision. Any other commit — the candidate's base included — is a
+    /// different revision: it can give context, but it cannot be the sole evidence of
+    /// how the judged head behaves.
     fn cited_commit(&self, sha: &str) -> Result<Option<String>, Error> {
         if !commit_reference(sha) {
             return Ok(None);
@@ -6702,21 +6711,34 @@ impl EvidenceScope<'_> {
             return Ok(Some(self.commit.to_owned()));
         }
         let named = objects(self.repo, sha).map_err(Error::CommittedTree)?;
-        if named.len() != 1 {
-            return Ok(None);
-        }
-        let named = named[0].clone();
-        let after_base = is_ancestor(self.repo, self.base, &named).map_err(Error::CommittedTree)?;
-        let before_judged =
-            is_ancestor(self.repo, &named, self.commit).map_err(Error::CommittedTree)?;
-        Ok((after_base && before_judged).then_some(named))
+        Ok((named.len() == 1 && named[0] == self.commit).then_some(self.commit.to_owned()))
     }
 
-    /// Whether `path` is the reviewed change or a kind the check declares.
-    fn touches_path(&self, path: &str) -> bool {
-        if self.surface.files.iter().any(|changed| changed == path) {
-            return true;
+    /// Why one cited path is not evidence for the judged check, if it is not.
+    ///
+    /// A path of a kind the check declares is evidence wherever it sits, because the
+    /// catalog names that kind as what the check reads. Otherwise only source code the
+    /// reviewed change shows is evidence: a touched note, data file or configuration
+    /// the check does not declare says nothing about what the check judges.
+    fn cited_path_refusal(&self, evidence_id: &str, path: &str) -> Option<String> {
+        if self.declared_path_kind(path) {
+            return None;
         }
+        if reviewgraph_core::paths::is_source_code(path) {
+            if self.surface.files.iter().any(|changed| changed == path) {
+                return None;
+            }
+            return Some(format!(
+                "{COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX}{evidence_id}: `{path}` is not part of the reviewed change"
+            ));
+        }
+        Some(format!(
+            "{COVERAGE_EVIDENCE_KIND_PREFIX}{evidence_id}: `{path}` is not source code and the check declares no such kind"
+        ))
+    }
+
+    /// Whether `path` is a kind the judged check's record declares.
+    fn declared_path_kind(&self, path: &str) -> bool {
         let Some(record) = self.record else {
             return false;
         };
@@ -6730,6 +6752,23 @@ impl EvidenceScope<'_> {
             .any(|kind| declared.contains(kind.name()))
     }
 
+    /// Whether a stored finding's scope is shown by the reviewed change.
+    ///
+    /// A symbol the change shows is the change. A symbol of an unchanged definition is
+    /// not, even when its file changed: accepting it made an untouched neighbour of
+    /// the reviewed code count as the reviewed code. A changed file of a kind the check
+    /// declares is the one exception, because the check's own record says it reads that
+    /// kind.
+    fn binds_symbol(&self, symbol: &str) -> bool {
+        if self.surface.symbols.iter().any(|changed| changed == symbol) {
+            return true;
+        }
+        scope_file(symbol).is_some_and(|file| {
+            self.declared_path_kind(file)
+                && self.surface.files.iter().any(|changed| changed == file)
+        })
+    }
+
     /// Why a stored identifier of this candidate does not touch the change.
     fn stored_why(&self, mine: &[&StoredEvidence]) -> String {
         match mine.iter().find(|row| row.first_seen_commit != self.commit) {
@@ -6737,7 +6776,10 @@ impl EvidenceScope<'_> {
                 "recorded at `{}`, not the judged commit `{}`",
                 row.first_seen_commit, self.commit
             ),
-            None => "bound to no symbol or file the reviewed change shows".to_owned(),
+            None => {
+                "bound to no symbol the reviewed change shows, and no file of a kind the check declares"
+                    .to_owned()
+            }
         }
     }
 }
@@ -6774,13 +6816,6 @@ fn stored_evidence_rows(
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-/// Whether `symbol` is a symbol or file the reviewed change shows.
-fn surface_contains_symbol(surface: &ChangeSurface, symbol: &str) -> bool {
-    surface.symbols.iter().any(|changed| changed == symbol)
-        || scope_file(symbol)
-            .is_some_and(|file| surface.files.iter().any(|changed| changed == file))
 }
 
 /// Insert the dependency and evidence rows of one coverage or history row.

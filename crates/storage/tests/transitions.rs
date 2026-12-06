@@ -171,6 +171,11 @@ fn build_fixture(head_api: &str, head_loose: &str) -> Fixture {
     }
 }
 
+/// A citation of a source path the fixture's change shows.
+fn changed(fixture: &Fixture) -> String {
+    format!("{}:src/api.ts", fixture.head)
+}
+
 /// A validated `rg_analysis` payload.
 fn analysis_payload() -> Document<'static> {
     Document::Object(vec![
@@ -662,7 +667,7 @@ fn applied_operations_change_their_finding_and_leave_an_unnamed_one_untouched() 
                     &["evidence-1"],
                     Some("the sink is reachable twice"),
                 ),
-                create_operation("new-key", "src/api.ts", "target", &[&fixture.head]),
+                create_operation("new-key", "src/api.ts", "target", &[&changed(&fixture)]),
             ]),
         )
         .expect("apply the operations");
@@ -701,7 +706,12 @@ fn applied_operations_change_their_finding_and_leave_an_unnamed_one_untouched() 
     assert_eq!(created.first_seen_commit, fixture.head);
     assert_eq!(
         created.evidence_fingerprint,
-        finding_fingerprint(&created.id, 0, "open", std::slice::from_ref(&fixture.head))
+        finding_fingerprint(
+            &created.id,
+            0,
+            "open",
+            std::slice::from_ref(&changed(&fixture))
+        )
     );
     let created_transition = reconciliation
         .transitions
@@ -1319,7 +1329,7 @@ fn a_duplicate_create_is_refused_with_the_finding_it_duplicates() {
                 "already-open",
                 "src/api.ts",
                 "target",
-                &[&fixture.head],
+                &[&changed(&fixture)],
             )]),
         )
         .expect("a duplicate is a refusal, not an error");
@@ -1732,7 +1742,7 @@ fn one_bad_operation_does_not_drop_the_good_ones() {
             &fixture.job.id,
             &fixture.token,
             &submission(vec![
-                create_operation("new-key", "src/api.ts", "target", &[&fixture.head]),
+                create_operation("new-key", "src/api.ts", "target", &[&changed(&fixture)]),
                 operation(
                     "resolve",
                     "target",
@@ -2021,7 +2031,7 @@ fn the_whole_submission_is_atomic_when_an_operation_fails_midway() {
             &fixture.job.id,
             &fixture.token,
             &submission(vec![
-                create_operation("new-key", "src/api.ts", "target", &[&fixture.head]),
+                create_operation("new-key", "src/api.ts", "target", &[&changed(&fixture)]),
                 operation(
                     "resolve",
                     "target",
@@ -2240,7 +2250,7 @@ fn transitions_are_listed_by_identifier_key_and_job() {
                 ),
                 // A create the same candidate already has: refused, and named by
                 // no finding, so only the job history can show it.
-                create_operation("target", "src/api.ts", "target", &[&fixture.head]),
+                create_operation("target", "src/api.ts", "target", &[&changed(&fixture)]),
             ]),
         )
         .expect("record the refused proposals");
@@ -2947,7 +2957,7 @@ fn a_create_needs_a_symbol_the_pinned_commit_defines() {
                 "gone-key",
                 "src/api.ts",
                 "target",
-                &[&fixture.head],
+                &[&changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -2972,7 +2982,7 @@ fn a_create_needs_a_symbol_the_pinned_commit_defines() {
                 "kept-key",
                 "src/loose.ts",
                 "loose",
-                &[&fixture.head],
+                &[&changed(&fixture)],
             )]),
         )
         .expect("a symbol the pin defines is a finding's scope");
@@ -3448,7 +3458,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "own-key",
                 "src/api.ts",
                 "target",
-                &[&fixture.head],
+                &[&changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -3471,7 +3481,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "side-key",
                 "src/api.ts",
                 "target",
-                &[&fixture.head],
+                &[&changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -3523,7 +3533,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "hidden-own",
                 "src/loose.ts",
                 "loose",
-                &[&fixture.head],
+                &[&changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -3562,7 +3572,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "hidden-key",
                 "src/loose.ts",
                 "loose",
-                &[&fixture.head],
+                &[&changed(&fixture)],
             )]),
         )
         .expect("apply the create");
@@ -4607,6 +4617,55 @@ fn a_closure_needs_a_citation_the_engine_can_verify() {
         reconciliation.transitions[0].rejection_reason.as_deref(),
         Some(format!("{EVIDENCE_NOT_AT_COMMIT_REASON}::src/api.ts").as_str()),
         "a colon makes a citation, this one names no commit, and the refusal names it"
+    );
+}
+
+#[test]
+fn a_bare_commit_citation_cannot_create_a_finding() {
+    let fixture = fixture();
+    let mut database = fixture.database();
+    read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    // The reviewed revision alone says where to look, not what to read, so it cannot
+    // be the evidence a new finding rests on.
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![create_operation(
+                "bare-head",
+                "src/api.ts",
+                "target",
+                &[&fixture.head],
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (0, 1),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    let reason = reconciliation.transitions[0]
+        .rejection_reason
+        .as_deref()
+        .expect("the create is refused with a reason");
+    assert!(
+        reason.starts_with("evidence_no_path:") && reason.contains("names no path"),
+        "the refusal names the citation and why it is not evidence: {reason}"
+    );
+    assert_eq!(
+        stored_keys(database.path(), "bare-head"),
+        0,
+        "a bare revision never writes a finding"
+    );
+    let finalization = database
+        .finalization(&fixture.candidate.id)
+        .expect("read the finalization");
+    assert!(
+        finalization.pending.is_empty(),
+        "a bare revision never reaches finalization as pending: {:?}",
+        finalization.pending
     );
 }
 
