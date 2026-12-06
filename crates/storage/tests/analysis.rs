@@ -2972,6 +2972,403 @@ fn only_a_native_scan_may_rest_on_the_hit_it_re_found() {
     assert_eq!(recorded.state, CoverageState::Current);
 }
 
+/// The `security/secret_exposure` unit one fixture's candidate holds.
+fn secret_unit(
+    database: &Database,
+    fixture: &Fixture,
+) -> Option<reviewgraph_storage::CoverageUnit> {
+    units_of(database, fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+}
+
+/// Every stored finding whose deduplication key one module minted.
+fn findings_of(path: &Path, module: &str) -> Vec<(String, String, String, String, String)> {
+    let prefix = format!("native:{module}:");
+    finding_rows(path)
+        .into_iter()
+        .filter(|row| row.0.starts_with(&prefix))
+        .collect()
+}
+
+/// Put one stored finding back to `open`, which is what a later challenge leaves.
+fn reopen_finding(path: &Path, key: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE findings SET state = 'open' WHERE deduplication_key = ?1",
+            [key],
+        )
+        .expect("reopen the finding");
+}
+
+/// A: the defect the second round of independent verification found. A dependency hit is
+/// resolved; a manifest edit alone leaves the module stale and saying it judges nothing;
+/// then a commit adds only a credential, whose finding is first seen at the new head. That
+/// finding belongs to the secrets module and this module's own scan re-found only its
+/// resolved hit, so the dependencies module must not become current off it.
+#[test]
+fn a_native_judgement_never_rests_on_another_modules_finding() {
+    let fixture = cargo_change("0.10.55");
+    write_cache(&fixture, &today(), &openssl_advisory("0.10.55"));
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let dependency_key = findings_of(&path, "dependencies")
+        .first()
+        .map(|row| row.0.clone())
+        .expect("the advisory hit is a dependency finding");
+    assert_eq!(findings_of(&path, "dependencies").len(), 1);
+    assert_eq!(findings_of(&path, "secrets").len(), 0);
+    let unit = dependency_unit(&database, &fixture).expect("the module judged its own check");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(unit.state, CoverageState::Current);
+
+    // A reviewer resolves the hit this candidate holds.
+    resolve_finding(&path, &dependency_key);
+
+    // A manifest edit alone: the scan re-finds the resolved hit, so the module judges
+    // nothing and its earlier judgement no longer describes the pinned head.
+    let manifest_only = commit_changes(
+        fixture.repo(),
+        &[Change::Text("Cargo.toml", MOVED_MANIFEST)],
+    );
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let dependencies = run_of(&runs, ModuleId::Dependencies);
+    assert_eq!(dependencies.module.status, ModuleStatus::Completed);
+    let reason = dependencies
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(reason.contains("judges nothing"), "{reason}");
+    assert!(
+        dependencies.module.judgements.is_empty(),
+        "a resolved hit leaves nothing to judge: {:?}",
+        dependencies.module.judgements
+    );
+    let unit = dependency_unit(&database, &fixture).expect("the unit is still there");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "no judgement describes it"
+    );
+    assert_eq!(unit.judgement.judged_commit, fixture.head);
+
+    // Then a commit that adds only a credential. Its finding is first seen at the new
+    // head, and it is the secrets module's: it is no contact for the dependencies
+    // module's own check, which re-finds only the resolved hit.
+    let credential = commit_changes(
+        fixture.repo(),
+        &[Change::Text("config/prod.env", &env_file())],
+    );
+    assert_ne!(credential, manifest_only);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let dependencies = run_of(&runs, ModuleId::Dependencies);
+    assert_eq!(dependencies.module.status, ModuleStatus::Completed);
+    let reason = dependencies
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("judges nothing"),
+        "another module's hit is not this module's contact: {reason}"
+    );
+    assert!(
+        dependencies.module.judgements.is_empty(),
+        "no judgement may rest on a sibling module's finding: {:?}",
+        dependencies.module.judgements
+    );
+    let unit = dependency_unit(&database, &fixture).expect("the unit is still there");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "the credential commit judges nothing about this check: {:?}",
+        unit.staleness
+    );
+    assert_eq!(
+        unit.judgement.judged_commit, fixture.head,
+        "the module recorded no judgement at the credential commit"
+    );
+    assert_eq!(
+        findings_of(&path, "dependencies").len(),
+        1,
+        "no new dependency finding: {:?}",
+        finding_rows(&path)
+    );
+    let reported = database
+        .analysis()
+        .expect("read the module results")
+        .into_iter()
+        .find(|result| result.module == ModuleId::Dependencies)
+        .expect("the dependencies module is reported");
+    assert_eq!(
+        reported.status,
+        ModuleStatus::Stale,
+        "the module reports what its only judgement says: {reported:?}"
+    );
+
+    // The honest positive: the hit is open again and this module's own scan re-finds it at
+    // the pinned head, so the judgement is renewed there.
+    reopen_finding(&path, &dependency_key);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("the rerun judges the hit its own scan re-found");
+    let dependencies = run_of(&runs, ModuleId::Dependencies);
+    assert_eq!(
+        dependencies.module.judgements.len(),
+        1,
+        "the rerun records a judgement: {dependencies:?}"
+    );
+    assert_eq!(dependencies.module.judgements[0].outcome.as_str(), "failed");
+    let unit = dependency_unit(&database, &fixture).expect("the module judged again");
+    assert_eq!(unit.judgement.judged_commit, credential);
+    assert_eq!(unit.state, CoverageState::Current);
+}
+
+/// A: the same scenario with the modules swapped. The credential is judged first and
+/// resolved, a source edit leaves the module judging nothing, and then a commit adds only
+/// a dependency advisory. The credentials module must not become current off the
+/// dependencies module's finding. The dependencies module records its advisory after the
+/// credentials module in one pass, so the next pass at the same head is where the sibling
+/// finding is visible.
+#[test]
+fn a_native_judgement_never_rests_on_a_sibling_modules_finding_the_other_way_round() {
+    let fixture = repository_of(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            Change::Text("lib.ts", "export function value() { return 3; }\n"),
+            Change::Text("config/prod.env", &env_file()),
+        ],
+    );
+    write_cache(&fixture, &today(), &openssl_advisory("0.10.55"));
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secret_key = findings_of(&path, "secrets")
+        .first()
+        .map(|row| row.0.clone())
+        .expect("the credential is a secrets finding");
+    assert_eq!(findings_of(&path, "secrets").len(), 1);
+    let unit = secret_unit(&database, &fixture).expect("the module judged its own check");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(unit.state, CoverageState::Current);
+
+    resolve_finding(&path, &secret_key);
+
+    // A source edit alone: the credential is re-found, the finding is resolved, so the
+    // module judges nothing and its judgement no longer describes the pinned head.
+    let source_only = commit_changes(
+        fixture.repo(),
+        &[Change::Text(
+            "lib.ts",
+            "export function value() { return 5; }\n",
+        )],
+    );
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    let reason = secrets
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(reason.contains("judges nothing"), "{reason}");
+    assert!(secrets.module.judgements.is_empty());
+    let unit = secret_unit(&database, &fixture).expect("the unit is still there");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "no judgement describes it"
+    );
+    assert_eq!(unit.judgement.judged_commit, fixture.head);
+
+    // Then a commit that adds only a dependency advisory. The dependencies module runs
+    // after this one in the same pass, so on this pass the advisory finding does not
+    // exist yet.
+    let advisory = commit_changes(
+        fixture.repo(),
+        &[
+            Change::Text(
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            Change::Text("Cargo.lock", &cargo_lock("0.10.55")),
+        ],
+    );
+    assert_ne!(advisory, source_only);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let dependencies = run_of(&runs, ModuleId::Dependencies);
+    assert_eq!(dependencies.module.status, ModuleStatus::Completed);
+    let rows = findings_of(&path, "dependencies");
+    assert_eq!(rows.len(), 1, "the advisory is a dependency finding");
+    assert_eq!(
+        rows[0].4, advisory,
+        "the sibling finding is first seen at the head this module is judging"
+    );
+
+    // The next pass at the same head sees the sibling finding that pass recorded. It is
+    // open and first seen at the judged commit, and it is still not this module's contact.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    let reason = secrets
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("judges nothing"),
+        "another module's hit is not this module's contact: {reason}"
+    );
+    assert!(
+        secrets.module.judgements.is_empty(),
+        "no judgement may rest on a sibling module's finding: {:?}",
+        secrets.module.judgements
+    );
+    let unit = secret_unit(&database, &fixture).expect("the unit is still there");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "the advisory commit judges nothing about this check: {:?}",
+        unit.staleness
+    );
+    assert_eq!(
+        unit.judgement.judged_commit, fixture.head,
+        "the module recorded no judgement at the advisory commit"
+    );
+    assert_eq!(
+        findings_of(&path, "secrets").len(),
+        1,
+        "no new secrets finding: {:?}",
+        finding_rows(&path)
+    );
+
+    // The honest positive: the credential is open again and this module's own scan
+    // re-finds it at the pinned head.
+    reopen_finding(&path, &secret_key);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("the rerun judges the hit its own scan re-found");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(
+        secrets.module.judgements.len(),
+        1,
+        "the rerun records a judgement: {secrets:?}"
+    );
+    assert_eq!(secrets.module.judgements[0].outcome.as_str(), "failed");
+    let unit = secret_unit(&database, &fixture).expect("the module judged again");
+    assert_eq!(unit.judgement.judged_commit, advisory);
+    assert_eq!(unit.state, CoverageState::Current);
+}
+
+/// A: the gate itself refuses a sibling module's finding, even when it is open and first
+/// seen at the judged commit. The key a native module mints names the module, so the
+/// attribution is mechanical rather than a convention the caller keeps.
+#[test]
+fn a_native_judgement_refuses_a_sibling_modules_key_at_the_gate() {
+    let fixture = repository_of(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            Change::Text(
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            Change::Text("Cargo.lock", &cargo_lock("0.10.55")),
+            Change::Text("config/prod.env", &env_file()),
+        ],
+    );
+    write_cache(&fixture, &today(), &openssl_advisory("0.10.55"));
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let dependency_key = findings_of(&path, "dependencies")
+        .first()
+        .map(|row| row.0.clone())
+        .expect("the advisory hit is a dependency finding");
+    let secret_key = findings_of(&path, "secrets")
+        .first()
+        .map(|row| row.0.clone())
+        .expect("the credential is a secrets finding");
+    let submission = CoverageSubmission {
+        outcome: "failed",
+        evidence: &["assets-and-config"],
+        reason: None,
+        missing: None,
+        historical: false,
+    };
+    let history = count(&path, "coverage_history");
+
+    // Both findings are open and first seen at the judged commit, so each is presence
+    // under the old rule; attribution is what refuses them.
+    let refused = database
+        .record_native_coverage(
+            &fixture.candidate.id,
+            "security/dependency_risk",
+            &fixture.head,
+            submission,
+            std::slice::from_ref(&secret_key),
+        )
+        .expect_err("a sibling module's hit is not this check's support");
+    assert!(
+        matches!(refused, Error::CoverageRefused { .. }),
+        "{refused:?}"
+    );
+    let refused = database
+        .record_native_coverage(
+            &fixture.candidate.id,
+            "security/secret_exposure",
+            &fixture.head,
+            submission,
+            std::slice::from_ref(&dependency_key),
+        )
+        .expect_err("a sibling module's hit is not this check's support");
+    assert!(
+        matches!(refused, Error::CoverageRefused { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(
+        count(&path, "coverage_history"),
+        history,
+        "every refusal writes nothing"
+    );
+
+    // The honest support still works: this module's own open hit, re-found by its scan.
+    let recorded = database
+        .record_native_coverage(
+            &fixture.candidate.id,
+            "security/dependency_risk",
+            &fixture.head,
+            submission,
+            std::slice::from_ref(&dependency_key),
+        )
+        .expect("this module's own hit supports its own failure");
+    assert_eq!(recorded.state, CoverageState::Current);
+}
+
 /// The coverage units of one fixture's candidate.
 fn units_of(database: &Database, fixture: &Fixture) -> Vec<reviewgraph_storage::CoverageUnit> {
     database

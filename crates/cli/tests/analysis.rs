@@ -491,6 +491,92 @@ fn a_module_version_moved_shows_stale_and_stales_the_units_it_owns() {
     );
 }
 
+/// The second defect the second round of independent verification found: a store this
+/// build opens was recorded under an earlier rule set, so it reports `stale` with both
+/// versions and no remedy.
+#[test]
+fn a_store_recorded_under_an_earlier_rule_set_states_what_moved_and_the_remedy() {
+    let fixture = fixture();
+    let db = database(&fixture);
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+
+    // A store the earlier build wrote records the version it judged under: the
+    // dependencies rule set moved from two to three in this build.
+    let connection = rusqlite::Connection::open(&db).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE analysis_modules SET version = 2 WHERE module_id = 'dependencies'",
+            [],
+        )
+        .expect("age the recorded rule set");
+    drop(connection);
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let dependencies = modules(&envelope(&status))
+        .into_iter()
+        .find(|(id, _)| id == "dependencies")
+        .expect("the dependencies module is reported")
+        .1;
+    assert_eq!(dependencies["status"], "stale", "{dependencies}");
+    assert_eq!(dependencies["version"], json!(3), "{dependencies}");
+    let reason = dependencies["reason"]
+        .as_str()
+        .expect("a stale module states why")
+        .to_owned();
+    assert!(
+        reason.contains("rule set moved from 2 to 3"),
+        "the reason names the move: {reason}"
+    );
+    assert!(
+        reason.contains("run analysis again in this repository"),
+        "the reason states the remedy: {reason}"
+    );
+    assert!(
+        reason.contains("under the current rules"),
+        "the remedy says what running again buys: {reason}"
+    );
+
+    let human = run(fixture.repo(), &["analysis", "status"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains(&format!("    reason {reason}")),
+        "the readable report states the same reason: {}",
+        stdout(&human)
+    );
+
+    // The close report reads the same fact, so it states the same thing.
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let row = close_module(&envelope(&closed), "dependencies");
+    assert_eq!(row["status"], "stale", "{row}");
+    let closed_reason = row["reason"].as_str().expect("a stale module states why");
+    assert!(
+        closed_reason.contains("rule set moved from 2 to 3")
+            && closed_reason.contains("run analysis again in this repository"),
+        "the close report states the move and the remedy: {row}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The secrets module end to end: AC-18, D3 and the close report.
 // ---------------------------------------------------------------------------

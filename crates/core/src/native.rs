@@ -337,6 +337,30 @@ pub fn module_of_check(check: &str) -> Option<&'static ModuleDefinition> {
         .find(|definition| definition.checks.contains(&check))
 }
 
+/// The prefix every finding a native module's scan records is keyed under.
+///
+/// A finding row carries no module column, and the rule is stated in its title and detail
+/// in a shape that differs between modules (`secrets/<shape>` for a credential, the
+/// advisory's own identifier for an advisory). The deduplication key is the one marker
+/// both analyzers mint through this function and the only one a row states exactly, so it
+/// is what attributes a native finding to a module: `<prefix><rule and place>`.
+/// [`module_of_finding_key`] reads it back.
+pub fn native_key_prefix(module: ModuleId) -> String {
+    format!("native:{}:", module.as_str())
+}
+
+/// The module a finding's deduplication key attributes that finding to, or `None` when the
+/// key names no module.
+///
+/// Only a native analyzer mints a key beginning with a [`native_key_prefix`], so a finding a
+/// reviewer or a reconciliation recorded is attributed to no module: none of them can
+/// support a module's judgement.
+pub fn module_of_finding_key(deduplication_key: &str) -> Option<ModuleId> {
+    let rest = deduplication_key.strip_prefix("native:")?;
+    let (name, _) = rest.split_once(':')?;
+    ModuleId::parse(name)
+}
+
 /// One coverage judgement a module produced.
 ///
 /// It carries exactly what a reviewer's submission carries, so a module's judgement
@@ -416,7 +440,9 @@ pub struct ModuleResult {
 ///
 /// 1. A disabled module is `skipped`, whatever an earlier run concluded.
 /// 2. A module whose recorded version is not the one this build declares is `stale`:
-///    its earlier judgement describes less than what this build reads (D7).
+///    its earlier judgement describes less than what this build reads (D7). The reason
+///    states which versions moved and what clears it — a run of the module in this
+///    repository — so a reader is not left with a status and no recourse.
 /// 3. A module that recorded a result reports that result and its reason.
 /// 4. A module that never recorded one is `unsupported`, because it has no judgement
 ///    for this repository — either because a module with no analyzer cannot answer, or
@@ -433,8 +459,9 @@ pub fn result(definition: &ModuleDefinition, state: &ModuleState) -> ModuleResul
         (
             ModuleStatus::Stale,
             Some(format!(
-                "the module version changed: version {} is declared, {} was recorded",
-                definition.version, state.version
+                "the module's rule set moved from {} to {}; run analysis again in this \
+                 repository to judge it under the current rules",
+                state.version, definition.version
             )),
         )
     } else if let Some(status) = state.last_status {
@@ -737,11 +764,18 @@ pub mod secrets {
         /// re-run at the same commit names the same finding and a credential that moves
         /// is a new one. The same value written twice on one line is therefore one
         /// finding — one credential recorded once — while two distinct values on one
-        /// line are two findings, told apart by their masks.
+        /// line are two findings, told apart by their masks. It opens with
+        /// [`super::native_key_prefix`], which is what attributes the finding to this
+        /// module.
         pub fn deduplication_key(&self) -> String {
             format!(
-                "native:secrets:{}:{}:{}:{}-{}",
-                self.rule.id, self.path, self.masked, self.line_start, self.line_end
+                "{}{}:{}:{}:{}-{}",
+                super::native_key_prefix(super::ModuleId::Secrets),
+                self.rule.id,
+                self.path,
+                self.masked,
+                self.line_start,
+                self.line_end
             )
         }
 
@@ -2029,10 +2063,13 @@ pub mod dependencies {
         ///
         /// It binds the advisory, the ecosystem, the package and version, the lockfile
         /// and the line range, so a rescan at the same commit names the same finding and
-        /// an upgrade that moves the version or its line is a new one.
+        /// an upgrade that moves the version or its line is a new one. It opens with
+        /// [`super::native_key_prefix`], which is what attributes the finding to this
+        /// module.
         pub fn deduplication_key(&self) -> String {
             format!(
-                "native:dependencies:{}:{}:{}:{}:{}-{}",
+                "{}{}:{}:{}:{}:{}-{}",
+                super::native_key_prefix(super::ModuleId::Dependencies),
                 self.advisory,
                 self.ecosystem.name(),
                 self.identifier(),

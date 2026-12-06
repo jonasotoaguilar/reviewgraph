@@ -80,6 +80,8 @@ Two deliveries.
 
 - T3 — delivered `06371a5`, then fixed after the independent verification found five defects. An invalidated dependency judgement could never be renewed: a native re-judgement now rests on a hit its own scan re-found at the judged commit, stated as `FailedSupport::ReFoundScan` — presence plus contact — while a reviewer's failure still needs a finding first seen at the judged commit. Impossible calendar dates, duplicate JSON keys and a 100 000-deep cache were refused (depth limit 64) or aborted. The Cargo reader read fields outside a `[[package]]` block, truncated escaped names, gave reversed ranges, and an unreadable lockfile passed clean; it now refuses what it cannot read and the module reports `unsupported`. Rule set moved to 3.
 
+- T3 round 2 — the independent verification found that the D8 renewal could credit another module's finding: a dependency judgement was renewed off a credential hit. The native branch of the gate now accepts only a key its own scan produced at the judged commit, of an open finding of this candidate, attributable to the same module by the key's module segment, first seen at or before that commit. Reviewer support is unchanged. A store recorded under the earlier rule set now states the move and the remedy.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.

@@ -1571,19 +1571,40 @@ pub struct CoverageSubmission<'a> {
 ///   the engine can still see. That is [`FailedSupport::ReFoundScan`], reachable only
 ///   through [`Database::record_native_coverage`].
 ///
-/// Neither is sufficiency. The module case is *presence plus contact*: the finding is this
-/// candidate's own and still open (presence), and the scan that is judging produced that
-/// finding's deduplication key at the judged commit (contact). The gate still does not
-/// learn that the finding proves the failure; it learns that the analyzer looked again and
-/// found the same thing at the same place.
+/// Neither is sufficiency. The module case is the whole predicate in
+/// [`Database::failure_rests_on_finding`], and it is narrower than the reviewer's rule, not
+/// wider: presence plus contact, per module. The gate still does not learn that the finding
+/// proves the failure; it learns that the analyzer looked again and found the same thing at
+/// the same place, in its own scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailedSupport<'a> {
     /// A reviewer's failure: a finding of this candidate first seen at the judged commit.
     JudgedCommit,
-    /// A native module's re-judgement: every deduplication key its own scan produced at
-    /// the judged commit. A failure may rest on a finding this candidate already holds
-    /// when that finding is open and its key is one of these.
-    ReFoundScan(&'a [String]),
+    /// A native module's re-judgement: the module that owns the judged check, and every
+    /// deduplication key its own scan produced at the judged commit.
+    ReFoundScan {
+        /// The module whose finding the failure may rest on, or `None` when no module owns
+        /// the check being judged.
+        module: Option<ModuleId>,
+        /// Every key the module's own scan produced at the judged commit.
+        keys: &'a [String],
+    },
+}
+
+impl<'a> FailedSupport<'a> {
+    /// The support a native module's judgement has: the module that owns `check`, and the
+    /// keys its own scan produced at the judged commit.
+    ///
+    /// The module is derived from the check the judgement is about rather than named by the
+    /// caller, so a module never presents another module's scan keys as the contact for its
+    /// own failure: only the owner of a check can judge it, and a check no module owns has
+    /// no module, so no finding is attributable to it.
+    pub fn re_found_scan(check: &str, keys: &'a [String]) -> Self {
+        FailedSupport::ReFoundScan {
+            module: native::module_of_check(check).map(native::ModuleDefinition::id),
+            keys,
+        }
+    }
 }
 
 /// One current coverage unit and the state its row has now.
@@ -4369,10 +4390,8 @@ impl Database {
     /// This is [`Self::record_coverage`] with the one support a module has and a reviewer
     /// does not: a `failed` outcome may rest on a hit the module's own scan re-found at
     /// `commit`, whose finding this candidate already holds from the commit that first saw
-    /// it ([`FailedSupport::ReFoundScan`] states the rule exactly). `scan_keys` is every
-    /// deduplication key that scan produced, so a judgement cannot rest on a finding the
-    /// scan did not produce, and the finding has to be this candidate's own and still
-    /// open.
+    /// it. `scan_keys` is every deduplication key that scan produced, and
+    /// [`FailedSupport::re_found_scan`] states the rest of the predicate.
     ///
     /// Everything else is the gate a reviewer's submission passes, unchanged: the head,
     /// the outcome, the evidence ids, the set the check's record requires, and the
@@ -4392,7 +4411,7 @@ impl Database {
             check,
             commit,
             submission,
-            FailedSupport::ReFoundScan(scan_keys),
+            FailedSupport::re_found_scan(check, scan_keys),
         )
     }
 
@@ -4845,9 +4864,9 @@ impl Database {
     ///   [`Self::record_native_coverage`], so it passes the same gate a reviewer's does:
     ///   a hit is `failed` and a clean scan `passed`, each resting on the check's own
     ///   evidence label. A hit whose finding this candidate already carries from an
-    ///   earlier commit is judged again only when this scan re-found it and the finding is
-    ///   still open (the presence-plus-contact rule
-    ///   [`FailedSupport::ReFoundScan`] states); the module never states a failure it
+    ///   earlier commit is judged again only when this scan re-found it, the finding is
+    ///   still open, and its key is this module's own (the per-module predicate
+    ///   [`FailedSupport::re_found_scan`] states); the module never states a failure it
     ///   cannot rest on, and says so in its reason instead;
     /// - the result — including the counts it read — is recorded with the module's
     ///   version, so the coverage unit is current rather than stale (D7).
@@ -5001,17 +5020,17 @@ impl Database {
         };
         // The judgement is the module's own: its check, its outcome and the evidence its
         // record declares, so it passes the same gate a reviewer's submission does. A
-        // failure states that a defect exists, so it has to rest on a finding: one first
-        // seen at the commit being judged, or one this scan re-found there and this
-        // candidate still holds open (FailedSupport::ReFoundScan states that rule). The
-        // keys this scan produced are what it offers as contact, so the module can never
-        // rest on a finding its own scan did not find.
+        // failure states that a defect exists, so it has to rest on a finding: one of this
+        // module's own that this scan re-found at the commit being judged and this candidate
+        // still holds open (FailedSupport::re_found_scan states that rule exactly). The keys
+        // this scan produced are what it offers as contact, so the module can never rest on a
+        // finding its own scan did not find, and never on a sibling module's.
         let scan_keys: Vec<String> = scan
             .hits()
             .iter()
             .map(native::secrets::SecretHit::deduplication_key)
             .collect();
-        let support = FailedSupport::ReFoundScan(&scan_keys);
+        let support = FailedSupport::re_found_scan("security/secret_exposure", &scan_keys);
         let rests_on_finding = outcome != Outcome::Failed
             || self.failure_rests_on_finding(&candidate.id, scan.commit(), support)?;
         let judgement = ModuleJudgement {
@@ -5224,15 +5243,15 @@ impl Database {
             Outcome::Failed
         };
         // The judgement is the module's own and passes the same gate a reviewer's does.
-        // A failure states that a defect exists, so it has to rest on a finding: one first
-        // seen at the commit being judged, or one this scan re-found there and this
-        // candidate still holds open (FailedSupport::ReFoundScan states that rule). The
-        // keys this scan produced are what it offers as contact.
+        // A failure states that a defect exists, so it has to rest on a finding: one of this
+        // module's own that this scan re-found at the commit being judged and this candidate
+        // still holds open (FailedSupport::re_found_scan states that rule exactly). The keys
+        // this scan produced are what it offers as contact.
         let scan_keys: Vec<String> = hits
             .iter()
             .map(native::dependencies::AdvisoryHit::deduplication_key)
             .collect();
-        let support = FailedSupport::ReFoundScan(&scan_keys);
+        let support = FailedSupport::re_found_scan("security/dependency_risk", &scan_keys);
         let rests_on_finding = outcome != Outcome::Failed
             || self.failure_rests_on_finding(&candidate.id, scan.commit(), support)?;
         let judgement = ModuleJudgement {
@@ -5407,23 +5426,48 @@ impl Database {
         )?)
     }
 
-    /// Whether one candidate holds, open, a finding this repository recorded under
-    /// `deduplication_key`.
+    /// Whether one candidate holds, open, a native finding keyed `deduplication_key` that
+    /// this module's scan produced, whose first-seen commit is at or before `commit`.
     ///
     /// The key is unique within one candidate, and the candidate is named here as well as
     /// the repository, so another candidate's finding is never presence for this one.
-    fn candidate_holds_open_finding(
+    fn re_found_open_finding(
         &self,
         candidate: &str,
+        commit: &str,
+        module: ModuleId,
         deduplication_key: &str,
     ) -> Result<bool, Error> {
-        Ok(self.connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM findings
-                             WHERE repository_id = ?1 AND candidate_id = ?2
-                               AND deduplication_key = ?3 AND state = 'open')",
-            params![self.repository.id, candidate, deduplication_key],
-            |row| row.get::<_, bool>(0),
-        )?)
+        // Attribution first, and mechanically: a native analyzer mints its key with its own
+        // module in it, so the row itself says which module's scan produced it. Another
+        // module's hit, and a finding no analyzer recorded, are never this module's
+        // presence.
+        if native::module_of_finding_key(deduplication_key) != Some(module) {
+            return Ok(false);
+        }
+        let first_seen: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT first_seen_commit FROM findings
+                  WHERE repository_id = ?1 AND candidate_id = ?2
+                    AND deduplication_key = ?3 AND state = 'open'",
+                params![self.repository.id, candidate, deduplication_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(first_seen) = first_seen else {
+            return Ok(false);
+        };
+        if first_seen == commit {
+            return Ok(true);
+        }
+        // At or before the judged commit: a finding first seen later is about another
+        // revision, and a commit this repository cannot resolve is no contact, so neither
+        // supports this judgement.
+        Ok(matches!(
+            is_ancestor(self.repository.common_dir(), &first_seen, commit),
+            Ok(true)
+        ))
     }
 
     /// Whether a `failed` outcome has a finding behind it, under the [`FailedSupport`] the
@@ -5432,20 +5476,31 @@ impl Database {
     /// This is the one place both the gate and a module's own pre-run check ask the
     /// question, so a module never records a judgement the gate would refuse, and the
     /// reviewer's rule never widens.
+    ///
+    /// A reviewer's failure is unchanged: any finding of this candidate first seen at the
+    /// judged commit.
+    ///
+    /// A native module's failure holds only when one of the keys its own scan produced at
+    /// the judged commit is an open finding of this candidate that the key attributes to
+    /// that same module and that was first seen at or before the judged commit. The
+    /// shortcut above is deliberately not taken on this path: a finding first seen at the
+    /// judged commit is presence only if this module's scan produced it, which is what
+    /// keeps one module from resting a judgement on — or clearing its own invalidated
+    /// judgement with — a sibling module's hit.
     fn failure_rests_on_finding(
         &self,
         candidate: &str,
         commit: &str,
         support: FailedSupport<'_>,
     ) -> Result<bool, Error> {
-        if self.candidate_has_finding(candidate, commit)? {
-            return Ok(true);
-        }
-        let FailedSupport::ReFoundScan(keys) = support else {
+        let FailedSupport::ReFoundScan { module, keys } = support else {
+            return self.candidate_has_finding(candidate, commit);
+        };
+        let Some(module) = module else {
             return Ok(false);
         };
         for key in keys {
-            if self.candidate_holds_open_finding(candidate, key)? {
+            if self.re_found_open_finding(candidate, commit, module, key)? {
                 return Ok(true);
             }
         }
