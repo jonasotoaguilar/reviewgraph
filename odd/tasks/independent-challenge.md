@@ -56,8 +56,8 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 
 ### W7b — the report waits and the payload is strict
 
-- T5 — S8, S9 — Writer: finalization reports `incomplete` while a `verify` job for the candidate is queued or claimed, or while a finding is `pending` with no live job. A lease that expired without a result and a timeout yield incomplete, never clean.
-- T6 — S4, S6 — Writer: re-queue. New evidence on a `pending`, `inconclusive` or `rejected` finding through `enrich`, or a stale decision, returns it to `pending` with a new target row and a new verify job; the earlier decision stays in `verification_runs`. One bounded expansion per hypothesis, counted.
+- T5 — S8, S9, D8 — Writer: the report carries `verification_complete` and the outstanding count while a `verify` job for the candidate is queued or claimed, or while a finding is `pending` with no live job; `candidate close` reports it without waiting and exits non-zero only then. A lease that expired without a result yields incomplete, never clean.
+- T6 — S4, S6, D9 — Writer: re-queue after new evidence, bounded to one further challenge per hypothesis; the earlier decision stays in `verification_runs`.
 - T7 — S10, S11, S13 — Writer: the finding payload contract keeps severity, confidence, reachability and exploitability as independent fields, accepts `unknown` for blast radius without reading it as `low`, refuses `unreachable` with no stated scope and refuses a published exploitable claim from a hypothesis whose status is `rejected`. The verifier prompt derives from the catalog, hands over the hypothesis and its evidence only, and says it must look for guards, alternate paths, unrealistic preconditions and test-only code.
 - T8 — S12, D6 — Writer: `verify --runtime` is a recorded request that returns `inconclusive` with the reason that no isolation backend is configured, and never executes anything.
 
