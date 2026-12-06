@@ -1649,6 +1649,23 @@ pub struct Finding {
     pub symbols: Vec<String>,
 }
 
+/// The `create` a reconciliation applied for one finding.
+///
+/// A finding row carries its lifecycle and verification state and the detail its
+/// reviewer wrote; the dimensions of the claim it was proposed as — severity,
+/// confidence, reachability, exploitability and the blast radius — travel in the
+/// validated `rg_submit` payload the reconciliation kept. This is that payload and
+/// the deduplication key that names the proposal inside it, so a reader can find
+/// the claim without a second copy of it anywhere. Nothing here parses the payload:
+/// the reader that needs a field extracts it from the canonical text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingProposal {
+    /// Key the finding's producer deduplicated it by, which names the `create`.
+    pub deduplication_key: String,
+    /// The canonical `rg_submit` payload the claim was proposed in.
+    pub payload: String,
+}
+
 /// What to record when creating one finding.
 ///
 /// A symbol scope is an identifier of the form `{file}#{name}`, exactly what
@@ -3411,6 +3428,35 @@ impl Database {
             None => return Ok(Vec::new()),
         };
         select_finding_transitions(&self.connection, &id)
+    }
+
+    /// The `create` a reconciliation applied for one finding, when there is one.
+    ///
+    /// A finding the store recorded through its own seam was never proposed, so it
+    /// answers with nothing and its dimensions stay unstated instead of being
+    /// invented here.
+    pub fn finding_proposal(&self, finding: &str) -> Result<Option<FindingProposal>, Error> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT f.deduplication_key, r.payload
+                   FROM finding_transitions t
+                   JOIN findings f ON f.id = t.finding_id
+                   JOIN reconciliations r
+                     ON r.job_id = t.job_id AND r.attempt = t.claim_attempt
+                  WHERE t.finding_id = ?1 AND t.operation = 'create' AND t.applied = 1
+                    AND f.repository_id = ?2
+                  ORDER BY t.id
+                  LIMIT 1",
+                params![finding, self.repository.id],
+                |row| {
+                    Ok(FindingProposal {
+                        deduplication_key: row.get(0)?,
+                        payload: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Every transition one job recorded, oldest first.

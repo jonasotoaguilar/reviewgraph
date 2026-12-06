@@ -213,6 +213,11 @@ fn fixture() -> Fixture {
 /// A fixture whose one reconciliation created one finding per key, all handed to
 /// the same verify job; the ids are returned in `keys` order.
 fn fixture_with(keys: &[&str]) -> (Fixture, Vec<String>) {
+    fixture_from(|head| keys.iter().map(|key| create(key, head)).collect())
+}
+
+/// The same fixture, with the operations the caller builds for the reviewed head.
+fn fixture_from(build: impl Fn(&str) -> Vec<Value>) -> (Fixture, Vec<String>) {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -237,7 +242,8 @@ fn fixture_with(keys: &[&str]) -> (Fixture, Vec<String>) {
         "the fixture's reviewer has no history to read"
     );
 
-    let operations: Vec<Value> = keys.iter().map(|key| create(key, &head)).collect();
+    let operations = build(&head);
+    let proposed = operations.len();
     let reconciled = reconcile_all(repo, &review_job, &review_token, &operations);
     assert_eq!(reconciled.status.code(), Some(0), "{}", stderr(&reconciled));
     let ids: Vec<String> = envelope(&reconciled)["data"]["operations"]
@@ -251,7 +257,7 @@ fn fixture_with(keys: &[&str]) -> (Fixture, Vec<String>) {
                 .to_owned()
         })
         .collect();
-    assert_eq!(ids.len(), keys.len(), "every create was applied");
+    assert_eq!(ids.len(), proposed, "every create was applied");
     let finding = ids[0].clone();
 
     // The creates handed the findings to one queued verify job, which is the next
@@ -415,6 +421,43 @@ fn create(key: &str, head: &str) -> Value {
     })
 }
 
+/// One `create` whose finding states the FR-22 security payload.
+///
+/// Each dimension is a parameter: severity, confidence, reachability,
+/// exploitability and the blast radius are separate values of the same claim, and
+/// nothing here derives one of them from another.
+fn security_create(
+    key: &str,
+    head: &str,
+    severity: &str,
+    confidence: &str,
+    reachability: &str,
+    exploitability: &str,
+    blast_level: &str,
+) -> Value {
+    let mut operation = create(key, head);
+    let object = operation.as_object_mut().expect("a create is an object");
+    object.insert("severity".to_owned(), json!(severity));
+    object.insert("confidence".to_owned(), json!(confidence));
+    object.insert(
+        "security".to_owned(),
+        json!({
+            "cwe_ids": ["CWE-862"],
+            "reachability": reachability,
+            "exploitability": exploitability,
+            "blast_radius": {
+                "level": blast_level,
+                "scope": "the session service",
+            },
+            "source_control": { "evidence_ids": ["source"] },
+            "sink_decision": { "evidence_ids": ["sink"] },
+            "missing_mitigation": { "description": "no ownership check on the session read" },
+            "preconditions": ["an authenticated session"],
+        }),
+    );
+    operation
+}
+
 /// Create a second finding under its own reviewer, which opens the next verify
 /// batch because the first one is already claimed.
 fn foreign_finding(fixture: &Fixture) -> String {
@@ -506,6 +549,33 @@ fn verify(fixture: &Fixture, job: &str, token: &str, document: &Value, json_flag
     run(fixture.path(), &args)
 }
 
+/// The dimensions a report entry carries for a finding whose proposal stated no
+/// security payload: severity and confidence as the `create` fixture states them,
+/// the three security dimensions unstated.
+fn dimensions(severity: &str, confidence: &str) -> Value {
+    json!({
+        "severity": severity,
+        "confidence": confidence,
+        "reachability": null,
+        "exploitability": null,
+        "blast_radius": null,
+    })
+}
+
+/// One flat JSON object with another's fields added, so a test states only the
+/// keys it is about.
+fn merged(mut base: Value, extra: Value) -> Value {
+    let object = base.as_object_mut().expect("a report entry is an object");
+    for (key, value) in extra
+        .as_object()
+        .expect("the added fields are an object")
+        .clone()
+    {
+        object.insert(key, value);
+    }
+    base
+}
+
 /// The one hypothesis a report lists, as the CLI names it.
 fn hypothesis_report(output: &Output) -> Value {
     let body = envelope(output);
@@ -556,15 +626,27 @@ fn a_confirmation_citing_the_judged_tree_is_applied() {
     assert_eq!(body["data"]["duplicate"], false);
     assert_eq!(
         keys(&body["data"]["hypotheses"][0]),
-        BTreeSet::from(["finding_id", "outcome", "verification_status"])
+        BTreeSet::from([
+            "finding_id",
+            "outcome",
+            "verification_status",
+            "severity",
+            "confidence",
+            "reachability",
+            "exploitability",
+            "blast_radius",
+        ])
     );
     assert_eq!(
         hypothesis_report(&output),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "applied",
-            "verification_status": "static_verified",
-        })
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "static_verified",
+            }),
+            dimensions("high", "high"),
+        )
     );
     assert!(!stdout(&output).contains(&fixture.verify_token));
     assert!(!stderr(&output).contains(&fixture.verify_token));
@@ -612,11 +694,14 @@ fn a_rejection_citing_code_the_change_did_not_touch_is_applied() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         hypothesis_report(&output),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "applied",
-            "verification_status": "rejected",
-        })
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "rejected",
+            }),
+            dimensions("high", "high"),
+        )
     );
     assert_eq!(
         stored_verification(&database_path(&fixture), &fixture.finding),
@@ -644,11 +729,14 @@ fn an_inconclusive_decision_states_what_is_missing() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         hypothesis_report(&output),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "applied",
-            "verification_status": "inconclusive",
-        })
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "inconclusive",
+            }),
+            dimensions("high", "high"),
+        )
     );
     assert_eq!(
         stored_verification(&database_path(&fixture), &fixture.finding),
@@ -794,11 +882,14 @@ fn an_identical_repeat_is_a_replay_and_a_different_decision_is_a_conflict() {
     assert_eq!(body["data"]["duplicate"], true, "the call is a replay");
     assert_eq!(
         hypothesis_report(&repeat),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "replayed",
-            "verification_status": "static_verified",
-        }),
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "replayed",
+                "verification_status": "static_verified",
+            }),
+            dimensions("high", "high"),
+        ),
         "a replay adds no run and says so"
     );
     assert_eq!(counts(&database), after_first, "a replay writes no row");
@@ -866,19 +957,26 @@ fn a_batch_extending_an_earlier_decision_reports_the_decided_member_as_replayed(
         body["data"]["duplicate"], false,
         "only a wholly replayed call is a duplicate"
     );
+    let dimensions = dimensions("high", "high");
     assert_eq!(
         body["data"]["hypotheses"],
         json!([
-            {
-                "finding_id": earlier,
-                "outcome": "replayed",
-                "verification_status": "static_verified",
-            },
-            {
-                "finding_id": later,
-                "outcome": "applied",
-                "verification_status": "static_verified",
-            },
+            merged(
+                json!({
+                    "finding_id": earlier,
+                    "outcome": "replayed",
+                    "verification_status": "static_verified",
+                }),
+                dimensions.clone(),
+            ),
+            merged(
+                json!({
+                    "finding_id": later,
+                    "outcome": "applied",
+                    "verification_status": "static_verified",
+                }),
+                dimensions,
+            ),
         ])
     );
     assert_eq!(
@@ -1085,6 +1183,11 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
             "deduplication_key",
             "state",
             "verification_status",
+            "severity",
+            "confidence",
+            "reachability",
+            "exploitability",
+            "blast_radius",
             "title",
             "symbols",
             "operation",
@@ -1093,7 +1196,7 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
             "commit",
             "attempt",
         ]),
-        "the report's finding entry is unchanged by verification"
+        "the report's finding entry is still the one a verification does not change"
     );
     assert_eq!(pending[0]["finding_id"], fixture.finding);
     assert_eq!(pending[0]["deduplication_key"], KEY);
@@ -1154,6 +1257,11 @@ fn entry_keys() -> BTreeSet<&'static str> {
         "deduplication_key",
         "state",
         "verification_status",
+        "severity",
+        "confidence",
+        "reachability",
+        "exploitability",
+        "blast_radius",
         "title",
         "symbols",
         "operation",
@@ -1521,4 +1629,146 @@ fn a_conflict_after_a_new_batch_member_rolls_back_the_whole_call() {
     assert_eq!((store_hash(&database), counts(&database)), before);
     assert_eq!(stored_verification(&database, &ids[1]), "pending");
     assert_eq!(count(&database, "verification_runs"), 1);
+}
+
+/// The dimension one finding's entry of the close report carries.
+fn entry_dimension(body: &Value, key: &str, name: &str) -> Value {
+    let entries = body["data"]["findings"]["unverified"]
+        .as_array()
+        .expect("the unverified findings");
+    let entry = entries
+        .iter()
+        .find(|entry| entry["deduplication_key"] == key)
+        .unwrap_or_else(|| panic!("`{key}` is in the unverified section: {entries:?}"));
+    entry[name].clone()
+}
+
+#[test]
+fn a_report_shows_an_unknown_blast_radius_as_unknown_and_a_low_one_as_low() {
+    // FR-22: "Unknown is not low". A finding whose impact nobody bounded is
+    // reported as unknown, and the bounded one beside it says low, so a reader
+    // never takes the first for the second.
+    let (fixture, _) = fixture_from(|head| {
+        vec![
+            security_create(
+                "unknown-impact",
+                head,
+                "medium",
+                "medium",
+                "external",
+                "unknown",
+                "unknown",
+            ),
+            security_create(
+                "bounded-impact",
+                head,
+                "medium",
+                "medium",
+                "external",
+                "unknown",
+                "low",
+            ),
+        ]
+    });
+    let body = close(&fixture, EXIT_INCOMPLETE);
+    assert_eq!(
+        entry_dimension(&body, "unknown-impact", "blast_radius"),
+        json!("unknown")
+    );
+    assert_eq!(
+        entry_dimension(&body, "bounded-impact", "blast_radius"),
+        json!("low")
+    );
+}
+
+#[test]
+fn a_report_keeps_severity_and_confidence_apart() {
+    // S10: severity expresses consequence and confidence expresses support. A
+    // critical consequence supported by low confidence is reported as it was
+    // stated, and nothing folds the two into one label.
+    let (fixture, _) = fixture_from(|head| {
+        vec![
+            security_create(
+                "consequential",
+                head,
+                "critical",
+                "low",
+                "external",
+                "trivial",
+                "high",
+            ),
+            security_create(
+                "uncertain",
+                head,
+                "low",
+                "high",
+                "external",
+                "unknown",
+                "low",
+            ),
+        ]
+    });
+    let body = close(&fixture, EXIT_INCOMPLETE);
+    assert_eq!(
+        entry_dimension(&body, "consequential", "severity"),
+        json!("critical")
+    );
+    assert_eq!(
+        entry_dimension(&body, "consequential", "confidence"),
+        json!("low")
+    );
+    assert_eq!(
+        entry_dimension(&body, "uncertain", "severity"),
+        json!("low")
+    );
+    assert_eq!(
+        entry_dimension(&body, "uncertain", "confidence"),
+        json!("high")
+    );
+}
+
+#[test]
+fn both_reports_carry_the_four_dimensions_and_the_decision() {
+    // FR-22 and FR-23: severity, confidence, reachability and exploitability stay
+    // four separate values in both reports, and the verifier's decision is a fifth
+    // value beside them, never folded into them.
+    let (fixture, _) = fixture_from(|head| {
+        vec![security_create(
+            KEY,
+            head,
+            "high",
+            "medium",
+            "internal",
+            "difficult",
+            "high",
+        )]
+    });
+
+    let confirmation = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let hypothesis = apply(&fixture, &confirmation);
+    assert_eq!(hypothesis["severity"], json!("high"));
+    assert_eq!(hypothesis["confidence"], json!("medium"));
+    assert_eq!(hypothesis["reachability"], json!("internal"));
+    assert_eq!(hypothesis["exploitability"], json!("difficult"));
+    assert_eq!(hypothesis["blast_radius"], json!("high"));
+    assert_eq!(hypothesis["verification_status"], json!("static_verified"));
+
+    let body = close(&fixture, 0);
+    let pending = body["data"]["findings"]["pending"]
+        .as_array()
+        .expect("the published findings");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let entry = &pending[0];
+    assert_eq!(entry["severity"], json!("high"));
+    assert_eq!(entry["confidence"], json!("medium"));
+    assert_eq!(entry["reachability"], json!("internal"));
+    assert_eq!(entry["exploitability"], json!("difficult"));
+    assert_eq!(entry["blast_radius"], json!("high"));
+    assert_eq!(entry["verification_status"], json!("static_verified"));
 }

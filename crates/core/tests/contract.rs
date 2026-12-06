@@ -13,7 +13,7 @@ use reviewgraph_core::contract::{
     VERIFICATION_DECISIONS, authorized_contract,
 };
 use reviewgraph_core::reconcile::{
-    OperationKind, commit_path, commit_reference, finding_fingerprint,
+    OperationKind, commit_path, commit_reference, finding_fingerprint, reconciliation_payload,
 };
 
 /// The contract for `tool`, read from the table the daemon and the CLI share.
@@ -231,7 +231,8 @@ fn rg_submit_matches_the_prd_result() {
             ("sink_decision", true),
             ("missing_mitigation", true),
             ("path_status", false),
-            ("preconditions", true)
+            ("preconditions", true),
+            ("reachability_scope", false)
         ]
     );
     assert_eq!(
@@ -1006,4 +1007,244 @@ fn an_evidence_id_is_a_bounded_citation() {
             "the refusal echoes no id"
         );
     }
+}
+
+/// The FR-22 security payload of one finding, with every dimension stated openly.
+///
+/// Each value is a parameter here because the dimensions are independent: a test
+/// that wants to show one does not move the others states them one by one.
+fn security_payload(
+    reachability: &'static str,
+    exploitability: &'static str,
+    reachability_scope: Option<&'static str>,
+    blast_level: &'static str,
+) -> Document<'static> {
+    let evidence = |id: &'static str| {
+        Document::Object(vec![(
+            "evidence_ids",
+            Document::Array(vec![Document::Text(id)]),
+        )])
+    };
+    let mut fields = vec![
+        ("cwe_ids", Document::Array(vec![Document::Text("CWE-862")])),
+        ("reachability", Document::Text(reachability)),
+        ("exploitability", Document::Text(exploitability)),
+        (
+            "blast_radius",
+            Document::Object(vec![
+                ("level", Document::Text(blast_level)),
+                ("scope", Document::Text("the session service")),
+            ]),
+        ),
+        ("source_control", evidence("source")),
+        ("sink_decision", evidence("sink")),
+        (
+            "missing_mitigation",
+            Document::Object(vec![(
+                "description",
+                Document::Text("no ownership check on the session read"),
+            )]),
+        ),
+        (
+            "preconditions",
+            Document::Array(vec![Document::Text("an authenticated session")]),
+        ),
+    ];
+    if let Some(scope) = reachability_scope {
+        fields.push(("reachability_scope", Document::Text(scope)));
+    }
+    Document::Object(fields)
+}
+
+/// A `create` for one finding, whose severity, confidence and security payload
+/// are the caller's: nothing here derives one of them from another.
+fn create_with(
+    severity: &'static str,
+    confidence: &'static str,
+    security: Document<'static>,
+) -> Document<'static> {
+    let mut fields = finding_with(severity, confidence, security);
+    fields.insert(0, ("operation", Document::Text("create")));
+    fields.insert(1, ("deduplication_key", Document::Text("security-key")));
+    Document::Object(fields)
+}
+
+/// The same finding as `rg_analysis` records it, before any operation names it.
+fn finding_with(
+    severity: &'static str,
+    confidence: &'static str,
+    security: Document<'static>,
+) -> Vec<(&'static str, Document<'static>)> {
+    vec![
+        ("check_id", Document::Text("security/authorization")),
+        ("category", Document::Text("authorization")),
+        ("severity", Document::Text(severity)),
+        ("confidence", Document::Text(confidence)),
+        ("symbol_id", Document::Text("target")),
+        ("path", Document::Text("src/api.ts")),
+        ("line_start", Document::Number(4.0)),
+        ("line_end", Document::Number(8.0)),
+        ("title", Document::Text("Missing ownership check")),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text("evidence-1")]),
+        ),
+        ("causal_explanation", Document::Text("The sink runs first")),
+        ("suggestion", Document::Text("Validate ownership")),
+        ("security", security),
+    ]
+}
+
+#[test]
+fn an_unreachable_reachability_states_the_scope_it_holds_in() {
+    // FR-22: `unreachable` is reserved for a justified negative conclusion within
+    // stated scope, so a claim that states no scope states no conclusion at all.
+    let unsupported = create_with(
+        "info",
+        "high",
+        security_payload("unreachable", "not_applicable", None, "low"),
+    );
+    let refused = check(
+        "lens-reviewer",
+        "rg_submit",
+        &submit_with(vec![unsupported]),
+    )
+    .expect_err("a negative conclusion states the scope it holds in");
+    let message = refused.to_string();
+    assert!(
+        message.contains("operations[0].security.reachability_scope"),
+        "the refusal names the missing scope: {message}"
+    );
+    assert!(message.contains("unreachable"), "{message}");
+
+    // The very same claim, with the scope it holds in stated, is accepted.
+    let scope = "src/api.ts#target: no entry point of this repository reaches the sink";
+    let supported = create_with(
+        "info",
+        "high",
+        security_payload("unreachable", "not_applicable", Some(scope), "low"),
+    );
+    check("lens-reviewer", "rg_submit", &submit_with(vec![supported]))
+        .expect("the scope is what `unreachable` needs");
+
+    // The rule is the finding envelope's, so an `rg_analysis` finding obeys it too.
+    let analysis = Document::Object(vec![
+        ("checks", Document::Array(Vec::new())),
+        (
+            "findings",
+            Document::Array(vec![Document::Object(finding_with(
+                "info",
+                "high",
+                security_payload("unreachable", "not_applicable", None, "low"),
+            ))]),
+        ),
+    ]);
+    let refused = check("lens-reviewer", "rg_analysis", &analysis)
+        .expect_err("the analysis states the same finding envelope");
+    let message = refused.to_string();
+    assert!(
+        message.contains("findings[0].security.reachability_scope"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_unreachable_hypothesis_is_never_an_exploitable_claim() {
+    // FR-22: rejected/unreachable hypotheses cannot become published exploitable
+    // findings, so an exploitable claim may not be stated on a hypothesis whose
+    // own reachability says no path reaches it.
+    let scope = Some("src/api.ts#target: no entry point reaches the sink");
+    for (severity, exploitability) in [
+        ("high", "trivial"),
+        ("critical", "moderate"),
+        ("high", "difficult"),
+    ] {
+        let refused = check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![create_with(
+                severity,
+                "high",
+                security_payload("unreachable", exploitability, scope, "high"),
+            )]),
+        )
+        .expect_err("an unreachable hypothesis is no exploitable finding");
+        let message = refused.to_string();
+        assert!(
+            message.contains("operations[0].security.exploitability"),
+            "the refusal names the exploitable dimension: {message}"
+        );
+        assert!(message.contains(exploitability), "{message}");
+        assert!(message.contains(severity), "{message}");
+    }
+
+    // A negative conclusion that claims no exploitability is exactly what
+    // `unreachable` is for, and the claim is storable.
+    for (severity, exploitability) in [
+        ("info", "not_applicable"),
+        ("low", "unknown"),
+        ("high", "theoretical"),
+    ] {
+        check(
+            "lens-reviewer",
+            "rg_submit",
+            &submit_with(vec![create_with(
+                severity,
+                "medium",
+                security_payload("unreachable", exploitability, scope, "low"),
+            )]),
+        )
+        .expect("the negative conclusion itself is a finding");
+    }
+}
+
+#[test]
+fn severity_and_confidence_are_kept_apart() {
+    // S10: severity expresses consequence and confidence expresses support, so any
+    // combination of the two is a claim the contract accepts as it was written.
+    for (severity, confidence) in [("critical", "low"), ("info", "high"), ("low", "medium")] {
+        let (text, operations) = reconciliation_payload(&submit_with(vec![create_with(
+            severity,
+            confidence,
+            security_payload("external", "unknown", None, "medium"),
+        )]))
+        .expect("the two dimensions do not constrain each other");
+        assert_eq!(operations.len(), 1);
+        assert!(
+            text.contains(&format!("\"severity\":\"{severity}\"")),
+            "the severity is stored as it was stated: {text}"
+        );
+        assert!(
+            text.contains(&format!("\"confidence\":\"{confidence}\"")),
+            "the confidence is stored as it was stated: {text}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_blast_radius_is_accepted_and_stays_unknown() {
+    // FR-22: "Unknown is not low". A finding whose impact nobody bounded is
+    // accepted, and what it stores says unknown, so no reader can read it as the
+    // bounded level next to it.
+    let stored = |level: &'static str| {
+        reconciliation_payload(&submit_with(vec![create_with(
+            "medium",
+            "medium",
+            security_payload("external", "unknown", None, level),
+        )]))
+        .expect("a blast radius is accepted at every level the catalog names")
+        .0
+    };
+    let unknown = stored("unknown");
+    let low = stored("low");
+    assert!(
+        unknown.contains("\"blast_radius\":{\"level\":\"unknown\""),
+        "{unknown}"
+    );
+    assert!(low.contains("\"blast_radius\":{\"level\":\"low\""), "{low}");
+    assert!(
+        !unknown.contains("\"level\":\"low\""),
+        "an unknown impact is not stored as a bounded one: {unknown}"
+    );
+    assert_ne!(unknown, low, "the two levels are distinguishable");
 }

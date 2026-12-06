@@ -18,6 +18,7 @@ use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::verify;
+use reviewgraph_core::verify::VerifierPrompt;
 use reviewgraph_core::worker;
 use reviewgraph_core::{
     ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
@@ -665,6 +666,19 @@ enum CatalogAction {
     Manifest(CatalogRenderArgs),
     /// Render the reviewer prompt one lens's manifest produces.
     Prompt(CatalogRenderArgs),
+    /// Render the independent verifier prompt the catalog and the contract derive.
+    ///
+    /// It is versioned with the catalog exactly as the lens prompts are, and it is
+    /// the whole of what a verifier is told: the hypothesis and its evidence, what
+    /// to look for, what each decision means and what it may not touch.
+    Verifier(CatalogVerifierArgs),
+}
+
+#[derive(Debug, Args)]
+struct CatalogVerifierArgs {
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1146,6 +1160,16 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 }
                 Ok(())
             }
+            CatalogAction::Verifier(args) => {
+                let prompt = verify::verifier_prompt()
+                    .map_err(|error| Failure::runtime(error.to_string()))?;
+                if args.json {
+                    print_json(&VerifierPromptReport::from(&prompt), &[]);
+                } else {
+                    print!("{}", prompt.text);
+                }
+                Ok(())
+            }
         },
         Command::Coverage(args) => match &args.action {
             Some(CoverageAction::Record(args)) => {
@@ -1476,7 +1500,7 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
             .iter()
             .map(FinalizationCoverageReport::from)
             .collect(),
-        findings: FindingsReport::from(findings),
+        findings: FindingsReport::new(&database, findings),
     })
 }
 
@@ -1747,7 +1771,7 @@ fn verify_job(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
         hypotheses: verified
             .outcomes
             .into_iter()
-            .map(HypothesisReport::from)
+            .map(|outcome| HypothesisReport::new(&database, outcome))
             .collect(),
     })
 }
@@ -3395,31 +3419,31 @@ struct FindingsReport {
     already_recorded_elsewhere: Vec<DuplicateElsewhereReport>,
 }
 
-impl From<CandidateFinalization> for FindingsReport {
-    fn from(finalization: CandidateFinalization) -> Self {
+impl FindingsReport {
+    fn new(database: &Database, finalization: CandidateFinalization) -> Self {
         Self {
             verification_complete: finalization.verification_complete,
             outstanding_verifications: finalization.outstanding_verifications,
             pending: finalization
                 .pending
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             unverified: finalization
                 .unverified
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             triage: finalization
                 .triage
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             rejected_count: finalization.rejected_count,
             resolved_automatically: finalization
                 .resolved
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             already_recorded_elsewhere: finalization
                 .duplicates
@@ -3438,12 +3462,24 @@ impl From<CandidateFinalization> for FindingsReport {
 /// has one reports the operation, evidence, reason, commit and claim attempt of its
 /// latest applied transition; for a resolved or obsolete finding that transition is
 /// the one that closed it.
+///
+/// `severity`, `confidence`, `reachability`, `exploitability` and `blast_radius` are
+/// the dimensions of the claim as its proposal stored them, each in its own field.
+/// They are four independent dimensions, never one label: severity says how bad,
+/// confidence how well supported, reachability whether a path gets there and
+/// exploitability whether it can be done, so `unknown` stays unknown instead of
+/// being read as the level beside it.
 #[derive(Serialize)]
 struct FinalizationEntryReport {
     finding_id: String,
     deduplication_key: String,
     state: String,
     verification_status: &'static str,
+    severity: Option<String>,
+    confidence: Option<String>,
+    reachability: Option<String>,
+    exploitability: Option<String>,
+    blast_radius: Option<String>,
     title: String,
     symbols: Vec<String>,
     operation: Option<String>,
@@ -3453,8 +3489,9 @@ struct FinalizationEntryReport {
     attempt: Option<i64>,
 }
 
-impl From<FinalizationEntry> for FinalizationEntryReport {
-    fn from(entry: FinalizationEntry) -> Self {
+impl FinalizationEntryReport {
+    fn new(database: &Database, entry: FinalizationEntry) -> Self {
+        let dimensions = StoredDimensions::of(database, &entry.finding.id);
         let (operation, evidence_ids, reason, commit, attempt) = match entry.transition {
             Some(transition) => (
                 Some(transition.operation),
@@ -3470,6 +3507,11 @@ impl From<FinalizationEntry> for FinalizationEntryReport {
             deduplication_key: entry.finding.deduplication_key,
             state: entry.finding.state,
             verification_status: entry.finding.verification_status.as_str(),
+            severity: dimensions.severity,
+            confidence: dimensions.confidence,
+            reachability: dimensions.reachability,
+            exploitability: dimensions.exploitability,
+            blast_radius: dimensions.blast_radius,
             title: entry.finding.title,
             symbols: entry.finding.symbols,
             operation,
@@ -3859,20 +3901,100 @@ struct VerifyReport {
 }
 
 /// One hypothesis as the store judged it: whether the decision was applied or only
-/// recorded, and the verification state the finding holds afterwards.
+/// recorded, the verification state the finding holds afterwards, and the four
+/// dimensions of the claim it was proposed as.
+///
+/// The dimensions are read from the finding's own proposal and reported as stored,
+/// never folded into one label and never derived from the decision: a `high`
+/// severity with `low` confidence says both things, and `unknown` says unknown.
 #[derive(Serialize)]
 struct HypothesisReport {
     finding_id: String,
     outcome: &'static str,
     verification_status: &'static str,
+    severity: Option<String>,
+    confidence: Option<String>,
+    reachability: Option<String>,
+    exploitability: Option<String>,
+    blast_radius: Option<String>,
 }
 
-impl From<HypothesisOutcome> for HypothesisReport {
-    fn from(outcome: HypothesisOutcome) -> Self {
+impl HypothesisReport {
+    fn new(database: &Database, outcome: HypothesisOutcome) -> Self {
+        let dimensions = StoredDimensions::of(database, &outcome.finding_id);
         Self {
             finding_id: outcome.finding_id,
             outcome: outcome.outcome.name(),
             verification_status: outcome.verification_status.as_str(),
+            severity: dimensions.severity,
+            confidence: dimensions.confidence,
+            reachability: dimensions.reachability,
+            exploitability: dimensions.exploitability,
+            blast_radius: dimensions.blast_radius,
+        }
+    }
+}
+
+/// The dimensions of one finding's claim, exactly as its proposal stored them.
+///
+/// Severity and confidence are fields of the finding; reachability, exploitability
+/// and the blast radius level are fields of its security payload, which a finding of
+/// another lens does not carry — so those three stay unstated instead of being
+/// filled in from something else. Each value is the stored string or nothing.
+#[derive(Default)]
+struct StoredDimensions {
+    severity: Option<String>,
+    confidence: Option<String>,
+    reachability: Option<String>,
+    exploitability: Option<String>,
+    blast_radius: Option<String>,
+}
+
+impl StoredDimensions {
+    /// The dimensions of the `create` the store applied for one finding.
+    ///
+    /// A finding no reconciliation proposed has no stored claim, so it has no
+    /// dimensions rather than invented ones.
+    fn of(database: &Database, finding: &str) -> Self {
+        let Some(proposal) = database.finding_proposal(finding).ok().flatten() else {
+            return Self::default();
+        };
+        let Ok(document) = serde_json::from_str::<serde_json::Value>(&proposal.payload) else {
+            return Self::default();
+        };
+        let Some(operation) = document
+            .get("operations")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|operations| {
+                operations.iter().find(|operation| {
+                    operation
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("create")
+                        && operation
+                            .get("deduplication_key")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(proposal.deduplication_key.as_str())
+                })
+            })
+        else {
+            return Self::default();
+        };
+        let text = |value: Option<&serde_json::Value>| {
+            value.and_then(serde_json::Value::as_str).map(str::to_owned)
+        };
+        let security = operation.get("security");
+        let security_text = |name: &str| text(security.and_then(|security| security.get(name)));
+        Self {
+            severity: text(operation.get("severity")),
+            confidence: text(operation.get("confidence")),
+            reachability: security_text("reachability"),
+            exploitability: security_text("exploitability"),
+            blast_radius: text(
+                security
+                    .and_then(|security| security.get("blast_radius"))
+                    .and_then(|blast| blast.get("level")),
+            ),
         }
     }
 }
@@ -4254,6 +4376,26 @@ impl From<&ReviewPrompt> for PromptReport {
     fn from(prompt: &ReviewPrompt) -> Self {
         Self {
             lens: prompt.lens,
+            catalog_version: prompt.catalog_version,
+            text: prompt.text.clone(),
+        }
+    }
+}
+
+/// The rendered verifier prompt, its role and the catalog version that produced it.
+#[derive(Serialize)]
+struct VerifierPromptReport {
+    role: &'static str,
+    tool: &'static str,
+    catalog_version: u32,
+    text: String,
+}
+
+impl From<&VerifierPrompt> for VerifierPromptReport {
+    fn from(prompt: &VerifierPrompt) -> Self {
+        Self {
+            role: prompt.role,
+            tool: prompt.tool,
             catalog_version: prompt.catalog_version,
             text: prompt.text.clone(),
         }

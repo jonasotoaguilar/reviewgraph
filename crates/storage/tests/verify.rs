@@ -2219,3 +2219,128 @@ fn a_refused_enrichment_writes_no_challenge() {
         "a closed candidate's enrichment writes no finding, target or job"
     );
 }
+
+/// One `create` whose finding states an exploitable security claim: a
+/// high-consequence issue whose own exploitability says it can really be done.
+fn exploitable_create<'a>(key: &'a str, symbol: &'a str, citation: &'a str) -> Document<'a> {
+    let Document::Object(mut fields) = create(key, symbol, citation) else {
+        panic!("a create is an object document");
+    };
+    let evidence = |id: &'a str| {
+        Document::Object(vec![(
+            "evidence_ids",
+            Document::Array(vec![Document::Text(id)]),
+        )])
+    };
+    fields.push((
+        "security",
+        Document::Object(vec![
+            ("cwe_ids", Document::Array(vec![Document::Text("CWE-862")])),
+            ("reachability", Document::Text("external")),
+            ("exploitability", Document::Text("trivial")),
+            (
+                "blast_radius",
+                Document::Object(vec![
+                    ("level", Document::Text("high")),
+                    ("scope", Document::Text("the session service")),
+                ]),
+            ),
+            ("source_control", evidence("identity-paths")),
+            ("sink_decision", evidence("ownership-check")),
+            (
+                "missing_mitigation",
+                Document::Object(vec![(
+                    "description",
+                    Document::Text("no ownership check on the session read"),
+                )]),
+            ),
+            (
+                "preconditions",
+                Document::Array(vec![Document::Text("an authenticated session")]),
+            ),
+        ]),
+    ));
+    Document::Object(fields)
+}
+
+#[test]
+fn a_rejected_exploitable_hypothesis_is_never_published() {
+    // FR-22: a rejected hypothesis cannot become a published exploitable finding.
+    // Publication is derived from `verification_status` (D4), so the rejection is
+    // judged here through the real verify path and then read back through the
+    // report that makes findings visible.
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head, "src/api.ts");
+    let (finding, job, token) = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        let reconciled = reconcile(
+            &mut database,
+            &review,
+            vec![exploitable_create("exploitable", &symbol, &cited)],
+        );
+        assert_eq!(reconciled.applied, 1, "the claim is staged and challenged");
+        let finding = reconciled
+            .transitions
+            .iter()
+            .find(|transition| transition.applied)
+            .and_then(|transition| transition.finding_id.clone())
+            .expect("the applied create names its finding");
+        let (job, token) = claim_of(&mut database);
+        (finding, job, token)
+    };
+    let path = database_path(review.repo()).expect("resolve the database path");
+    assert_eq!(
+        stored_by_key(&path, "exploitable").verification,
+        "pending",
+        "a staged hypothesis is not published"
+    );
+
+    // The middleware is the guard AC-22 asks a verifier to cite, and it is the
+    // decisive counterevidence: the claimed path is stopped before the sink.
+    let counterevidence = vec![citation(&review.head, "src/middleware.ts")];
+    let hypotheses = [finding.clone()];
+    let rejection = batch(
+        &hypotheses,
+        "rejected",
+        &[],
+        &counterevidence,
+        "the global middleware enforces ownership before this handler",
+    );
+
+    let mut database = Database::open(review.repo()).expect("reopen the store");
+    let verified = database
+        .verify(review.repo(), &job.id, &token, &rejection)
+        .expect("the rejection is applied");
+    assert_eq!(
+        verified.outcomes[0].verification_status,
+        VerificationStatus::Rejected
+    );
+    let finalization = database
+        .finalization(&review.candidate.id)
+        .expect("the finalization report");
+    assert!(
+        finalization.pending.is_empty(),
+        "a rejected exploitable claim is never published: {:?}",
+        finalization.pending
+    );
+    assert!(
+        finalization.unverified.is_empty(),
+        "and it is not an undecided hypothesis either: {:?}",
+        finalization.unverified
+    );
+    assert!(finalization.triage.is_empty());
+    assert!(finalization.resolved.is_empty());
+    assert_eq!(
+        finalization.rejected_count, 1,
+        "the rejection stays counted as what it was"
+    );
+    drop(database);
+
+    let stored = stored_by_key(&path, "exploitable");
+    assert_eq!(stored.verification, "rejected");
+    assert_eq!(
+        stored.state, "open",
+        "a rejection moves the verification state and nothing else (D5)"
+    );
+}

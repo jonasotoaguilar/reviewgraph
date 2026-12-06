@@ -1,11 +1,16 @@
 //! Native contracts for the private worker tools.
 //!
-//! FR-19, FR-20, FR-23 and FR-27 fix what each worker tool accepts and what it
-//! returns. This module states those shapes once, as data, and checks a
+//! FR-19, FR-20, FR-22, FR-23 and FR-27 fix what each worker tool accepts and what
+//! it returns. This module states those shapes once, as data, and checks a
 //! JSON-shaped document against them before anything reads it: an unknown
 //! field, a missing required field, a wrong type or an empty identifier is
 //! refused with the tool and the offending field named, never ignored.
 //!
+//! A finding's dimensions are four independent fields and stay four: severity,
+//! confidence, reachability and exploitability are each read as the claim stated
+//! them, and no value is derived from another ([`validate_security_claims`] is the
+//! one place a security claim's own fields are related, and it refuses a
+//! contradiction rather than inferring a value).
 //! The role that holds a tool is not restated here. [`ToolContract::roles`]
 //! reads the existing role table in [`crate::worker`], and [`authorized_contract`]
 //! refuses a role that does not hold the tool before the caller even reads the
@@ -90,6 +95,19 @@ pub const EXPLOITABILITY: &[&str] = &[
 
 /// Blast-radius levels, from FR-22.
 pub const BLAST_LEVELS: &[&str] = &["low", "medium", "high", "unknown"];
+
+/// The exploitability classes that claim the issue can really be exploited.
+///
+/// FR-22's other three values say the opposite — `theoretical` is not claimed
+/// feasible, `unknown` is not known, `not_applicable` is no claim at all — so only
+/// these three turn a security payload into an exploitable finding.
+const EXPLOITABLE_CLASSES: &[&str] = &["trivial", "moderate", "difficult"];
+
+/// The severities of a claim whose consequence makes publishing it matter.
+///
+/// FR-22 forbids a published exploitable finding from a rejected or unreachable
+/// hypothesis; `high` and `critical` are the severities a reader acts on.
+const EXPLOITABLE_SEVERITIES: &[&str] = &["high", "critical"];
 
 /// The decisions an independent verifier may submit, from FR-23.
 pub const VERIFICATION_DECISIONS: &[&str] = &["confirmed", "rejected", "inconclusive"];
@@ -332,8 +350,13 @@ impl ToolContract {
                         "field `verdict` is `findings`, so `findings` must not be empty".to_owned(),
                     ));
                 }
+                validate_security_claims(self.tool, "findings", value("findings"))?;
+                validate_security_claims(self.tool, "operations", value("operations"))?;
                 validate_operations(self.tool, value("operations"))
             }
+            // FR-22 states the security payload of every finding, including the
+            // ones a reviewer records before it may operate on history.
+            "rg_analysis" => validate_security_claims(self.tool, "findings", value("findings")),
             // FR-23: a decision names one hypothesis or an authorized batch. An
             // explicit target that names both, or names no hypothesis at all, is
             // ambiguous, and a decision attached to the wrong hypothesis is worse
@@ -370,6 +393,11 @@ const SECURITY_FIELDS: &[Field] = &[
     required("missing_mitigation", Kind::Object(MITIGATION_FIELDS)),
     optional("path_status", Kind::Text),
     required("preconditions", Kind::Texts),
+    // FR-22 reserves `unreachable` for a justified negative conclusion within
+    // stated scope. This field states that scope and nothing else does: the blast
+    // radius states how far an impact reaches, which is a different dimension of
+    // the claim, so reading it here would make one dimension of the other.
+    optional("reachability_scope", Kind::Text),
 ];
 
 /// The bounded impact scope a finding carries, from FR-22.
@@ -865,6 +893,93 @@ fn unique_targets(tool: &str, items: &[Document<'_>]) -> Result<(), Error> {
         seen.push((target, index));
     }
     Ok(())
+}
+
+/// Refuse a security claim FR-22 does not allow, in every finding a document
+/// states.
+///
+/// The shape check has already accepted the fields and refused any name outside
+/// them; these are the two statements the security payload cannot make as it is
+/// written:
+///
+/// - `reachability: unreachable` is a justified negative conclusion *within stated
+///   scope*, so a claim that states no scope states no conclusion. The scope is
+///   `reachability_scope` and not the blast radius' own scope, which is a different
+///   dimension of the same claim.
+/// - an exploitable claim — a `high` or `critical` severity with an exploitability
+///   class that says it can be done — cannot come from a hypothesis whose own
+///   reachability says no path reaches it, because FR-22 forbids a rejected or
+///   unreachable hypothesis from becoming a published exploitable finding.
+///
+/// Nothing here relates severity to confidence or to any other dimension: FR-22
+/// keeps consequence, support, reachability and exploitability separate, so each is
+/// read exactly as the claim stated it and judged on its own.
+fn validate_security_claims(
+    tool: &str,
+    collection: &str,
+    findings: Option<&Document<'_>>,
+) -> Result<(), Error> {
+    let Some(Document::Array(items)) = findings else {
+        return Ok(());
+    };
+    for (index, item) in items.iter().enumerate() {
+        // An item that is not an object, or a security value that is not one, was
+        // already refused by the shape check with its own path.
+        let Document::Object(fields) = item else {
+            continue;
+        };
+        let Some(Document::Object(security)) = document_field(fields, "security") else {
+            continue;
+        };
+        if document_text(security, "reachability") != Some("unreachable") {
+            continue;
+        }
+        let path = indexed(collection, index);
+        let security_path = child(&path, "security");
+        if document_text(security, "reachability_scope").is_none() {
+            return Err(refuse(
+                tool,
+                format!(
+                    "field `{}` is required when `{}` is `unreachable`: FR-22 reserves that value for a justified negative conclusion within stated scope",
+                    child(&security_path, "reachability_scope"),
+                    child(&security_path, "reachability")
+                ),
+            ));
+        }
+        let severity = document_text(fields, "severity").unwrap_or_default();
+        let exploitability = document_text(security, "exploitability").unwrap_or_default();
+        if EXPLOITABLE_SEVERITIES.contains(&severity)
+            && EXPLOITABLE_CLASSES.contains(&exploitability)
+        {
+            return Err(refuse(
+                tool,
+                format!(
+                    "field `{}` is `{exploitability}` with severity `{severity}`, but FR-22 forbids an exploitable finding from a hypothesis whose reachability is `unreachable`",
+                    child(&security_path, "exploitability")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One field of an object document, when it is present.
+fn document_field<'a>(
+    fields: &'a [(&'a str, Document<'a>)],
+    name: &str,
+) -> Option<&'a Document<'a>> {
+    fields
+        .iter()
+        .find(|(field, _)| *field == name)
+        .map(|(_, value)| value)
+}
+
+/// One string field of an object document, when it is present and a string.
+fn document_text<'a>(fields: &'a [(&'a str, Document<'a>)], name: &str) -> Option<&'a str> {
+    match document_field(fields, name) {
+        Some(Document::Text(value)) => Some(value),
+        _ => None,
+    }
 }
 
 /// Refuse a value whose type or domain the contract does not accept.

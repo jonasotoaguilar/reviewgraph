@@ -12,6 +12,12 @@
 //! names the evidence it must hold, and every finding condition names evidence
 //! the record declares. And the outcomes are an explicit set: only `passed` is
 //! a pass, so `not_applicable` and `inconclusive` cannot be read as one.
+//!
+//! One prompt belongs to no lens: the independent verifier of FR-23 challenges a
+//! hypothesis from any lens, so no check record could own its instructions. It is
+//! derived from the verification contract in [`crate::verify::verifier_prompt`]
+//! and carries [`version`], the same label the lens manifests and prompts carry, so
+//! a stored verifier prompt names the catalog beside it.
 
 use crate::contract::LENSES;
 use crate::paths::PathKind;
