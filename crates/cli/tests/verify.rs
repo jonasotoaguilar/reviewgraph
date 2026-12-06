@@ -2105,3 +2105,38 @@ fn a_runtime_request_never_reads_a_decision_document() {
     );
     assert_eq!(stored_verification(&database, &fixture.finding), "pending");
 }
+
+/// A runtime batch that conflicts on a decided member refuses the whole call,
+/// including the fresh member listed before it.
+#[test]
+fn runtime_batch_conflict_keeps_the_fresh_member_pending() {
+    let (fixture, ids) = fixture_with(&["decided", "fresh"]);
+    let database = database_path(&fixture);
+    let source = citation(&fixture.head, "src/api.ts");
+    let first = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &decision(&ids[0], "confirmed", &[&source], &[], "r"),
+        true,
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let before = (store_hash(&database), counts(&database));
+
+    let conflict = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[ids[1].as_str(), ids[0].as_str()],
+        true,
+    );
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
+    assert!(
+        stdout(&conflict).contains("conflicting_resubmission"),
+        "the refusal names its reason: {}",
+        stdout(&conflict)
+    );
+    assert_eq!((store_hash(&database), counts(&database)), before);
+    assert_eq!(stored_verification(&database, &ids[0]), "static_verified");
+    assert_eq!(stored_verification(&database, &ids[1]), "pending");
+}
