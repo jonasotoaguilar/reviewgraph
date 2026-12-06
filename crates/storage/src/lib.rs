@@ -817,6 +817,15 @@ CREATE INDEX verification_runs_by_attempt
 /// holds is rewritten, and every repository it already stores is registered at the D5
 /// defaults. A repository created afterwards is registered when its store is opened,
 /// through the same function, so a row a person disabled is never reset.
+///
+/// This version is still unmerged and was written in place. A store created by an earlier
+/// schema-16 build advertises version 16 without `coverage_units.module_version` and
+/// `coverage_units.module_invalidated_reason`, so it never runs the `ALTER TABLE`s below
+/// and is not upgraded by this build: it must be recreated. A guard inside the migration
+/// would hide that — a store missing the columns would then look healthy while its rows
+/// hold no module facts — so the version stays as it is and the store is rebuilt instead.
+/// Opening such a store fails with [`Error::SchemaShape`], which names the missing column
+/// and that remedy.
 const MIGRATION_16: &str = "
 CREATE TABLE analysis_modules (
     repository_id INTEGER NOT NULL REFERENCES repositories (id),
@@ -871,6 +880,18 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_14,
     MIGRATION_15,
     MIGRATION_16,
+];
+
+/// The columns this build reads and writes at [`SCHEMA_VERSION`].
+///
+/// A column a migration adds in place while its version is unmerged is named here
+/// once: a store an earlier build of that version created advertises the version
+/// without the column, so the version alone does not say what the store holds.
+/// [`check_shape`] reads this at open, and a missing part is reported there instead of
+/// by the first query that reads it.
+const REQUIRED_COLUMNS: [(&str, &str); 2] = [
+    ("coverage_units", "module_version"),
+    ("coverage_units", "module_invalidated_reason"),
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -1373,6 +1394,18 @@ pub enum Staleness {
         /// The version the engine declares now.
         declared: u32,
     },
+    /// The judgement predates the module facts this store records.
+    ///
+    /// A unit written before the store kept the module version it was judged under has
+    /// no recorded fact to compare, and an unknown version is not a current one: nothing
+    /// says which analyzer read the change, so the check has to be judged again (D7). A
+    /// later fact recorded on the unit itself — an invalidation — is reported as
+    /// [`Staleness::ModuleInvalidated`] instead, because it says more than the absence
+    /// does.
+    ModuleUntracked {
+        /// The module that owns the judged check.
+        module: String,
+    },
     /// The module that owns the judged check does not stand behind a completed run.
     ///
     /// It is `skipped` because a person disabled it, or `stale` because it was disabled
@@ -1415,6 +1448,9 @@ impl Staleness {
                 declared,
             } => format!(
                 "the `{module}` module version changed: version {declared} is declared, {recorded} was recorded"
+            ),
+            Staleness::ModuleUntracked { module } => format!(
+                "the unit predates the module facts: the `{module}` module version it was judged under was not recorded"
             ),
             Staleness::ModuleInvalidated {
                 module,
@@ -1548,6 +1584,22 @@ pub struct ModuleChange {
     pub module: ModuleResult,
     /// True when the write moved the row; a repeat of the stored state writes nothing.
     pub changed: bool,
+}
+
+/// One native analysis module as one candidate's report has to state it.
+///
+/// [`Database::analysis`] answers for the repository: it is the setting view, and what it
+/// reports is the newest judgement any candidate made. A report about one candidate must
+/// not claim another candidate's verdict, so [`Database::candidate_analysis`] states the
+/// verdict this candidate holds and carries the repository's own result beside it instead
+/// of in place of it: a module that failed or went stale elsewhere stays visible without
+/// being read as this candidate's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateAnalysis {
+    /// The verdict this candidate holds, derived from its own judgements.
+    pub candidate: ModuleResult,
+    /// The repository-wide result of the same module, as [`Database::analysis`] derives it.
+    pub repository: ModuleResult,
 }
 
 /// What one native analysis module did at one candidate's pinned commit.
@@ -2306,7 +2358,7 @@ impl Database {
         let path = directory.join(DATABASE_FILE);
 
         let mut connection = retrying(|| connect(&path))?;
-        migrate(&mut connection)?;
+        migrate(&mut connection, &path)?;
         let repository = upsert_repository(&mut connection, &common_dir)?;
         ensure_modules(&connection, repository.id)?;
         Ok(Self {
@@ -2377,7 +2429,7 @@ impl Database {
         create_owner_only(&directory)?;
         let path = directory.join(DATABASE_FILE);
         let mut connection = connect_with(&path, HOOK_BUSY_TIMEOUT)?;
-        migrate(&mut connection)?;
+        migrate(&mut connection, &path)?;
         let repository = upsert_repository(&mut connection, &common_dir)?;
         ensure_modules(&connection, repository.id)?;
         Ok(Self {
@@ -4454,6 +4506,54 @@ impl Database {
                 ));
             }
             results.push(result);
+        }
+        Ok(results)
+    }
+
+    /// Every native analysis module's result as it stands for one candidate, in module
+    /// order, with the repository's own result beside each one.
+    ///
+    /// [`Self::analysis`] answers for the repository and is the setting view; a report
+    /// about one candidate must not claim another candidate's verdict. The registry says
+    /// which result a module last recorded but not which candidate produced it, so the
+    /// candidate's verdict is derived from that candidate's own judgements instead: the
+    /// coverage units of the checks the module owns. [`Self::coverage_state`] already
+    /// derives whether each of them still describes the candidate's pinned head, so that
+    /// derivation is reused here rather than repeated (D7).
+    ///
+    /// Enablement, the recorded module version and whether this build ships an analyzer
+    /// are repository facts and are the same for every candidate, so they keep the status
+    /// [`native::result`] gives them: a disabled module is `skipped` whatever an earlier
+    /// run concluded, and a recorded version that moved is `stale`. Everything else the
+    /// registry holds is a result some candidate produced:
+    ///
+    /// - a candidate whose own judgement still stands is `completed`;
+    /// - a candidate whose judgement does not is `stale`, with the reason its unit states;
+    /// - a candidate no judgement names is `unsupported`, and says so. No column
+    ///   attributes a `failed` or `unsupported` run to a candidate, and such a run records
+    ///   no judgement, so the repository result carried beside it — which
+    ///   [`Self::analysis`] reports — is what keeps such a run visible (D1, S2).
+    ///
+    /// A module that owns several checks is `stale` when any of the candidate's
+    /// judgements of them is, and `completed` only when every one still stands: a module
+    /// does not stand behind a set of judgements one of which has moved. The reason names
+    /// the first of them in catalog order, so it is stable between reads.
+    pub fn candidate_analysis(&self, candidate: &str) -> Result<Vec<CandidateAnalysis>, Error> {
+        // Read the candidate's own coverage first: that is what validates the candidate
+        // and derives each unit's state.
+        let units = self.coverage_state(candidate)?;
+        let recorded = recorded_modules(&self.connection, self.repository.id)?;
+        let repository = self.analysis()?;
+        let mut results = Vec::with_capacity(native::MODULES.len());
+        for (definition, repository) in native::MODULES.iter().zip(repository) {
+            let state = recorded
+                .get(definition.id().as_str())
+                .cloned()
+                .unwrap_or_else(|| ModuleState::unrecorded(definition));
+            results.push(CandidateAnalysis {
+                candidate: candidate_module_result(definition, &state, &units),
+                repository,
+            });
         }
         Ok(results)
     }
@@ -7230,8 +7330,9 @@ fn connect_with(path: &Path, busy_timeout: Duration) -> Result<Connection, Error
 }
 
 /// Apply every forward migration this build knows, recording the version so a
-/// second open of the same database is a no-op.
-fn migrate(connection: &mut Connection) -> Result<(), Error> {
+/// second open of the same database is a no-op, and check that the store has the
+/// shape this build reads at that version.
+fn migrate(connection: &mut Connection, path: &Path) -> Result<(), Error> {
     // The version read, every pending migration and the version bump happen in
     // one immediate transaction. Splitting the read from the apply lets a
     // concurrent opener read the same version and apply the same step twice,
@@ -7249,6 +7350,35 @@ fn migrate(connection: &mut Connection) -> Result<(), Error> {
         transaction.pragma_update(None, "user_version", index as i64 + 1)?;
     }
     transaction.commit()?;
+    // The recorded version says which migrations ran, not what the store holds: an
+    // unmerged version is written in place, so a store an earlier build of it created
+    // records this version and lacks what that version added. Refusing it here is what
+    // makes every command that opens the store state the remedy, instead of the first
+    // query that reads the missing part failing as a SQL error.
+    check_shape(connection, path)
+}
+
+/// Check that the store has the shape this build reads at the version it records.
+///
+/// The check reads one list ([`REQUIRED_COLUMNS`]) instead of every command guarding
+/// its own query, so a further in-place addition is declared there once. It writes
+/// nothing: a store that fails it is reported as [`Error::SchemaShape`], naming the
+/// missing column, the version the store claims and the file to recreate.
+fn check_shape(connection: &Connection, path: &Path) -> Result<(), Error> {
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    for (table, column) in REQUIRED_COLUMNS {
+        let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !names.iter().any(|name| name == column) {
+            return Err(Error::SchemaShape {
+                missing: format!("{table}.{column}"),
+                version,
+                path: path.to_path_buf(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -7334,6 +7464,64 @@ fn invalidate_module_units(
     }
     connection.execute(&statement, values.as_slice())?;
     Ok(())
+}
+
+/// What one module reports for one candidate, from the state its repository recorded and
+/// the judgements that candidate itself holds.
+///
+/// The repository facts keep the status [`native::result`] gives them, because they are
+/// the same for every candidate (D5, D7). What is left is the result some candidate
+/// produced, and the registry does not say which one, so it is replaced by the verdict
+/// this candidate's own units hold — [`Database::candidate_analysis`] states why.
+fn candidate_module_result(
+    definition: &native::ModuleDefinition,
+    state: &ModuleState,
+    units: &[CoverageUnit],
+) -> ModuleResult {
+    let mut result = native::result(definition, state);
+    if !state.enabled || state.version != definition.version() || !definition.has_analyzer() {
+        return result;
+    }
+    let mut judged: Vec<&CoverageUnit> = units
+        .iter()
+        .filter(|unit| definition.checks().contains(&unit.judgement.check.as_str()))
+        .filter(|unit| unit.judgement.outcome.is_some())
+        .collect();
+    judged.sort_by(|left, right| left.judgement.check.cmp(&right.judgement.check));
+    let Some(first) = judged.first() else {
+        // This candidate holds no judgement, and an absent judgement is never a completed
+        // run (D1).
+        result.status = ModuleStatus::Unsupported;
+        result.reason = Some(format!(
+            "module `{}` holds no judgement for this candidate yet",
+            definition.id().as_str()
+        ));
+        return result;
+    };
+    if let Some(stale) = judged
+        .iter()
+        .find(|unit| unit.state == CoverageState::Stale)
+    {
+        let staleness = stale.staleness.as_ref().expect("a stale unit states why");
+        result.status = ModuleStatus::Stale;
+        result.reason = Some(format!(
+            "the judgement of `{}` in this candidate is stale: {}",
+            stale.judgement.check,
+            staleness.message()
+        ));
+        return result;
+    }
+    result.status = ModuleStatus::Completed;
+    result.reason = Some(format!(
+        "the judgement of `{}` in this candidate is current (outcome `{}`)",
+        first.judgement.check,
+        first
+            .judgement
+            .outcome
+            .map(Outcome::as_str)
+            .unwrap_or("unreviewed")
+    ));
+    result
 }
 
 /// The module states this repository recorded, keyed by module identifier.
@@ -9107,10 +9295,13 @@ fn coverage_staleness(
                 reason,
             }));
         }
-        // A unit recorded before the store kept the version it was judged under falls
-        // back to the version the registry recorded for the module, which is the only
-        // evidence such a row has.
-        let judged = judgement.module_version.unwrap_or(state.version);
+        // A unit records the module version it was judged under, and a unit written
+        // before the store kept that fact has none. An unknown version is not a current
+        // one: nothing says which analyzer judged it, so it is judged again rather than
+        // read as current through the version the registry happens to hold now.
+        let Some(judged) = judgement.module_version else {
+            return Ok(Some(Staleness::ModuleUntracked { module }));
+        };
         if judged != definition.version() {
             return Ok(Some(Staleness::ModuleVersion {
                 module,

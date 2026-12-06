@@ -1653,6 +1653,9 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
     let findings = database
         .finalization(&candidate.id)
         .map_err(candidate_failure)?;
+    let analysis = database
+        .candidate_analysis(&candidate.id)
+        .map_err(candidate_failure)?;
 
     Ok(CloseReport {
         repository: path_text(database.repository().common_dir()),
@@ -1663,12 +1666,7 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
             .map(FinalizationCoverageReport::from)
             .collect(),
         findings: FindingsReport::new(&database, findings),
-        analysis: database
-            .analysis()
-            .map_err(candidate_failure)?
-            .iter()
-            .map(NativeModuleReport::from)
-            .collect(),
+        analysis: analysis.iter().map(CloseModuleReport::from).collect(),
     })
 }
 
@@ -2986,11 +2984,19 @@ fn print_module_human(module: &NativeModuleReport) {
 /// The native analysis section a closed candidate's report carries.
 ///
 /// Every module is listed, whatever its status: a module that did not run is visible
-/// here instead of being implied clean by its absence (S2, D1).
-fn print_close_analysis_human(modules: &[NativeModuleReport]) {
+/// here instead of being implied clean by its absence (S2, D1). Each line states this
+/// candidate's verdict, and the repository's result is printed beneath it only when the
+/// two differ, so a reader can tell the two apart instead of reading one as the other.
+fn print_close_analysis_human(modules: &[CloseModuleReport]) {
     println!("analysis {} modules", modules.len());
     for module in modules {
-        print_module_human(module);
+        print_module_human(&module.module);
+        if module.repository.status != module.module.status {
+            println!("    repository {}", module.repository.status);
+            if let Some(reason) = &module.repository.reason {
+                println!("      reason {reason}");
+            }
+        }
     }
 }
 
@@ -3694,8 +3700,43 @@ struct CloseReport {
     coverage: Vec<FinalizationCoverageReport>,
     findings: FindingsReport,
     /// One row per native analysis module. Every module is listed, so a module that
-    /// did not run is visible instead of implied clean (S2, D1).
-    analysis: Vec<NativeModuleReport>,
+    /// did not run is visible instead of implied clean (S2, D1). Each row states this
+    /// candidate's verdict, never another candidate's.
+    analysis: Vec<CloseModuleReport>,
+}
+
+/// One module in a close report: this candidate's verdict and, beside it, the
+/// repository's own result.
+///
+/// The flattened part is the module as this candidate's report has to state it, and it
+/// never carries another candidate's verdict. `repository` is the result `analysis status`
+/// shows for the repository, stated beside it rather than instead of it, so a module that
+/// failed or went stale elsewhere stays visible without being read as this candidate's
+/// (S2, D1).
+#[derive(Serialize)]
+struct CloseModuleReport {
+    #[serde(flatten)]
+    module: NativeModuleReport,
+    repository: ModuleOutcomeReport,
+}
+
+/// What a module reports for the repository as a whole, beside one candidate's verdict.
+#[derive(Serialize)]
+struct ModuleOutcomeReport {
+    status: &'static str,
+    reason: Option<String>,
+}
+
+impl From<&reviewgraph_storage::CandidateAnalysis> for CloseModuleReport {
+    fn from(analysis: &reviewgraph_storage::CandidateAnalysis) -> Self {
+        Self {
+            module: NativeModuleReport::from(&analysis.candidate),
+            repository: ModuleOutcomeReport {
+                status: analysis.repository.status.as_str(),
+                reason: analysis.repository.reason.clone(),
+            },
+        }
+    }
 }
 
 /// One check's coverage in a finalization report.

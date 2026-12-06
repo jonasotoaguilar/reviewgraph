@@ -1877,3 +1877,360 @@ fn a_run_in_another_candidate_does_not_revive_an_invalidated_judgement() {
         "A's re-judgement says nothing about B"
     );
 }
+
+/// One module's result as it stands for one candidate, with the repository's beside it.
+fn candidate_module(
+    database: &Database,
+    candidate: &str,
+    module: ModuleId,
+) -> reviewgraph_storage::CandidateAnalysis {
+    database
+        .candidate_analysis(candidate)
+        .expect("read the candidate's module results")
+        .into_iter()
+        .find(|result| result.candidate.module == module)
+        .unwrap_or_else(|| panic!("`{}` is reported", module.as_str()))
+}
+
+#[test]
+fn a_candidate_report_states_its_own_verdict_after_another_candidate_runs() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+
+    let runs = database.run_analysis(&fixture.a.id).expect("run A");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "A's change carries a credential"
+    );
+    database
+        .set_module_enabled("secrets", false)
+        .expect("disable the module");
+    database
+        .set_module_enabled("secrets", true)
+        .expect("enable the module");
+    database.run_analysis(&fixture.b.id).expect("run B");
+
+    let a = candidate_module(&database, &fixture.a.id, ModuleId::Secrets);
+    assert_eq!(
+        a.candidate.status,
+        ModuleStatus::Stale,
+        "A's own judgement is what the disable invalidated, and no run since judged A"
+    );
+    let reason = a
+        .candidate
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("disabled"), "{reason}");
+    assert_eq!(
+        a.repository.status,
+        ModuleStatus::Completed,
+        "the repository's newest judgement is B's, and it is stated beside A's verdict instead \
+         of in place of it"
+    );
+
+    let b = candidate_module(&database, &fixture.b.id, ModuleId::Secrets);
+    assert_eq!(b.candidate.status, ModuleStatus::Completed);
+    assert_eq!(b.repository.status, ModuleStatus::Completed);
+}
+
+#[test]
+fn a_candidate_nothing_judged_holds_no_completed_run_of_its_own() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database.run_analysis(&fixture.b.id).expect("run B");
+
+    // A third candidate from the same base that no run judged, opened while the run's
+    // candidate is still open.
+    let base = git(fixture.repo(), &["rev-parse", "HEAD~1"])
+        .trim()
+        .to_owned();
+    git(fixture.repo(), &["checkout", "-q", "-b", "feat/c"]);
+    write(
+        fixture.repo(),
+        "lib.ts",
+        "export function value() { return 7; }\n",
+    );
+    commit(fixture.repo(), "an unjudged change");
+    let unjudged = database
+        .open_candidate(
+            fixture.repo(),
+            &OpenCandidate {
+                base: &base,
+                branch: Some("feat/c"),
+                intent: None,
+            },
+        )
+        .expect("open the third candidate");
+
+    let c = candidate_module(&database, &unjudged.id, ModuleId::Secrets);
+    assert_eq!(
+        c.candidate.status,
+        ModuleStatus::Unsupported,
+        "no run judged this candidate, so no completed run is claimed for it"
+    );
+    let reason = c
+        .candidate
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(reason.contains("this candidate"), "{reason}");
+    assert_eq!(
+        c.repository.status,
+        ModuleStatus::Completed,
+        "the repository's own result is what B recorded, stated beside nothing of C's"
+    );
+}
+
+#[test]
+fn a_failed_result_stays_visible_without_becoming_the_candidates_verdict() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .record_analysis_result(
+            "secrets",
+            "failed",
+            Some("the committed-tree reader failed"),
+        )
+        .expect("record a failed result");
+
+    // A failed run records no judgement, so nothing attributes it to B. It is still the
+    // repository's result and stays visible beside B's verdict instead of vanishing (S2,
+    // D1).
+    let b = candidate_module(&database, &fixture.b.id, ModuleId::Secrets);
+    assert_eq!(b.candidate.status, ModuleStatus::Unsupported);
+    let reason = b
+        .candidate
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(reason.contains("this candidate"), "{reason}");
+    assert_eq!(b.repository.status, ModuleStatus::Failed);
+    assert_eq!(
+        b.repository.reason.as_deref(),
+        Some("the committed-tree reader failed")
+    );
+}
+
+#[test]
+fn a_unit_that_predates_the_module_facts_is_stale_until_it_is_judged_again() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let submission = CoverageSubmission {
+        outcome: "inconclusive",
+        evidence: &[],
+        reason: None,
+        missing: Some("the scan needs a credential rule set this build does not ship"),
+        historical: false,
+    };
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "security/secret_exposure",
+            &fixture.head,
+            submission,
+        )
+        .expect("record a judgement of a module-owned check");
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.candidate.id).state,
+        CoverageState::Current,
+        "a judgement that recorded the module version it was made under reads as before"
+    );
+    let path = database.path().to_path_buf();
+
+    // A store upgraded from schema fifteen holds the unit without the module facts this
+    // version keeps there: the row is exactly what a judgement made before them holds.
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "UPDATE coverage_units SET module_version = NULL
+              WHERE check_id = 'security/secret_exposure';",
+        )
+        .expect("drop the recorded module facts");
+    drop(connection);
+
+    let unit = secret_exposure_unit(&database, &fixture.candidate.id);
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "a unit that predates the module facts is not a current judgement: {:?}",
+        unit.staleness
+    );
+    match unit.staleness.as_ref().expect("a stale unit states why") {
+        Staleness::ModuleUntracked { module } => assert_eq!(module, "secrets"),
+        other => panic!("the unit is stale because it predates the facts, not {other:?}"),
+    }
+    let message = unit.staleness.as_ref().expect("stale").message();
+    assert!(message.contains("predates"), "{message}");
+    assert!(message.contains("secrets"), "{message}");
+
+    // The next judgement of the unit records the facts again and stands.
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "security/secret_exposure",
+            &fixture.head,
+            submission,
+        )
+        .expect("judge the check again");
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.candidate.id).state,
+        CoverageState::Current,
+        "a later judgement records the module facts and stands"
+    );
+}
+
+/// Rewind a store this build just wrote to the shape an earlier build of the same
+/// schema version left behind.
+///
+/// Schema sixteen was written in place while it was unmerged, so a store created by an
+/// earlier build advertises sixteen and lacks the module columns this build adds to
+/// `coverage_units`. That build is not in this tree, so the rewind is the store this
+/// build just wrote with exactly those two columns removed.
+fn rewind_to_an_earlier_build_of_sixteen(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "ALTER TABLE coverage_units DROP COLUMN module_version;
+             ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             PRAGMA user_version = 16;",
+        )
+        .expect("rewind the store to the shape an earlier build wrote");
+}
+
+/// Rewind a store this build just wrote to the one the previous version left behind.
+fn rewind_to_schema_fifteen(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "DROP TABLE analysis_modules;
+             ALTER TABLE coverage_units DROP COLUMN module_version;
+             ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             PRAGMA user_version = 15;",
+        )
+        .expect("rewind the schema to version fifteen");
+}
+
+#[test]
+fn a_store_from_an_earlier_build_of_sixteen_is_refused_at_open_with_the_remedy() {
+    let fixture = fixture();
+    let path = {
+        let database = Database::open(fixture.repo()).expect("open store");
+        database.path().to_path_buf()
+    };
+    rewind_to_an_earlier_build_of_sixteen(&path);
+    assert_eq!(
+        schema_version(&path),
+        16,
+        "the fixture is what an earlier build of schema sixteen advertises"
+    );
+
+    // The refusal is the store's own, raised while it opens: no command's query runs,
+    // so no SQL failure is what a later reader has to interpret.
+    let error = match Database::open(fixture.repo()) {
+        Ok(_) => panic!("a store missing a column this build reads opened"),
+        Err(error) => error,
+    };
+    let (missing, version, named) = match &error {
+        Error::SchemaShape {
+            missing,
+            version,
+            path,
+        } => (missing.clone(), *version, path.clone()),
+        other => panic!("the refusal is the store's shape, not {other:?}"),
+    };
+    assert_eq!(
+        missing, "coverage_units.module_version",
+        "the missing column is named as the table and column a reader has to find"
+    );
+    assert_eq!(
+        version, 16,
+        "the version the store claims is named, not the version this build writes"
+    );
+    assert_eq!(named, path, "the store that has to be recreated is named");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("coverage_units.module_version"),
+        "the message names the missing column: {message}"
+    );
+    assert!(
+        message.contains("schema version 16"),
+        "the message names the version the store claims: {message}"
+    );
+    assert!(
+        message.contains("recreated"),
+        "the message states the remedy: {message}"
+    );
+    assert!(
+        message.contains("deleting"),
+        "the remedy says what recreating means: {message}"
+    );
+    assert!(
+        message.contains("derived"),
+        "the remedy says why deleting it loses nothing the repository cannot rebuild: {message}"
+    );
+
+    // The refusal wrote nothing: the store still claims sixteen and still lacks the
+    // column, so a second attempt reports the same thing instead of a half-upgrade.
+    assert_eq!(schema_version(&path), 16);
+    assert!(
+        matches!(
+            Database::open(fixture.repo()),
+            Err(Error::SchemaShape { .. })
+        ),
+        "a second open is refused the same way"
+    );
+}
+
+#[test]
+fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
+    let fresh = fixture();
+    let database = Database::open(fresh.repo()).expect("a fresh store opens");
+    assert_eq!(schema_version(database.path()), 16);
+    assert!(
+        database
+            .coverage_state(&fresh.candidate.id)
+            .expect("read a fresh candidate's coverage")
+            .is_empty(),
+        "a fresh store carries no judgement yet"
+    );
+    drop(database);
+
+    // A store from the previous version upgrades in place, and the shape check has to
+    // leave that path alone.
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .record_coverage(
+            &fixture.candidate.id,
+            "resilience/slo_compliance",
+            &fixture.head,
+            CoverageSubmission {
+                outcome: "inconclusive",
+                evidence: &[],
+                reason: None,
+                missing: Some("the repository declares no SLO definition"),
+                historical: false,
+            },
+        )
+        .expect("record one judgement");
+    let path = database.path().to_path_buf();
+    drop(database);
+    rewind_to_schema_fifteen(&path);
+    assert_eq!(schema_version(&path), 15, "the fixture is schema fifteen");
+
+    let database = Database::open(fixture.repo()).expect("a schema fifteen store opens");
+    assert_eq!(schema_version(&path), 16, "the store is upgraded in place");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the upgraded store's coverage");
+    assert_eq!(
+        units.len(),
+        1,
+        "the judgement the fifteen store held is read"
+    );
+    assert_eq!(units[0].judgement.check, "resilience/slo_compliance");
+}

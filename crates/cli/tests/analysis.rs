@@ -360,7 +360,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
         );
     }
     assert!(
-        text.contains("reason module `secrets` has not run for this repository yet"),
+        text.contains("reason module `secrets` holds no judgement for this candidate yet"),
         "{text}"
     );
 }
@@ -733,9 +733,17 @@ fn a_credential_in_the_change_is_reported_redacted_and_never_stored_or_printed()
     assert!(
         analysis["reason"]
             .as_str()
-            .expect("a completed module states its counts")
-            .contains("2 finding(s)"),
+            .expect("a completed module states what its judgement is")
+            .contains("security/secret_exposure"),
         "{analysis}"
+    );
+    assert!(
+        analysis["repository"]["reason"]
+            .as_str()
+            .expect("the repository's result states its counts")
+            .contains("2 finding(s)"),
+        "the scope the run read stays in the close report beside the candidate's verdict: \
+         {analysis}"
     );
 
     // D3: the value appears in no stored row, in no byte of the store and in no
@@ -1354,4 +1362,167 @@ fn a_run_in_another_candidate_leaves_the_invalidated_candidate_stale() {
     assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
     assert_eq!(coverage_state_of(repo, &fixture.a).0, "current");
     assert_eq!(coverage_state_of(repo, &fixture.b).0, "current");
+}
+
+/// One module row of a close report, by module id.
+fn close_module(report: &Value, module: &str) -> Value {
+    report["data"]["analysis"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no module section: {report}"))
+        .iter()
+        .find(|row| row["module"] == module)
+        .unwrap_or_else(|| panic!("`{module}` is reported: {report}"))
+        .clone()
+}
+
+#[test]
+fn a_close_report_states_the_candidate_it_closes_and_not_another_candidates_result() {
+    let fixture = two_candidates();
+    let repo = fixture.repo();
+
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let disabled = run(repo, &["analysis", "disable", "secrets", "--json"]);
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    let enabled = run(repo, &["analysis", "enable", "secrets", "--json"]);
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    // A clean candidate on another branch from the same base, judged afterwards: its
+    // judgement is the repository's newest one, and it says nothing about A.
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.b, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+
+    // A closes only once B has run, because both builds refuse to run analysis on a
+    // closed candidate.
+    let closed = run(
+        repo,
+        &["candidate", "close", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    let secrets = close_module(&closed, "secrets");
+    assert_eq!(
+        secrets["status"], "stale",
+        "A's own judgement is what the disable invalidated, and B's run judges nothing of \
+         A's: {secrets}"
+    );
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("a stale module states why");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(
+        reason.contains("disabled"),
+        "the reason names the disablement: {reason}"
+    );
+    assert_eq!(
+        secrets["repository"]["status"], "completed",
+        "the repository's own result is stated beside A's verdict, not claimed for A: {secrets}"
+    );
+
+    let human = run(repo, &["candidate", "close", "--candidate", &fixture.a]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("  secrets enabled (default) version 4 status stale"),
+        "{text}"
+    );
+    assert!(text.contains("    repository completed"), "{text}");
+
+    let closed = run(
+        repo,
+        &["candidate", "close", "--candidate", &fixture.b, "--json"],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    assert_eq!(
+        close_module(&closed, "secrets")["status"],
+        "completed",
+        "B was judged by the run in B"
+    );
+}
+
+#[test]
+fn a_store_from_an_earlier_build_of_sixteen_is_refused_with_the_remedy_not_a_sql_error() {
+    let fixture = fixture();
+    let db = database(&fixture);
+    let recorded = run(
+        fixture.repo(),
+        &[
+            "coverage",
+            "record",
+            "--candidate",
+            &fixture.candidate,
+            "--check",
+            "resilience/slo_compliance",
+            "--outcome",
+            "inconclusive",
+            "--commit",
+            &fixture.head,
+            "--missing",
+            "the repository declares no SLO definition",
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    // The shape an earlier build of schema sixteen left behind: the version this build
+    // expects, without the module columns on the unit.
+    let connection = rusqlite::Connection::open(&db).expect("open the store directly");
+    connection
+        .execute_batch(
+            "ALTER TABLE coverage_units DROP COLUMN module_version;
+             ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             PRAGMA user_version = 16;",
+        )
+        .expect("rewind the store to the shape an earlier build wrote");
+    drop(connection);
+    checkpoint(&db);
+    let before = fs::read(&db).expect("read the store");
+
+    let refused = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    let after = fs::read(&db).expect("read the store");
+
+    assert_eq!(
+        refused.status.code(),
+        Some(5),
+        "a store that cannot be opened is a runtime failure: {}",
+        stderr(&refused)
+    );
+    let refused = envelope(&refused);
+    assert_eq!(refused["ok"], false);
+    assert_eq!(
+        refused["error"]["kind"], "runtime_failure",
+        "the store's own unopenable class, not a coverage failure: {refused}"
+    );
+    let message = refused["error"]["message"]
+        .as_str()
+        .expect("the refusal states why");
+    assert!(
+        message.contains("coverage_units.module_version"),
+        "the refusal names the missing column: {message}"
+    );
+    assert!(
+        message.contains("schema version 16"),
+        "the refusal names the version the store claims: {message}"
+    );
+    assert!(
+        message.contains("recreated") && message.contains("deleting"),
+        "the refusal states the remedy a person can act on: {message}"
+    );
+    assert!(
+        !message.contains("no such column"),
+        "the store is refused while it opens, not by a SQL error deep in a query: {message}"
+    );
+    assert_eq!(
+        before, after,
+        "the refusal wrote nothing to the store it could not open"
+    );
 }

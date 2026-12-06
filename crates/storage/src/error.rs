@@ -37,6 +37,22 @@ pub enum Error {
         /// The version this build writes.
         supported: u32,
     },
+    /// A stored database claims this build's schema version without the shape it
+    /// requires, so it cannot be used and cannot be upgraded.
+    ///
+    /// A version that is still unmerged is written in place, so a store an earlier
+    /// build of that same version created never runs the migration that added what
+    /// this build reads. Reporting it as a missing shape, while the store opens,
+    /// states the remedy a person can act on instead of leaving the first query that
+    /// reads the shape to fail as a SQL error.
+    SchemaShape {
+        /// The required column the store does not have, as `table.column`.
+        missing: String,
+        /// The schema version the store records in `user_version`.
+        version: i64,
+        /// The store file that has to be recreated.
+        path: PathBuf,
+    },
     /// `HEAD` is detached, so no branch exists to bind.
     DetachedHead,
     /// The bound branch does not resolve to a commit in the repository.
@@ -325,6 +341,19 @@ impl fmt::Display for Error {
             Self::UnsupportedSchema { found, supported } => write!(
                 formatter,
                 "database schema version {found} is newer than the supported version {supported}"
+            ),
+            Self::SchemaShape {
+                missing,
+                version,
+                path,
+            } => write!(
+                formatter,
+                "the store at `{}` records schema version {version} but is missing `{missing}`; \
+                 a store created by an earlier build of schema {version} is not upgraded and \
+                 must be recreated: it is a file under this repository's Git directory, and the \
+                 data it holds is derived, so recreating it means deleting that file and letting \
+                 the next command create it again",
+                path.display()
             ),
             Self::DetachedHead => write!(
                 formatter,
