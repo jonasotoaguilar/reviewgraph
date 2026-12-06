@@ -313,6 +313,21 @@ const SLO_WORDS: &[&str] = &[
 /// starts and ends at a non-alphanumeric character, and a plural or a continuation
 /// suffix ends it too: `migrations` names `migration`, while `middle` does not name
 /// `ddl`.
+/// Whether `path` is source code by the extension list [`path_kinds`] classifies with.
+///
+/// Source code is the one thing the data fallback leaves alone, so this is what keeps
+/// a reviewed source file out of every other kind. A test file is source code too: the
+/// kinds a check declares are what decide whether its fixtures count as evidence.
+pub fn is_source_code(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension)
+        .unwrap_or_default();
+    SOURCE_EXTENSIONS.contains(&extension)
+}
+
 pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
     let lower = path.to_ascii_lowercase();
     let mut parts: Vec<&str> = lower.split('/').collect();

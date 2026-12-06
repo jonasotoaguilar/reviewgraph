@@ -971,6 +971,25 @@ pub fn known(check: &str) -> bool {
     get(check).is_some()
 }
 
+/// The labels a submission has to name for one record, in declaration order.
+///
+/// Each `evidence_required` entry is one requirement and is its own label, so a
+/// submission satisfies it by naming that label. Some entries state alternatives in
+/// their description — `migration-write-path` (a migration or a write path), `inverse`
+/// (an inverse or its absence) and `benchmark-measurement` (a benchmark, a
+/// measurement, or an explicit statement that none is present) — but every one of
+/// those alternatives is a form of that one label, submitted under it, so the entry
+/// stays one requirement. Nothing in this catalog declares an entry another label
+/// satisfies, which is why the record's own entries are the whole mapping: the
+/// requirement cannot drift from what the reviewer is asked to show.
+pub fn required_evidence(record: &CheckRecord) -> Vec<&'static str> {
+    record
+        .evidence_required
+        .iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
 /// The finding condition every v1 check shares.
 const V1_FINDING: &str = "the named evidence shows the defect the purpose states; style preference, a pattern's presence, a metric alone or a file name is not the finding";
 

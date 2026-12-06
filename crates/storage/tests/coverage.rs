@@ -11,10 +11,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use reviewgraph_core::catalog::{self, Observation, Outcome};
+use reviewgraph_core::contract::Document;
 use reviewgraph_core::route::{DeclaredObservation, ReviewSelection, RoutingPlan};
 use reviewgraph_storage::{
-    Candidate, Claim, CoverageState, Database, Error, Job, OpenCandidate, RecordedCoverage,
-    Staleness, database_path,
+    Candidate, Claim, CoverageState, CoverageSubmission, Database, Error, Finding, Job, NewFinding,
+    OpenCandidate, RecordedCoverage, Staleness, database_path,
 };
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -171,14 +172,69 @@ fn record(
     evidence: &[&str],
     historical: bool,
 ) -> Result<RecordedCoverage, Error> {
+    submit(
+        database, fixture, check, commit, outcome, evidence, None, None, historical,
+    )
+}
+
+/// Record a submission that also states the non-pass detail its outcome needs.
+///
+/// `reason` is what a `not_applicable` check states, `missing` what an
+/// `inconclusive` one is missing; both are refused when the outcome needs them and
+/// they are blank.
+#[allow(clippy::too_many_arguments)]
+fn submit(
+    database: &mut Database,
+    fixture: &Fixture,
+    check: &str,
+    commit: &str,
+    outcome: &str,
+    evidence: &[&str],
+    reason: Option<&str>,
+    missing: Option<&str>,
+    historical: bool,
+) -> Result<RecordedCoverage, Error> {
     database.record_coverage(
         &fixture.candidate.id,
         check,
         commit,
-        outcome,
-        evidence,
-        historical,
+        CoverageSubmission {
+            outcome,
+            evidence,
+            reason,
+            missing,
+            historical,
+        },
     )
+}
+
+/// Store one finding of the fixture's candidate at `commit`, so a `failed` outcome
+/// has the finding FR-28 requires behind it.
+fn seed_finding(database: &mut Database, fixture: &Fixture, commit: &str, key: &str) -> Finding {
+    let scope = "lib.ts#value";
+    let title = format!("{key} finding");
+    let detail = format!("evidence for {key}");
+    let fingerprint = format!("fingerprint-{key}");
+    database
+        .record_finding(&NewFinding {
+            candidate: &fixture.candidate.id,
+            deduplication_key: key,
+            state: "open",
+            first_seen_commit: commit,
+            evidence_fingerprint: &fingerprint,
+            title: &title,
+            detail: &detail,
+            symbols: &[scope],
+        })
+        .expect("record the finding")
+}
+
+/// Every evidence name the check's record declares.
+///
+/// A claim names the whole set its check's row states, so a fixture that judges an
+/// arbitrary check uses what that check's row actually requires.
+fn declared_evidence(check: &str) -> Vec<&'static str> {
+    catalog::required_evidence(catalog::get(check).expect("the check is in the catalog"))
 }
 
 fn state_of<'a>(
@@ -286,13 +342,15 @@ fn a_judgement_at_the_pinned_head_is_current_and_records_its_dependencies() {
     );
 
     // A file-scoped check records the changed file and no symbol.
-    let file_scoped = record(
+    let file_scoped = submit(
         &mut database,
         &fixture,
         "security/crypto",
         &fixture.head,
         "not_applicable",
         &[],
+        Some("the change adds no cryptographic material"),
+        None,
         false,
     )
     .expect("record a second judgement");
@@ -676,23 +734,27 @@ fn not_applicable_and_inconclusive_are_stored_and_reported_as_themselves() {
     let fixture = fixture();
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
-    let not_applicable = record(
+    let not_applicable = submit(
         &mut database,
         &fixture,
         "resilience/slo_compliance",
         &fixture.head,
         "not_applicable",
         &["slo-definition"],
+        Some("the repository declares no SLO"),
+        None,
         false,
     )
     .expect("record not_applicable");
-    let inconclusive = record(
+    let inconclusive = submit(
         &mut database,
         &fixture,
         "correctness/test_determinism",
         &fixture.head,
         "inconclusive",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+        None,
+        Some("the tests read an unseeded clock"),
         false,
     )
     .expect("record inconclusive");
@@ -773,6 +835,7 @@ fn the_history_keeps_the_superseded_judgement() {
         "export function value() { return 5; }\nexport function helper() { return 2; }\n",
     );
     let moved = commit(repo, "change value again");
+    seed_finding(&mut database, &fixture, &moved, "failure");
     let superseding = record(
         &mut database,
         &fixture,
@@ -837,7 +900,7 @@ fn a_judgement_at_a_commit_that_is_not_the_pinned_head_needs_the_historical_flag
         "maintainability/dead_code",
         &fixture.head,
         "passed",
-        &["reachability"],
+        &["reachability", "entrypoints-exports", "dynamic-dispatch"],
         false,
     )
     .expect_err("the candidate is pinned at a newer commit");
@@ -863,7 +926,7 @@ fn a_judgement_at_a_commit_that_is_not_the_pinned_head_needs_the_historical_flag
         "maintainability/dead_code",
         &fixture.head,
         "passed",
-        &["reachability"],
+        &["reachability", "entrypoints-exports", "dynamic-dispatch"],
         true,
     )
     .expect("a stated historical record is accepted");
@@ -924,6 +987,7 @@ fn recording_the_same_judgement_twice_is_idempotent_and_a_different_one_supersed
     assert_eq!(count(database.path(), "coverage_evidence"), 1);
 
     // A different judgement at the same head supersedes with history.
+    seed_finding(&mut database, &fixture, &fixture.head, "a-failure");
     let different = record(
         &mut database,
         &fixture,
@@ -965,13 +1029,15 @@ fn recording_the_same_judgement_twice_is_idempotent_and_a_different_one_supersed
 
     // A different historical judgement is kept beside the current one without
     // becoming it.
-    let historical = record(
+    let historical = submit(
         &mut database,
         &fixture,
         "security/crypto",
         &fixture.head,
         "inconclusive",
         &["assets-and-config"],
+        None,
+        Some("no key material was readable"),
         true,
     )
     .expect("a different historical record is accepted");
@@ -1096,7 +1162,7 @@ fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record the test judgement");
@@ -1139,7 +1205,7 @@ fn a_changed_fixture_stales_the_test_check_and_the_router_refuses_it() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record the test judgement");
@@ -1202,7 +1268,7 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
             check,
             &fixture.head,
             "passed",
-            &["test-source"],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1308,18 +1374,30 @@ fn a_historical_retry_after_another_judgement_is_idempotent() {
     let repo = fixture.dir.path();
     let mut database = Database::open(repo).expect("open store");
     // A, then B and C supersede it, so A is no longer the newest history row.
-    for (outcome, evidence) in [
-        ("passed", "intended-vs-observed"),
-        ("failed", "intended-vs-observed"),
-        ("inconclusive", "intended-vs-observed"),
+    record(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        false,
+    )
+    .expect("record a judgement");
+    seed_finding(&mut database, &fixture, &fixture.head, "a-defect");
+    for (outcome, missing) in [
+        ("failed", None),
+        ("inconclusive", Some("the tests read an unseeded clock")),
     ] {
-        record(
+        submit(
             &mut database,
             &fixture,
             "correctness/behavior_contract",
             &fixture.head,
             outcome,
-            &[evidence],
+            &["intended-vs-observed"],
+            None,
+            missing,
             false,
         )
         .expect("record a judgement");
@@ -1368,6 +1446,7 @@ fn two_handles_recording_one_unit_keep_both_judgements() {
         false,
     )
     .expect("record from the first handle");
+    seed_finding(&mut first, &fixture, &fixture.head, "another-defect");
     record(
         &mut second,
         &fixture,
@@ -1486,7 +1565,7 @@ fn a_changed_data_file_stales_the_test_check_whatever_the_code_does_with_it() {
             "correctness/test_determinism",
             &head,
             "passed",
-            &["test-source"],
+            &["test-source", "uncontrolled-inputs", "seeding-isolation"],
             false,
         )
         .expect("record a current judgement");
@@ -1553,7 +1632,7 @@ fn a_migration_that_was_not_judged_stales_rollback_only() {
             check,
             &fixture.head,
             "passed",
-            &["test-source"],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1599,7 +1678,7 @@ fn a_changed_slo_configuration_stales_slo_and_every_configuration_check() {
             check,
             &fixture.head,
             "passed",
-            &["test-source"],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1650,7 +1729,7 @@ fn two_checks_declaring_the_same_path_kind_both_stale() {
             check,
             &fixture.head,
             "passed",
-            &["test-source"],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1684,7 +1763,7 @@ fn the_stale_reason_names_the_path_kind_and_the_files_that_moved_it() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -1769,7 +1848,7 @@ fn a_determinism_test_reading_a_csv_data_file_is_staled_when_it_changes() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -1803,7 +1882,7 @@ fn an_optimization_judged_on_a_benchmark_data_file_is_staled_when_it_changes() {
         "performance/unmeasured_optimization",
         &fixture.head,
         "passed",
-        &["workload-assumptions"],
+        &["change", "workload-assumptions", "benchmark-measurement"],
         false,
     )
     .expect("record an optimization judgement");
@@ -1835,7 +1914,7 @@ fn a_rollback_after_a_metrics_configuration_change_is_staled() {
         "resilience/rollback_reversibility",
         &fixture.head,
         "passed",
-        &["migration"],
+        &declared_evidence("resilience/rollback_reversibility"),
         false,
     )
     .expect("record a rollback judgement");
@@ -1917,7 +1996,7 @@ fn a_build_only_csv_stales_determinism_and_leaves_crypto_current() {
             check,
             &fixture.head,
             "passed",
-            &["test-source"],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1963,7 +2042,7 @@ fn a_build_only_csv_stales_determinism_and_leaves_crypto_current() {
             "correctness/test_determinism",
             &repo_head(repo),
             "passed",
-            &["test-source"],
+            &["test-source", "uncontrolled-inputs", "seeding-isolation"],
             false,
         )
         .expect("re-judge the test");
@@ -1981,7 +2060,7 @@ fn a_data_file_with_no_recognized_extension_stales_the_test_check() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -2016,13 +2095,15 @@ fn two_identical_historical_judgements_write_one_history_row() {
     write(repo, "lib.ts", "export function value() { return 10; }\n");
     commit(repo, "move the head");
     for _ in 0..2 {
-        let recorded = record(
+        let recorded = submit(
             &mut database,
             &fixture,
             "correctness/behavior_contract",
             &older,
             "inconclusive",
             &["intended-vs-observed"],
+            None,
+            Some("the tests read an unseeded clock"),
             true,
         )
         .expect("record a historical judgement");
@@ -2185,7 +2266,7 @@ fn a_build_project_file_stales_dependency_risk_and_rollback() {
             check,
             &fixture.head,
             "passed",
-            &["assets-and-config"],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -2226,7 +2307,7 @@ fn changing_configuration_stales_a_test_and_the_environment_keeps_its_scope() {
             check,
             &fixture.head,
             "passed",
-            &["test-source"],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -2265,7 +2346,7 @@ fn changing_configuration_stales_a_test_and_the_environment_keeps_its_scope() {
         "correctness/test_determinism",
         &repo_head(repo),
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("re-judge the test");
@@ -2300,7 +2381,7 @@ fn changing_configuration_read_by_a_test_stales_determinism() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -2321,5 +2402,1372 @@ fn changing_configuration_read_by_a_test_stales_determinism() {
             kind: reviewgraph_core::paths::PathKind::Configuration,
             files: vec!["config/runtime.json".to_owned()],
         })
+    );
+}
+
+/// The bytes of the store file and the sidecars SQLite keeps beside it.
+///
+/// A refused submission must leave every one of them exactly as it found it.
+fn store_bytes(path: &Path) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for candidate in [
+        path.to_path_buf(),
+        std::path::PathBuf::from(format!("{}-wal", path.display())),
+        std::path::PathBuf::from(format!("{}-shm", path.display())),
+    ] {
+        bytes.extend_from_slice(candidate.display().to_string().as_bytes());
+        if candidate.exists() {
+            bytes.extend_from_slice(&fs::read(&candidate).expect("read the store file"));
+        }
+    }
+    bytes
+}
+
+/// The columns a refused submission must leave untouched, counted row by row.
+fn coverage_rows(path: &Path) -> Vec<(&'static str, i64)> {
+    [
+        "coverage_units",
+        "coverage_dependencies",
+        "coverage_evidence",
+        "coverage_history",
+        "coverage_history_dependencies",
+        "coverage_history_evidence",
+        "findings",
+        "finding_evidence",
+    ]
+    .into_iter()
+    .map(|table| (table, count(path, table)))
+    .collect()
+}
+
+/// Judge `check` and report the store's refusal, asserting it wrote nothing.
+fn refused(
+    database: &mut Database,
+    fixture: &Fixture,
+    check: &str,
+    outcome: &str,
+    evidence: &[&str],
+    reason: Option<&str>,
+    missing: Option<&str>,
+) -> String {
+    let before = coverage_rows(database.path());
+    let bytes = store_bytes(database.path());
+    let error = submit(
+        database,
+        fixture,
+        check,
+        &fixture.head,
+        outcome,
+        evidence,
+        reason,
+        missing,
+        false,
+    )
+    .expect_err("the submission is refused");
+    assert_eq!(
+        coverage_rows(database.path()),
+        before,
+        "a refusal writes no unit, history or evidence row: {error}"
+    );
+    assert_eq!(
+        store_bytes(database.path()),
+        bytes,
+        "a refusal leaves the store byte-identical: {error}"
+    );
+    match error {
+        Error::CoverageRefused {
+            check: named,
+            reason,
+        } => {
+            assert_eq!(named, check, "the refusal names the check it judged");
+            reason
+        }
+        other => panic!("expected a coverage refusal, got {other:?}"),
+    }
+}
+
+/// The commit the fixture's candidate treats as its base.
+fn fixture_base(fixture: &Fixture) -> String {
+    git(
+        fixture.dir.path(),
+        &["rev-parse", &format!("{}^", fixture.head)],
+    )
+    .trim()
+    .to_owned()
+}
+
+/// Open a second candidate of the same repository over the same change, so evidence
+/// one candidate owns can be offered to another.
+fn second_candidate(database: &mut Database, fixture: &Fixture) -> Candidate {
+    let repo = fixture.dir.path();
+    let base = fixture_base(fixture);
+    git(repo, &["branch", "other", &fixture.head]);
+    database
+        .open_candidate(
+            repo,
+            &OpenCandidate {
+                base: &base,
+                branch: Some("refs/heads/other"),
+                intent: None,
+            },
+        )
+        .expect("open the other candidate")
+}
+
+/// A reviewer claim on one candidate's head.
+struct Reviewer {
+    job: Job,
+    token: String,
+}
+
+fn reviewer(database: &mut Database, fixture: &Fixture, candidate: &str, commit: &str) -> Reviewer {
+    let submitted = database
+        .submit_job(candidate, commit, "review.correctness")
+        .expect("submit a reviewer job");
+    match database
+        .claim_job(Duration::from_secs(300))
+        .expect("claim the reviewer job")
+    {
+        Claim::Claimed { job, token } => {
+            assert_eq!(job.id, submitted.job.id);
+            Reviewer { job, token }
+        }
+        other => panic!("expected a claimed reviewer job, got {other:?}"),
+    }
+}
+
+/// One `create` that names the finding it proposes and the evidence it holds.
+fn create_operation<'a>(
+    key: &'a str,
+    check: &'a str,
+    file: &'a str,
+    symbol: &'a str,
+    evidence: &[&'a str],
+) -> Document<'a> {
+    Document::Object(vec![
+        ("operation", Document::Text("create")),
+        ("deduplication_key", Document::Text(key)),
+        ("check_id", Document::Text(check)),
+        ("category", Document::Text("behavior")),
+        ("severity", Document::Text("medium")),
+        ("confidence", Document::Text("high")),
+        ("symbol_id", Document::Text(symbol)),
+        ("path", Document::Text(file)),
+        ("line_start", Document::Number(1.0)),
+        ("line_end", Document::Number(1.0)),
+        ("title", Document::Text("the value is wrong")),
+        (
+            "evidence_ids",
+            Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()),
+        ),
+        ("reason", Document::Text("the trace shows the wrong value")),
+        ("causal_explanation", Document::Text("the branch returns 3")),
+        ("suggestion", Document::Text("return 1")),
+    ])
+}
+
+/// One `resolve` of a finding the claim was shown, citing the code that fixed it.
+fn resolve_operation<'a>(
+    finding: &'a str,
+    fingerprint: &'a str,
+    citation: &'a str,
+) -> Document<'a> {
+    Document::Object(vec![
+        ("operation", Document::Text("resolve")),
+        ("finding", Document::Text(finding)),
+        ("fingerprint", Document::Text(fingerprint)),
+        (
+            "evidence_ids",
+            Document::Array(vec![Document::Text(citation)]),
+        ),
+        ("reason", Document::Text("the value returns what it did")),
+    ])
+}
+
+/// Store one finding of `candidate` whose evidence is `evidence`, through the
+/// store's own reconciliation seam, and return it.
+#[allow(clippy::too_many_arguments)]
+fn finding_with_evidence(
+    database: &mut Database,
+    fixture: &Fixture,
+    candidate: &str,
+    commit: &str,
+    key: &str,
+    check: &str,
+    file: &str,
+    symbol: &str,
+    evidence: &[&str],
+) -> String {
+    let reviewer = reviewer(database, fixture, candidate, commit);
+    let analysis = Document::Object(vec![
+        (
+            "checks",
+            Document::Array(vec![Document::Object(vec![
+                ("id", Document::Text(check)),
+                ("status", Document::Text("failed")),
+                (
+                    "evidence_ids",
+                    Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()),
+                ),
+            ])]),
+        ),
+        ("findings", Document::Array(Vec::new())),
+    ]);
+    database
+        .record_analysis(&reviewer.job.id, &reviewer.token, &analysis)
+        .expect("record the reviewer's analysis");
+    database
+        .related_findings(fixture.dir.path(), &reviewer.job.id, &reviewer.token)
+        .expect("unlock the related history");
+    let submission = Document::Object(vec![
+        ("verdict", Document::Text("passed")),
+        (
+            "operations",
+            Document::Array(vec![create_operation(key, check, file, symbol, evidence)]),
+        ),
+    ]);
+    let reconciled = database
+        .reconcile(
+            fixture.dir.path(),
+            &reviewer.job.id,
+            &reviewer.token,
+            &submission,
+        )
+        .expect("reconcile the create");
+    let created = reconciled
+        .transitions
+        .iter()
+        .find(|transition| transition.operation == "create" && transition.applied)
+        .unwrap_or_else(|| panic!("the create is applied: {reconciled:?}"));
+    created
+        .finding_id
+        .clone()
+        .expect("an applied create names the finding it wrote")
+}
+
+#[test]
+fn a_passed_judgement_without_evidence_is_refused_and_writes_nothing() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(reason, "missing_evidence", "the refusal is stable");
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage")
+            .is_empty(),
+        "a refused pass writes no unit"
+    );
+}
+
+#[test]
+fn evidence_that_names_nothing_is_refused_with_the_id_it_named() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &["no-such-evidence"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason, "evidence_not_found:no-such-evidence",
+        "the reason names the id that resolved to nothing"
+    );
+}
+
+#[test]
+fn evidence_only_another_check_names_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // `test-source` is declared by `correctness/test_determinism`, not by the check
+    // the submission judges, so the submission names a check it does not judge.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &["test-source"],
+        None,
+        None,
+    );
+    assert_eq!(reason, "evidence_other_check:test-source");
+}
+
+#[test]
+fn a_citation_of_a_commit_other_than_the_judged_one_is_refused() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+    // A commit that exists in the repository but is not the judged revision says how
+    // that revision behaved, not this one.
+    let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
+    let outside = git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            "a revision outside the candidate",
+        ],
+    );
+    let outside = format!("{}:lib.ts", outside.trim());
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &[&outside],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        format!("evidence_not_at_commit:{outside}"),
+        "the reason names the revision the citation made"
+    );
+
+    // The judged revision's own copy of a source path the change shows is evidence.
+    let judged = format!("{}:lib.ts", fixture.head);
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed", &judged],
+        None,
+        None,
+        false,
+    )
+    .expect("the judged revision's own copy of the change is evidence");
+    assert_eq!(recorded.state, CoverageState::Current);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), judged]
+    );
+}
+
+#[test]
+fn a_citation_of_the_base_commit_cannot_justify_a_passed_judgement() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // The base is the pre-change revision: it can give context, but it cannot be the
+    // sole evidence of how the judged head behaves.
+    let base = format!("{}:lib.ts", fixture_base(&fixture));
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &[&base],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        format!("evidence_not_at_commit:{base}"),
+        "the base commit is refused and named like any other revision"
+    );
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage")
+            .is_empty(),
+        "a refused pass writes no unit"
+    );
+}
+
+#[test]
+fn evidence_from_another_candidate_is_refused_and_its_owner_may_cite_it() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let other = second_candidate(&mut database, &fixture);
+    // The finding rests on a label its own check declares, so the create holds; the
+    // stored identifier is what the coverage judgement of the *other* candidate sees.
+    let finding = finding_with_evidence(
+        &mut database,
+        &fixture,
+        &other.id,
+        &fixture.head,
+        "elsewhere",
+        "correctness/test_determinism",
+        "lib.ts",
+        "value",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+    );
+    assert!(
+        !finding.is_empty(),
+        "the other candidate stores the finding"
+    );
+
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &["test-source"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason, "evidence_other_candidate:test-source",
+        "the reason names the identifier another candidate owns"
+    );
+
+    // The same identifier is evidence for the candidate whose finding carries it:
+    // recorded at the judged commit and bound to a symbol that commit changed.
+    let recorded = database
+        .record_coverage(
+            &other.id,
+            "correctness/behavior_contract",
+            &fixture.head,
+            CoverageSubmission {
+                outcome: "passed",
+                evidence: &["intended-vs-observed", "test-source"],
+                reason: None,
+                missing: None,
+                historical: false,
+            },
+        )
+        .expect("the finding's own candidate may cite it");
+    assert_eq!(recorded.judgement.candidate_id, other.id);
+    assert_eq!(recorded.state, CoverageState::Current);
+}
+
+#[test]
+fn a_failed_judgement_without_a_finding_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "failed",
+        &["intended-vs-observed"],
+        None,
+        None,
+    );
+    assert_eq!(reason, "missing_finding");
+
+    // A finding first seen at the judged commit is what a failure rests on.
+    seed_finding(&mut database, &fixture, &fixture.head, "a-defect");
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "failed",
+        &["intended-vs-observed"],
+        None,
+        None,
+        false,
+    )
+    .expect("a failure with its finding is recorded");
+    assert_eq!(recorded.judgement.outcome, Some(Outcome::Failed));
+    assert_eq!(recorded.state, CoverageState::Current);
+}
+
+#[test]
+fn not_applicable_without_a_reason_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "resilience/slo_compliance",
+        "not_applicable",
+        &["slo-definition"],
+        None,
+        None,
+    );
+    assert_eq!(reason, "missing_reason");
+
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "resilience/slo_compliance",
+        &fixture.head,
+        "not_applicable",
+        &["slo-definition"],
+        Some("  the repository declares no SLO  "),
+        None,
+        false,
+    )
+    .expect("a stated reason is stored");
+    assert_eq!(
+        recorded.judgement.reason.as_deref(),
+        Some("the repository declares no SLO"),
+        "the reason is stored as the statement it is"
+    );
+    assert_eq!(recorded.judgement.outcome, Some(Outcome::NotApplicable));
+    assert_eq!(recorded.state, CoverageState::Current);
+}
+
+#[test]
+fn inconclusive_without_what_is_missing_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        "inconclusive",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+        None,
+        None,
+    );
+    assert_eq!(reason, "missing_gap");
+
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "inconclusive",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+        None,
+        Some("the tests read an unseeded clock"),
+        false,
+    )
+    .expect("a stated gap is stored");
+    assert_eq!(
+        recorded.judgement.missing.as_deref(),
+        Some("the tests read an unseeded clock")
+    );
+    assert_eq!(recorded.judgement.outcome, Some(Outcome::Inconclusive));
+    assert_eq!(recorded.state, CoverageState::Current);
+}
+
+#[test]
+fn a_passed_judgement_with_stored_evidence_records_and_stays_current() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let finding = finding_with_evidence(
+        &mut database,
+        &fixture,
+        &fixture.candidate.id,
+        &fixture.head,
+        "mine",
+        "correctness/test_determinism",
+        "lib.ts",
+        "value",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+    );
+    assert!(!finding.is_empty(), "the candidate stores the finding");
+
+    // The check's own requirement is named, and `test-source` — which the judged check
+    // does not declare — is accepted because this candidate recorded it at the judged
+    // commit on a symbol the change shows.
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed", "test-source"],
+        None,
+        None,
+        false,
+    )
+    .expect("evidence this candidate's finding carries is real");
+    assert_eq!(recorded.judgement.outcome, Some(Outcome::Passed));
+    assert_eq!(recorded.state, CoverageState::Current);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), "test-source".to_owned()]
+    );
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let unit = state_of(&units, "correctness/behavior_contract");
+    assert_eq!(unit.state, CoverageState::Current);
+    assert_eq!(unit.judgement.outcome, Some(Outcome::Passed));
+    assert_eq!(
+        unit.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), "test-source".to_owned()]
+    );
+}
+
+#[test]
+fn neither_non_pass_outcome_reads_as_passed_in_coverage_or_finalization() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    submit(
+        &mut database,
+        &fixture,
+        "resilience/slo_compliance",
+        &fixture.head,
+        "not_applicable",
+        &["slo-definition"],
+        Some("no SLO is defined"),
+        None,
+        false,
+    )
+    .expect("record not_applicable");
+    submit(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "inconclusive",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+        None,
+        Some("the fixture seeds nothing"),
+        false,
+    )
+    .expect("record inconclusive");
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage");
+    let reported: Vec<(String, Option<Outcome>)> = units
+        .iter()
+        .map(|unit| (unit.judgement.check.clone(), unit.judgement.outcome))
+        .collect();
+    assert_eq!(
+        reported,
+        vec![
+            (
+                "correctness/test_determinism".to_owned(),
+                Some(Outcome::Inconclusive)
+            ),
+            (
+                "resilience/slo_compliance".to_owned(),
+                Some(Outcome::NotApplicable)
+            ),
+        ]
+    );
+    assert!(
+        !units
+            .iter()
+            .any(|unit| unit.judgement.outcome.is_some_and(Outcome::is_pass)),
+        "no read path turns either outcome into a pass"
+    );
+
+    let finalization = database
+        .finalization(&fixture.candidate.id)
+        .expect("read the finalization");
+    for row in &finalization.coverage {
+        assert!(
+            !row.outcome.is_some_and(Outcome::is_pass),
+            "finalization reports `{}` as {:?}",
+            row.check,
+            row.outcome
+        );
+    }
+    let stored = |check: &str| {
+        finalization
+            .coverage
+            .iter()
+            .find(|row| row.check == check)
+            .unwrap_or_else(|| panic!("`{check}` is reported"))
+            .clone()
+    };
+    let slo = stored("resilience/slo_compliance");
+    assert_eq!(slo.outcome, Some(Outcome::NotApplicable));
+    assert_eq!(slo.reason.as_deref(), Some("no SLO is defined"));
+    assert_eq!(slo.missing, None);
+    let determinism = stored("correctness/test_determinism");
+    assert_eq!(determinism.outcome, Some(Outcome::Inconclusive));
+    assert_eq!(
+        determinism.missing.as_deref(),
+        Some("the fixture seeds nothing")
+    );
+    assert_eq!(determinism.reason, None);
+}
+
+#[test]
+fn finalization_lists_current_stale_unreviewed_and_non_pass_units() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let mut database = Database::open(repo).expect("open store");
+
+    submit(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed"],
+        None,
+        None,
+        false,
+    )
+    .expect("record a current judgement");
+    submit(
+        &mut database,
+        &fixture,
+        "resilience/slo_compliance",
+        &fixture.head,
+        "not_applicable",
+        &["slo-definition"],
+        Some("no SLO is defined"),
+        None,
+        false,
+    )
+    .expect("record a non-pass judgement");
+
+    // A later commit moves the judged surface, so the judgement made at the old
+    // head is stale, and the finding recorded at that head has code to correct.
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 7; }\nexport function helper() { return 2; }\n",
+    );
+    let moved = commit(repo, "change value again");
+    seed_finding(&mut database, &fixture, &fixture.head, "pending-work");
+    let reviewer = reviewer(&mut database, &fixture, &fixture.candidate.id, &moved);
+    let analysis = Document::Object(vec![
+        (
+            "checks",
+            Document::Array(vec![Document::Object(vec![
+                ("id", Document::Text("correctness/behavior_contract")),
+                ("status", Document::Text("failed")),
+            ])]),
+        ),
+        ("findings", Document::Array(Vec::new())),
+    ]);
+    database
+        .record_analysis(&reviewer.job.id, &reviewer.token, &analysis)
+        .expect("record the analysis before history");
+    let shown = database
+        .related_findings(repo, &reviewer.job.id, &reviewer.token)
+        .expect("read the history the claim is shown");
+    let pending = shown
+        .findings
+        .iter()
+        .find(|finding| finding.deduplication_key == "pending-work")
+        .expect("the pending finding is shown to the claim");
+    let citation = format!("{moved}:lib.ts");
+    let submission = Document::Object(vec![
+        ("verdict", Document::Text("passed")),
+        (
+            "operations",
+            Document::Array(vec![resolve_operation(
+                &pending.id,
+                &pending.evidence_fingerprint,
+                &citation,
+            )]),
+        ),
+    ]);
+    database
+        .reconcile(repo, &reviewer.job.id, &reviewer.token, &submission)
+        .expect("resolve the pending finding");
+
+    // A routed check nobody judged is the unreviewed scope FR-28 S1 names.
+    let (router, token) = claimed_router_job(&mut database, &fixture, &moved);
+    database
+        .submit_route(
+            repo,
+            &router.id,
+            &token,
+            &plan(
+                &fixture,
+                &moved,
+                "correctness",
+                &["correctness/edge_cases"],
+                Observation::BehaviorChange,
+            ),
+        )
+        .expect("route the unreviewed check");
+
+    let finalization = database
+        .finalization(&fixture.candidate.id)
+        .expect("read the finalization");
+
+    let row = |check: &str| {
+        finalization
+            .coverage
+            .iter()
+            .find(|row| row.check == check)
+            .unwrap_or_else(|| panic!("`{check}` is reported in {:?}", finalization.coverage))
+            .clone()
+    };
+    let behavior = row("correctness/behavior_contract");
+    assert_eq!(behavior.outcome, Some(Outcome::Passed));
+    assert_eq!(behavior.state, CoverageState::Stale);
+    assert!(
+        behavior.staleness.is_some(),
+        "a stale unit reports what moved"
+    );
+    let slo = row("resilience/slo_compliance");
+    assert_eq!(slo.outcome, Some(Outcome::NotApplicable));
+    assert_eq!(slo.reason.as_deref(), Some("no SLO is defined"));
+    let unreviewed = row("correctness/edge_cases");
+    assert_eq!(unreviewed.outcome, None);
+    assert_eq!(unreviewed.state, CoverageState::Unreviewed);
+    assert_eq!(unreviewed.judged_commit, None);
+    assert!(
+        finalization
+            .coverage
+            .windows(2)
+            .all(|pair| pair[0].check < pair[1].check),
+        "the coverage section is in check order"
+    );
+
+    assert!(
+        finalization.pending.is_empty(),
+        "the resolved finding is no longer pending: {:?}",
+        finalization.pending
+    );
+    assert_eq!(finalization.resolved.len(), 1);
+    let resolved = &finalization.resolved[0];
+    assert_eq!(resolved.finding.deduplication_key, "pending-work");
+    let transition = resolved
+        .transition
+        .as_ref()
+        .expect("an automatic resolution carries its transition");
+    assert_eq!(transition.operation, "resolve");
+    assert_eq!(transition.evidence, format!("[\"{citation}\"]"));
+}
+
+#[test]
+fn an_unrelated_file_cannot_justify_a_passed_judgement() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // `util.ts` exists at the judged commit but the change never touched it, so
+    // citing it says nothing about the reviewed behavior.
+    let unrelated = format!("{}:util.ts", fixture.head);
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &[&unrelated],
+        None,
+        None,
+    );
+    assert!(
+        reason.starts_with("evidence_not_in_change:"),
+        "the refusal names the reason: {reason}"
+    );
+    assert!(
+        reason.contains(&unrelated) && reason.contains("not part of the reviewed change"),
+        "the refusal names the citation and why it does not touch the change: {reason}"
+    );
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage")
+            .is_empty(),
+        "a refused pass writes no unit"
+    );
+}
+
+/// A repository whose base already carries a test fixture the reviewed change
+/// leaves untouched.
+fn fixture_with_an_untouched_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    write(repo, "tests/fixtures/seed.txt", "seed\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 3; }\nexport function helper() { return 2; }\n",
+    );
+    let head = commit(repo, "change value");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_path_of_a_kind_the_check_declares_is_evidence_the_change_does_not_show() {
+    let fixture = fixture_with_an_untouched_fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // The fixture never changed, but a determinism judgement declares fixture kinds,
+    // so its own input is evidence a reader can re-check.
+    let fixture_file = format!("{}:tests/fixtures/seed.txt", fixture.head);
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "passed",
+        &[
+            "test-source",
+            "uncontrolled-inputs",
+            "seeding-isolation",
+            &fixture_file,
+        ],
+        None,
+        None,
+        false,
+    )
+    .expect("a declared kind is evidence even when the change does not show it");
+    assert_eq!(recorded.state, CoverageState::Current);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec![
+            "test-source".to_owned(),
+            "uncontrolled-inputs".to_owned(),
+            "seeding-isolation".to_owned(),
+            fixture_file.clone(),
+        ]
+    );
+
+    // A behavior check declares no such kind and a fixture is not source code, so the
+    // same citation is not evidence for it.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &[&fixture_file],
+        None,
+        None,
+    );
+    assert!(
+        reason.starts_with("evidence_kind_not_declared:"),
+        "the refusal names the kind it does not declare: {reason}"
+    );
+}
+
+#[test]
+fn a_stored_identifier_from_an_older_revision_cannot_justify_a_passed_judgement() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let base = fixture_base(&fixture);
+    // The finding was recorded before the reviewed change, so its evidence belongs to
+    // a revision the judgement at the head is not about.
+    let finding = finding_with_evidence(
+        &mut database,
+        &fixture,
+        &fixture.candidate.id,
+        &base,
+        "older",
+        "correctness/test_determinism",
+        "lib.ts",
+        "helper",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+    );
+    assert!(!finding.is_empty(), "the older finding is stored");
+
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &["test-source"],
+        None,
+        None,
+    );
+    assert!(
+        reason.starts_with("evidence_not_in_change:test-source:"),
+        "the refusal names the identifier and the reason: {reason}"
+    );
+    assert!(
+        reason.contains(&base) && reason.contains("not the judged commit"),
+        "the refusal names the revision it was recorded at: {reason}"
+    );
+}
+
+#[test]
+fn a_stored_identifier_bound_to_an_unchanged_symbol_cannot_justify_a_passed_judgement() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // The finding is recorded at the judged commit on `lib.ts#helper`: the file changed
+    // but that definition did not, so the binding is an untouched neighbour of the
+    // change, not the change.
+    let finding = finding_with_evidence(
+        &mut database,
+        &fixture,
+        &fixture.candidate.id,
+        &fixture.head,
+        "neighbour",
+        "correctness/test_determinism",
+        "lib.ts",
+        "helper",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+    );
+    assert!(!finding.is_empty(), "the neighbouring finding is stored");
+
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &["test-source"],
+        None,
+        None,
+    );
+    assert!(
+        reason.starts_with("evidence_not_in_change:test-source:"),
+        "the refusal names the identifier and the reason: {reason}"
+    );
+    assert!(
+        reason.contains("bound to no symbol the reviewed change shows"),
+        "the refusal says the binding is not the change: {reason}"
+    );
+}
+
+#[test]
+fn a_stored_identifier_bound_outside_the_change_cannot_justify_a_passed_judgement() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // The finding was recorded at the judged commit, but on `util.ts`, which the
+    // reviewed change never shows.
+    let finding = finding_with_evidence(
+        &mut database,
+        &fixture,
+        &fixture.candidate.id,
+        &fixture.head,
+        "outside",
+        "correctness/test_determinism",
+        "util.ts",
+        "utility",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
+    );
+    assert!(
+        !finding.is_empty(),
+        "the finding outside the surface is stored"
+    );
+
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &["test-source"],
+        None,
+        None,
+    );
+    assert!(
+        reason.starts_with("evidence_not_in_change:test-source:"),
+        "the refusal names the identifier and the reason: {reason}"
+    );
+    assert!(
+        reason.contains("bound to no symbol the reviewed change shows"),
+        "the refusal says why the binding is not evidence: {reason}"
+    );
+}
+
+#[test]
+fn a_pass_with_a_partial_evidence_set_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // Reachability alone is not what the dead-code row asks for: callers, exports and
+    // dynamic dispatch are the rest of the same judgement.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        "passed",
+        &["reachability"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        "evidence_required_missing:maintainability/dead_code: missing entrypoints-exports, dynamic-dispatch",
+        "the refusal names the check and every requirement still missing"
+    );
+    // The same hole under the SLO check, which the recheck also named.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "resilience/slo_compliance",
+        "passed",
+        &["slo-definition"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        "evidence_required_missing:resilience/slo_compliance: missing covered-path, measured-impact"
+    );
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage")
+            .is_empty(),
+        "a partial evidence set writes no unit"
+    );
+
+    // The whole set is what records the judgement.
+    let evidence = ["reachability", "entrypoints-exports", "dynamic-dispatch"];
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        &fixture.head,
+        "passed",
+        &evidence,
+        None,
+        None,
+        false,
+    )
+    .expect("the check's whole evidence set is a pass");
+    assert_eq!(recorded.state, CoverageState::Current);
+    assert_eq!(recorded.judgement.evidence, evidence);
+}
+
+#[test]
+fn a_failure_with_a_partial_evidence_set_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    seed_finding(&mut database, &fixture, &fixture.head, "a-defect");
+    // A failure is the same claim in the other direction, so it names the same set:
+    // the finding behind it does not stand in for the check's own entries.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        "failed",
+        &["reachability"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        "evidence_required_missing:maintainability/dead_code: missing entrypoints-exports, dynamic-dispatch"
+    );
+    // A non-pass outcome that claims no result stays as it was: it says why it does
+    // not apply or what it is missing, and records that.
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        &fixture.head,
+        "inconclusive",
+        &["reachability"],
+        None,
+        Some("entrypoints and dynamic dispatch were never read"),
+        false,
+    )
+    .expect("an inconclusive judgement states its gap, not a result");
+    assert_eq!(recorded.judgement.outcome, Some(Outcome::Inconclusive));
+    assert_eq!(recorded.state, CoverageState::Current);
+}
+
+#[test]
+fn a_bare_commit_citation_cannot_justify_a_passed_judgement() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &[&fixture.head],
+        None,
+        None,
+    );
+    assert!(
+        reason.starts_with("evidence_no_path:"),
+        "the refusal names the shape it refuses: {reason}"
+    );
+    assert!(
+        reason.contains(&fixture.head) && reason.contains("names no path"),
+        "the refusal names the citation and why it is not evidence: {reason}"
+    );
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage")
+            .is_empty(),
+        "a refused pass writes no unit"
+    );
+}
+
+/// A repository whose reviewed change touches a note beside its source.
+fn fixture_with_a_changed_note() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    write(repo, "notes.txt", "before\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 3; }\nexport function helper() { return 2; }\n",
+    );
+    write(repo, "notes.txt", "after\n");
+    let head = commit(repo, "change value and its note");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_touched_undeclared_text_file_is_refused() {
+    let fixture = fixture_with_a_changed_note();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // The note is part of the change, but a behavior judgement reads source code, and
+    // its record declares no documentation kind.
+    let note = format!("{}:notes.txt", fixture.head);
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        "passed",
+        &[&note],
+        None,
+        None,
+    );
+    assert!(
+        reason.starts_with("evidence_kind_not_declared:"),
+        "the refusal names the kind it does not declare: {reason}"
+    );
+    assert!(
+        reason.contains("notes.txt")
+            && reason.contains("is not source code and the check declares no such kind"),
+        "the refusal names the path and why it is not evidence for that check: {reason}"
+    );
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage")
+            .is_empty(),
+        "a refused pass writes no unit"
+    );
+}
+
+#[test]
+fn a_touched_source_file_is_accepted() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    let source = format!("{}:lib.ts", fixture.head);
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed", &source],
+        None,
+        None,
+        false,
+    )
+    .expect("source code the change shows is evidence");
+    assert_eq!(recorded.judgement.outcome, Some(Outcome::Passed));
+    assert_eq!(recorded.state, CoverageState::Current);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), source]
+    );
+}
+
+/// A repository whose reviewed change renames a source file and modifies another.
+fn fixture_with_a_rename() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    write(repo, "util.ts", "export function utility() { return 0; }\n");
+    let base = commit(repo, "base");
+    git(repo, &["mv", "util.ts", "helpers.ts"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 3; }\nexport function helper() { return 2; }\n",
+    );
+    let head = commit(repo, "change value and rename the helper");
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_committed_rename_destination_is_evidence() {
+    let fixture = fixture_with_a_rename();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // The rename destination is a source path the change shows, so it is evidence for
+    // a behavior judgement even though no definition inside it changed.
+    let destination = format!("{}:helpers.ts", fixture.head);
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["intended-vs-observed", &destination],
+        None,
+        None,
+        false,
+    )
+    .expect("a rename destination the change shows is evidence");
+    assert_eq!(recorded.state, CoverageState::Current);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), destination]
     );
 }

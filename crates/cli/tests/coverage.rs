@@ -114,24 +114,48 @@ fn fixture() -> Fixture {
 }
 
 fn record(fixture: &Fixture, check: &str, commit: &str, outcome: &str) -> Output {
-    run(
-        fixture.dir.path(),
-        &[
-            "coverage",
-            "record",
-            "--candidate",
-            &fixture.candidate,
-            "--check",
-            check,
-            "--outcome",
-            outcome,
-            "--commit",
-            commit,
-            "--evidence",
-            "intended-vs-observed",
-            "--json",
-        ],
-    )
+    record_with(fixture, check, commit, outcome, &["intended-vs-observed"])
+}
+
+/// Record one judgement citing `evidence`, with any further arguments the
+/// outcome's statement needs.
+fn record_with(
+    fixture: &Fixture,
+    check: &str,
+    commit: &str,
+    outcome: &str,
+    evidence: &[&str],
+) -> Output {
+    record_extra(fixture, check, commit, outcome, evidence, &[])
+}
+
+fn record_extra(
+    fixture: &Fixture,
+    check: &str,
+    commit: &str,
+    outcome: &str,
+    evidence: &[&str],
+    extra: &[&str],
+) -> Output {
+    let mut arguments = vec![
+        "coverage",
+        "record",
+        "--candidate",
+        &fixture.candidate,
+        "--check",
+        check,
+        "--outcome",
+        outcome,
+        "--commit",
+        commit,
+    ];
+    for id in evidence {
+        arguments.push("--evidence");
+        arguments.push(id);
+    }
+    arguments.extend_from_slice(extra);
+    arguments.push("--json");
+    run(fixture.dir.path(), &arguments)
 }
 
 fn list(fixture: &Fixture) -> Value {
@@ -146,11 +170,13 @@ fn list(fixture: &Fixture) -> Value {
 #[test]
 fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
     let fixture = fixture();
-    let recorded = record(
+    let recorded = record_extra(
         &fixture,
         "correctness/behavior_contract",
         &fixture.head,
         "not_applicable",
+        &["intended-vs-observed"],
+        &["--reason", "the checked behavior is unchanged"],
     );
     assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
     let recorded = envelope(&recorded);
@@ -165,6 +191,12 @@ fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
     assert_eq!(data["duplicate"], false);
     assert_eq!(data["historical"], false);
     assert_eq!(data["evidence"], json!(["intended-vs-observed"]));
+    assert_eq!(data["reason"], "the checked behavior is unchanged");
+    assert_eq!(
+        data["missing"],
+        Value::Null,
+        "a not_applicable submission states no gap"
+    );
     assert_eq!(data["symbols"], json!(["lib.ts#value"]));
     assert_eq!(
         data["path_kinds"],
@@ -194,6 +226,8 @@ fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
         "state",
         "stale_reason",
         "evidence",
+        "reason",
+        "missing",
         "symbols",
         "path_kinds",
         "recorded_at",
@@ -215,6 +249,11 @@ fn records_a_judgement_and_lists_it_with_its_state_and_dependencies() {
     assert!(text.contains("correctness/behavior_contract"), "{text}");
     assert!(text.contains("not_applicable"), "{text}");
     assert!(text.contains("current"), "{text}");
+    assert!(
+        text.contains("reason the checked behavior is unchanged"),
+        "the human report states why the check does not apply: {text}"
+    );
+    assert!(!text.contains("passed"), "{text}");
 }
 
 #[test]
@@ -296,6 +335,8 @@ fn refuses_a_judgement_at_a_commit_that_is_not_the_pinned_head() {
             "passed",
             "--commit",
             &fixture.head,
+            "--evidence",
+            "intended-vs-observed",
             "--historical",
             "--json",
         ],
@@ -335,11 +376,12 @@ fn the_list_needs_a_candidate() {
 #[test]
 fn a_stale_unit_reports_the_path_kind_and_the_files_that_moved_it() {
     let fixture = fixture();
-    let recorded = record(
+    let recorded = record_with(
         &fixture,
         "correctness/test_determinism",
         &fixture.head,
         "passed",
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     );
     assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
 
@@ -363,4 +405,197 @@ fn a_stale_unit_reports_the_path_kind_and_the_files_that_moved_it() {
         reason.contains("tests/fixtures/seed.txt"),
         "the reason names the file that moved: {reason}"
     );
+}
+
+#[test]
+fn a_passed_judgement_without_evidence_is_refused_with_a_stable_reason() {
+    let fixture = fixture();
+    let refused = record_extra(
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &[],
+        &[],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert_eq!(envelope(&refused)["ok"], false);
+    assert_eq!(envelope(&refused)["error"]["kind"], "invalid_usage");
+    assert!(
+        stderr(&refused).contains("missing_evidence"),
+        "the refusal carries its stable reason: {}",
+        stderr(&refused)
+    );
+    assert!(
+        list(&fixture)["data"]["units"]
+            .as_array()
+            .expect("units")
+            .is_empty(),
+        "a refused pass writes no coverage"
+    );
+}
+
+#[test]
+fn evidence_that_names_nothing_is_refused_by_its_id() {
+    let fixture = fixture();
+    let refused = record_with(
+        &fixture,
+        "correctness/behavior_contract",
+        &fixture.head,
+        "passed",
+        &["no-such-evidence"],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert_eq!(envelope(&refused)["error"]["kind"], "invalid_usage");
+    assert!(
+        stderr(&refused).contains("evidence_not_found:no-such-evidence"),
+        "the refusal names the id that resolves to nothing: {}",
+        stderr(&refused)
+    );
+    assert!(
+        list(&fixture)["data"]["units"]
+            .as_array()
+            .expect("units")
+            .is_empty()
+    );
+}
+
+#[test]
+fn not_applicable_without_a_reason_is_refused() {
+    let fixture = fixture();
+    let refused = record_with(
+        &fixture,
+        "resilience/slo_compliance",
+        &fixture.head,
+        "not_applicable",
+        &["slo-definition"],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert_eq!(envelope(&refused)["error"]["kind"], "invalid_usage");
+    assert!(
+        stderr(&refused).contains("missing_reason"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        list(&fixture)["data"]["units"]
+            .as_array()
+            .expect("units")
+            .is_empty()
+    );
+}
+
+#[test]
+fn inconclusive_without_what_is_missing_is_refused() {
+    let fixture = fixture();
+    let refused = record_with(
+        &fixture,
+        "correctness/test_determinism",
+        &fixture.head,
+        "inconclusive",
+        &["test-source"],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert_eq!(envelope(&refused)["error"]["kind"], "invalid_usage");
+    assert!(
+        stderr(&refused).contains("missing_gap"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        list(&fixture)["data"]["units"]
+            .as_array()
+            .expect("units")
+            .is_empty()
+    );
+}
+
+#[test]
+fn neither_non_pass_outcome_reads_as_passed_in_the_reports() {
+    let fixture = fixture();
+    for (check, outcome, evidence, extra) in [
+        (
+            "resilience/slo_compliance",
+            "not_applicable",
+            "slo-definition",
+            vec!["--reason", "no SLO is defined"],
+        ),
+        (
+            "correctness/test_determinism",
+            "inconclusive",
+            "test-source",
+            vec!["--missing", "the fixture seeds nothing"],
+        ),
+    ] {
+        let recorded = record_extra(&fixture, check, &fixture.head, outcome, &[evidence], &extra);
+        assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+        let data = envelope(&recorded);
+        assert_eq!(data["data"]["outcome"], outcome);
+        assert_eq!(data["data"]["state"], "current");
+    }
+
+    let listed = list(&fixture);
+    let units = listed["data"]["units"].as_array().expect("units");
+    let reported: Vec<(&str, &str)> = units
+        .iter()
+        .map(|unit| {
+            (
+                unit["check"].as_str().expect("a check"),
+                unit["outcome"].as_str().expect("an outcome"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        vec![
+            ("correctness/test_determinism", "inconclusive"),
+            ("resilience/slo_compliance", "not_applicable"),
+        ],
+        "both stay visible as themselves, never as a pass"
+    );
+    assert_eq!(units[0]["missing"], "the fixture seeds nothing");
+    assert_eq!(units[1]["reason"], "no SLO is defined");
+
+    let human = run(
+        fixture.dir.path(),
+        &["coverage", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains("missing the fixture seeds nothing"), "{text}");
+    assert!(text.contains("reason no SLO is defined"), "{text}");
+    assert!(
+        !text.contains("passed"),
+        "neither non-pass outcome is written as a pass: {text}"
+    );
+}
+
+#[test]
+fn a_shared_label_repeated_twice_cannot_supply_missing_evidence() {
+    let fixture = fixture();
+    for (check, missing) in [
+        (
+            "correctness/test_implementation_coupling",
+            "assertions, production-symbols",
+        ),
+        (
+            "correctness/test_determinism",
+            "uncontrolled-inputs, seeding-isolation",
+        ),
+    ] {
+        let output = record_with(
+            &fixture,
+            check,
+            &fixture.head,
+            "passed",
+            &["test-source", "test-source"],
+        );
+        let message = format!(
+            "coverage for `{check}` is refused: evidence_required_missing:{check}: missing {missing}"
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(stderr(&output), format!("{message}\n"));
+        assert_eq!(envelope(&output)["error"]["message"], message);
+        assert_eq!(list(&fixture)["data"]["units"], serde_json::json!([]));
+    }
 }

@@ -341,6 +341,11 @@ impl OperationKind {
 pub struct ProposedFinding {
     /// Key the reviewer deduplicates the finding by within its candidate.
     pub deduplication_key: String,
+    /// The check the finding belongs to, as the submission named it.
+    ///
+    /// The store resolves it against the catalog so a finding can rest on a label its
+    /// own check declares; a check the catalog does not define declares no label.
+    pub check_id: String,
     /// Short human title of the finding.
     pub title: String,
     /// Full detail: the causal explanation followed by the suggestion.
@@ -417,6 +422,7 @@ fn operation_of(item: &Document<'_>) -> Option<Operation> {
     let kind = OperationKind::from_name(&text(fields, "operation")?)?;
     let create = (kind == OperationKind::Create).then(|| ProposedFinding {
         deduplication_key: text(fields, "deduplication_key").unwrap_or_default(),
+        check_id: text(fields, "check_id").unwrap_or_default(),
         title: text(fields, "title").unwrap_or_default(),
         detail: format!(
             "{}\n{}",

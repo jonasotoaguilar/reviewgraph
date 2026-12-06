@@ -256,6 +256,17 @@ pub enum Error {
         /// The commit the candidate's branch is pinned at now.
         head: String,
     },
+    /// A reviewer submission was refused before it could become coverage.
+    ///
+    /// The cause carries the stable reason, naming the offending evidence or the
+    /// field the submission left out. A refusal writes nothing: no unit, no
+    /// history row and no evidence row, so the store is left as it was found.
+    CoverageRefused {
+        /// The check whose judgement was refused.
+        check: String,
+        /// Stable reason, naming what the submission left out or named wrongly.
+        reason: String,
+    },
     /// A routing plan named a check whose coverage is stale.
     ///
     /// The cause carries the stable reason: the check and why its recorded
@@ -444,6 +455,9 @@ impl fmt::Display for Error {
                 formatter,
                 "candidate `{candidate}` is pinned at `{head}`, so a judgement at `{commit}` is not current; record it as historical if that is what it is"
             ),
+            Self::CoverageRefused { check, reason } => {
+                write!(formatter, "coverage for `{check}` is refused: {reason}")
+            }
             Self::RouteCoverageStale { reason, .. } => write!(formatter, "{reason}"),
         }
     }
