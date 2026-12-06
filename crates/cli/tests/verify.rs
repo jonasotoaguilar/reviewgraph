@@ -1,0 +1,937 @@
+//! End-to-end behaviour of `reviewgraph job verify`: one independent verifier's
+//! decision, judged against the claimed verify job that was handed the hypothesis.
+//!
+//! Every fixture is a real Git repository and the real binary. A candidate reviews
+//! a committed change, a reviewer job records its analysis and reads its related
+//! history, and a `create` reconciliation leaves a `pending` finding with a
+//! verification target and a queued `verify` job. Nothing here stubs the store or
+//! the engine: a citation is judged against the same pinned tree the running binary
+//! reads, so a decision's outcome is the one a verifier session would get.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use reviewgraph_core::reconcile::symbol_id;
+use serde_json::{Value, json};
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git is available");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+}
+
+fn commit(repo: &Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn write(repo: &Path, path: &str, contents: &str) {
+    let path = repo.join(path);
+    fs::create_dir_all(path.parent().expect("file has a parent")).expect("create directory");
+    fs::write(path, contents).expect("write fixture file");
+}
+
+fn run(repo: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_reviewgraph"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("reviewgraph binary runs")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+fn envelope(output: &Output) -> Value {
+    serde_json::from_str(&stdout(output)).expect("stdout is one JSON object")
+}
+
+fn keys(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_object()
+        .expect("value is an object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// One read-only query against the closed store, through the `sqlite3` binary.
+///
+/// `immutable=1` tells the reader the file is finished, which is what a closed
+/// store is: the CLI is one process per invocation, so when it exits SQLite has
+/// checkpointed its WAL into the file and removed the `-wal`/`-shm` sidecars. A
+/// reader that saw a live store would be reading frames the file does not hold
+/// yet, and a hash of the file would lie.
+fn sqlite(database: &Path, sql: &str) -> String {
+    let output = Command::new("sqlite3")
+        .arg("-readonly")
+        .arg(format!("file:{}?immutable=1", database.display()))
+        .arg(sql)
+        .output()
+        .expect("sqlite3 is available to read the closed store");
+    assert!(
+        output.status.success(),
+        "sqlite3 `{sql}` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("sqlite3 stdout is UTF-8")
+        .trim()
+        .to_owned()
+}
+
+fn count(database: &Path, table: &str) -> i64 {
+    sqlite(database, &format!("SELECT count(*) FROM {table}"))
+        .parse()
+        .expect("a row count")
+}
+
+/// Every row count this slice could grow, through the closed store.
+fn counts(database: &Path) -> Vec<(&'static str, i64)> {
+    [
+        "findings",
+        "verification_runs",
+        "verification_targets",
+        "finding_transitions",
+    ]
+    .into_iter()
+    .map(|table| (table, count(database, table)))
+    .collect()
+}
+
+/// The verification state one finding's row holds.
+fn stored_verification(database: &Path, finding: &str) -> String {
+    sqlite(
+        database,
+        &format!("SELECT verification_status FROM findings WHERE id = '{finding}'"),
+    )
+}
+
+/// The lifecycle state one finding's row holds.
+fn stored_state(database: &Path, finding: &str) -> String {
+    sqlite(
+        database,
+        &format!("SELECT state FROM findings WHERE id = '{finding}'"),
+    )
+}
+
+/// A hash of the closed store file, with the check that makes it honest.
+fn store_hash(database: &Path) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    for sidecar in ["wal", "shm"] {
+        let path = PathBuf::from(format!("{}-{sidecar}", database.display()));
+        assert!(
+            !path.exists(),
+            "every writer has exited, so `{}` must not exist",
+            path.display()
+        );
+    }
+    let mut hasher = DefaultHasher::new();
+    fs::read(database)
+        .expect("read the closed store")
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The database path the CLI reports for the fixture's repository.
+fn database_path(fixture: &Fixture) -> PathBuf {
+    let listed = run(fixture.path(), &["job", "list", "--json"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    PathBuf::from(
+        envelope(&listed)["data"]["database"]
+            .as_str()
+            .expect("database path"),
+    )
+}
+
+/// The reviewed change's base: `target` changes at the head, `other` does not.
+const REVIEW_BASE: &str =
+    "export function target() { return 1; }\nexport function other() { return 2; }\n";
+/// The reviewed head: only `target`'s own definition text changes.
+const REVIEW_HEAD: &str =
+    "export function target() { return 9; }\nexport function other() { return 2; }\n";
+/// A file the reviewed change does not touch, present at both pinned commits: the
+/// counterexample D2 lets a rejection cite.
+const MIDDLEWARE: &str = "export function authorize() { return true; }\n";
+
+/// The deduplication key of the finding the fixture creates.
+const KEY: &str = "missing-ownership-check";
+
+/// A repository a reviewer has proposed one finding in, with it handed to a
+/// claimed verify job.
+struct Fixture {
+    dir: tempfile::TempDir,
+    candidate: String,
+    head: String,
+    review_job: String,
+    review_token: String,
+    verify_job: String,
+    verify_token: String,
+    finding: String,
+}
+
+impl Fixture {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/api.ts", REVIEW_BASE);
+    write(repo, "src/middleware.ts", MIDDLEWARE);
+    let base = commit(repo, "base");
+
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+
+    write(repo, "src/api.ts", REVIEW_HEAD);
+    let head = commit(repo, "head");
+
+    let (review_job, review_token) = reviewer(repo, &candidate, &head, "review.security");
+    assert_eq!(
+        read_history(repo, &review_job, &review_token).len(),
+        0,
+        "the fixture's reviewer has no history to read"
+    );
+
+    let reconciled = reconcile(repo, &review_job, &review_token, &create(KEY, &head));
+    assert_eq!(reconciled.status.code(), Some(0), "{}", stderr(&reconciled));
+    let finding = envelope(&reconciled)["data"]["operations"][0]["finding_id"]
+        .as_str()
+        .expect("the create's finding id")
+        .to_owned();
+
+    // The create handed the finding to a queued verify job, which is the next due
+    // job: the reviewer job still holds its own lease.
+    let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
+    let claimed = envelope(&claimed);
+    let verify_job = claimed["data"]["job"]["id"]
+        .as_str()
+        .expect("verify job id")
+        .to_owned();
+    let verify_token = claimed["data"]["lease_token"]
+        .as_str()
+        .expect("verify lease token")
+        .to_owned();
+    assert_eq!(claimed["data"]["job"]["kind"], "verify");
+    assert_ne!(verify_job, review_job);
+
+    Fixture {
+        dir,
+        candidate,
+        head,
+        review_job,
+        review_token,
+        verify_job,
+        verify_token,
+        finding,
+    }
+}
+
+fn claim_lease(repo: &Path) -> String {
+    let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
+    assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
+    envelope(&claimed)["data"]["lease_token"]
+        .as_str()
+        .expect("lease token")
+        .to_owned()
+}
+
+/// Submit and claim one reviewer job, returning its id and lease token.
+fn reviewer(repo: &Path, candidate: &str, commit: &str, kind: &str) -> (String, String) {
+    let submitted = run(
+        repo,
+        &[
+            "job",
+            "submit",
+            "--candidate",
+            candidate,
+            "--commit",
+            commit,
+            "--kind",
+            kind,
+            "--json",
+        ],
+    );
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    let job = envelope(&submitted)["data"]["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .to_owned();
+    let token = claim_lease(repo);
+    (job, token)
+}
+
+/// Record one judged analysis and read the related history, as a reviewer must
+/// before it may propose anything.
+fn read_history(repo: &Path, job: &str, token: &str) -> Vec<Value> {
+    let analysis = repo.join("analysis.json");
+    fs::write(
+        &analysis,
+        json!({
+            "checks": [{ "id": "security/authorization", "status": "passed" }],
+            "findings": [],
+        })
+        .to_string(),
+    )
+    .expect("write the analysis payload");
+    let recorded = run(
+        repo,
+        &[
+            "job",
+            "analysis",
+            "--job",
+            job,
+            "--lease-token",
+            token,
+            "--file",
+            analysis.to_str().expect("path is UTF-8"),
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+    let related = run(
+        repo,
+        &[
+            "job",
+            "related",
+            "--job",
+            job,
+            "--lease-token",
+            token,
+            "--json",
+        ],
+    );
+    assert_eq!(related.status.code(), Some(0), "{}", stderr(&related));
+    envelope(&related)["data"]["findings"]
+        .as_array()
+        .expect("findings")
+        .clone()
+}
+
+/// Reconcile one `rg_submit` document, returning the outcome.
+fn reconcile(repo: &Path, job: &str, token: &str, operation: &Value) -> Output {
+    let path = repo.join("submission.json");
+    fs::write(
+        &path,
+        json!({ "verdict": "passed", "operations": [operation] }).to_string(),
+    )
+    .expect("write the submission");
+    run(
+        repo,
+        &[
+            "job",
+            "reconcile",
+            "--job",
+            job,
+            "--lease-token",
+            token,
+            "--file",
+            path.to_str().expect("path is UTF-8"),
+            "--json",
+        ],
+    )
+}
+
+/// One `create` operation, citing the reviewed change's own file.
+fn create(key: &str, head: &str) -> Value {
+    json!({
+        "operation": "create",
+        "deduplication_key": key,
+        "check_id": "security/authorization",
+        "category": "authorization",
+        "severity": "high",
+        "confidence": "high",
+        "symbol_id": symbol_id("src/api.ts", "target"),
+        "path": "src/api.ts",
+        "line_start": 1,
+        "line_end": 2,
+        "title": "Missing ownership check",
+        "evidence_ids": ["identity-paths", citation(head, "src/api.ts")],
+        "causal_explanation": "The sink runs first",
+        "suggestion": "Validate ownership",
+    })
+}
+
+/// Create a second finding under its own reviewer, which opens the next verify
+/// batch because the first one is already claimed.
+fn foreign_finding(fixture: &Fixture) -> String {
+    let repo = fixture.path();
+    let (job, token) = reviewer(
+        repo,
+        &fixture.candidate,
+        &fixture.head,
+        "review.correctness",
+    );
+    read_history(repo, &job, &token);
+    let reconciled = reconcile(
+        repo,
+        &job,
+        &token,
+        &create("foreign-hypothesis", &fixture.head),
+    );
+    assert_eq!(reconciled.status.code(), Some(0), "{}", stderr(&reconciled));
+    let operations = envelope(&reconciled)["data"]["operations"]
+        .as_array()
+        .expect("operations")
+        .clone();
+    assert_eq!(operations.len(), 1);
+    assert_eq!(operations[0]["outcome"], "applied");
+    operations[0]["finding_id"]
+        .as_str()
+        .expect("the foreign finding id")
+        .to_owned()
+}
+
+/// A `<judged-commit>:<path>` citation.
+fn citation(commit: &str, path: &str) -> String {
+    format!("{commit}:{path}")
+}
+
+/// One `rg_verify_submit` document naming a single hypothesis.
+fn decision(
+    hypothesis: &str,
+    decision: &str,
+    evidence: &[&str],
+    counterevidence: &[&str],
+    rationale: &str,
+) -> Value {
+    json!({
+        "hypothesis_id": hypothesis,
+        "decision": decision,
+        "evidence_ids": evidence,
+        "preconditions": [],
+        "counterevidence": counterevidence,
+        "rationale": rationale,
+    })
+}
+
+/// Submit one decision document, and return the run.
+fn verify(fixture: &Fixture, job: &str, token: &str, document: &Value, json_flag: bool) -> Output {
+    let path = fixture.path().join("verification.json");
+    fs::write(&path, document.to_string()).expect("write the verification document");
+    let mut args = vec![
+        "job",
+        "verify",
+        "--job",
+        job,
+        "--lease-token",
+        token,
+        "--file",
+        path.to_str().expect("path is UTF-8"),
+    ];
+    if json_flag {
+        args.push("--json");
+    }
+    run(fixture.path(), &args)
+}
+
+/// The one hypothesis a report lists, as the CLI names it.
+fn hypothesis_report(output: &Output) -> Value {
+    let body = envelope(output);
+    let hypotheses = body["data"]["hypotheses"]
+        .as_array()
+        .expect("hypotheses")
+        .clone();
+    assert_eq!(hypotheses.len(), 1, "{hypotheses:?}");
+    hypotheses[0].clone()
+}
+
+#[test]
+fn a_confirmation_citing_the_judged_tree_is_applied() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let document = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(
+        keys(&body),
+        BTreeSet::from([
+            "schema_version",
+            "ok",
+            "data",
+            "warnings",
+            "error",
+            "request_id",
+        ])
+    );
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["job"], fixture.verify_job);
+    assert_eq!(body["data"]["commit"], fixture.head);
+    assert_eq!(body["data"]["attempt"], 1);
+    assert_eq!(body["data"]["duplicate"], false);
+    assert_eq!(
+        keys(&body["data"]["hypotheses"][0]),
+        BTreeSet::from(["finding_id", "outcome", "verification_status"])
+    );
+    assert_eq!(
+        hypothesis_report(&output),
+        json!({
+            "finding_id": fixture.finding,
+            "outcome": "applied",
+            "verification_status": "static_verified",
+        })
+    );
+    assert!(!stdout(&output).contains(&fixture.verify_token));
+    assert!(!stderr(&output).contains(&fixture.verify_token));
+
+    // The human report names the hypothesis, its outcome and its new state.
+    let human = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        false,
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains(&fixture.finding), "{text}");
+    assert!(text.contains("applied"), "{text}");
+    assert!(text.contains("static_verified"), "{text}");
+    assert!(!text.contains(&fixture.verify_token), "{text}");
+
+    assert_eq!(
+        stored_verification(&database, &fixture.finding),
+        "static_verified"
+    );
+    assert_eq!(count(&database, "verification_runs"), 1);
+}
+
+#[test]
+fn a_rejection_citing_code_the_change_did_not_touch_is_applied() {
+    let fixture = fixture();
+    let document = decision(
+        &fixture.finding,
+        "rejected",
+        &[],
+        &[&citation(&fixture.head, "src/middleware.ts")],
+        "the global middleware enforces ownership before this handler",
+    );
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        hypothesis_report(&output),
+        json!({
+            "finding_id": fixture.finding,
+            "outcome": "applied",
+            "verification_status": "rejected",
+        })
+    );
+    assert_eq!(
+        stored_verification(&database_path(&fixture), &fixture.finding),
+        "rejected"
+    );
+}
+
+#[test]
+fn an_inconclusive_decision_states_what_is_missing() {
+    let fixture = fixture();
+    let document = decision(
+        &fixture.finding,
+        "inconclusive",
+        &[],
+        &[],
+        "no isolation backend is configured, so the runtime path cannot be tested",
+    );
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        hypothesis_report(&output),
+        json!({
+            "finding_id": fixture.finding,
+            "outcome": "applied",
+            "verification_status": "inconclusive",
+        })
+    );
+    assert_eq!(
+        stored_verification(&database_path(&fixture), &fixture.finding),
+        "inconclusive"
+    );
+}
+
+#[test]
+fn a_reviewer_job_is_refused_with_the_reason_printed() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let document = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+
+    let output = verify(
+        &fixture,
+        &fixture.review_job,
+        &fixture.review_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["data"], Value::Null);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("job_not_verify"), "{message}");
+    assert!(
+        stderr(&output).contains("job_not_verify"),
+        "the reason is printed for a human reader: {}",
+        stderr(&output)
+    );
+
+    assert_eq!(count(&database, "verification_runs"), 0);
+    assert_eq!(
+        stored_verification(&database, &fixture.finding),
+        "pending",
+        "a refused kind writes nothing"
+    );
+}
+
+#[test]
+fn a_foreign_hypothesis_is_refused_and_the_good_finding_is_untouched() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let foreign = foreign_finding(&fixture);
+    let before = counts(&database);
+
+    let document = decision(
+        &foreign,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("hypothesis_not_target"), "{message}");
+
+    assert_eq!(
+        counts(&database),
+        before,
+        "a refused hypothesis writes nothing"
+    );
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
+    assert_eq!(stored_verification(&database, &foreign), "pending");
+}
+
+#[test]
+fn a_rejection_without_counterevidence_is_refused() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let document = decision(
+        &fixture.finding,
+        "rejected",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the guard is absent",
+    );
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("missing_counterevidence"), "{message}");
+    assert_eq!(count(&database, "verification_runs"), 0);
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
+}
+
+#[test]
+fn an_identical_repeat_is_a_replay_and_a_different_decision_is_a_conflict() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let document = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let first = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    assert_eq!(envelope(&first)["data"]["duplicate"], false);
+    assert_eq!(count(&database, "verification_runs"), 1);
+    let after_first = counts(&database);
+
+    let repeat = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(repeat.status.code(), Some(0), "{}", stderr(&repeat));
+    let body = envelope(&repeat);
+    assert_eq!(body["data"]["duplicate"], true, "the call is a replay");
+    assert_eq!(
+        hypothesis_report(&repeat),
+        json!({
+            "finding_id": fixture.finding,
+            "outcome": "applied",
+            "verification_status": "static_verified",
+        }),
+        "a replay reports the same acknowledgement"
+    );
+    assert_eq!(counts(&database), after_first, "a replay writes no row");
+
+    // A different decision for the same claim in the same attempt is refused whole.
+    let conflicting = decision(
+        &fixture.finding,
+        "rejected",
+        &[],
+        &[&citation(&fixture.head, "src/middleware.ts")],
+        "the global middleware enforces ownership before this handler",
+    );
+    let conflict = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &conflicting,
+        true,
+    );
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
+    let message = envelope(&conflict)["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(message.contains("conflicting_resubmission"), "{message}");
+    assert_eq!(counts(&database), after_first, "a conflict writes no row");
+}
+
+#[test]
+fn a_runtime_decision_is_refused_naming_d6() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let document = decision(
+        &fixture.finding,
+        "runtime_confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the export ran the vulnerable path against the live system",
+    );
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("D6"), "{message}");
+    assert_eq!(count(&database, "verification_runs"), 0);
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
+}
+
+#[test]
+fn a_refusal_leaves_the_closed_store_byte_identical() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let before_hash = store_hash(&database);
+    let before_counts = counts(&database);
+
+    // A shape refusal never opens the store.
+    let runtime = decision(
+        &fixture.finding,
+        "runtime_refuted",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the export did not reach the sink",
+    );
+    let refused = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &runtime,
+        true,
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+
+    // A citation refusal opens the store, reads the pinned tree and writes nothing.
+    let missing = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/missing.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let refused = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &missing,
+        true,
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    let message = envelope(&refused)["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(message.contains("evidence_path_not_found"), "{message}");
+
+    assert_eq!(counts(&database), before_counts, "a refusal writes no row");
+    assert_eq!(
+        store_hash(&database),
+        before_hash,
+        "a refusal leaves the closed store byte identical"
+    );
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
+}
+
+#[test]
+fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let document = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let verified = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(verified.status.code(), Some(0), "{}", stderr(&verified));
+
+    // D5: verification is not lifecycle, so the finalization report this build
+    // has still finds the finding where its lifecycle state puts it.
+    let closed = run(
+        fixture.path(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--reason",
+            "reporting",
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let body = envelope(&closed);
+    let pending = body["data"]["findings"]["pending"]
+        .as_array()
+        .expect("pending findings")
+        .clone();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(
+        keys(&pending[0]),
+        BTreeSet::from([
+            "finding_id",
+            "deduplication_key",
+            "state",
+            "title",
+            "symbols",
+            "operation",
+            "evidence_ids",
+            "reason",
+            "commit",
+            "attempt",
+        ]),
+        "the report's finding entry is unchanged by verification"
+    );
+    assert_eq!(pending[0]["finding_id"], fixture.finding);
+    assert_eq!(pending[0]["deduplication_key"], KEY);
+    assert_eq!(pending[0]["state"], "open");
+    assert!(body["data"]["findings"]["resolved_automatically"] == json!([]));
+
+    assert_eq!(stored_state(&database, &fixture.finding), "open");
+    assert_eq!(
+        stored_verification(&database, &fixture.finding),
+        "static_verified",
+        "the stored verification state is what the report will read once it partitions"
+    );
+}
