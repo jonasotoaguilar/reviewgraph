@@ -66,8 +66,11 @@ Two deliveries.
 ## Progress
 
 - Cut decided; document written.
+- T1 — delivered `62d6766`. Schema sixteen, the registry with the documented defaults, the five-status lifecycle, `analysis status|enable|disable`, and a module section in the close report. Three migration-rewind fixtures gained one `DROP TABLE` each, the project's own convention; no assertion changed.
+- T2 — delivered `96bc1f5`, then fixed in `b08875e` after the independent verification found two defects. A BEGIN header with no END line panicked the scanner: it is now one hit on its own line. A rescan whose every hit was found at an earlier commit recorded a failing judgement the coverage gate correctly refused, which turned the whole run into a runtime failure: the module now records that judgement only when it rests on a finding first seen at the scanned commit, and otherwise reports `completed` and says why. The unreadable paths are named in the reason, not only counted.
 
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.
+- A change that reads some files and finds no hit while other scannable paths are unreadable keeps the unit `passed`; the unreadable paths are named in the module reason and therefore visible in the close report, not carried in the judgement.
 - The advisory cache is a file the engine owns; refreshing it is a documented manual step, not a network call the daemon makes on its own (S10 keeps the mandatory surface small).
