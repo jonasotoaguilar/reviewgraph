@@ -75,7 +75,8 @@
 //! independent challenge of a finding is W7.
 //!
 //! Three things this model deliberately does not do. The independent challenge of a
-//! finding before it is published is W7; native analyzers, secrets and dependency
+//! finding before it is published is W7, and this store only hands a created finding
+//! to it; native analyzers, secrets and dependency
 //! advisories are W8; Deep Scan is W9. Promotion of coverage across candidates, and
 //! its conservative invalidation on merge, is W10.
 
@@ -85,6 +86,8 @@ mod git;
 pub mod hooks;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error as StdError;
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -106,6 +109,7 @@ use reviewgraph_core::reconcile::{
     symbol_sources,
 };
 use reviewgraph_core::route::{self, ChangeEvidence, RoutingPlan, SkippedLens};
+use reviewgraph_core::verify::{Decision, JOB_KIND, Submission, verification_payload};
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
 use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -113,7 +117,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
+
+/// The default number of findings one verify job is handed (FR-23 S7).
+///
+/// A batch of closely related hypotheses is a review-efficiency target, so it is a
+/// configurable number rather than a fixed one: [`Database::set_verification_batch_limit`]
+/// is where a caller reads its own target in.
+pub const DEFAULT_VERIFICATION_BATCH_LIMIT: usize = 5;
 
 /// Directory, relative to the common Git directory, that holds the store.
 const STORE_DIRECTORY: &str = "reviewgraph";
@@ -688,6 +699,78 @@ CREATE TABLE coverage_history_evidence (
 );
 ";
 
+/// Schema version fifteen: the independent challenge's state, its hand-over and
+/// every decision it made.
+///
+/// `findings.verification_status` is the verification state of FR-23 S2, and it is
+/// deliberately not the lifecycle state: `state` is what the reconciliation
+/// protocol moves and this is what an independent verifier concluded. The check
+/// constraint holds exactly the seven states FR-23 names. The column defaults to
+/// `proposed`, which is also what every row stored before this version becomes: a
+/// finding nobody challenged was never verified, and backfilling a verification is
+/// the same mistake as backfilling an existence claim in schema 12.
+///
+/// A `verification_targets` row is one finding this store handed to one verify job,
+/// carrying the `revision` and `evidence_fingerprint` the finding held at the
+/// moment it was handed over. It is written beside the finding, in the transaction
+/// that creates it, so a decision is judged against what the verifier was given
+/// rather than against rows that may have moved since. One row per job and finding
+/// makes the hand-over idempotent.
+///
+/// A `verification_runs` row is one decision attempt, applied or not, with the
+/// decision, the evidence, preconditions and counterevidence as canonical JSON
+/// text, the rationale, the pinned commit, and the revision and fingerprint the
+/// verifier saw beside the ones the finding held: a decision against moved evidence
+/// is therefore kept as history instead of overwriting newer state, exactly as a
+/// stale reconciliation is. `applied` with a `rejection_reason` is the same pair a
+/// finding transition records, so a refused decision stays readable without being
+/// mistaken for one that took effect.
+///
+/// This is a forward migration: a schema-fourteen store is upgraded in place by
+/// these statements, and no row it holds is rewritten.
+const MIGRATION_15: &str = "
+ALTER TABLE findings
+    ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'proposed'
+        CHECK (verification_status IN (
+            'proposed', 'pending', 'static_verified', 'rejected',
+            'inconclusive', 'runtime_confirmed', 'runtime_refuted'
+        ));
+
+CREATE TABLE verification_targets (
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    revision INTEGER NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    PRIMARY KEY (job_id, finding_id)
+);
+
+CREATE TABLE verification_runs (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs (id),
+    claim_attempt INTEGER NOT NULL,
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    decision TEXT NOT NULL CHECK (decision IN ('confirmed', 'rejected', 'inconclusive')),
+    evidence TEXT NOT NULL,
+    preconditions TEXT NOT NULL,
+    counterevidence TEXT NOT NULL,
+    rationale TEXT,
+    commit_sha TEXT NOT NULL,
+    revision_seen INTEGER,
+    fingerprint_seen TEXT,
+    revision_current INTEGER,
+    fingerprint_current TEXT,
+    applied INTEGER NOT NULL CHECK (applied IN (0, 1)),
+    rejection_reason TEXT,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX verification_runs_by_finding
+    ON verification_runs (finding_id, id);
+
+CREATE INDEX verification_runs_by_attempt
+    ON verification_runs (job_id, claim_attempt, id);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -704,6 +787,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_12,
     MIGRATION_13,
     MIGRATION_14,
+    MIGRATION_15,
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -1313,6 +1397,215 @@ pub struct RecordedAnalysis {
 /// The states a finding may hold in its reconciliation lifecycle.
 pub const FINDING_STATES: &[&str] = &["open", "resolved", "obsolete", "needs_revalidation"];
 
+/// Refusal: the job a verifier submission names is not verifier work.
+pub const JOB_NOT_VERIFY_REASON: &str = "job_not_verify";
+
+/// Refusal: the document names no hypothesis at all.
+pub const MISSING_HYPOTHESIS_REASON: &str = "missing_hypothesis";
+
+/// Refusal: a named hypothesis is not a target of this verify job.
+pub const HYPOTHESIS_NOT_TARGET_REASON: &str = "hypothesis_not_target";
+
+/// Refusal: the decision names the same hypothesis more than once.
+pub const DUPLICATE_HYPOTHESIS_REASON: &str = "duplicate_hypothesis";
+
+/// Refusal: the submission holds more hypotheses than one batch may carry.
+pub const BATCH_TOO_LARGE_REASON: &str = "batch_too_large";
+
+/// Refusal: a rejection cites no counterevidence.
+pub const MISSING_COUNTEREVIDENCE_REASON: &str = "missing_counterevidence";
+
+/// Refusal: a rejection's counterevidence holds no code citation of the pin.
+pub const COUNTEREVIDENCE_NOT_CODE_REASON: &str = "counterevidence_not_code";
+
+/// Refusal: a verifier citation is a bare commit id, not a commit-path citation.
+pub const EVIDENCE_BARE_COMMIT_REASON: &str = "evidence_bare_commit";
+
+/// Refusal: an evidence identifier is not attached to the finding it is cited for.
+pub const EVIDENCE_NOT_ATTACHED_REASON: &str = "evidence_not_attached";
+
+/// Refusal: the same attempt already recorded a different decision for the finding.
+pub const CONFLICTING_RESUBMISSION_REASON: &str = "conflicting_resubmission";
+
+/// The recorded reason a decision is refused because the finding left `pending`.
+pub const ALREADY_DECIDED_REASON: &str = "already_decided";
+
+/// The verification state of a finding, from FR-23 S2.
+///
+/// It is not the finding's lifecycle: [`FINDING_STATES`] is what the reconciliation
+/// protocol moves, and this is what the independent challenge concluded. A state
+/// says whether a finding may be published, not whether the reviewer closed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationStatus {
+    /// Nobody has challenged the finding yet, which is every finding this slice
+    /// records and every finding stored before this state existed.
+    Proposed,
+    /// A verify job holds the finding and has not decided it.
+    Pending,
+    /// An independent verifier confirmed the finding from the evidence it read.
+    StaticVerified,
+    /// An independent verifier rejected the finding, citing counterevidence.
+    Rejected,
+    /// The evidence the verifier was given did not decide the hypothesis.
+    Inconclusive,
+    /// A runtime execution confirmed the claim in the environment it tested.
+    RuntimeConfirmed,
+    /// A runtime execution refuted the claim in the environment it tested.
+    RuntimeRefuted,
+}
+
+impl VerificationStatus {
+    /// The stable name the row and every report spell this state with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerificationStatus::Proposed => "proposed",
+            VerificationStatus::Pending => "pending",
+            VerificationStatus::StaticVerified => "static_verified",
+            VerificationStatus::Rejected => "rejected",
+            VerificationStatus::Inconclusive => "inconclusive",
+            VerificationStatus::RuntimeConfirmed => "runtime_confirmed",
+            VerificationStatus::RuntimeRefuted => "runtime_refuted",
+        }
+    }
+
+    /// The state `name` spells, or `None` when it spells none of them.
+    pub fn parse(name: &str) -> Option<VerificationStatus> {
+        match name {
+            "proposed" => Some(VerificationStatus::Proposed),
+            "pending" => Some(VerificationStatus::Pending),
+            "static_verified" => Some(VerificationStatus::StaticVerified),
+            "rejected" => Some(VerificationStatus::Rejected),
+            "inconclusive" => Some(VerificationStatus::Inconclusive),
+            "runtime_confirmed" => Some(VerificationStatus::RuntimeConfirmed),
+            "runtime_refuted" => Some(VerificationStatus::RuntimeRefuted),
+            _ => None,
+        }
+    }
+}
+
+/// What became of one hypothesis of a verifier submission.
+///
+/// A batch applies one decision to every hypothesis it names, so each one is
+/// reported with its own outcome: a finding that moved on stays in the history
+/// while the others are applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    /// The finding was `pending` and the decision moved its verification state.
+    Applied,
+    /// This claim attempt already recorded this identical decision, so nothing was
+    /// written and the finding still holds what that decision left it in.
+    Replayed,
+    /// The finding's revision or fingerprint moved after the hand-over.
+    Stale,
+    /// The finding already held a decision that this submission does not repeat.
+    AlreadyDecided,
+    /// The candidate is closed, so no decision may change its findings.
+    Closed,
+}
+
+impl VerificationOutcome {
+    /// The stable name an acknowledgement spells this outcome with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Replayed => "replayed",
+            Self::Stale => "stale",
+            Self::AlreadyDecided => "already_decided",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// One hypothesis's outcome and the verification state it holds afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HypothesisOutcome {
+    /// The finding the decision concerned.
+    pub finding_id: String,
+    /// Whether the decision was applied, or why it was only recorded.
+    pub outcome: VerificationOutcome,
+    /// The finding's verification state after the submission.
+    pub verification_status: VerificationStatus,
+}
+
+/// One accepted `rg_verify_submit` document and what it did.
+///
+/// Every named hypothesis is listed in submission order, whether its decision was
+/// applied or recorded as history. `duplicate` is true only when every one of them
+/// was an identical replay, so a partly replayed batch reports the outcome of each
+/// hypothesis instead of hiding the work it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verification {
+    /// The verify job whose claim submitted the decision.
+    pub job_id: String,
+    /// The pinned commit the decision was validated against.
+    pub commit: String,
+    /// The claim attempt that submitted it.
+    pub attempt: i64,
+    /// True when every hypothesis repeated a decision already recorded, so nothing
+    /// was written.
+    pub duplicate: bool,
+    /// One outcome per named hypothesis, in submission order.
+    pub outcomes: Vec<HypothesisOutcome>,
+}
+
+/// Why a verifier submission was refused, or which store read failed.
+///
+/// A refusal is a whole-document answer: it writes no finding, run, transition or
+/// coverage row, so a caller that sees it knows the store is exactly as it found
+/// it. The reasons are the stable strings of [`JOB_NOT_VERIFY_REASON`] and its
+/// siblings.
+#[derive(Debug)]
+pub enum VerificationError {
+    /// The document does not match the `rg_verify_submit` contract, or it names
+    /// neither of the two hypothesis fields.
+    Payload(reviewgraph_core::Error),
+    /// A class A refusal: nothing was written.
+    Refused {
+        /// The stable reason the submission was refused.
+        reason: &'static str,
+    },
+    /// A store or committed-tree read failed, which is not a refusal.
+    Store(Error),
+}
+
+impl fmt::Display for VerificationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Payload(error) => write!(formatter, "{error}"),
+            Self::Refused { reason } => write!(formatter, "verification refused: {reason}"),
+            Self::Store(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl StdError for VerificationError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Payload(error) => Some(error),
+            Self::Store(error) => Some(error),
+            Self::Refused { .. } => None,
+        }
+    }
+}
+
+impl From<Error> for VerificationError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<rusqlite::Error> for VerificationError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(Error::Sqlite(error))
+    }
+}
+
+impl From<reviewgraph_core::Error> for VerificationError {
+    fn from(error: reviewgraph_core::Error) -> Self {
+        Self::Store(Error::CommittedTree(error))
+    }
+}
+
 /// One stored finding as the store persists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -1324,6 +1617,12 @@ pub struct Finding {
     pub deduplication_key: String,
     /// Lifecycle state: `open`, `resolved`, `obsolete` or `needs_revalidation`.
     pub state: String,
+    /// Verification state, separate from the lifecycle state above.
+    ///
+    /// A finding is published only when this is `static_verified` or
+    /// `runtime_confirmed`; a finding the finding slice records is `proposed`, and a
+    /// finding a reconciliation creates is `pending` for its verify job.
+    pub verification_status: VerificationStatus,
     /// Commit the finding was first seen at.
     pub first_seen_commit: String,
     /// Fingerprint of the evidence the finding was last recorded with.
@@ -1468,19 +1767,42 @@ pub struct RelatedFindings {
 
 /// The finalization report one candidate's close carries.
 ///
-/// The report states what the engine recorded, not that a finding was challenged:
-/// publication and the independent challenge of resolved findings (FR-23) belong to
-/// W7. This store has no human-action closure seam; every applied transition is
-/// written by a reviewer claim's reconciliation. A finding whose latest applied
-/// closure has no reconciliation row behind it is therefore omitted from both
-/// sections, and a seam added later must give it its own section here.
+/// The findings are partitioned by verification state, and publication is derived
+/// from it instead of stored twice (D4): `pending` is the published findings — the
+/// ones a verifier confirmed statically or at runtime — `unverified` the ones nobody
+/// has challenged yet, `triage` the ones a challenge could not decide, and
+/// `rejected_count` how many challenges refuted. A finding that is not published is
+/// never counted in `pending`.
+///
+/// Every applied transition is written by a reviewer claim's reconciliation. A
+/// finding whose latest applied closure has no reconciliation row behind it is
+/// therefore omitted from both sections, and a seam added later must give it its own
+/// section here. A resolved finding's own challenge is FR-27's, carried by W7b, so a
+/// closure is reported as the reconciliation stated it and never re-judged by the
+/// verification state beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateFinalization {
     /// One row per check in scope: a stored unit with the state it has now, or a
     /// routed check nobody judged, which is `unreviewed` and never a pass.
     pub coverage: Vec<FinalizationCoverage>,
-    /// Findings in `open` or `needs_revalidation`, ordered by deduplication key.
+    /// Published findings in `open` or `needs_revalidation`, ordered by
+    /// deduplication key. Published means `static_verified` or `runtime_confirmed`.
     pub pending: Vec<FinalizationEntry>,
+    /// Findings in `open` or `needs_revalidation` that nobody has challenged yet, or
+    /// whose challenge is queued or running, ordered by deduplication key.
+    ///
+    /// These are not findings yet: `proposed` was never handed to a verifier and
+    /// `pending` is waiting for one, so a reader must not take them for confirmed.
+    pub unverified: Vec<FinalizationEntry>,
+    /// Findings in `open` or `needs_revalidation` whose challenge was `inconclusive`,
+    /// ordered by deduplication key: the triage section FR-23 S6 asks for.
+    pub triage: Vec<FinalizationEntry>,
+    /// How many lifecycle-open findings a challenge refuted: `rejected`, and
+    /// `runtime_refuted`, which is the runtime form of the same conclusion and is
+    /// counted with it instead of being shown as a finding. Their rows stay in the
+    /// store with the counterevidence that decided them; D4 forbids showing them as
+    /// findings, so this count is all the report says about them.
+    pub rejected_count: usize,
     /// Findings whose latest applied transition was an automatic `resolve` or
     /// `obsolete`, ordered by deduplication key.
     pub resolved: Vec<FinalizationEntry>,
@@ -1697,6 +2019,8 @@ pub struct Database {
     connection: Connection,
     path: PathBuf,
     repository: Repository,
+    /// How many findings one verify job may be handed (FR-23 S7).
+    verification_batch_limit: usize,
 }
 
 impl Database {
@@ -1714,12 +2038,23 @@ impl Database {
             connection,
             path,
             repository,
+            verification_batch_limit: DEFAULT_VERIFICATION_BATCH_LIMIT,
         })
     }
 
     /// Absolute path of this repository's database file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The number of findings one verify job is handed, `one` at the least.
+    ///
+    /// FR-23 S7 makes the batch a configurable target, so a caller that needs a
+    /// different one reads it in here instead of relying on the default. The value
+    /// belongs to this handle only; a store reopened without it uses
+    /// [`DEFAULT_VERIFICATION_BATCH_LIMIT`] again.
+    pub fn set_verification_batch_limit(&mut self, limit: usize) {
+        self.verification_batch_limit = limit.max(1);
     }
 
     /// The repository this store belongs to.
@@ -1773,6 +2108,7 @@ impl Database {
             connection,
             path,
             repository,
+            verification_batch_limit: DEFAULT_VERIFICATION_BATCH_LIMIT,
         })
     }
 
@@ -2571,27 +2907,37 @@ impl Database {
         Ok(related)
     }
 
-    /// The finalization report of one candidate: what remains pending and what a
-    /// reconciliation closed automatically, each with the transition behind it.
+    /// The finalization report of one candidate: the published findings that remain
+    /// open, the ones nobody has challenged or a challenge could not decide, how many
+    /// a challenge refuted, and what a reconciliation closed automatically, each with
+    /// the transition behind it.
     ///
-    /// Pending means the finding is `open` or `needs_revalidation`. Automatically
-    /// resolved means its latest applied transition was `resolve` or `obsolete` and
-    /// that transition belongs to a reviewer claim's recorded reconciliation. A
-    /// refused `create` that names another candidate's finding is reported beside
-    /// them, because that candidate owns no row here and the orchestrator still has
-    /// to know the problem is tracked elsewhere.
+    /// A finding is lifecycle-open when it is `open` or `needs_revalidation`;
+    /// publication is derived from its verification state and never stored twice (D4).
+    /// An open finding that is `static_verified` or `runtime_confirmed` is published
+    /// and is `pending`; `proposed` and `pending` are `unverified`, because nobody has
+    /// challenged them or the challenge is still queued or running; `inconclusive` is
+    /// `triage` (FR-23 S6); and `rejected` and `runtime_refuted` are counted and shown
+    /// in no section. Automatically resolved means its latest applied transition was
+    /// `resolve` or `obsolete` and that transition belongs to a reviewer claim's
+    /// recorded reconciliation. A refused `create` that names another candidate's
+    /// finding is reported beside them, because that candidate owns no row here and
+    /// the orchestrator still has to know the problem is tracked elsewhere.
     ///
-    /// The report states what the engine recorded, not that a finding was
-    /// challenged: publication and the independent challenge of resolved findings
-    /// (FR-23) belong to W7. There is no human-action closure seam in this store, so
-    /// a finding closed by anything other than a reconciliation is omitted from both
-    /// sections; a later seam must give it its own section rather than counting it
-    /// as automatic.
+    /// The lifecycle side is unchanged: a closed finding is reported by its closure
+    /// whatever its verification state says, and the challenge a resolution itself
+    /// deserves is FR-27's, carried by W7b. There is no human-action closure seam in
+    /// this store, so a finding closed by anything other than a reconciliation is
+    /// omitted from the report's finding sections; a later seam must give it its own
+    /// section rather than counting it as automatic.
     pub fn finalization(&self, candidate: &str) -> Result<CandidateFinalization, Error> {
         let repository_id = self.repository.id;
         candidate_generation(&self.connection, repository_id, candidate)?;
         let coverage = self.finalization_coverage(repository_id, candidate)?;
         let mut pending = Vec::new();
+        let mut unverified = Vec::new();
+        let mut triage = Vec::new();
+        let mut rejected_count = 0;
         let mut resolved = Vec::new();
         for finding in candidate_findings(&self.connection, repository_id, candidate)? {
             let transition = latest_applied_transition(&self.connection, &finding.id)?;
@@ -2612,17 +2958,34 @@ impl Database {
                     transition,
                 });
             } else if matches!(finding.state.as_str(), "open" | "needs_revalidation") {
-                pending.push(FinalizationEntry {
+                let entry = FinalizationEntry {
                     finding,
                     transition,
-                });
+                };
+                match entry.finding.verification_status {
+                    VerificationStatus::StaticVerified | VerificationStatus::RuntimeConfirmed => {
+                        pending.push(entry);
+                    }
+                    VerificationStatus::Proposed | VerificationStatus::Pending => {
+                        unverified.push(entry);
+                    }
+                    VerificationStatus::Inconclusive => triage.push(entry),
+                    VerificationStatus::Rejected | VerificationStatus::RuntimeRefuted => {
+                        rejected_count += 1;
+                    }
+                }
             }
         }
         pending.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        unverified.sort_by(|left, right| key_order(&left.finding, &right.finding));
+        triage.sort_by(|left, right| key_order(&left.finding, &right.finding));
         resolved.sort_by(|left, right| key_order(&left.finding, &right.finding));
         Ok(CandidateFinalization {
             coverage,
             pending,
+            unverified,
+            triage,
+            rejected_count,
             resolved,
             duplicates: candidate_duplicates(&self.connection, repository_id, candidate)?,
         })
@@ -2708,14 +3071,22 @@ impl Database {
     /// happens here, at reconcile time, not at claim time, so a queued job never
     /// fails merely because its candidate closed while it waited.
     ///
+    /// An applied `create` is staged, not published: the finding is written
+    /// `pending`, a `verification_targets` row records the revision and the evidence
+    /// fingerprint it holds at that moment, and a `verify` job for the same
+    /// candidate, commit and generation is submitted in this same transaction. A
+    /// finding joins the snapshot's open batch while that batch is queued and holds
+    /// fewer than [`DEFAULT_VERIFICATION_BATCH_LIMIT`] findings (or the limit this
+    /// handle was given); otherwise the next batch of the same commit and generation
+    /// is submitted. A refused `create` writes no finding, no target and no job.
+    ///
     /// Named limits of this slice, recorded rather than built here:
     ///
     /// - The `passed` check outcome a `resolve` should unlock belongs to the
     ///   coverage slice (W6); this store changes the finding's state and nothing
     ///   else.
-    /// - FR-23's independent challenge before a created finding or a resolution is
-    ///   published belongs to W7, so a created finding is stored `open` and is not
-    ///   marked challenged.
+    /// - Only the hand-over of a created finding is here. The verifier's decision
+    ///   and the report that derives publication from it belong to the rest of W7.
     /// - The evidence grammar proves that evidence names the pinned commit and, for
     ///   `obsolete`, that a symbol is gone from it. A `create` additionally requires
     ///   its evidence to touch the reviewed change at the pinned revision, so a
@@ -2724,7 +3095,7 @@ impl Database {
     ///   the reviewer's judgement and the independent challenge of W7.
     /// - The `findings` array a submission also carries is left to the finding
     ///   slice; a `create` operation is the only new finding this store writes
-    ///   from a reconciliation, and it is written `open`.
+    ///   from a reconciliation, and it is written `open` and `pending`.
     pub fn reconcile(
         &mut self,
         repo: &Path,
@@ -2828,6 +3199,7 @@ impl Database {
             current_generation,
             shown: &shown,
             surface: surface.as_ref(),
+            verification_batch_limit: self.verification_batch_limit,
         };
         for operation in &operations {
             apply_operation(&transaction, &context, operation)?;
@@ -2835,6 +3207,148 @@ impl Database {
         let reconciliation = select_reconciliation(&transaction, repository_id, id, attempt)?;
         transaction.commit()?;
         Ok(reconciliation)
+    }
+
+    /// Validate one verifier decision and record what it does.
+    ///
+    /// A decision is a request against a claimed `verify` job, not a mutation: the
+    /// job must be held by this token and be verifier work, every named hypothesis
+    /// must be a target this job was handed, and the decision must cite what it
+    /// needs. Every gate below refuses the whole document and writes nothing, so a
+    /// caller that sees a refusal knows the finding, its runs, its transitions and
+    /// the coverage are exactly as they were found.
+    ///
+    /// The gates, in order, are the claim, the decision's own citations and the
+    /// targets. A confirmation needs at least one citation; a rejection needs
+    /// counterevidence, and at least one piece of it must be a code citation of the
+    /// judged commit; an inconclusive decision needs a rationale stating what is
+    /// missing. Every evidence id is held to D2: `<judged-commit>:<path>` naming a
+    /// regular file in that commit's tree, or an identifier already attached to the
+    /// finding. A bare commit, another revision, a missing path, a directory, a
+    /// symlink and an unattached opaque identifier are refused. The judged commit is
+    /// the job's pinned commit, and attachment is the only scope D2 applies: the
+    /// cited code need not be code the change touched, which is the point of a
+    /// counterexample such as a global middleware.
+    ///
+    /// A decision that passes those gates is applied only while the finding still
+    /// holds the revision and fingerprint the target row recorded and is still
+    /// `pending`. A finding that moved on is recorded with [`STALE_REASON`], a
+    /// finding that already holds a decision is recorded with
+    /// [`ALREADY_DECIDED_REASON`], and a closed candidate records one refused row per
+    /// hypothesis with [`CANDIDATE_CLOSED_REASON`]. The history rows carry the
+    /// revision and fingerprint the verifier saw beside the ones the finding held at
+    /// that moment.
+    ///
+    /// An applied decision moves `verification_status` and nothing else: the
+    /// lifecycle state, the finding's revision and fingerprint, its attached evidence,
+    /// the transitions and the coverage are all untouched (D5). A batch applies the
+    /// one decision to every hypothesis, so a stale or already-decided member never
+    /// blocks the members that still hold.
+    ///
+    /// Idempotency is per job, attempt and finding. One claim may decide its
+    /// hypotheses over several calls, because a document carries one decision, so a
+    /// batch that names a finding this attempt already decided with the same payload
+    /// reports [`VerificationOutcome::Replayed`]: it adds no run and changes
+    /// nothing, while the members it newly names apply or are recorded as usual. A
+    /// different decision or payload for a finding this attempt already recorded is
+    /// refused as [`CONFLICTING_RESUBMISSION_REASON`] (class A), so the whole call
+    /// writes nothing, including members it newly names. A new attempt of the same
+    /// job repeats the same check, and an identical decision there is also a replay.
+    ///
+    /// Nothing here writes a `runtime_*` state: D6 keeps both unreachable until an
+    /// executor with a tested isolation backend exists, and the payload layer
+    /// refuses a document that names one.
+    pub fn verify(
+        &mut self,
+        repo: &Path,
+        id: &str,
+        token: &str,
+        payload: &Document<'_>,
+    ) -> Result<Verification, VerificationError> {
+        // The document is refused before the store is touched, so a bad shape
+        // leaves no transaction and no row behind.
+        let submission = verification_payload(payload).map_err(VerificationError::Payload)?;
+        if submission.hypotheses.is_empty() {
+            return Err(refusal(MISSING_HYPOTHESIS_REASON));
+        }
+        // A target named twice would be acknowledged twice for one write. The
+        // payload layer refuses it too; this keeps a caller that reaches the store
+        // with an already-parsed document from acknowledging the first copy.
+        let mut named = BTreeSet::new();
+        if !submission
+            .hypotheses
+            .iter()
+            .all(|hypothesis| named.insert(hypothesis))
+        {
+            return Err(refusal(DUPLICATE_HYPOTHESIS_REASON));
+        }
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The claim gates first: a caller that does not hold the job, or that holds
+        // reviewer work, learns nothing and writes nothing.
+        let job = leased(&transaction, repository_id, id, token)?;
+        pinned_commit(&job)?;
+        if job.kind.split(':').next() != Some(JOB_KIND) {
+            return Err(refusal(JOB_NOT_VERIFY_REASON));
+        }
+        let attempt = job.attempts;
+        // Every named hypothesis is resolved to this job's own target before any
+        // decision is judged, so a batch naming one foreign id writes nothing for the
+        // good members it also names.
+        let mut targets = Vec::with_capacity(submission.hypotheses.len());
+        for hypothesis in &submission.hypotheses {
+            let target = verification_target(&transaction, &job.id, hypothesis)?
+                .ok_or_else(|| refusal(HYPOTHESIS_NOT_TARGET_REASON))?;
+            targets.push((hypothesis.clone(), target));
+        }
+        if targets.len() > self.verification_batch_limit {
+            return Err(refusal(BATCH_TOO_LARGE_REASON));
+        }
+        // The decision's own rules are judged before the first write, for the same
+        // reason: a refused batch leaves every member untouched.
+        for (finding_id, _) in &targets {
+            let finding = select_finding(&transaction, finding_id)?.ok_or_else(|| {
+                Error::FindingNotFound {
+                    id: finding_id.clone(),
+                }
+            })?;
+            if let Some(reason) = decision_refusal(&transaction, repo, &job, &finding, &submission)?
+            {
+                return Err(refusal(reason));
+            }
+        }
+        let mut outcomes = Vec::with_capacity(targets.len());
+        let mut replays = 0;
+        for (finding_id, target) in &targets {
+            let (outcome, status, replayed) = apply_verification(
+                &transaction,
+                repository_id,
+                &job,
+                attempt,
+                finding_id,
+                target,
+                &submission,
+            )?;
+            if replayed {
+                replays += 1;
+            }
+            outcomes.push(HypothesisOutcome {
+                finding_id: finding_id.clone(),
+                outcome,
+                verification_status: status,
+            });
+        }
+        let verification = Verification {
+            job_id: job.id.clone(),
+            commit: job.commit.clone(),
+            attempt,
+            duplicate: replays == outcomes.len() && !outcomes.is_empty(),
+            outcomes,
+        };
+        transaction.commit()?;
+        Ok(verification)
     }
 
     /// The reconciliation history of one finding, oldest first.
@@ -2902,7 +3416,13 @@ impl Database {
             finding.symbols,
             SYMBOL_PRIMARY,
         );
-        let recorded = insert_finding(&transaction, repository_id, finding, &symbols)?;
+        let recorded = insert_finding(
+            &transaction,
+            repository_id,
+            finding,
+            &symbols,
+            VerificationStatus::Proposed,
+        )?;
         transaction.commit()?;
         Ok(recorded)
     }
@@ -3971,19 +4491,23 @@ fn select_analysis(
 ///
 /// This is the one insert path for a finding: the finding slice's own entry point
 /// and the `create` operation of a reconciliation both write it, so the row's
-/// shape, its scope positions and its deduplication key cannot drift apart.
+/// shape, its scope positions and its deduplication key cannot drift apart. The
+/// verification status is a parameter because the two callers differ here: a
+/// reconciliation stages what it proposes as `pending` for its verify job, while
+/// the finding slice records a finding nobody has challenged yet as `proposed`.
 fn insert_finding(
     connection: &Connection,
     repository_id: i64,
     finding: &NewFinding<'_>,
     symbols: &[SymbolRow],
+    verification: VerificationStatus,
 ) -> Result<Finding, Error> {
     let id = mint_uuid(connection)?;
     connection.execute(
         "INSERT INTO findings
             (id, repository_id, candidate_id, deduplication_key, state,
-             first_seen_commit, evidence_fingerprint, title, detail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             first_seen_commit, evidence_fingerprint, title, detail, verification_status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             repository_id,
@@ -3994,6 +4518,7 @@ fn insert_finding(
             finding.evidence_fingerprint,
             finding.title,
             finding.detail,
+            verification.as_str(),
         ],
     )?;
     for (position, row) in symbols.iter().enumerate() {
@@ -4635,6 +5160,8 @@ struct ProposalContext<'a> {
     /// The reviewed change between the candidate's base and the job's commit, read
     /// only when a `create` needs it: a finding's evidence has to touch it.
     surface: Option<&'a ChangeSurface>,
+    /// How many findings one verify job may be handed (FR-23 S7).
+    verification_batch_limit: usize,
 }
 
 /// Validate and apply one proposal, recording the transition either way.
@@ -4855,6 +5382,9 @@ fn apply_operation(
                 symbols: &[scope.as_str()],
             },
             &symbols,
+            // A proposed finding is staged for the independent challenge: nobody
+            // has judged it yet, so it is `pending`, not `proposed`.
+            VerificationStatus::Pending,
         )?;
         attach_evidence(connection, &created.id, &operation.evidence_ids)?;
         // The value is the store's own state, never a formula a reviewer could
@@ -4864,6 +5394,20 @@ fn apply_operation(
         connection.execute(
             "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
             params![fingerprint, created.id],
+        )?;
+        // The hand-over is written beside the finding, in this same transaction,
+        // so a verify job never exists without what it was handed and a finding is
+        // never published before a verifier judged it.
+        let handed =
+            select_finding(connection, &created.id)?.ok_or_else(|| Error::FindingNotFound {
+                id: created.id.clone(),
+            })?;
+        hand_over_verification(
+            connection,
+            repository_id,
+            job,
+            &handed,
+            context.verification_batch_limit,
         )?;
         return record(
             Some(created.id),
@@ -5347,15 +5891,17 @@ fn select_finding(connection: &Connection, id: &str) -> Result<Option<Finding>, 
     let finding = connection
         .query_row(
             "SELECT id, candidate_id, deduplication_key, state, first_seen_commit,
-                    evidence_fingerprint, title, detail, revision
+                    evidence_fingerprint, title, detail, revision, verification_status
                FROM findings WHERE id = ?1",
             [id],
             |row| {
+                let status: String = row.get(9)?;
                 Ok(Finding {
                     id: row.get(0)?,
                     candidate_id: row.get(1)?,
                     deduplication_key: row.get(2)?,
                     state: row.get(3)?,
+                    verification_status: stored_verification_status(&status),
                     first_seen_commit: row.get(4)?,
                     evidence_fingerprint: row.get(5)?,
                     title: row.get(6)?,
@@ -5601,7 +6147,8 @@ fn intersecting_findings(
     let statement = format!(
         "SELECT findings.id, findings.candidate_id, findings.deduplication_key,
                 findings.state, findings.first_seen_commit, findings.evidence_fingerprint,
-                findings.title, findings.detail, findings.revision
+                findings.title, findings.detail, findings.revision,
+                findings.verification_status
            FROM findings
           WHERE findings.repository_id = ?1
             AND EXISTS (
@@ -5618,11 +6165,13 @@ fn intersecting_findings(
         values.push(symbol);
     }
     let rows = query.query_map(values.as_slice(), |row| {
+        let status: String = row.get(9)?;
         Ok(Finding {
             id: row.get(0)?,
             candidate_id: row.get(1)?,
             deduplication_key: row.get(2)?,
             state: row.get(3)?,
+            verification_status: stored_verification_status(&status),
             first_seen_commit: row.get(4)?,
             evidence_fingerprint: row.get(5)?,
             title: row.get(6)?,
@@ -6024,6 +6573,490 @@ fn insert_job(
     })
 }
 
+/// The kind the `batch`-th verify job of one snapshot carries.
+///
+/// The job identity is unique per candidate, commit, generation and kind, so a
+/// second batch at one commit cannot reuse `verify`. The batch number follows the
+/// kind's own name instead, and [`reviewgraph_core::worker::job_role`] resolves the
+/// role from the part before the colon.
+fn verify_job_kind(batch: usize) -> String {
+    if batch <= 1 {
+        "verify".to_owned()
+    } else {
+        format!("verify:{batch}")
+    }
+}
+
+/// The queued verify job of this snapshot that has room for one more finding.
+///
+/// A batch never crosses a commit or a generation, and a job that was claimed,
+/// finished, failed or filled cannot take another finding: the caller starts the
+/// next batch instead.
+fn open_verify_job(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    limit: usize,
+) -> Result<Option<String>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT jobs.id FROM jobs
+              WHERE jobs.repository_id = ?1 AND jobs.candidate_id = ?2
+                AND jobs.commit_sha = ?3 AND jobs.generation = ?4
+                AND jobs.state = 'queued'
+                AND (jobs.kind = 'verify' OR jobs.kind LIKE 'verify:%')
+                AND (SELECT count(*) FROM verification_targets
+                      WHERE verification_targets.job_id = jobs.id) < ?5
+              ORDER BY jobs.created_at, jobs.rowid
+              LIMIT 1",
+            params![
+                repository_id,
+                job.candidate_id,
+                job.commit,
+                job.generation,
+                limit as i64
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The kind the next verify batch of this commit carries.
+///
+/// The first unused batch number is chosen, so a batch opened after the earlier
+/// one was claimed never collides with the identity the queue already holds.
+fn next_verify_job_kind(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+) -> Result<String, Error> {
+    let mut batch = 1;
+    loop {
+        let kind = verify_job_kind(batch);
+        let taken: bool = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM jobs
+                  WHERE repository_id = ?1 AND candidate_id = ?2 AND commit_sha = ?3
+                    AND generation = ?4 AND kind = ?5)",
+            params![
+                repository_id,
+                job.candidate_id,
+                job.commit,
+                job.generation,
+                kind
+            ],
+            |row| row.get(0),
+        )?;
+        if !taken {
+            return Ok(kind);
+        }
+        batch += 1;
+    }
+}
+
+/// Hand one finding to a verify job, in the transaction that created it.
+///
+/// The target row records the revision and the fingerprint the finding holds now,
+/// so a decision is judged against what the verifier was given rather than against
+/// rows that may have moved since. The finding joins the open batch of its own
+/// commit and generation while that batch is queued and has room; otherwise the
+/// next batch is submitted for the same candidate, commit and generation as the
+/// reviewer job that proposed the finding.
+fn hand_over_verification(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    finding: &Finding,
+    limit: usize,
+) -> Result<(), Error> {
+    let verify_job = match open_verify_job(connection, repository_id, job, limit)? {
+        Some(id) => id,
+        None => {
+            let kind = next_verify_job_kind(connection, repository_id, job)?;
+            insert_job(
+                connection,
+                repository_id,
+                &job.candidate_id,
+                &job.commit,
+                job.generation,
+                &kind,
+            )?
+            .job
+            .id
+        }
+    };
+    connection.execute(
+        "INSERT INTO verification_targets (job_id, finding_id, revision, evidence_fingerprint)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (job_id, finding_id) DO NOTHING",
+        params![
+            verify_job,
+            finding.id,
+            finding.revision,
+            finding.evidence_fingerprint
+        ],
+    )?;
+    Ok(())
+}
+
+/// One target row a verify job was handed: the revision and fingerprint the
+/// finding held when it was handed over.
+type VerificationTarget = (i64, String);
+
+/// The target row this job holds for `finding_id`, when it holds one.
+fn verification_target(
+    connection: &Connection,
+    job_id: &str,
+    finding_id: &str,
+) -> Result<Option<VerificationTarget>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT revision, evidence_fingerprint FROM verification_targets
+              WHERE job_id = ?1 AND finding_id = ?2",
+            params![job_id, finding_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// A class A refusal: nothing is written.
+fn refusal(reason: &'static str) -> VerificationError {
+    VerificationError::Refused { reason }
+}
+
+/// Why one decision is refused before anything is written, if it is.
+///
+/// The engine checks presence and contact, never sufficiency (D1): it asks that a
+/// confirmation cite something, that a rejection cite code as counterevidence, and
+/// that an inconclusive decision say what is missing. Whether the cited code is the
+/// right code is the verifier's judgement, and a second verifier is the only check
+/// on it.
+fn decision_refusal(
+    connection: &Connection,
+    repo: &Path,
+    job: &Job,
+    finding: &Finding,
+    submission: &Submission,
+) -> Result<Option<&'static str>, Error> {
+    if reason_missing(Some(submission.rationale.as_str())) {
+        return Ok(Some(MISSING_REASON_REASON));
+    }
+    let attached = attached_evidence(connection, &finding.id)?;
+    for evidence_id in &submission.evidence_ids {
+        if let Some(reason) = verifier_evidence_refusal(repo, &job.commit, evidence_id, &attached)?
+        {
+            return Ok(Some(reason));
+        }
+    }
+    for evidence_id in &submission.counterevidence {
+        if let Some(reason) = verifier_evidence_refusal(repo, &job.commit, evidence_id, &attached)?
+        {
+            return Ok(Some(reason));
+        }
+    }
+    match submission.decision {
+        Decision::Confirmed if submission.evidence_ids.is_empty() => {
+            Ok(Some(MISSING_EVIDENCE_REASON))
+        }
+        Decision::Rejected if submission.counterevidence.is_empty() => {
+            Ok(Some(MISSING_COUNTEREVIDENCE_REASON))
+        }
+        Decision::Rejected => {
+            // Prose alone is not decisive: at least one piece of the counterevidence
+            // must be code the judged commit really carries.
+            for evidence_id in &submission.counterevidence {
+                if verifier_code_citation(repo, &job.commit, evidence_id)? {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(COUNTEREVIDENCE_NOT_CODE_REASON))
+        }
+        Decision::Inconclusive | Decision::Confirmed => Ok(None),
+    }
+}
+
+/// Why one verifier evidence id is not a citation of `commit`, if it is not.
+///
+/// D2: `<judged-commit>:<path>` naming a regular file in that commit's tree, or an
+/// identifier already attached to the finding. The shape decides first and
+/// exhaustively, so a bare commit never falls through to "an identifier attached to
+/// the finding" and an attached identifier is never read as a path.
+fn verifier_evidence_refusal(
+    repo: &Path,
+    commit: &str,
+    evidence_id: &str,
+    attached: &[String],
+) -> Result<Option<&'static str>, Error> {
+    if let Some((sha, path)) = commit_path_shape(evidence_id) {
+        if !commit_reference(sha) || !bound_to_pin(repo, sha, commit)? {
+            return Ok(Some(EVIDENCE_NOT_AT_COMMIT_REASON));
+        }
+        if !plain_path(path) {
+            return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
+        }
+        let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
+        if entry.is_some_and(|entry| entry.path == path && entry.is_regular_file()) {
+            return Ok(None);
+        }
+        return Ok(Some(EVIDENCE_PATH_NOT_FOUND_REASON));
+    }
+    if commit_reference(evidence_id) {
+        return Ok(Some(EVIDENCE_BARE_COMMIT_REASON));
+    }
+    if attached.iter().any(|attached| attached == evidence_id) {
+        Ok(None)
+    } else {
+        Ok(Some(EVIDENCE_NOT_ATTACHED_REASON))
+    }
+}
+
+/// Whether one evidence id is a code citation of `commit`.
+///
+/// This is the half a rejection needs: an attached identifier can accompany a
+/// rejection, but prose and opaque labels cannot be the decisive counterevidence.
+fn verifier_code_citation(repo: &Path, commit: &str, evidence_id: &str) -> Result<bool, Error> {
+    let Some((sha, path)) = commit_path_shape(evidence_id) else {
+        return Ok(false);
+    };
+    if !commit_reference(sha) || !bound_to_pin(repo, sha, commit)? || !plain_path(path) {
+        return Ok(false);
+    }
+    let entry = commit_entry(repo, commit, path).map_err(Error::CommittedTree)?;
+    Ok(entry.is_some_and(|entry| entry.path == path && entry.is_regular_file()))
+}
+
+/// One recorded decision, as the replay check reads it back.
+struct RecordedVerificationRun {
+    decision: String,
+    evidence: String,
+    preconditions: String,
+    counterevidence: String,
+    rationale: Option<String>,
+    commit: String,
+    revision_seen: Option<i64>,
+    fingerprint_seen: Option<String>,
+    applied: bool,
+    rejection_reason: Option<String>,
+}
+
+impl RecordedVerificationRun {
+    /// Whether this run is the same decision and payload as `submission`.
+    fn matches(&self, submission: &Submission, job: &Job, target: &VerificationTarget) -> bool {
+        self.decision == submission.decision.name()
+            && self.evidence == evidence_json(&submission.evidence_ids)
+            && self.preconditions == evidence_json(&submission.preconditions)
+            && self.counterevidence == evidence_json(&submission.counterevidence)
+            && self.rationale.as_deref() == Some(submission.rationale.as_str())
+            && self.commit == job.commit
+            && self.revision_seen == Some(target.0)
+            && self.fingerprint_seen.as_deref() == Some(target.1.as_str())
+    }
+
+    /// What this run reported, for the acknowledgement of a replay.
+    fn outcome(&self) -> VerificationOutcome {
+        if self.applied {
+            return VerificationOutcome::Applied;
+        }
+        match self.rejection_reason.as_deref() {
+            Some(STALE_REASON) => VerificationOutcome::Stale,
+            Some(ALREADY_DECIDED_REASON) => VerificationOutcome::AlreadyDecided,
+            Some(CANDIDATE_CLOSED_REASON) => VerificationOutcome::Closed,
+            _ => VerificationOutcome::AlreadyDecided,
+        }
+    }
+}
+
+/// The columns every verification run read selects, in [`verification_run_row`]'s order.
+const VERIFICATION_RUN_SELECT: &str = "SELECT decision, evidence, preconditions, counterevidence,
+        rationale, commit_sha, revision_seen, fingerprint_seen, applied, rejection_reason
+   FROM verification_runs";
+
+/// One verification run row as the store reports it.
+fn verification_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordedVerificationRun> {
+    Ok(RecordedVerificationRun {
+        decision: row.get(0)?,
+        evidence: row.get(1)?,
+        preconditions: row.get(2)?,
+        counterevidence: row.get(3)?,
+        rationale: row.get(4)?,
+        commit: row.get(5)?,
+        revision_seen: row.get(6)?,
+        fingerprint_seen: row.get(7)?,
+        applied: row.get(8)?,
+        rejection_reason: row.get(9)?,
+    })
+}
+
+/// This attempt's run for one finding, which is the replay/conflict key.
+fn attempt_verification_run(
+    connection: &Connection,
+    job_id: &str,
+    attempt: i64,
+    finding_id: &str,
+) -> Result<Option<RecordedVerificationRun>, Error> {
+    Ok(connection
+        .query_row(
+            &format!(
+                "{VERIFICATION_RUN_SELECT} WHERE job_id = ?1 AND claim_attempt = ?2
+                  AND finding_id = ?3 ORDER BY id DESC LIMIT 1"
+            ),
+            params![job_id, attempt, finding_id],
+            verification_run_row,
+        )
+        .optional()?)
+}
+
+/// The latest run this job recorded for one finding, whatever the attempt.
+fn job_verification_run(
+    connection: &Connection,
+    job_id: &str,
+    finding_id: &str,
+) -> Result<Option<RecordedVerificationRun>, Error> {
+    Ok(connection
+        .query_row(
+            &format!(
+                "{VERIFICATION_RUN_SELECT} WHERE job_id = ?1 AND finding_id = ?2
+                  ORDER BY id DESC LIMIT 1"
+            ),
+            params![job_id, finding_id],
+            verification_run_row,
+        )
+        .optional()?)
+}
+
+/// The verification state one decision writes onto a `pending` finding.
+fn verification_decision_status(decision: Decision) -> VerificationStatus {
+    match decision {
+        Decision::Confirmed => VerificationStatus::StaticVerified,
+        Decision::Rejected => VerificationStatus::Rejected,
+        Decision::Inconclusive => VerificationStatus::Inconclusive,
+    }
+}
+
+/// Record one decision and, when it still holds, apply it to the finding.
+///
+/// This returns the outcome and the state the finding holds afterwards, plus
+/// whether it was a replay. A conflict is a class A refusal, so the caller's
+/// transaction is rolled back and nothing in the batch is written.
+fn apply_verification(
+    connection: &Connection,
+    repository_id: i64,
+    job: &Job,
+    attempt: i64,
+    finding_id: &str,
+    target: &VerificationTarget,
+    submission: &Submission,
+) -> Result<(VerificationOutcome, VerificationStatus, bool), VerificationError> {
+    // One decision per finding per attempt. The same decision and payload again is
+    // a replay, which wrote nothing: reporting it as applied would acknowledge a
+    // write that never happened. A different one would make the attempt mean two
+    // things, so it is refused whole.
+    if let Some(run) = attempt_verification_run(connection, &job.id, attempt, finding_id)? {
+        if run.matches(submission, job, target) {
+            let finding =
+                select_finding(connection, finding_id)?.ok_or_else(|| Error::FindingNotFound {
+                    id: finding_id.to_owned(),
+                })?;
+            return Ok((
+                VerificationOutcome::Replayed,
+                finding.verification_status,
+                true,
+            ));
+        }
+        return Err(refusal(CONFLICTING_RESUBMISSION_REASON));
+    }
+    // A reclaimed job is a new attempt, so an identical repeat there is also a
+    // replay instead of a second applied row for the same decision.
+    if let Some(run) = job_verification_run(connection, &job.id, finding_id)?
+        && run.matches(submission, job, target)
+    {
+        let finding =
+            select_finding(connection, finding_id)?.ok_or_else(|| Error::FindingNotFound {
+                id: finding_id.to_owned(),
+            })?;
+        return Ok((run.outcome(), finding.verification_status, true));
+    }
+    let finding =
+        select_finding(connection, finding_id)?.ok_or_else(|| Error::FindingNotFound {
+            id: finding_id.to_owned(),
+        })?;
+    let (outcome, applied, reason) =
+        if candidate_closed(connection, repository_id, &job.candidate_id)? {
+            (
+                VerificationOutcome::Closed,
+                false,
+                Some(CANDIDATE_CLOSED_REASON),
+            )
+        } else if finding.revision != target.0 || finding.evidence_fingerprint != target.1 {
+            (VerificationOutcome::Stale, false, Some(STALE_REASON))
+        } else if finding.verification_status != VerificationStatus::Pending {
+            (
+                VerificationOutcome::AlreadyDecided,
+                false,
+                Some(ALREADY_DECIDED_REASON),
+            )
+        } else {
+            let status = verification_decision_status(submission.decision);
+            // D5 and D3: the verification state moves and nothing else. The lifecycle
+            // state, the evidence, the revision and the fingerprint stay as they were.
+            connection.execute(
+                "UPDATE findings SET verification_status = ?1 WHERE id = ?2",
+                params![status.as_str(), finding.id],
+            )?;
+            (VerificationOutcome::Applied, true, None)
+        };
+    insert_verification_run(
+        connection, job, attempt, finding_id, target, &finding, submission, applied, reason,
+    )?;
+    let status = if applied {
+        verification_decision_status(submission.decision)
+    } else {
+        finding.verification_status
+    };
+    Ok((outcome, status, false))
+}
+
+/// Insert one verification run, applied or recorded as history.
+#[allow(clippy::too_many_arguments)]
+fn insert_verification_run(
+    connection: &Connection,
+    job: &Job,
+    attempt: i64,
+    finding_id: &str,
+    target: &VerificationTarget,
+    finding: &Finding,
+    submission: &Submission,
+    applied: bool,
+    rejection_reason: Option<&'static str>,
+) -> Result<(), Error> {
+    connection.execute(
+        "INSERT INTO verification_runs
+            (job_id, claim_attempt, finding_id, decision, evidence, preconditions,
+             counterevidence, rationale, commit_sha, revision_seen, fingerprint_seen,
+             revision_current, fingerprint_current, applied, rejection_reason, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                 datetime('now'))",
+        params![
+            job.id,
+            attempt,
+            finding_id,
+            submission.decision.name(),
+            evidence_json(&submission.evidence_ids),
+            evidence_json(&submission.preconditions),
+            evidence_json(&submission.counterevidence),
+            submission.rationale,
+            job.commit,
+            target.0,
+            target.1,
+            finding.revision,
+            finding.evidence_fingerprint,
+            applied,
+            rejection_reason,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Accept or reject one job's result, exactly as [`Database::finish_job`] reports it.
 fn finish_job_row(
     connection: &Connection,
@@ -6394,6 +7427,15 @@ fn select_coverage_judgement(
             .into_iter()
             .find(|(_, judgement)| judgement.check == check),
     )
+}
+
+/// The verification state a stored row spells.
+///
+/// The column's check constraint keeps the value closed, exactly as it keeps a
+/// coverage outcome closed, so a row this build wrote always parses.
+fn stored_verification_status(name: &str) -> VerificationStatus {
+    VerificationStatus::parse(name)
+        .expect("the store's check constraint keeps the verification status closed")
 }
 
 /// The outcome a stored row spells, or `None` for an unreviewed unit.

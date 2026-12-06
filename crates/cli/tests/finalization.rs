@@ -525,16 +525,24 @@ fn close_reports_pending_and_automatically_resolved_findings_with_evidence() {
         BTreeSet::from([
             "already_recorded_elsewhere",
             "pending",
+            "rejected_count",
             "resolved_automatically",
+            "triage",
+            "unverified",
         ])
     );
 
     assert_eq!(
-        keys_of(&report, "pending"),
+        keys_of(&report, "unverified"),
         ["alpha", "beta"],
-        "pending findings are ordered by deduplication key"
+        "findings nobody challenged are unverified, ordered by deduplication key"
     );
-    let alpha = entry(&report, "pending", "alpha");
+    assert_eq!(
+        keys_of(&report, "pending"),
+        Vec::<String>::new(),
+        "no finding of this fixture was published by a verifier"
+    );
+    let alpha = entry(&report, "unverified", "alpha");
     assert_eq!(
         keys(alpha),
         BTreeSet::from([
@@ -548,13 +556,18 @@ fn close_reports_pending_and_automatically_resolved_findings_with_evidence() {
             "state",
             "symbols",
             "title",
+            "verification_status",
         ])
     );
     assert_eq!(alpha["state"], "open");
+    assert_eq!(
+        alpha["verification_status"], "proposed",
+        "a recorded finding nobody challenged reports its verification state"
+    );
     assert_eq!(alpha["symbols"], serde_json::json!(["src/api.ts#target"]));
     assert_eq!(alpha["operation"], Value::Null);
     assert_eq!(alpha["evidence_ids"], serde_json::json!([]));
-    let beta = entry(&report, "pending", "beta");
+    let beta = entry(&report, "unverified", "beta");
     assert_eq!(beta["state"], "needs_revalidation");
     assert_eq!(beta["symbols"], serde_json::json!(["src/loose.ts#loose"]));
 
@@ -564,7 +577,7 @@ fn close_reports_pending_and_automatically_resolved_findings_with_evidence() {
         "automatically resolved findings are ordered by deduplication key"
     );
     assert!(
-        !keys_of(&report, "pending").contains(&"epsilon".to_owned())
+        !keys_of(&report, "unverified").contains(&"epsilon".to_owned())
             && !keys_of(&report, "resolved_automatically").contains(&"epsilon".to_owned()),
         "a closure with no reconciliation behind it is in neither section"
     );
@@ -620,9 +633,12 @@ fn close_reports_pending_and_automatically_resolved_findings_with_evidence() {
     assert!(text.contains("state closed"), "{text}");
     assert!(text.contains("reason ready for review"), "{text}");
     for line in [
-        "pending 2",
+        "published 0",
+        "unverified 2 (not yet challenged: not findings)",
         "  alpha",
         "  beta",
+        "triage 0 (challenge inconclusive)",
+        "rejected 0",
         "resolved automatically 2",
         "  delta",
         "  gamma",
@@ -749,7 +765,7 @@ fn close_reports_each_checks_coverage_beside_the_findings() {
     );
 
     // The findings the close already reported are unchanged by the coverage section.
-    assert_eq!(keys_of(&report, "pending"), ["alpha", "beta"]);
+    assert_eq!(keys_of(&report, "unverified"), ["alpha", "beta"]);
     assert_eq!(
         keys_of(&report, "resolved_automatically"),
         ["delta", "gamma"]
@@ -805,7 +821,7 @@ fn a_candidate_without_findings_reports_empty_sections_and_exits_zero() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "pending 0",
+        "published 0",
         "resolved automatically 0",
         "already recorded elsewhere 0",
     ] {

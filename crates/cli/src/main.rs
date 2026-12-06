@@ -17,6 +17,7 @@ use reviewgraph_core::contract;
 use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
+use reviewgraph_core::verify;
 use reviewgraph_core::worker;
 use reviewgraph_core::{
     ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
@@ -26,9 +27,9 @@ use reviewgraph_storage::daemon;
 use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
-    Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, Job, OpenCandidate,
-    RecordedEvent, ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, Staleness,
-    Transition,
+    Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
+    Job, OpenCandidate, RecordedEvent, ResultOutcome, RetentionPreview, RouteObservation,
+    RouteRefusal, Staleness, Transition, VerificationError,
 };
 use serde::Serialize;
 
@@ -368,6 +369,8 @@ enum JobAction {
     Related(JobRelatedArgs),
     /// Validate a reviewer's `rg_submit` proposals and apply the ones that hold.
     Reconcile(JobReconcileArgs),
+    /// Validate an independent verifier's `rg_verify_submit` decision.
+    Verify(JobVerifyArgs),
     /// Report one finding's reconciliation history, oldest first.
     Transitions(JobTransitionsArgs),
     /// Report the protocol violations recorded for this repository's jobs.
@@ -497,6 +500,24 @@ struct JobReconcileArgs {
     lease_token: String,
 
     /// `rg_submit` payload document, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    file: String,
+}
+
+#[derive(Debug, Args)]
+struct JobVerifyArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Verify job whose decision is being submitted.
+    #[arg(long, value_name = "ID")]
+    job: String,
+
+    /// Lease token printed by `job claim`; it proves this caller holds the job.
+    #[arg(long, value_name = "TOKEN")]
+    lease_token: String,
+
+    /// `rg_verify_submit` payload document, or `-` to read it from standard input.
     #[arg(long, value_name = "PATH", default_value = "-")]
     file: String,
 }
@@ -996,6 +1017,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_job_reconcile_human(&report);
+                }
+                Ok(())
+            }
+            JobAction::Verify(args) => {
+                let report = verify_job(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_job_verify_human(&report);
                 }
                 Ok(())
             }
@@ -1667,6 +1697,40 @@ fn reconcile_job(args: &JobReconcileArgs) -> Result<ReconcileReport, Failure> {
     })
 }
 
+/// Validate an independent verifier's decision and record what it does.
+///
+/// The payload is checked against the `rg_verify_submit` contract before the store
+/// is opened, so a malformed document creates and writes nothing. A refusal inside
+/// the store is the answer, not a failure of the submission: nothing was written,
+/// so the finding, its runs, its transitions and the coverage are exactly as they
+/// were found.
+fn verify_job(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
+    let parsed = read_tool_document(verify::SUBMIT_TOOL, &args.file)?;
+    let document = document_of(&parsed);
+    verify::verification_payload(&document)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // A store is only opened when it already exists: verifying a job nobody stored
+    // must not create one.
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let verified = database
+        .verify(&args.target.repo, &args.job, &args.lease_token, &document)
+        .map_err(verify_failure)?;
+    Ok(VerifyReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: verified.job_id,
+        attempt: verified.attempt,
+        commit: verified.commit,
+        duplicate: verified.duplicate,
+        hypotheses: verified
+            .outcomes
+            .into_iter()
+            .map(HypothesisReport::from)
+            .collect(),
+    })
+}
+
 /// Report one finding's or one job's reconciliation history.
 ///
 /// Every proposal that named the selection is listed, applied or not, so a refused
@@ -1724,6 +1788,30 @@ fn reconcile_failure(error: StorageError) -> Failure {
             Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string())
         }
         _ => Failure::runtime(error),
+    }
+}
+
+/// Classify a verifier decision: a payload or a class A refusal is usage, a lease
+/// or a store failure is runtime.
+///
+/// Every `Refused` arm is a whole-document refusal that wrote nothing, which is
+/// what makes it the caller's own fault: a document naming a shape the contract
+/// refuses, a job that is not verifier work, a hypothesis this job was not handed,
+/// a confirmation or a rejection whose evidence the judged commit does not hold, a
+/// rejection citing no counterevidence or no code as counterevidence, a runtime
+/// decision, and a different payload for a claim already decided. A lease this
+/// caller does not hold or that has expired, and a store read that failed, are
+/// runtime, exactly as `job finish` and `job reconcile` report them; a stored job
+/// whose commit is not a pinned id keeps its own stable kind.
+fn verify_failure(error: VerificationError) -> Failure {
+    match &error {
+        VerificationError::Payload(_) | VerificationError::Refused { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        VerificationError::Store(StorageError::JobCommitNotPinned { .. }) => {
+            Failure::runtime_kind(COMMIT_NOT_PINNED_KIND, error.to_string())
+        }
+        VerificationError::Store(_) => Failure::runtime(error),
     }
 }
 
@@ -2258,11 +2346,27 @@ fn print_candidate_human(candidate: &CandidateReport) {
 
 /// The finalization report in readable form: how many findings each section holds,
 /// with the deduplication keys that identify them.
+///
+/// The two sections that are not findings say so in their own label, so a reader
+/// cannot take an unchallenged or inconclusive hypothesis for a confirmed finding. A
+/// rejected one is only counted: D4 forbids showing it as a finding.
 fn print_findings_human(report: &FindingsReport) {
-    println!("pending {}", report.pending.len());
+    println!("published {}", report.pending.len());
     for entry in &report.pending {
         println!("  {}", entry.deduplication_key);
     }
+    println!(
+        "unverified {} (not yet challenged: not findings)",
+        report.unverified.len()
+    );
+    for entry in &report.unverified {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!("triage {} (challenge inconclusive)", report.triage.len());
+    for entry in &report.triage {
+        println!("  {}", entry.deduplication_key);
+    }
+    println!("rejected {}", report.rejected_count);
     println!(
         "resolved automatically {}",
         report.resolved_automatically.len()
@@ -2425,6 +2529,27 @@ fn print_job_reconcile_human(report: &ReconcileReport) {
     for operation in &report.operations {
         print_transition_human(operation);
     }
+}
+
+fn print_job_verify_human(report: &VerifyReport) {
+    println!(
+        "job {} attempt {} at {}{}",
+        report.job,
+        report.attempt,
+        report.commit,
+        if report.duplicate {
+            " (already submitted)"
+        } else {
+            ""
+        }
+    );
+    for hypothesis in &report.hypotheses {
+        println!(
+            "{} {} {}",
+            hypothesis.outcome, hypothesis.finding_id, hypothesis.verification_status
+        );
+    }
+    println!("hypotheses {}", report.hypotheses.len());
 }
 
 fn print_job_transitions_human(report: &TransitionsReport) {
@@ -3219,10 +3344,19 @@ impl From<&FinalizationCoverage> for FinalizationCoverageReport {
     }
 }
 
-/// The findings that remain pending and the ones reconciliation closed by itself.
+/// The findings a closed candidate's finalization reports, partitioned by whether a
+/// challenge published them.
+///
+/// `pending` holds only published findings; `unverified` holds the ones nobody has
+/// challenged yet, which are not findings yet; `triage` holds the ones a challenge
+/// could not decide; and `rejected_count` says how many a challenge refuted without
+/// showing any of them as a finding (D4).
 #[derive(Serialize)]
 struct FindingsReport {
     pending: Vec<FinalizationEntryReport>,
+    unverified: Vec<FinalizationEntryReport>,
+    triage: Vec<FinalizationEntryReport>,
+    rejected_count: usize,
     resolved_automatically: Vec<FinalizationEntryReport>,
     already_recorded_elsewhere: Vec<DuplicateElsewhereReport>,
 }
@@ -3235,6 +3369,17 @@ impl From<CandidateFinalization> for FindingsReport {
                 .into_iter()
                 .map(FinalizationEntryReport::from)
                 .collect(),
+            unverified: finalization
+                .unverified
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            triage: finalization
+                .triage
+                .into_iter()
+                .map(FinalizationEntryReport::from)
+                .collect(),
+            rejected_count: finalization.rejected_count,
             resolved_automatically: finalization
                 .resolved
                 .into_iter()
@@ -3251,15 +3396,18 @@ impl From<CandidateFinalization> for FindingsReport {
 
 /// One finding of the finalization report.
 ///
-/// The transition fields are null for a pending finding nothing was applied to. A
-/// finding that has one reports the operation, evidence, reason, commit and claim
-/// attempt of its latest applied transition; for a resolved or obsolete finding that
-/// transition is the one that closed it.
+/// `verification_status` is the state the report's section is derived from, so a
+/// reader of `pending`, `unverified` or `triage` sees why the entry is there. The
+/// transition fields are null for a finding nothing was applied to. A finding that
+/// has one reports the operation, evidence, reason, commit and claim attempt of its
+/// latest applied transition; for a resolved or obsolete finding that transition is
+/// the one that closed it.
 #[derive(Serialize)]
 struct FinalizationEntryReport {
     finding_id: String,
     deduplication_key: String,
     state: String,
+    verification_status: &'static str,
     title: String,
     symbols: Vec<String>,
     operation: Option<String>,
@@ -3285,6 +3433,7 @@ impl From<FinalizationEntry> for FinalizationEntryReport {
             finding_id: entry.finding.id,
             deduplication_key: entry.finding.deduplication_key,
             state: entry.finding.state,
+            verification_status: entry.finding.verification_status.as_str(),
             title: entry.finding.title,
             symbols: entry.finding.symbols,
             operation,
@@ -3659,6 +3808,37 @@ struct ReconcileReport {
     duplicate: bool,
     counts: TransitionCounts,
     operations: Vec<TransitionReport>,
+}
+
+/// One accepted verifier decision and what it did to every hypothesis it named.
+#[derive(Serialize)]
+struct VerifyReport {
+    repository: String,
+    database: String,
+    job: String,
+    attempt: i64,
+    commit: String,
+    duplicate: bool,
+    hypotheses: Vec<HypothesisReport>,
+}
+
+/// One hypothesis as the store judged it: whether the decision was applied or only
+/// recorded, and the verification state the finding holds afterwards.
+#[derive(Serialize)]
+struct HypothesisReport {
+    finding_id: String,
+    outcome: &'static str,
+    verification_status: &'static str,
+}
+
+impl From<HypothesisOutcome> for HypothesisReport {
+    fn from(outcome: HypothesisOutcome) -> Self {
+        Self {
+            finding_id: outcome.finding_id,
+            outcome: outcome.outcome.name(),
+            verification_status: outcome.verification_status.as_str(),
+        }
+    }
 }
 
 /// How many proposals each outcome accounted for.

@@ -600,7 +600,9 @@ fn a_schema_ten_store_keeps_every_row_when_it_is_migrated() {
         let connection = rusqlite::Connection::open(&path).expect("open the store directly");
         connection
             .execute_batch(
-                "DROP TABLE finding_symbols;
+                "DROP TABLE verification_runs;
+                 DROP TABLE verification_targets;
+                 DROP TABLE finding_symbols;
                  DROP TABLE findings;
                  DROP TABLE analyses;
                  DROP TABLE protocol_violations;
@@ -629,7 +631,7 @@ fn a_schema_ten_store_keeps_every_row_when_it_is_migrated() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
     assert_eq!(
         legacy_rows(&connection),
         previous,
