@@ -115,6 +115,18 @@ fn registry_rows(path: &Path) -> Vec<(String, i64, i64)> {
         .expect("collect the registry")
 }
 
+/// The version the registry records for one module.
+fn registry_version(path: &Path, module: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .query_row(
+            "SELECT version FROM analysis_modules WHERE module_id = ?1",
+            [module],
+            |row| row.get(0),
+        )
+        .expect("read the recorded module version")
+}
+
 /// The last result one module recorded, as `(status, reason)`.
 fn recorded_result(path: &Path, module: &str) -> (Option<String>, Option<String>) {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
@@ -268,6 +280,8 @@ fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
         connection
             .execute_batch(
                 "DROP TABLE analysis_modules;
+                 ALTER TABLE coverage_units DROP COLUMN module_version;
+                 ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
                  PRAGMA user_version = 15;",
             )
             .expect("rewind the schema to version fifteen");
@@ -541,39 +555,50 @@ fn a_module_version_moved_stales_the_units_of_the_checks_it_owns() {
         "a judgement at the head of the module's own version is current: {current:?}"
     );
 
-    // A store outliving its build: the version recorded for the module is not the one
-    // the engine declares any more. Nothing else about the store moves.
-    let recorded = {
+    // A store outliving its build: the unit was judged under an earlier module version.
+    // The registry row already carries the version this build declares, which is what a
+    // run in another candidate of the same repository leaves behind, so the unit's own
+    // row is the evidence a reader has and nothing about the registry revives it.
+    let judged = {
         let connection = rusqlite::Connection::open(&path).expect("open the store directly");
         connection
             .execute_batch(
-                "UPDATE analysis_modules SET version = version + 1 WHERE module_id = 'secrets';",
+                "UPDATE coverage_units SET module_version = module_version - 1
+                  WHERE check_id = 'security/secret_exposure';",
             )
-            .expect("move the recorded module version");
+            .expect("age the version the unit was judged under");
         connection
             .query_row(
-                "SELECT version FROM analysis_modules WHERE module_id = 'secrets'",
+                "SELECT module_version FROM coverage_units
+                  WHERE check_id = 'security/secret_exposure'",
                 [],
                 |row| row.get::<_, u32>(0),
             )
-            .expect("read the recorded version")
+            .expect("read the judged version")
     };
     let secrets_version = MODULES
         .iter()
         .find(|definition| definition.id() == ModuleId::Secrets)
         .expect("the secrets module")
         .version();
-    assert_ne!(recorded, secrets_version, "the fixture really moved it");
+    assert_ne!(judged, secrets_version, "the fixture really moved it");
+    assert_eq!(
+        registry_version(&path, "secrets"),
+        i64::from(secrets_version),
+        "the registry row already carries the declared version, as a run in another \
+         candidate leaves it"
+    );
 
     let results = database.analysis().expect("read the module results");
     let secrets = results
         .iter()
         .find(|result| result.module == ModuleId::Secrets)
         .expect("the secrets module is reported");
-    assert_eq!(secrets.status, ModuleStatus::Stale);
-    let reason = secrets.reason.as_deref().unwrap_or_default();
-    assert!(reason.contains(&recorded.to_string()), "{reason}");
-    assert!(reason.contains(&secrets_version.to_string()), "{reason}");
+    assert_ne!(
+        secrets.status,
+        ModuleStatus::Completed,
+        "a unit judged under another version is not a completed run: {secrets:?}"
+    );
     let others = results
         .iter()
         .find(|result| result.module == ModuleId::Dependencies)
@@ -595,11 +620,11 @@ fn a_module_version_moved_stales_the_units_of_the_checks_it_owns() {
     match owned.staleness.as_ref().expect("a stale unit states why") {
         Staleness::ModuleVersion {
             module,
-            recorded: judged,
+            recorded: judged_under,
             declared,
         } => {
             assert_eq!(module, "secrets");
-            assert_eq!(*judged, recorded);
+            assert_eq!(*judged_under, judged);
             assert_eq!(*declared, secrets_version);
         }
         other => panic!("the unit is stale through the module version, not {other:?}"),
@@ -1683,5 +1708,172 @@ fn disabling_a_module_invalidates_the_judgement_it_made_until_the_next_run() {
             .expect("the secrets module is reported")
             .status,
         ModuleStatus::Completed
+    );
+}
+
+/// The `security/secret_exposure` unit of one candidate and the state it reports now.
+fn secret_exposure_unit(database: &Database, candidate: &str) -> reviewgraph_storage::CoverageUnit {
+    database
+        .coverage_state(candidate)
+        .expect("read the coverage units")
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .unwrap_or_else(|| panic!("`{candidate}` carries the module-owned check"))
+}
+
+/// The two branches of the fixture below: one carries a credential, one is clean, and
+/// both are pinned at the same base commit.
+struct TwoCandidates {
+    dir: tempfile::TempDir,
+    a: Candidate,
+    b: Candidate,
+    a_head: String,
+    b_head: String,
+}
+
+impl TwoCandidates {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn two_candidates() -> TwoCandidates {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+
+    git(repo, &["checkout", "-q", "-b", "feat/a"]);
+    write(repo, "lib.ts", "export function value() { return 3; }\n");
+    write(repo, "config/prod.env", &env_file());
+    git(repo, &["add", "-f", "--", "config/prod.env"]);
+    let a_head = commit(repo, "add a credential");
+
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["checkout", "-q", "-b", "feat/b"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    let b_head = commit(repo, "a clean change");
+
+    let (a, b) = {
+        let mut database = Database::open(repo).expect("open store");
+        let a = database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: Some("feat/a"),
+                    intent: None,
+                },
+            )
+            .expect("open candidate A");
+        let b = database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: Some("feat/b"),
+                    intent: None,
+                },
+            )
+            .expect("open candidate B");
+        (a, b)
+    };
+    TwoCandidates {
+        dir,
+        a,
+        b,
+        a_head,
+        b_head,
+    }
+}
+
+#[test]
+fn a_run_in_another_candidate_does_not_revive_an_invalidated_judgement() {
+    let fixture = two_candidates();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+
+    let runs = database.run_analysis(&fixture.a.id).expect("run A");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "A's change carries a credential"
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.a.id).state,
+        CoverageState::Current
+    );
+
+    database
+        .set_module_enabled("secrets", false)
+        .expect("disable the module");
+    database
+        .set_module_enabled("secrets", true)
+        .expect("enable the module");
+    let unit = secret_exposure_unit(&database, &fixture.a.id);
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "re-enabling does not resurrect the judgement a disable invalidated"
+    );
+    assert!(
+        matches!(
+            unit.staleness.as_ref().expect("a stale unit states why"),
+            Staleness::ModuleInvalidated { status, .. } if *status == ModuleStatus::Stale
+        ),
+        "{:?}",
+        unit.staleness
+    );
+
+    // A clean candidate on another branch from the same base, judged afterwards.
+    let runs = database.run_analysis(&fixture.b.id).expect("run B");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "B's change carries no credential"
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.b.id).state,
+        CoverageState::Current,
+        "B was judged by the run in B"
+    );
+    let unit = secret_exposure_unit(&database, &fixture.a.id);
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "a run in another candidate is not a judgement of A, and this unit's evidence is \
+         A's own judgement: {:?} ({}) ({})",
+        unit.staleness,
+        fixture.a_head,
+        fixture.b_head
+    );
+    assert!(
+        matches!(
+            unit.staleness.as_ref().expect("a stale unit states why"),
+            Staleness::ModuleInvalidated { status, .. } if *status == ModuleStatus::Stale
+        ),
+        "{:?}",
+        unit.staleness
+    );
+
+    // A itself re-judges it, and only then is it current again.
+    let runs = database.run_analysis(&fixture.a.id).expect("run A again");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.a.id).state,
+        CoverageState::Current,
+        "the candidate that was invalidated judged again"
+    );
+    assert_eq!(
+        secret_exposure_unit(&database, &fixture.b.id).state,
+        CoverageState::Current,
+        "A's re-judgement says nothing about B"
     );
 }

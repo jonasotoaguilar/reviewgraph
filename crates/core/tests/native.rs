@@ -461,6 +461,54 @@ fn a_later_matching_end_line_does_not_rescue_a_mismatched_one() {
     );
 }
 
+/// The search for a block's `END` line ends at the first PEM footer of any kind, not
+/// at the first footer that names a private key: a footer of another label is where the
+/// header's block stops, so a later `END` that does name the key cannot reach back over
+/// it and swallow the lines between them.
+#[test]
+fn a_pem_footer_of_another_kind_ends_the_private_key_search() {
+    let text = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n\
+         aws_access_key_id = {AWS_KEY}\n\
+         -----END CERTIFICATE-----\n\
+         aws_access_key_id = {AWS_KEY}\n\
+         -----END RSA PRIVATE KEY-----\n"
+    );
+    let hits = scan_file("certs/server.pem", SecretFileKind::Artifact, &text);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [
+            ("secrets/private_key_block", 1, 1),
+            ("secrets/aws_access_key_id", 2, 2),
+            ("secrets/aws_access_key_id", 4, 4),
+        ],
+        "the first footer ends the search, so the header is one hit and both credentials \
+         are found on their own lines: {hits:?}"
+    );
+    assert_eq!(
+        hits[0].masked,
+        mask("private_key_block", "-----BEGIN RSA PRIVATE KEY-----"),
+        "the unterminated header alone is the block's material"
+    );
+
+    // A footer of another kind after a block that did close is nothing on its own: it
+    // reports no hit and reaches back over no line.
+    let closed = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{PRIVATE_KEY_BODY}\n-----END RSA PRIVATE KEY-----\n\
+         -----END CERTIFICATE-----\n"
+    );
+    let hits = scan_file("certs/server.pem", SecretFileKind::Artifact, &closed);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [("secrets/private_key_block", 1, 3)],
+        "a footer after a proper close is harmless: {hits:?}"
+    );
+}
+
 /// A first `END` line that does name the header's key closes the block: the block covers
 /// its own lines and nothing inside it is reported as a separate hit.
 #[test]

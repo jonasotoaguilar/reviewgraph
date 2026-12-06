@@ -473,9 +473,10 @@ pub fn result(definition: &ModuleDefinition, state: &ModuleState) -> ModuleResul
 /// The rule set is fixed and versioned ([`secrets::RULE_SET_VERSION`]):
 ///
 /// - `secrets/private_key_block` — a PEM private key block, from its `BEGIN … PRIVATE
-///   KEY` line to the `END` line that names the same key; critical, high confidence.
-///   A header closed by another key's `END` is unterminated, and running into an
-///   unterminated header is itself a finding.
+///   KEY` line to the first PEM footer that names the same key; critical, high
+///   confidence. Any `-----END …-----` line ends the search, so a header whose first
+///   footer names another key is unterminated, and running into an unterminated header
+///   is itself a finding.
 /// - `secrets/aws_access_key_id` — an AWS key id: twenty uppercase characters starting
 ///   with one of the documented prefixes; critical, high.
 /// - `secrets/gcp_api_key` — `AIza` and thirty-five further base64url characters; high,
@@ -871,12 +872,14 @@ pub mod secrets {
     /// Scan the committed text of one file, reporting each shape once.
     ///
     /// The value itself never leaves this function: a hit keeps the rule, the place and
-    /// the mask. A private key block runs from its `BEGIN` line to the first `END` line
-    /// that follows it, and only when that line names the same key: no `END` line of any
-    /// kind is searched past, so a later `END` of the right kind never rescues a
-    /// mismatched one. A header with no such `END` line — because the file ends, or
-    /// because the first `END` after it names another key — is itself the finding, so
-    /// its hit covers the header line alone and the scan carries on after it.
+    /// the mask. A private key block's search ends at the first line that is a PEM
+    /// footer — `-----END <anything>-----`, whatever it names — and the block closes
+    /// there only when that footer names the same key as the header. Any line that is a
+    /// footer ends the search: no footer is passed over, so a later `END` of the right
+    /// kind never rescues a mismatched one. A header whose first footer names another
+    /// key, or which has no footer at all because the file ends, is itself the finding:
+    /// its hit covers the header line alone and the scan carries on from the line after
+    /// it.
     pub fn scan_file(path: &str, file_kind: SecretFileKind, text: &str) -> Vec<SecretHit> {
         let lines: Vec<&str> = text
             .lines()
@@ -890,15 +893,15 @@ pub mod secrets {
                 index += 1;
                 continue;
             };
-            // The block closes on the first `END` line after the header and only when
-            // that line names the same key. No `END` line of any kind is stepped over:
-            // a later `END` naming the right key must not swallow the lines an earlier,
-            // mismatched `END` already ended. A mismatched first `END` leaves this header
-            // unterminated, so it is one hit on its own line and what sits between the
-            // two `END` lines stays scannable.
+            // The block closes on the first PEM footer after the header, and only when
+            // that footer names the same key. The search stops at the first footer of
+            // any kind: a later footer naming the right key must not reach back over one
+            // that already ended the search. A header whose first footer names another
+            // key is unterminated, so it is one hit on its own line and what sits
+            // between the two footer lines stays scannable.
             let mut end = index;
             for (following, line) in lines.iter().enumerate().skip(index + 1) {
-                let Some(found) = private_key_label(line, "END") else {
+                let Some(found) = pem_boundary(line, "END") else {
                     continue;
                 };
                 if found == label {
@@ -1422,17 +1425,25 @@ pub mod secrets {
             .sum()
     }
 
-    /// The key description between `BEGIN `/`END ` and the closing dashes, uppercased.
+    /// The description between `-----BEGIN `/`-----END ` and the closing dashes.
     ///
-    /// The description is what a `BEGIN` and its `END` line have to agree on, so a
-    /// header closed by another kind of key is not that header's block.
-    fn private_key_label(line: &str, edge: &str) -> Option<String> {
+    /// Every line of that shape is a PEM boundary whatever it names, which is what lets
+    /// a header see that its search for a footer ended at another key's line.
+    fn pem_boundary(line: &str, edge: &str) -> Option<String> {
         let trimmed = line.trim().to_ascii_uppercase();
         let label = trimmed
             .strip_prefix(&format!("-----{edge} "))?
             .strip_suffix("-----")?
             .trim();
-        (label.contains("PRIVATE KEY") && !label.is_empty()).then(|| label.to_owned())
+        (!label.is_empty()).then(|| label.to_owned())
+    }
+
+    /// The key description between `BEGIN `/`END ` and the closing dashes.
+    ///
+    /// The description is what a `BEGIN` and its `END` line have to agree on, so a
+    /// header closed by another kind of key is not that header's block.
+    fn private_key_label(line: &str, edge: &str) -> Option<String> {
+        pem_boundary(line, edge).filter(|label| label.contains("PRIVATE KEY"))
     }
 
     /// SHA-256 of `bytes`.

@@ -805,6 +805,14 @@ CREATE INDEX verification_runs_by_attempt
 /// superseded judgement is kept in the history tables like a reviewer's. Nothing here
 /// is derived from a commit, so the rows survive a rebase of the review history.
 ///
+/// A module's result is one repository-wide fact and is the only thing this table
+/// holds. What a judgement of a module-owned check means is not: a unit is invalidated
+/// by a disable, and moves `stale` when the module's version does, so both are recorded
+/// on the unit itself (`coverage_units.module_version` and
+/// `coverage_units.module_invalidated_reason`), where each belongs to one candidate's
+/// judgement. Reading them from this row would let a run in one candidate revive a
+/// judgement in another that was never re-judged.
+///
 /// This is a forward migration: a schema-fifteen store is upgraded in place, no row it
 /// holds is rewritten, and every repository it already stores is registered at the D5
 /// defaults. A repository created afterwards is registered when its store is opened,
@@ -839,6 +847,10 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'tests', 0, 1, datetime('now') FROM repositories;
+
+ALTER TABLE coverage_units ADD COLUMN module_version INTEGER;
+
+ALTER TABLE coverage_units ADD COLUMN module_invalidated_reason TEXT;
 ";
 
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
@@ -1471,6 +1483,14 @@ pub struct CoverageJudgement {
     /// The file dependencies the judgement depends on, as stable names in sorted order:
     /// a path kind, or `source` for the source class a native module declares it reads.
     pub path_kinds: Vec<String>,
+    /// The version of the native analysis module that owns the check, as this build
+    /// declared it when the judgement was recorded; `None` for a check no module owns
+    /// and for a judgement made before the store recorded it.
+    pub module_version: Option<u32>,
+    /// The reason a disabled module invalidated this judgement, or `None`. A
+    /// re-judgement of the unit replaces it, which is what makes it a fact about this
+    /// candidate's judgement alone.
+    pub module_invalidated_reason: Option<String>,
     /// When the store recorded the judgement.
     pub recorded_at: String,
 }
@@ -4288,6 +4308,12 @@ impl Database {
                 .collect(),
             symbols,
             path_kinds,
+            // The version a judgement was made under belongs to the judgement, so it is
+            // part of what a repeat has to match: the same submission under another
+            // module version is a re-judgement, and one that supersedes an invalidated
+            // row is too.
+            module_version: native::module_of_check(check).map(|definition| definition.version()),
+            module_invalidated_reason: None,
             recorded_at: String::new(),
         };
         let repository_id = self.repository.id;
@@ -4325,8 +4351,9 @@ impl Database {
             transaction.execute(
                 "UPDATE coverage_units
                     SET check_version = ?1, judged_commit = ?2, outcome = ?3,
-                        reason = ?4, missing = ?5, recorded_at = ?6
-                  WHERE id = ?7",
+                        reason = ?4, missing = ?5, recorded_at = ?6, module_version = ?7,
+                        module_invalidated_reason = NULL
+                  WHERE id = ?8",
                 params![
                     judgement.check_version,
                     judgement.judged_commit,
@@ -4334,6 +4361,7 @@ impl Database {
                     judgement.reason,
                     judgement.missing,
                     judgement.recorded_at,
+                    judgement.module_version,
                     unit_id
                 ],
             )?;
@@ -4342,8 +4370,8 @@ impl Database {
             transaction.execute(
                 "INSERT INTO coverage_units
                     (repository_id, candidate_id, check_id, check_version, judged_commit,
-                     outcome, reason, missing, recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     outcome, reason, missing, recorded_at, module_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     repository_id,
                     judgement.candidate_id,
@@ -4353,7 +4381,8 @@ impl Database {
                     judgement.outcome.map(Outcome::as_str),
                     judgement.reason,
                     judgement.missing,
-                    judgement.recorded_at
+                    judgement.recorded_at,
+                    judgement.module_version
                 ],
             )?;
             let unit_id = transaction.last_insert_rowid();
@@ -4495,6 +4524,10 @@ impl Database {
     /// stale for as long as that stands (D7). Re-enabling restores the module, not the
     /// judgement: the invalidated result stays `stale` until the next run records a
     /// completed one.
+    ///
+    /// The invalidation of a unit is written on the unit itself, because it is a fact
+    /// about one candidate's judgement: a run in another candidate of the same
+    /// repository must not revive a judgement this candidate never made again.
     pub fn set_module_enabled(
         &mut self,
         module: &str,
@@ -4527,6 +4560,7 @@ impl Database {
                     definition.id().as_str()
                 ],
             )?;
+            invalidate_module_units(&transaction, self.repository.id, definition)?;
         }
         transaction.commit()?;
         Ok(ModuleChange {
@@ -7275,6 +7309,33 @@ fn module_definition(module: &str) -> Result<&'static native::ModuleDefinition, 
         })
 }
 
+/// Mark every judged coverage unit of `definition`'s checks as invalidated.
+///
+/// The marker is written on the unit, which belongs to one candidate's judgement, so a
+/// later run in another candidate of the same repository cannot clear it: only a new
+/// judgement of that unit does (D1, D7). An unreviewed unit is left alone, because it
+/// holds no judgement to invalidate.
+fn invalidate_module_units(
+    connection: &Connection,
+    repository_id: i64,
+    definition: &native::ModuleDefinition,
+) -> Result<(), Error> {
+    let placeholders = vec!["?"; definition.checks().len()].join(", ");
+    let statement = format!(
+        "UPDATE coverage_units SET module_invalidated_reason = ?1
+          WHERE repository_id = ?2 AND check_id IN ({placeholders})
+            AND outcome IS NOT NULL"
+    );
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(definition.checks().len() + 2);
+    values.push(&DISABLED_RESULT_REASON);
+    values.push(&repository_id);
+    for check in definition.checks() {
+        values.push(check);
+    }
+    connection.execute(&statement, values.as_slice())?;
+    Ok(())
+}
+
 /// The module states this repository recorded, keyed by module identifier.
 ///
 /// A module the store has no row for is absent here, and the caller answers it as an
@@ -8339,6 +8400,10 @@ fn symbol_selected(kinds: &BTreeSet<DependencyKind>, id: &str) -> bool {
 }
 
 /// Whether two judgements record the same thing, so a repeat writes nothing.
+///
+/// The module facts are part of what a judgement records: a unit a disable invalidated,
+/// or one judged under an earlier module version, is judged again by the same
+/// submission instead of staying invalidated because nothing else about it moved.
 fn same_judgement(stored: &CoverageJudgement, submitted: &CoverageJudgement) -> bool {
     stored.check_version == submitted.check_version
         && stored.judged_commit == submitted.judged_commit
@@ -8348,6 +8413,8 @@ fn same_judgement(stored: &CoverageJudgement, submitted: &CoverageJudgement) -> 
         && stored.evidence == submitted.evidence
         && stored.symbols == submitted.symbols
         && stored.path_kinds == submitted.path_kinds
+        && stored.module_version == submitted.module_version
+        && stored.module_invalidated_reason == submitted.module_invalidated_reason
 }
 
 /// Every current judgement of one candidate, in check order, with its row id.
@@ -8358,7 +8425,7 @@ fn select_coverage_judgements(
 ) -> Result<Vec<(i64, CoverageJudgement)>, Error> {
     let mut statement = connection.prepare(
         "SELECT id, check_id, check_version, judged_commit, outcome, reason, missing,
-                recorded_at
+                recorded_at, module_version, module_invalidated_reason
            FROM coverage_units
           WHERE repository_id = ?1 AND candidate_id = ?2
           ORDER BY check_id",
@@ -8374,12 +8441,24 @@ fn select_coverage_judgements(
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, Option<u32>>(8)?,
+                row.get::<_, Option<String>>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut judgements = Vec::with_capacity(rows.len());
-    for (unit_id, check, check_version, judged_commit, outcome, reason, missing, recorded_at) in
-        rows
+    for (
+        unit_id,
+        check,
+        check_version,
+        judged_commit,
+        outcome,
+        reason,
+        missing,
+        recorded_at,
+        module_version,
+        module_invalidated_reason,
+    ) in rows
     {
         let symbols = stored_coverage_dependencies(connection, unit_id)?;
         let path_kinds = stored_coverage_path_kinds(connection, unit_id)?;
@@ -8397,6 +8476,8 @@ fn select_coverage_judgements(
                 evidence,
                 symbols,
                 path_kinds,
+                module_version,
+                module_invalidated_reason,
                 recorded_at,
             },
         ));
@@ -8496,6 +8577,10 @@ fn matching_coverage_history(
             evidence,
             symbols,
             path_kinds,
+            // A history row keeps what the judgement said, not the module state it was
+            // made under, so these are not part of what repeats or reports.
+            module_version: None,
+            module_invalidated_reason: None,
             recorded_at,
         }));
     }
@@ -8959,8 +9044,13 @@ fn insert_coverage_children(
 /// An unreviewed unit has nothing to invalidate. A judged one is stale when the
 /// check's own definition version moved (the digest of what it asks, so editing one
 /// check moves only its units), when the module that owns the check no longer stands
-/// behind a completed run, or when a recorded dependency changed between the commit it
+/// behind that judgement, or when a recorded dependency changed between the commit it
 /// was judged at and `head`.
+///
+/// The module facts come from where each of them lives: the module's enablement is a
+/// repository fact, and the version the unit was judged under and a disable that
+/// invalidated it are facts the unit's own row holds for its candidate. A judgement in
+/// one candidate is therefore never revived by a run in another.
 ///
 /// A symbol dependency is the exact identity that changed. A file dependency is a path
 /// kind or, for a native module that reads source code, the source class itself, so it
@@ -8991,31 +9081,41 @@ fn coverage_staleness(
             installed: record.version(),
         }));
     }
-    // A module's own result is the second definition a judgement of its checks rests
-    // on. A unit of a check the module owns was made under the version and the
-    // enablement the store recorded, and a build that declares another version, or a
-    // repository whose module is no longer enabled and standing behind that result,
-    // describes more than it did, so the unit is stale exactly as a catalog change
-    // stales one (D7). A unit carries no judgement provenance, so the gate applies to
-    // every unit of the check the module owns, whether a reviewer or the module made
-    // it.
+    // The module's own state is the second definition a judgement of its checks rests
+    // on, and it splits into two kinds of fact. Whether the module may run here is a
+    // repository fact (D5): a disabled module stands behind no judgement, so every unit
+    // of the checks it owns is stale whatever candidate made it. The version the unit
+    // was judged under and a disable that invalidated it are facts about that unit and
+    // that candidate alone, so they are read from the unit's own row (D7): a run, or a
+    // lifecycle change, in another candidate cannot move them.
     if let Some(definition) = native::module_of_check(&judgement.check)
         && let Some(state) = modules.get(definition.id().as_str())
     {
         let module = definition.id().as_str().to_owned();
-        if state.version != definition.version() {
-            return Ok(Some(Staleness::ModuleVersion {
-                module,
-                recorded: state.version,
-                declared: definition.version(),
-            }));
-        }
-        let computed = native::result(definition, state);
-        if matches!(computed.status, ModuleStatus::Skipped | ModuleStatus::Stale) {
+        if !state.enabled {
+            let computed = native::result(definition, state);
             return Ok(Some(Staleness::ModuleInvalidated {
                 module,
                 status: computed.status,
                 reason: computed.reason.unwrap_or_default(),
+            }));
+        }
+        if let Some(reason) = judgement.module_invalidated_reason.clone() {
+            return Ok(Some(Staleness::ModuleInvalidated {
+                module,
+                status: ModuleStatus::Stale,
+                reason,
+            }));
+        }
+        // A unit recorded before the store kept the version it was judged under falls
+        // back to the version the registry recorded for the module, which is the only
+        // evidence such a row has.
+        let judged = judgement.module_version.unwrap_or(state.version);
+        if judged != definition.version() {
+            return Ok(Some(Staleness::ModuleVersion {
+                module,
+                recorded: judged,
+                declared: definition.version(),
             }));
         }
     }

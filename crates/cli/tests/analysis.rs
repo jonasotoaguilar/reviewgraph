@@ -424,12 +424,15 @@ fn a_module_version_moved_shows_stale_and_stales_the_units_it_owns() {
     assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
     assert_eq!(envelope(&recorded)["data"]["state"], "current");
 
-    // A store that outlived its build records the version it judged under.
+    // A store that outlived its build records the version it judged under, in the
+    // registry and on the unit that holds the judgement.
     let connection =
         rusqlite::Connection::open(database(&fixture)).expect("open the store directly");
     connection
         .execute_batch(
-            "UPDATE analysis_modules SET version = version + 1 WHERE module_id = 'secrets';",
+            "UPDATE analysis_modules SET version = version + 1 WHERE module_id = 'secrets';
+             UPDATE coverage_units SET module_version = module_version + 1
+              WHERE check_id = 'security/secret_exposure';",
         )
         .expect("move the recorded module version");
     drop(connection);
@@ -1215,4 +1218,140 @@ fn an_unreadable_file_leaves_the_run_a_successful_report() {
         "no judgement is refused: {}",
         String::from_utf8_lossy(&printed)
     );
+}
+
+/// A repository whose base is clean and which carries two candidate branches from it:
+/// `feat/a` adds a credential and `feat/b` changes the source differently, with no
+/// credential.
+struct TwoCandidates {
+    dir: tempfile::TempDir,
+    a: String,
+    b: String,
+}
+
+impl TwoCandidates {
+    fn repo(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn two_candidates() -> TwoCandidates {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+
+    git(repo, &["checkout", "-q", "-b", "feat/a"]);
+    write(repo, "lib.ts", "export function value() { return 3; }\n");
+    write(
+        repo,
+        "config/prod.env",
+        &format!("AWS_ACCESS_KEY_ID={FAKE_AWS_KEY}\n"),
+    );
+    git(repo, &["add", "-f", "--", "config/prod.env"]);
+    commit(repo, "add a credential");
+
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["checkout", "-q", "-b", "feat/b"]);
+    write(
+        repo,
+        "lib.ts",
+        "export function value() { return 1; }\nexport function helper() { return 2; }\n",
+    );
+    commit(repo, "a clean change");
+
+    let open = |branch: &str| -> String {
+        let opened = run(
+            repo,
+            &[
+                "candidate",
+                "open",
+                "--base",
+                &base,
+                "--branch",
+                branch,
+                "--json",
+            ],
+        );
+        assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+        envelope(&opened)["data"]["candidate"]["id"]
+            .as_str()
+            .expect("candidate id")
+            .to_owned()
+    };
+    TwoCandidates {
+        a: open("feat/a"),
+        b: open("feat/b"),
+        dir,
+    }
+}
+
+/// The state and stale reason `coverage` reports for one candidate's single unit.
+fn coverage_state_of(repo: &Path, candidate: &str) -> (String, String) {
+    let coverage = run(repo, &["coverage", "--candidate", candidate, "--json"]);
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    let unit = coverage["data"]["units"]
+        .as_array()
+        .and_then(|units| units.first())
+        .unwrap_or_else(|| panic!("`{candidate}` carries a unit: {coverage}"));
+    (
+        unit["state"].as_str().unwrap_or_default().to_owned(),
+        unit["stale_reason"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+#[test]
+fn a_run_in_another_candidate_leaves_the_invalidated_candidate_stale() {
+    let fixture = two_candidates();
+    let repo = fixture.repo();
+
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(coverage_state_of(repo, &fixture.a).0, "current");
+
+    let disabled = run(repo, &["analysis", "disable", "secrets", "--json"]);
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    let enabled = run(repo, &["analysis", "enable", "secrets", "--json"]);
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    assert_eq!(
+        envelope(&enabled)["data"]["module"]["status"],
+        "stale",
+        "re-enabling does not resurrect the invalidated result"
+    );
+    let (state, reason) = coverage_state_of(repo, &fixture.a);
+    assert_eq!(state, "stale", "A is stale until it is judged again");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("disabled"), "{reason}");
+
+    // A clean candidate on another branch from the same base, run afterwards.
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.b, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(
+        coverage_state_of(repo, &fixture.b).0,
+        "current",
+        "B was judged by the run in B"
+    );
+    let (state, reason) = coverage_state_of(repo, &fixture.a);
+    assert_eq!(
+        state, "stale",
+        "a run in another candidate is not a judgement of A: {reason}"
+    );
+    assert!(reason.contains("disabled"), "{reason}");
+
+    // A itself re-judges it, and only then is it current again.
+    let executed = run(
+        repo,
+        &["analysis", "run", "--candidate", &fixture.a, "--json"],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(coverage_state_of(repo, &fixture.a).0, "current");
+    assert_eq!(coverage_state_of(repo, &fixture.b).0, "current");
 }

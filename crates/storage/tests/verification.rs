@@ -281,6 +281,8 @@ fn a_schema_fourteen_store_upgrades_in_place_and_proposes_its_legacy_findings() 
                  DROP TABLE verification_targets;
                  DROP TABLE analysis_modules;
                  ALTER TABLE findings DROP COLUMN verification_status;
+                 ALTER TABLE coverage_units DROP COLUMN module_version;
+                 ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
                  PRAGMA user_version = 14;",
             )
             .expect("rewind the schema to version fourteen");
