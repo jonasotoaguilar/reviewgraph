@@ -846,7 +846,7 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
     SELECT id, 'secrets', 1, 4, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'dependencies', 1, 1, datetime('now') FROM repositories;
+    SELECT id, 'dependencies', 1, 2, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'rules', 1, 1, datetime('now') FROM repositories;
@@ -1408,10 +1408,11 @@ pub enum Staleness {
     },
     /// The module that owns the judged check does not stand behind a completed run.
     ///
-    /// It is `skipped` because a person disabled it, or `stale` because it was disabled
-    /// after its last result and has not run since: neither is a completed run, so the
-    /// judgement it produced is not current and the check has to be judged again (D1,
-    /// D7).
+    /// It is `skipped` because a person disabled it, `stale` because the module reported
+    /// `stale` since — its input or its own version moved (D7) — or `stale` because it
+    /// was disabled after its last result and has not run since: none is a completed
+    /// run, so the judgement it produced is not current and the check has to be judged
+    /// again (D1, D7).
     ModuleInvalidated {
         /// The module whose judgement no longer stands.
         module: String,
@@ -1626,7 +1627,8 @@ pub struct NativeScan {
     pub config_files: usize,
     /// Of those, data artifacts.
     pub artifact_files: usize,
-    /// Credential hits the scan found.
+    /// The hits the scan found: a credential shape for the secrets module, a matched
+    /// advisory for the dependencies module.
     pub findings: usize,
     /// Hits the store did not already hold.
     pub new_findings: usize,
@@ -1634,11 +1636,11 @@ pub struct NativeScan {
 
 /// One redacted finding a native module reported.
 ///
-/// It carries what the finding row carries and nothing of the value: the rule, the
-/// place, the mask and the two dimensions (D3).
+/// It carries what the finding row carries and nothing of a value: the rule, the place,
+/// the module's identifier for the hit and the two dimensions (D3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeFinding {
-    /// The stable rule identifier that matched.
+    /// The stable rule identifier that matched, or the advisory's own identifier.
     pub rule: String,
     /// Repository-relative path of the file.
     pub path: String,
@@ -1646,11 +1648,13 @@ pub struct NativeFinding {
     pub line_start: usize,
     /// Last line of the hit, 1-based.
     pub line_end: usize,
-    /// The masked identifier: the kind and a short digest of the value.
+    /// The module's identifier for the hit: the masked value for a credential shape, and
+    /// `package@version` for a dependency advisory.
     pub identifier: String,
-    /// How bad the hit is.
+    /// How bad the hit is: the rule's severity, or the advisory's.
     pub severity: String,
-    /// How sure the shape is.
+    /// How sure the hit is: the rule's confidence for a credential shape, and `high` for
+    /// an advisory matched exactly against a fresh cache.
     pub confidence: String,
     /// The key the store deduplicated it by.
     pub deduplication_key: String,
@@ -4660,7 +4664,12 @@ impl Database {
                     definition.id().as_str()
                 ],
             )?;
-            invalidate_module_units(&transaction, self.repository.id, definition)?;
+            invalidate_module_units(
+                &transaction,
+                self.repository.id,
+                definition,
+                DISABLED_RESULT_REASON,
+            )?;
         }
         transaction.commit()?;
         Ok(ModuleChange {
@@ -4747,6 +4756,9 @@ impl Database {
     /// - the result — including the counts it read — is recorded with the module's
     ///   version, so the coverage unit is current rather than stale (D7).
     ///
+    /// The dependencies module reads the change's manifest and lockfile deltas and
+    /// consults the engine's own advisory cache ([`Self::run_dependencies`]).
+    ///
     /// The order is findings, then the result, then the judgement. A store failure
     /// part-way therefore never leaves a `completed` module with no finding behind it:
     /// the run reports the error and the module keeps the result it had.
@@ -4768,6 +4780,7 @@ impl Database {
             let run = if result.enabled && native::module(result.module).has_analyzer() {
                 match result.module {
                     ModuleId::Secrets => self.run_secrets(&stored, &head)?,
+                    ModuleId::Dependencies => self.run_dependencies(&stored, &head)?,
                     // Every module whose analyzer this build ships is handled above;
                     // a module without one never reaches this arm.
                     _ => NativeAnalysisRun {
@@ -4944,6 +4957,253 @@ impl Database {
                 new_findings,
             }),
             findings,
+        })
+    }
+
+    /// Read one candidate's manifest and lockfile deltas at `head` against the engine's
+    /// advisory cache, and record what the dependencies module found.
+    ///
+    /// The statuses are the module's own (S6):
+    ///
+    /// - `stale` when the cache is absent or older than
+    ///   [`native::dependencies::MAX_AGE_DAYS`]. The engine will not call a package clean
+    ///   against a snapshot nobody refreshed, and the reason names the path or the age,
+    ///   so absent coverage is visible instead of passing;
+    /// - `unsupported` when the delta holds no lockfile this module reads, because a
+    ///   manifest names requirements and never a resolved version (D4);
+    /// - `failed` only for a real read error — the committed tree, or a cache file this
+    ///   build cannot read — quoted in the reason;
+    /// - `completed` otherwise, with the counts it read. A hit becomes a `proposed`
+    ///   finding through the same record path the secrets module uses and the check the
+    ///   module owns is judged `failed`; a clean run judges it `passed`.
+    ///
+    /// A cache that is absent or too old records no judgement: the check stays
+    /// unreviewed, which is the statement that nobody checked it (D1). A cache it cannot
+    /// read at all is a real error, so nothing about the change is claimed either.
+    fn run_dependencies(
+        &mut self,
+        candidate: &Candidate,
+        head: &str,
+    ) -> Result<NativeAnalysisRun, Error> {
+        let definition = native::module(ModuleId::Dependencies);
+        let scan = match native::dependencies::scan_change(
+            self.repository.common_dir(),
+            &candidate.base_commit,
+            head,
+        ) {
+            Ok(scan) => scan,
+            Err(error) => {
+                let module = self.record_analysis_result(
+                    ModuleId::Dependencies.as_str(),
+                    ModuleStatus::Failed.as_str(),
+                    Some(&format!("the committed-tree reader failed: {error}")),
+                )?;
+                return Ok(NativeAnalysisRun {
+                    module,
+                    commit: head.to_owned(),
+                    scan: None,
+                    findings: Vec::new(),
+                });
+            }
+        };
+        // The files read are all configuration paths, so the shared scan shape reports
+        // the same number twice and a zero in the other two.
+        let scan_report = |findings: usize, new_findings: usize| NativeScan {
+            files_read: scan.files().len(),
+            source_files: 0,
+            config_files: scan
+                .files()
+                .iter()
+                .filter(|file| file.file.read().matches(&file.path))
+                .count(),
+            artifact_files: 0,
+            findings,
+            new_findings,
+        };
+        if !scan.has_lockfile() {
+            // D4: no resolved version in the change, so there is nothing to check. That
+            // is a statement, not a failure, and no judgement is recorded.
+            let reason = scan.unsupported_reason();
+            let module = self.record_analysis_result(
+                ModuleId::Dependencies.as_str(),
+                ModuleStatus::Unsupported.as_str(),
+                Some(&reason),
+            )?;
+            return Ok(NativeAnalysisRun {
+                module,
+                commit: scan.commit().to_owned(),
+                scan: Some(scan_report(0, 0)),
+                findings: Vec::new(),
+            });
+        }
+        let cache_file =
+            native::dependencies::cache_path(&store_directory(self.repository.common_dir())?);
+        let today = native::dependencies::utc_day_number(SystemTime::now());
+        let cache = match native::dependencies::consult(&cache_file, today) {
+            Ok(native::dependencies::CacheState::Fresh(cache)) => cache,
+            Ok(native::dependencies::CacheState::Absent { path }) => {
+                let reason = format!(
+                    "the advisory cache is absent: {} was not read, so no advisory was checked and no package is claimed clean; refreshing it is a manual step (D6)",
+                    path.display()
+                );
+                return self.stale_dependencies(scan.commit(), &scan_report(0, 0), &reason);
+            }
+            Ok(native::dependencies::CacheState::Aged {
+                path,
+                fetched_at,
+                age_days,
+            }) => {
+                let reason = format!(
+                    "the advisory cache is older than the {}-day limit: it was fetched on {fetched_at}, {age_days} day(s) ago ({}), so no advisory was checked and no package is claimed clean",
+                    native::dependencies::MAX_AGE_DAYS,
+                    path.display()
+                );
+                return self.stale_dependencies(scan.commit(), &scan_report(0, 0), &reason);
+            }
+            Err(failure) => {
+                let module = self.record_analysis_result(
+                    ModuleId::Dependencies.as_str(),
+                    ModuleStatus::Failed.as_str(),
+                    Some(&failure.to_string()),
+                )?;
+                return Ok(NativeAnalysisRun {
+                    module,
+                    commit: scan.commit().to_owned(),
+                    scan: Some(scan_report(0, 0)),
+                    findings: Vec::new(),
+                });
+            }
+        };
+        let hits = cache.hits(scan.packages());
+        let mut findings = Vec::with_capacity(hits.len());
+        let mut new_findings = 0;
+        for hit in &hits {
+            let key = hit.deduplication_key();
+            let existing =
+                finding_by_key(&self.connection, self.repository.id, &candidate.id, &key)?;
+            let created = existing.is_none();
+            if created {
+                let title = hit.title();
+                let detail = hit.detail(definition.version());
+                let recorded = self.record_finding(&NewFinding {
+                    candidate: &candidate.id,
+                    deduplication_key: &key,
+                    state: "open",
+                    first_seen_commit: scan.commit(),
+                    evidence_fingerprint: "",
+                    title: &title,
+                    detail: &detail,
+                    symbols: &[],
+                })?;
+                let fingerprint = finding_fingerprint(&recorded.id, recorded.revision, "open", &[]);
+                self.connection.execute(
+                    "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
+                    params![fingerprint, recorded.id],
+                )?;
+                new_findings += 1;
+            }
+            findings.push(NativeFinding {
+                rule: hit.advisory.clone(),
+                path: hit.path.clone(),
+                line_start: hit.line_start,
+                line_end: hit.line_end,
+                identifier: hit.identifier(),
+                severity: hit.severity.clone(),
+                confidence: "high".to_owned(),
+                deduplication_key: key,
+                new: created,
+            });
+        }
+        let outcome = if hits.is_empty() {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        };
+        // The judgement is the module's own and passes the same gate a reviewer's does.
+        // A failure states that a defect exists, so it rests on a finding of this
+        // candidate at the commit being judged; a hit whose finding was first seen at an
+        // earlier commit is already reported, and judging it again is a claim the gate
+        // refuses (W7). The module states that rather than failing the run.
+        let rests_on_finding = outcome != Outcome::Failed
+            || self.candidate_has_finding(&candidate.id, scan.commit())?;
+        let judgement = ModuleJudgement {
+            check: "security/dependency_risk".to_owned(),
+            outcome,
+            evidence: vec!["assets-and-config".to_owned()],
+            reason: None,
+            missing: None,
+        };
+        let mut reason = scan.summary(&native::dependencies::AdvisoryReport {
+            fetched_at: cache.fetched_at.clone(),
+            cache_entries: cache.advisories.len(),
+            uninterpreted_versions: cache.uninterpreted_versions(),
+            hits: hits.len(),
+            new_findings,
+        });
+        if !rests_on_finding {
+            reason.push_str(
+                "; every hit is already recorded as a finding first seen at an earlier commit, so this run judges nothing",
+            );
+        }
+        let mut module = self.record_analysis_result(
+            ModuleId::Dependencies.as_str(),
+            ModuleStatus::Completed.as_str(),
+            Some(&reason),
+        )?;
+        if rests_on_finding {
+            let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
+            self.record_coverage(
+                &candidate.id,
+                &judgement.check,
+                scan.commit(),
+                CoverageSubmission {
+                    outcome: outcome.as_str(),
+                    evidence: &evidence,
+                    reason: None,
+                    missing: None,
+                    historical: false,
+                },
+            )?;
+            module.judgements = vec![judgement];
+        }
+        Ok(NativeAnalysisRun {
+            module,
+            commit: scan.commit().to_owned(),
+            scan: Some(scan_report(hits.len(), new_findings)),
+            findings,
+        })
+    }
+
+    /// Record that the dependencies module is `stale` for the reason given, and claim
+    /// nothing about the change.
+    ///
+    /// A stale module invalidates the judgements it made earlier, exactly as a catalog
+    /// change does (D7): a rescanned candidate whose cache has gone absent or too old
+    /// must not keep reporting the dependency check clean from a judgement this engine
+    /// can no longer reproduce. A later run judges the check again, which is what clears
+    /// the marker.
+    fn stale_dependencies(
+        &mut self,
+        commit: &str,
+        report: &NativeScan,
+        reason: &str,
+    ) -> Result<NativeAnalysisRun, Error> {
+        let module = self.record_analysis_result(
+            ModuleId::Dependencies.as_str(),
+            ModuleStatus::Stale.as_str(),
+            Some(reason),
+        )?;
+        invalidate_module_units(
+            &self.connection,
+            self.repository.id,
+            native::module(ModuleId::Dependencies),
+            reason,
+        )?;
+        Ok(NativeAnalysisRun {
+            module,
+            commit: commit.to_owned(),
+            scan: Some(*report),
+            findings: Vec::new(),
         })
     }
 
@@ -7439,16 +7699,20 @@ fn module_definition(module: &str) -> Result<&'static native::ModuleDefinition, 
         })
 }
 
-/// Mark every judged coverage unit of `definition`'s checks as invalidated.
+/// Mark every judged coverage unit of `definition`'s checks as invalidated, stating
+/// `reason` on each one.
 ///
 /// The marker is written on the unit, which belongs to one candidate's judgement, so a
 /// later run in another candidate of the same repository cannot clear it: only a new
 /// judgement of that unit does (D1, D7). An unreviewed unit is left alone, because it
-/// holds no judgement to invalidate.
+/// holds no judgement to invalidate. The reason is the statement the stale unit reports,
+/// so it is the one the caller reached — a disable, or a module run that went stale —
+/// rather than one wording covering every cause.
 fn invalidate_module_units(
     connection: &Connection,
     repository_id: i64,
     definition: &native::ModuleDefinition,
+    reason: &str,
 ) -> Result<(), Error> {
     let placeholders = vec!["?"; definition.checks().len()].join(", ");
     let statement = format!(
@@ -7457,7 +7721,7 @@ fn invalidate_module_units(
             AND outcome IS NOT NULL"
     );
     let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(definition.checks().len() + 2);
-    values.push(&DISABLED_RESULT_REASON);
+    values.push(&reason);
     values.push(&repository_id);
     for check in definition.checks() {
         values.push(check);

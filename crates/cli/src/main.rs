@@ -793,7 +793,12 @@ enum AnalysisAction {
     /// The change's added and modified files are read from the pinned commit, never the
     /// worktree. A module that reports a finding publishes it `proposed`, so it appears
     /// as unverified instead of being taken as a finding. A module that finds nothing is
-    /// still `completed`, and says what it read.
+    /// still `completed`, and says what it read. The dependencies module checks the
+    /// change's `Cargo.toml`/`Cargo.lock` and `package.json`/`package-lock.json` deltas
+    /// against the advisory cache the engine owns at
+    /// `<git-common-dir>/reviewgraph/advisories.json`; a cache that is absent or older
+    /// than thirty days reports `stale` with the path or the age, and a change that
+    /// names no resolved version reports `unsupported`, so neither is a clean run.
     Run(AnalysisRunArgs),
     /// Enable one module, recording the change for this repository.
     Enable(AnalysisModuleArgs),
@@ -4573,8 +4578,9 @@ impl From<reviewgraph_storage::NativeScan> for NativeScanReport {
 
 /// One redacted finding a native module reported.
 ///
-/// It carries the rule, the place, the mask and the two dimensions, which is everything
-/// the stored finding carries and nothing of the value (D3).
+/// It carries the rule (or the advisory's own identifier), the place, the module's
+/// identifier for the hit and the two dimensions, which is everything the stored finding
+/// carries and nothing of a value (D3).
 #[derive(Serialize)]
 struct NativeFindingReport {
     rule: String,

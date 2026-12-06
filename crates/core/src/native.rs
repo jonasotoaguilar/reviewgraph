@@ -4,8 +4,9 @@
 //! A module is analysis the engine performs itself, without a model (FR-15). This
 //! module owns the lifecycle half of that — which modules exist, which one a person has
 //! to ask for, which version each one is, and what status a module reports — and the
-//! analysis the engine ships for the secrets module ([`secrets`]). The other modules
-//! have no analyzer yet; nothing here writes the store.
+//! analysis the engine ships: the secrets module ([`secrets`]) and the dependencies
+//! module ([`dependencies`]). The rules, documentation and tests modules have no
+//! analyzer yet; nothing here writes the store.
 //!
 //! Three rules are structural rather than conventional:
 //!
@@ -32,10 +33,11 @@ use crate::paths::{PathKind, is_source_code, path_kinds};
 ///
 /// **How the declaration is made.** A module declares its reads by filling in the
 /// `reads` field of its [`ModuleDefinition`] in this file, next to the analyzer that
-/// performs them: [`SECRETS`] declares [`secrets::READS`], and a module whose analyzer
-/// this build does not ship yet declares none (W8b declares its own there). The
-/// declaration is a promise about the module's analyzer, so a test pins it against the
-/// analyzer's own file classifier ([`secrets::file_kind`]).
+/// performs them: [`SECRETS`] declares [`secrets::READS`] and [`DEPENDENCIES`] declares
+/// [`dependencies::READS`], and a module whose analyzer this build does not ship yet
+/// declares none (W8b declares its own there). The declaration is a promise about the
+/// module's analyzer, so a test pins it against the analyzer's own file classifier
+/// ([`secrets::file_kind`], [`dependencies::file_of`]).
 ///
 /// **What uses it.** The store records one dependency per declared read on every
 /// judgement the module makes, so a change to any of those classes stales the coverage
@@ -262,11 +264,11 @@ const SECRETS: ModuleDefinition = ModuleDefinition {
 
 const DEPENDENCIES: ModuleDefinition = ModuleDefinition {
     id: ModuleId::Dependencies,
-    version: 1,
+    version: dependencies::RULE_SET_VERSION,
     enabled_by_default: true,
-    has_analyzer: false,
+    has_analyzer: true,
     checks: &["security/dependency_risk"],
-    reads: &[],
+    reads: dependencies::READS,
 };
 
 const RULES: ModuleDefinition = ModuleDefinition {
@@ -1527,5 +1529,1395 @@ pub mod secrets {
             digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         digest
+    }
+}
+
+/// The dependencies module of FR-15 (S6): the manifests and lockfiles one committed
+/// change touches, read against an advisory cache the engine owns.
+///
+/// **What it reads, and what it deliberately does not.** Two ecosystems, both by exact
+/// file name at any depth of the committed tree:
+///
+/// - `cargo` — `Cargo.toml` (manifest) and `Cargo.lock` (lockfile);
+/// - `npm` — `package.json` (manifest) and `package-lock.json` (lockfile), the
+///   JavaScript ecosystem the corpus this project reviews is written in.
+///
+/// A lockfile is parsed for the packages it resolved and the line its entry names each
+/// one on:
+///
+/// - `Cargo.lock` — every `[[package]]` block's `name = "…"` and `version = "…"`, over
+///   the block's lines. The file is read by this one shape, not by a TOML parser, so a
+///   lockfile written by hand in another layout yields fewer packages and never a wrong
+///   one.
+/// - `package-lock.json` — lockfile versions two and three by their `packages` object,
+///   where an entry is read only when its key names `node_modules/…` (the last such
+///   segment is the package name, so a nested install is its own package) and its
+///   object carries a string `version`; and lockfile version one by walking its
+///   `dependencies` tree, one object per level. A workspace or `link` path names a
+///   local package rather than an installed version, so it is not read.
+///
+/// A manifest is read for one fact: that the change moved dependency declarations. It
+/// is never parsed for a version, because what it names is a *requirement* — Cargo's
+/// `"1.2.3"` means `^1.2.3` and npm's `"^1.2.3"` is a range — and treating a
+/// requirement as a resolved version would both miss hits and invent them. Everything
+/// else is deliberately not read: no transitive resolution, no range or wildcard
+/// interpretation, no `[patch]`/`[replace]`/git/path dependency, no alternative
+/// lockfile format (`yarn.lock`, `pnpm-lock.yaml`, `npm-shrinkwrap.json`), no workspace
+/// or feature resolution, and no manifest that is not one of the four names above.
+///
+/// **The advisory cache** is a JSON document the engine owns at
+/// `<git-common-dir>/reviewgraph/advisories.json` — the store directory beside the
+/// database ([`dependencies::cache_path`]). Refreshing it is a documented manual step:
+/// the engine makes no network call and starts no project tooling (D6), so an advisory
+/// database update is a person replacing this file.
+///
+/// ```json
+/// {
+///   "fetched_at": "2024-05-01",
+///   "advisories": [
+///     {
+///       "ecosystem": "cargo",
+///       "package": "openssl",
+///       "id": "RUSTSEC-2023-0071",
+///       "severity": "medium",
+///       "published": "2023-11-01",
+///       "affected": ["0.10.55", "0.10.56"]
+///     }
+///   ]
+/// }
+/// ```
+///
+/// - `fetched_at` — the UTC date the cache was filled, `YYYY-MM-DD`, and required.
+/// - `ecosystem` — exactly `cargo` or `npm`; an entry naming another ecosystem is
+///   refused rather than read as one of the two (S6, D6).
+/// - `package`, `id`, `published` — non-empty strings; `id` is the advisory's own
+///   identifier (`RUSTSEC-…`, `GHSA-…`, `CVE-…`), stored and reported as written.
+/// - `severity` — one of [`dependencies::SEVERITIES`]: `critical`, `high`, `medium`,
+///   `low`.
+/// - `affected` — a non-empty list of versions.
+///
+/// **The lookup rule** is exact, on three keys at once: an advisory matches a locked
+/// package when the ecosystem, the package name and the version are each equal by
+/// string. Exact version equality is the rule the engine ships because it is the one it
+/// can state exactly: semver ranges are not interpreted, and an `affected` entry that is
+/// not a plain version (it holds a space, `<`, `>`, `=`, `^`, `~`, `*`, `,` or `|`)
+/// matches nothing and is *counted*
+/// ([`dependencies::AdvisoryCache::uninterpreted_versions`]) so a run that could not
+/// interpret part of its cache says so instead of passing silently.
+///
+/// **Freshness** is the cache's own `fetched_at`, compared with today's UTC date against
+/// [`dependencies::MAX_AGE_DAYS`] (thirty days by default, inclusive). The file's
+/// modification time is deliberately not the clock: it says when the file last changed
+/// — a copy, an archive restore or a checkout rewrites it — while `fetched_at` is the
+/// cache's own statement about the data inside it, and it travels with the file. A cache
+/// that is absent, or older than the limit, is [`ModuleStatus::Stale`]: absent coverage
+/// is never a silent pass (S6), and neither is coverage from a snapshot the engine no
+/// longer trusts.
+pub mod dependencies {
+    use std::collections::BTreeSet;
+    use std::fmt;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::Error;
+    use crate::git::{DeltaChange, read_commit_delta, read_committed_files};
+    use crate::native::ModuleRead;
+    use crate::paths::PathKind;
+
+    /// The version of the rule set this module consults.
+    ///
+    /// It is the module's own version ([`super::ModuleDefinition::version`]), and it
+    /// covers everything that decides a judgement: the two ecosystems and the four file
+    /// names in [`DependencyFile`], the shapes [`lockfile_packages`] reads, the cache
+    /// schema, the exact lookup rule and the freshness limit. Any of those changing is
+    /// a version move, so a judgement made under the earlier set is stale (D7). It moved
+    /// to two when the analyzer shipped.
+    pub const RULE_SET_VERSION: u32 = 2;
+
+    /// The file name of the advisory cache inside the store directory.
+    pub const CACHE_FILE: &str = "advisories.json";
+
+    /// How many days a cache may age before the module reports `stale`.
+    ///
+    /// Thirty days: long enough that a person refreshes it monthly, short enough that a
+    /// forgotten cache is visible within a review cycle. A cache fetched exactly this
+    /// many days ago is still read.
+    pub const MAX_AGE_DAYS: i64 = 30;
+
+    /// The severities the cache may state, worst first.
+    pub const SEVERITIES: &[&str] = &["critical", "high", "medium", "low"];
+
+    /// The advisory cache path inside one store directory, existing or not.
+    ///
+    /// The caller supplies the store directory the store itself uses, so the cache lives
+    /// beside the database instead of this module owning a second idea of where the store
+    /// is.
+    pub fn cache_path(store_directory: &Path) -> PathBuf {
+        store_directory.join(CACHE_FILE)
+    }
+
+    /// One ecosystem whose manifests and lockfiles this module reads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Ecosystem {
+        /// Rust: `Cargo.toml` and `Cargo.lock`.
+        Cargo,
+        /// JavaScript: `package.json` and `package-lock.json`.
+        Npm,
+    }
+
+    impl Ecosystem {
+        /// Every ecosystem this build reads.
+        pub const ALL: [Ecosystem; 2] = [Ecosystem::Cargo, Ecosystem::Npm];
+
+        /// The key the cache schema and a report spell this ecosystem with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Ecosystem::Cargo => "cargo",
+                Ecosystem::Npm => "npm",
+            }
+        }
+
+        /// The ecosystem `name` spells, or `None` when it names none.
+        pub fn parse(name: &str) -> Option<Ecosystem> {
+            Ecosystem::ALL
+                .into_iter()
+                .find(|ecosystem| ecosystem.name() == name)
+        }
+    }
+
+    /// One manifest or lockfile this module reads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum DependencyFile {
+        /// `Cargo.toml`: the declared requirements, which name no resolved version.
+        CargoManifest,
+        /// `Cargo.lock`: the resolved packages.
+        CargoLock,
+        /// `package.json`: the declared requirements.
+        NpmManifest,
+        /// `package-lock.json`: the resolved packages.
+        NpmLock,
+    }
+
+    impl DependencyFile {
+        /// Every file this module reads, in reporting order.
+        pub const ALL: [DependencyFile; 4] = [
+            DependencyFile::CargoManifest,
+            DependencyFile::CargoLock,
+            DependencyFile::NpmManifest,
+            DependencyFile::NpmLock,
+        ];
+
+        /// The exact file name, which is how a path is recognized.
+        pub const fn name(self) -> &'static str {
+            match self {
+                DependencyFile::CargoManifest => "Cargo.toml",
+                DependencyFile::CargoLock => "Cargo.lock",
+                DependencyFile::NpmManifest => "package.json",
+                DependencyFile::NpmLock => "package-lock.json",
+            }
+        }
+
+        /// The ecosystem this file belongs to.
+        pub const fn ecosystem(self) -> Ecosystem {
+            match self {
+                DependencyFile::CargoManifest | DependencyFile::CargoLock => Ecosystem::Cargo,
+                DependencyFile::NpmManifest | DependencyFile::NpmLock => Ecosystem::Npm,
+            }
+        }
+
+        /// Whether this file names resolved versions, or only requirements.
+        pub const fn is_lockfile(self) -> bool {
+            matches!(self, DependencyFile::CargoLock | DependencyFile::NpmLock)
+        }
+
+        /// The class of file this is, as a judgement's dependency names it.
+        ///
+        /// All four are configuration paths by the repository's one classifier, so this
+        /// is the read the module declares and the reason a manifest or a lockfile that
+        /// moves stales its judgement (D7).
+        pub const fn read(self) -> ModuleRead {
+            ModuleRead::Kind(PathKind::Configuration)
+        }
+    }
+
+    /// The file classes this module reads, declared once for the registry.
+    ///
+    /// It is one class because the repository's classifier reads all four files as
+    /// configuration, so a manifest that moves and a lockfile that moves are one kind of
+    /// change for the judgement's dependencies ([`DependencyFile::read`]).
+    pub const READS: &[ModuleRead] = &[ModuleRead::Kind(PathKind::Configuration)];
+
+    /// The dependency file `path` is, or `None` when it is not one of the four names.
+    ///
+    /// The match is on the exact base name, case-sensitively: a Git path is
+    /// case-sensitive, and `cargo.lock` is not the file Cargo writes.
+    pub fn file_of(path: &str) -> Option<DependencyFile> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        DependencyFile::ALL
+            .into_iter()
+            .find(|file| file.name() == name)
+    }
+
+    /// One package a lockfile resolved.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LockedPackage {
+        /// The ecosystem whose lockfile named it.
+        pub ecosystem: Ecosystem,
+        /// The package name, as the lockfile writes it.
+        pub name: String,
+        /// The resolved version, exactly as the lockfile writes it.
+        pub version: String,
+        /// Repository-relative path of the lockfile.
+        pub path: String,
+        /// The line the lockfile names the package on, 1-based.
+        pub line_start: usize,
+        /// The line the lockfile names its version on, 1-based.
+        pub line_end: usize,
+    }
+
+    /// The packages `text` resolves as `file`, or `None` when it is a manifest.
+    ///
+    /// A lockfile in neither documented shape parses to an error rather than to an
+    /// empty list: the store reports that path as one it cannot read, and never as a
+    /// change with nothing to check.
+    pub fn lockfile_packages(file: DependencyFile, text: &str) -> Option<Vec<LockedPackage>> {
+        let ecosystem = file.ecosystem();
+        let mut packages = match file {
+            DependencyFile::CargoManifest | DependencyFile::NpmManifest => return None,
+            DependencyFile::CargoLock => cargo_packages(text, "", ecosystem),
+            DependencyFile::NpmLock => npm_packages(text, "", ecosystem).ok()?,
+        };
+        sort_packages(&mut packages);
+        Some(packages)
+    }
+
+    /// Order packages by the lockfile and line that name them, so a run reports them
+    /// in the order a reader reads the change.
+    fn sort_packages(packages: &mut [LockedPackage]) {
+        packages.sort_by(|left, right| {
+            (
+                &left.path,
+                left.line_start,
+                left.ecosystem,
+                &left.name,
+                &left.version,
+            )
+                .cmp(&(
+                    &right.path,
+                    right.line_start,
+                    right.ecosystem,
+                    &right.name,
+                    &right.version,
+                ))
+        });
+    }
+
+    /// One advisory entry the cache holds.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Advisory {
+        /// The ecosystem this advisory is about.
+        pub ecosystem: Ecosystem,
+        /// The package name, matched exactly.
+        pub package: String,
+        /// The advisory's own identifier, as its database writes it.
+        pub id: String,
+        /// One of [`SEVERITIES`].
+        pub severity: String,
+        /// The date the advisory was published, as the cache writes it.
+        pub published: String,
+        /// The versions it affects, matched exactly.
+        pub affected: Vec<String>,
+    }
+
+    /// The advisory cache as one revision of the document holds it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AdvisoryCache {
+        /// The UTC date the cache was filled, `YYYY-MM-DD`.
+        pub fetched_at: String,
+        /// The advisories the cache holds, in document order.
+        pub advisories: Vec<Advisory>,
+    }
+
+    impl AdvisoryCache {
+        /// Read one cache document, refusing a shape this build does not understand.
+        ///
+        /// The refusal is the statement a `failed` result quotes: it names the field
+        /// and the value, and a cache read this way is never a cache read as empty.
+        pub fn parse(text: &str) -> Result<AdvisoryCache, String> {
+            let root = json::parse(text)?;
+            let fetched_at = field(&root, "fetched_at", "")?;
+            if day_number(&fetched_at).is_none() {
+                return Err(format!(
+                    "`fetched_at` is `{fetched_at}`, which is not a `YYYY-MM-DD` date"
+                ));
+            }
+            let entries = root
+                .member("advisories")
+                .and_then(json::Node::as_array)
+                .ok_or_else(|| "`advisories` is a required list of entries".to_owned())?;
+            let mut advisories = Vec::with_capacity(entries.len());
+            for (index, entry) in entries.iter().enumerate() {
+                let at = format!("advisories[{index}]");
+                let ecosystem_name = field(entry, "ecosystem", &at)?;
+                let package = field(entry, "package", &at)?;
+                let id = field(entry, "id", &at)?;
+                let severity = field(entry, "severity", &at)?;
+                let published = field(entry, "published", &at)?;
+                let ecosystem = Ecosystem::parse(&ecosystem_name).ok_or_else(|| {
+                    format!(
+                        "`{at}.ecosystem` is `{ecosystem_name}`, which is no ecosystem this build reads: it reads {}",
+                        Ecosystem::ALL
+                            .iter()
+                            .map(|ecosystem| format!("`{}`", ecosystem.name()))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    )
+                })?;
+                if !SEVERITIES.contains(&severity.as_str()) {
+                    return Err(format!(
+                        "`{at}.severity` is `{severity}`, which is none of {}",
+                        SEVERITIES.join(", ")
+                    ));
+                }
+                let affected = entry
+                    .member("affected")
+                    .and_then(json::Node::as_array)
+                    .ok_or_else(|| format!("`{at}.affected` is a required list of versions"))?;
+                let mut versions = Vec::with_capacity(affected.len());
+                for version in affected {
+                    let Some(version) = version.as_str() else {
+                        return Err(format!(
+                            "`{at}.affected` holds an entry that is not a version string"
+                        ));
+                    };
+                    if version.trim().is_empty() {
+                        return Err(format!("`{at}.affected` holds an empty version"));
+                    }
+                    versions.push(version.to_owned());
+                }
+                if versions.is_empty() {
+                    return Err(format!("`{at}.affected` names no version"));
+                }
+                advisories.push(Advisory {
+                    ecosystem,
+                    package,
+                    id,
+                    severity,
+                    published,
+                    affected: versions,
+                });
+            }
+            Ok(AdvisoryCache {
+                fetched_at,
+                advisories,
+            })
+        }
+
+        /// Every hit the cache holds for `packages`, in package order.
+        ///
+        /// The lookup is exact on all three keys — ecosystem, package and version — so
+        /// an advisory for one ecosystem never matches a package of the same name in the
+        /// other, and a version the cache does not name is not a hit.
+        pub fn hits(&self, packages: &[LockedPackage]) -> Vec<AdvisoryHit> {
+            let mut hits = Vec::new();
+            let mut seen = BTreeSet::new();
+            for package in packages {
+                for advisory in &self.advisories {
+                    if advisory.ecosystem != package.ecosystem
+                        || advisory.package != package.name
+                        || !advisory
+                            .affected
+                            .iter()
+                            .any(|version| version == &package.version && is_exact_version(version))
+                    {
+                        continue;
+                    }
+                    let hit = AdvisoryHit {
+                        ecosystem: package.ecosystem,
+                        package: package.name.clone(),
+                        version: package.version.clone(),
+                        advisory: advisory.id.clone(),
+                        severity: advisory.severity.clone(),
+                        published: advisory.published.clone(),
+                        path: package.path.clone(),
+                        line_start: package.line_start,
+                        line_end: package.line_end,
+                    };
+                    if seen.insert(hit.deduplication_key()) {
+                        hits.push(hit);
+                    }
+                }
+            }
+            hits
+        }
+
+        /// How many `affected` entries are not versions this build can match.
+        ///
+        /// A range is counted rather than interpreted, so a run whose cache holds one
+        /// states that part of its cache went unread instead of passing silently.
+        pub fn uninterpreted_versions(&self) -> usize {
+            self.advisories
+                .iter()
+                .flat_map(|advisory| advisory.affected.iter())
+                .filter(|version| !is_exact_version(version))
+                .count()
+        }
+    }
+
+    /// Whether `text` is a version this build matches exactly.
+    ///
+    /// A version is letters, digits, `.`, `-`, `+` and `_`; anything else is a range, a
+    /// wildcard or prose, and is deliberately not interpreted.
+    fn is_exact_version(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphanumeric())
+            && text.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+' | '_')
+            })
+    }
+
+    /// One advisory that matches one locked package at one place in one lockfile.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AdvisoryHit {
+        /// The ecosystem whose lockfile named the package.
+        pub ecosystem: Ecosystem,
+        /// The package name.
+        pub package: String,
+        /// The resolved version the advisory affects.
+        pub version: String,
+        /// The advisory's own identifier.
+        pub advisory: String,
+        /// How bad the advisory is.
+        pub severity: String,
+        /// The date the advisory was published.
+        pub published: String,
+        /// Repository-relative path of the lockfile.
+        pub path: String,
+        /// First line of the range the lockfile names the package over, 1-based.
+        pub line_start: usize,
+        /// Last line of that range, 1-based.
+        pub line_end: usize,
+    }
+
+    impl AdvisoryHit {
+        /// The short identity a report shows: the package and the version it resolved.
+        pub fn identifier(&self) -> String {
+            format!("{}@{}", self.package, self.version)
+        }
+
+        /// The key the store deduplicates this finding by within one candidate.
+        ///
+        /// It binds the advisory, the ecosystem, the package and version, the lockfile
+        /// and the line range, so a rescan at the same commit names the same finding and
+        /// an upgrade that moves the version or its line is a new one.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "native:dependencies:{}:{}:{}:{}:{}-{}",
+                self.advisory,
+                self.ecosystem.name(),
+                self.identifier(),
+                self.path,
+                self.line_start,
+                self.line_end
+            )
+        }
+
+        /// The short title a report shows: the advisory, the package and the place.
+        pub fn title(&self) -> String {
+            format!(
+                "{}: {}: {}:{}",
+                self.advisory,
+                self.identifier(),
+                self.path,
+                self.line_start
+            )
+        }
+
+        /// The stored detail: provenance, advisory, package, place and dimensions.
+        ///
+        /// It states the rule set the hit was made under, so a reader can tell which
+        /// version of the reader and the lookup rule produced it.
+        pub fn detail(&self, module_version: u32) -> String {
+            format!(
+                "origin: native\n\
+                 module: dependencies version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 ecosystem: {}\n\
+                 package: {}\n\
+                 version: {}\n\
+                 advisory: {}\n\
+                 severity: {}\n\
+                 published: {}\n\
+                 path: {}\n\
+                 lines: {}-{}",
+                self.ecosystem.name(),
+                self.package,
+                self.version,
+                self.advisory,
+                self.severity,
+                self.published,
+                self.path,
+                self.line_start,
+                self.line_end,
+            )
+        }
+    }
+
+    /// What one read of the advisory cache found.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum CacheState {
+        /// The cache is present and within [`MAX_AGE_DAYS`].
+        Fresh(AdvisoryCache),
+        /// No cache file is at the path the engine looked for.
+        Absent {
+            /// The path that was looked for.
+            path: PathBuf,
+        },
+        /// The cache is present and older than [`MAX_AGE_DAYS`].
+        Aged {
+            /// The path that was read.
+            path: PathBuf,
+            /// The date the cache says it was filled.
+            fetched_at: String,
+            /// How many days ago that was, by the current UTC date.
+            age_days: i64,
+        },
+    }
+
+    /// Why the cache could not be read at all.
+    ///
+    /// A failure is the one real read error the module reports as
+    /// [`super::ModuleStatus::Failed`]: the file is there but this build cannot read it
+    /// as a cache. An absent file is [`CacheState::Absent`], never a failure.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CacheFailure {
+        /// The path that could not be read.
+        pub path: String,
+        /// What stopped the read, quoted for the report.
+        pub detail: String,
+    }
+
+    impl fmt::Display for CacheFailure {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "the advisory cache at {} could not be read: {}",
+                self.path, self.detail
+            )
+        }
+    }
+
+    /// Read the advisory cache at `path` as of the UTC day number `today`.
+    ///
+    /// The day number is passed in rather than read here, so the freshness rule is a
+    /// function of its inputs and a test states both sides of the limit exactly.
+    pub fn consult(path: &Path, today: i64) -> Result<CacheState, CacheFailure> {
+        let failure = |detail: String| CacheFailure {
+            path: path.display().to_string(),
+            detail,
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CacheState::Absent {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(error) => return Err(failure(format!("the file could not be read: {error}"))),
+        };
+        let text = String::from_utf8(bytes)
+            .map_err(|_| failure("the file is not UTF-8 text".to_owned()))?;
+        let cache = AdvisoryCache::parse(&text).map_err(failure)?;
+        let fetched = day_number(&cache.fetched_at).ok_or_else(|| {
+            failure(format!(
+                "`fetched_at` is `{}`, which is not a `YYYY-MM-DD` date",
+                cache.fetched_at
+            ))
+        })?;
+        let age_days = today - fetched;
+        if age_days > MAX_AGE_DAYS {
+            return Ok(CacheState::Aged {
+                path: path.to_path_buf(),
+                fetched_at: cache.fetched_at.clone(),
+                age_days,
+            });
+        }
+        Ok(CacheState::Fresh(cache))
+    }
+
+    /// Days since the Unix epoch for `at`, in UTC.
+    pub fn utc_day_number(at: SystemTime) -> i64 {
+        match at.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => (elapsed.as_secs() / 86_400) as i64,
+            Err(before) => -(before.duration().as_secs().div_ceil(86_400) as i64),
+        }
+    }
+
+    /// The `YYYY-MM-DD` text of a day number since the Unix epoch, in UTC.
+    pub fn day_text(day: i64) -> String {
+        let (year, month, date) = civil_from_days(day);
+        format!("{year:04}-{month:02}-{date:02}")
+    }
+
+    /// The day number `YYYY-MM-DD` names, or `None` when it names no date.
+    fn day_number(text: &str) -> Option<i64> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        let number = |range: std::ops::Range<usize>| -> Option<i64> {
+            let slice = std::str::from_utf8(&bytes[range]).ok()?;
+            if !slice.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            slice.parse().ok()
+        };
+        let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        Some(days_from_civil(year, month as u32, day as u32))
+    }
+
+    /// Days since the Unix epoch to a civil date, without a date library.
+    fn civil_from_days(days: i64) -> (i64, u32, u32) {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let day_of_era = z - era * 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let year = year_of_era + era * 400;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_position = (5 * day_of_year + 2) / 153;
+        let day = (day_of_year - (153 * month_position + 2) / 5 + 1) as u32;
+        let month = if month_position < 10 {
+            month_position + 3
+        } else {
+            month_position - 9
+        } as u32;
+        (year + i64::from(month <= 2), month, day)
+    }
+
+    /// A civil date to days since the Unix epoch, without a date library.
+    fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+        let year = year - i64::from(month <= 2);
+        let era = if year >= 0 { year } else { year - 399 } / 400;
+        let year_of_era = year - era * 400;
+        let month = i64::from(month);
+        let day_of_year =
+            (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        era * 146_097 + day_of_era - 719_468
+    }
+
+    /// One manifest or lockfile the change touched, and what it is.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DependencyFileRead {
+        /// Repository-relative path.
+        pub path: String,
+        /// Which of the four files it is.
+        pub file: DependencyFile,
+    }
+
+    /// What one committed change holds for the dependencies module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DependencyScan {
+        commit: String,
+        files: Vec<DependencyFileRead>,
+        unreadable: Vec<String>,
+        packages: Vec<LockedPackage>,
+    }
+
+    impl DependencyScan {
+        /// The full object id of the commit the scan read.
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        /// The files the scan read, in path order.
+        pub fn files(&self) -> &[DependencyFileRead] {
+            &self.files
+        }
+
+        /// The packages the change's lockfiles resolved, in path and line order.
+        pub fn packages(&self) -> &[LockedPackage] {
+            &self.packages
+        }
+
+        /// The dependency paths the commit carries no readable text for.
+        pub fn unreadable(&self) -> &[String] {
+            &self.unreadable
+        }
+
+        /// How many manifests the change touched.
+        pub fn manifest_count(&self) -> usize {
+            self.files
+                .iter()
+                .filter(|file| !file.file.is_lockfile())
+                .count()
+        }
+
+        /// How many lockfiles the change touched.
+        pub fn lockfile_count(&self) -> usize {
+            self.files
+                .iter()
+                .filter(|file| file.file.is_lockfile())
+                .count()
+        }
+
+        /// Whether the change resolved a version this module could check.
+        ///
+        /// A manifest names requirements, never a resolved version, so a change that
+        /// only moved manifests cannot answer for a version at all.
+        pub fn has_lockfile(&self) -> bool {
+            self.lockfile_count() > 0
+        }
+
+        /// The reason a completed run states: what it read, what it checked, what it
+        /// found, and each shape of gap it left.
+        pub fn summary(&self, report: &AdvisoryReport) -> String {
+            let mut summary = format!(
+                "read {} manifest(s) and {} lockfile(s): checked {} resolved package(s) against {} advisory entr{} fetched on {}: {} advisory hit(s), {} new",
+                self.manifest_count(),
+                self.lockfile_count(),
+                self.packages.len(),
+                report.cache_entries,
+                if report.cache_entries == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                report.fetched_at,
+                report.hits,
+                report.new_findings,
+            );
+            if report.uninterpreted_versions > 0 {
+                summary.push_str(&format!(
+                    "; {} affected-version entr{} {} a range this build does not interpret, so {} matched nothing",
+                    report.uninterpreted_versions,
+                    if report.uninterpreted_versions == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    },
+                    if report.uninterpreted_versions == 1 {
+                        "is"
+                    } else {
+                        "are"
+                    },
+                    if report.uninterpreted_versions == 1 {
+                        "it"
+                    } else {
+                        "they"
+                    },
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} of the change's dependency path(s) carry no readable text: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", ")
+                ));
+            }
+            summary
+        }
+
+        /// The reason an `unsupported` run states: why no resolved version could be
+        /// checked.
+        ///
+        /// A module that needs a file the commit does not carry is `unsupported`, never
+        /// `failed` (D4), so this states every shape of "nothing to check": no dependency
+        /// path at all, dependency paths whose text is unreadable, and a manifest with no
+        /// lockfile beside it.
+        pub fn unsupported_reason(&self) -> String {
+            let reads = DependencyFile::ALL
+                .iter()
+                .map(|file| format!("`{}` ({})", file.name(), file.ecosystem().name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.files.is_empty() && !self.unreadable.is_empty() {
+                return format!(
+                    "the pinned commit carries no readable text at the change's dependency paths: {}; this module reads {reads}",
+                    self.unreadable.join(", ")
+                );
+            }
+            if !self.files.is_empty() && !self.has_lockfile() {
+                return format!(
+                    "the change moves {} manifest(s) but no lockfile this module reads, so it names no resolved version; this module reads {reads}, and only `Cargo.lock` and `package-lock.json` name a version it can check",
+                    self.manifest_count()
+                );
+            }
+            format!(
+                "the change adds or changes no dependency manifest or lockfile: this module reads {reads} and the delta holds none"
+            )
+        }
+    }
+
+    /// What one completed run checked and found, for the reason it states.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AdvisoryReport {
+        /// The `fetched_at` of the cache the run read.
+        pub fetched_at: String,
+        /// How many advisory entries the cache held.
+        pub cache_entries: usize,
+        /// How many `affected` entries the run could not interpret.
+        pub uninterpreted_versions: usize,
+        /// How many advisories matched a locked package.
+        pub hits: usize,
+        /// How many of those the store did not already hold.
+        pub new_findings: usize,
+    }
+
+    /// Scan the dependency files one committed change added or modified, at `head`.
+    ///
+    /// The change is the committed delta of `base..head` — never worktree state — and
+    /// the text comes from [`read_committed_files`], the committed-tree reader. A path
+    /// the change deleted is not read, and a renamed path is read at its head path for
+    /// the reason the secrets scan reads it there. A path the commit does not carry as
+    /// UTF-8 text, and a lockfile whose text is in neither documented shape, are
+    /// reported as unreadable instead of failing the module (D4). A Git failure is an
+    /// error: that is the one real failure the module can hit.
+    pub fn scan_change(repo: &Path, base: &str, head: &str) -> Result<DependencyScan, Error> {
+        let delta = read_commit_delta(repo, base, head)?;
+        let mut wanted = Vec::new();
+        for file in delta.files() {
+            if matches!(file.change(), DeltaChange::Deleted) {
+                continue;
+            }
+            if let Some(kind) = file_of(file.path()) {
+                wanted.push(DependencyFileRead {
+                    path: file.path().to_owned(),
+                    file: kind,
+                });
+            }
+        }
+        let paths: Vec<String> = wanted.iter().map(|file| file.path.clone()).collect();
+        let committed = read_committed_files(repo, delta.head(), &paths)?;
+        let mut files = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut packages = Vec::new();
+        for wanted in wanted {
+            let Some(text) = committed.files().get(&wanted.path) else {
+                unreadable.push(wanted.path);
+                continue;
+            };
+            match wanted.file {
+                DependencyFile::CargoManifest | DependencyFile::NpmManifest => {}
+                DependencyFile::CargoLock => {
+                    packages.extend(cargo_packages(text, &wanted.path, wanted.file.ecosystem()));
+                }
+                DependencyFile::NpmLock => {
+                    match npm_packages(text, &wanted.path, wanted.file.ecosystem()) {
+                        Ok(mut found) => packages.append(&mut found),
+                        Err(_) => {
+                            unreadable.push(wanted.path);
+                            continue;
+                        }
+                    }
+                }
+            }
+            files.push(wanted);
+        }
+        sort_packages(&mut packages);
+        Ok(DependencyScan {
+            commit: delta.head().to_owned(),
+            files,
+            unreadable,
+            packages,
+        })
+    }
+
+    /// The packages a `Cargo.lock` resolves, one `[[package]]` block at a time.
+    ///
+    /// A block names a package on its `name` line and its version on its `version`
+    /// line, and a block missing either names no package this module can check.
+    fn cargo_packages(text: &str, path: &str, ecosystem: Ecosystem) -> Vec<LockedPackage> {
+        let mut packages = Vec::new();
+        let mut name: Option<(String, usize)> = None;
+        let mut version: Option<(String, usize)> = None;
+        let flush = |packages: &mut Vec<LockedPackage>,
+                     name: &mut Option<(String, usize)>,
+                     version: &mut Option<(String, usize)>| {
+            if let (Some((name, named)), Some((version, numbered))) = (name.take(), version.take())
+            {
+                packages.push(LockedPackage {
+                    ecosystem,
+                    name,
+                    version,
+                    path: path.to_owned(),
+                    line_start: named,
+                    line_end: numbered,
+                });
+            }
+        };
+        for (index, line) in text.lines().enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let trimmed = line.trim();
+            if trimmed == "[[package]]" {
+                flush(&mut packages, &mut name, &mut version);
+                continue;
+            }
+            if let Some(value) = toml_string(trimmed, "name") {
+                name.get_or_insert((value, index + 1));
+            } else if let Some(value) = toml_string(trimmed, "version") {
+                version.get_or_insert((value, index + 1));
+            }
+        }
+        flush(&mut packages, &mut name, &mut version);
+        packages
+    }
+
+    /// The value of a `key = "value"` line of a `Cargo.lock` block.
+    fn toml_string(line: &str, key: &str) -> Option<String> {
+        let rest = line.strip_prefix(key)?.trim_start().strip_prefix('=')?;
+        let rest = rest.trim_start().strip_prefix('"')?;
+        let end = rest.find('"')?;
+        let value = &rest[..end];
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// The packages a `package-lock.json` resolves, in either documented shape.
+    ///
+    /// A document that is not JSON, or whose root is not an object, is an error: the
+    /// caller reports that path as one it cannot read.
+    fn npm_packages(
+        text: &str,
+        path: &str,
+        ecosystem: Ecosystem,
+    ) -> Result<Vec<LockedPackage>, String> {
+        let root = json::parse(text)?;
+        let lines = Lines::new(text);
+        let mut packages = Vec::new();
+        if let Some(entries) = root.member("packages").and_then(json::Node::members) {
+            // Lockfile versions two and three: one object per installed path.
+            for entry in entries {
+                let Some(name) = installed_name(&entry.key) else {
+                    continue;
+                };
+                let Some(version) = entry.value.member("version") else {
+                    continue;
+                };
+                let Some(version) = version.as_str() else {
+                    continue;
+                };
+                let named_at = entry
+                    .value
+                    .member("version")
+                    .map(|node| node.start)
+                    .unwrap_or(entry.key_start);
+                packages.push(LockedPackage {
+                    ecosystem,
+                    name: name.to_owned(),
+                    version: version.to_owned(),
+                    path: path.to_owned(),
+                    line_start: lines.line(entry.key_start),
+                    line_end: lines.line(named_at),
+                });
+            }
+        } else if let Some(tree) = root.member("dependencies") {
+            // Lockfile version one: a tree, one object per level of nesting.
+            collect_npm_tree(tree, ecosystem, path, &lines, &mut packages);
+        }
+        Ok(packages)
+    }
+
+    /// The package name an installed path names, or `None` when it names no install.
+    ///
+    /// `node_modules/lodash` is lodash, `node_modules/@scope/pkg` is `@scope/pkg`, and
+    /// `node_modules/a/node_modules/b` is b, the version that directory resolves. A
+    /// workspace or linked path holds no `node_modules/`, and names a local package
+    /// rather than a version from a registry.
+    fn installed_name(key: &str) -> Option<&str> {
+        let name = key.rsplit("node_modules/").next()?;
+        (name != key && !name.is_empty()).then_some(name)
+    }
+
+    /// Every package one level of a lockfile-version-one `dependencies` tree names.
+    fn collect_npm_tree(
+        node: &json::Node,
+        ecosystem: Ecosystem,
+        path: &str,
+        lines: &Lines,
+        packages: &mut Vec<LockedPackage>,
+    ) {
+        let Some(entries) = node.members() else {
+            return;
+        };
+        for entry in entries {
+            let Some(version) = entry.value.member("version") else {
+                continue;
+            };
+            let Some(version) = version.as_str() else {
+                continue;
+            };
+            let named_at = entry
+                .value
+                .member("version")
+                .map(|node| node.start)
+                .unwrap_or(entry.key_start);
+            packages.push(LockedPackage {
+                ecosystem,
+                name: entry.key.clone(),
+                version: version.to_owned(),
+                path: path.to_owned(),
+                line_start: lines.line(entry.key_start),
+                line_end: lines.line(named_at),
+            });
+            if let Some(nested) = entry.value.member("dependencies") {
+                collect_npm_tree(nested, ecosystem, path, lines, packages);
+            }
+        }
+    }
+
+    /// The `key` field of `node`, required to be a non-empty string.
+    fn field(node: &json::Node, key: &str, at: &str) -> Result<String, String> {
+        let field = if at.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{at}.{key}")
+        };
+        match node.member(key).and_then(json::Node::as_str) {
+            Some(text) if !text.trim().is_empty() => Ok(text.to_owned()),
+            Some(_) => Err(format!("`{field}` is empty")),
+            None => Err(format!("`{field}` is a required string")),
+        }
+    }
+
+    /// The line each byte offset of one document sits on.
+    struct Lines {
+        starts: Vec<usize>,
+    }
+
+    impl Lines {
+        fn new(text: &str) -> Lines {
+            let mut starts = vec![0];
+            starts.extend(
+                text.bytes()
+                    .enumerate()
+                    .filter(|(_, byte)| *byte == b'\n')
+                    .map(|(index, _)| index + 1),
+            );
+            Lines { starts }
+        }
+
+        /// The 1-based line of byte `offset`.
+        fn line(&self, offset: usize) -> usize {
+            self.starts.partition_point(|start| *start <= offset)
+        }
+    }
+
+    /// A small JSON reader that keeps the byte range every value spans.
+    ///
+    /// A lockfile entry's line and the cache's fields both need to say *where* a
+    /// document states something, which a parsed value alone does not carry, and this
+    /// crate ships no JSON parser to reuse (no new dependency). It reads exactly the
+    /// language a lockfile and the cache are written in — objects, arrays, strings,
+    /// numbers, `true`, `false`, `null` — and refuses anything else with the byte it
+    /// stopped at.
+    mod json {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum Value {
+            Null,
+            Bool(bool),
+            Number,
+            String(String),
+            Array(Vec<Node>),
+            Object(Vec<Member>),
+        }
+
+        /// One value and the byte range it spans in the document.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct Node {
+            pub start: usize,
+            #[allow(dead_code)]
+            pub end: usize,
+            pub value: Value,
+        }
+
+        /// One object member, with the byte its key starts at.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct Member {
+            pub key: String,
+            pub key_start: usize,
+            pub value: Node,
+        }
+
+        impl Node {
+            /// The member named `key`, when this value is an object that has one.
+            pub fn member(&self, key: &str) -> Option<&Node> {
+                self.members()?
+                    .iter()
+                    .find(|member| member.key == key)
+                    .map(|member| &member.value)
+            }
+
+            /// The members of this value, when it is an object.
+            pub fn members(&self) -> Option<&[Member]> {
+                match &self.value {
+                    Value::Object(members) => Some(members),
+                    _ => None,
+                }
+            }
+
+            /// The items of this value, when it is an array.
+            pub fn as_array(&self) -> Option<&[Node]> {
+                match &self.value {
+                    Value::Array(items) => Some(items),
+                    _ => None,
+                }
+            }
+
+            /// This value's text, when it is a string.
+            pub fn as_str(&self) -> Option<&str> {
+                match &self.value {
+                    Value::String(text) => Some(text),
+                    _ => None,
+                }
+            }
+        }
+
+        pub fn parse(text: &str) -> Result<Node, String> {
+            let mut parser = Parser { text, at: 0 };
+            let node = parser.value()?;
+            parser.whitespace();
+            if parser.at != text.len() {
+                return Err(parser.error("trailing text after the document"));
+            }
+            Ok(node)
+        }
+
+        struct Parser<'a> {
+            text: &'a str,
+            at: usize,
+        }
+
+        impl Parser<'_> {
+            fn error(&self, detail: &str) -> String {
+                format!("byte {}: {detail}", self.at)
+            }
+
+            fn peek(&self) -> Option<u8> {
+                self.text.as_bytes().get(self.at).copied()
+            }
+
+            fn whitespace(&mut self) {
+                while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                    self.at += 1;
+                }
+            }
+
+            fn value(&mut self) -> Result<Node, String> {
+                self.whitespace();
+                let start = self.at;
+                let value = match self.peek() {
+                    Some(b'{') => self.object()?,
+                    Some(b'[') => self.array()?,
+                    Some(b'"') => Value::String(self.string()?),
+                    Some(b't') => {
+                        self.literal("true")?;
+                        Value::Bool(true)
+                    }
+                    Some(b'f') => {
+                        self.literal("false")?;
+                        Value::Bool(false)
+                    }
+                    Some(b'n') => {
+                        self.literal("null")?;
+                        Value::Null
+                    }
+                    Some(b'-' | b'0'..=b'9') => self.number()?,
+                    Some(_) => return Err(self.error("this byte starts no value")),
+                    None => return Err(self.error("a value ends the document")),
+                };
+                Ok(Node {
+                    start,
+                    end: self.at,
+                    value,
+                })
+            }
+
+            fn literal(&mut self, word: &str) -> Result<(), String> {
+                if self.text[self.at..].starts_with(word) {
+                    self.at += word.len();
+                    Ok(())
+                } else {
+                    Err(self.error(&format!("expected `{word}`")))
+                }
+            }
+
+            fn object(&mut self) -> Result<Value, String> {
+                self.at += 1;
+                let mut members = Vec::new();
+                self.whitespace();
+                if self.peek() == Some(b'}') {
+                    self.at += 1;
+                    return Ok(Value::Object(members));
+                }
+                loop {
+                    self.whitespace();
+                    if self.peek() != Some(b'"') {
+                        return Err(self.error("an object key is a string"));
+                    }
+                    let key_start = self.at;
+                    let key = self.string()?;
+                    self.whitespace();
+                    if self.peek() != Some(b':') {
+                        return Err(self.error("an object member needs a `:` after its key"));
+                    }
+                    self.at += 1;
+                    let value = self.value()?;
+                    members.push(Member {
+                        key,
+                        key_start,
+                        value,
+                    });
+                    self.whitespace();
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b'}') => {
+                            self.at += 1;
+                            return Ok(Value::Object(members));
+                        }
+                        _ => return Err(self.error("an object member ends with `,` or `}`")),
+                    }
+                }
+            }
+
+            fn array(&mut self) -> Result<Value, String> {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.whitespace();
+                if self.peek() == Some(b']') {
+                    self.at += 1;
+                    return Ok(Value::Array(items));
+                }
+                loop {
+                    items.push(self.value()?);
+                    self.whitespace();
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b']') => {
+                            self.at += 1;
+                            return Ok(Value::Array(items));
+                        }
+                        _ => return Err(self.error("an array element ends with `,` or `]`")),
+                    }
+                }
+            }
+
+            fn string(&mut self) -> Result<String, String> {
+                self.at += 1;
+                let mut text = String::new();
+                loop {
+                    let Some(byte) = self.peek() else {
+                        return Err(self.error("a string ends the document"));
+                    };
+                    if byte == b'"' {
+                        self.at += 1;
+                        return Ok(text);
+                    }
+                    if byte == b'\\' {
+                        self.at += 1;
+                        let escape = self
+                            .peek()
+                            .ok_or_else(|| self.error("an escape ends the document"))?;
+                        self.at += 1;
+                        match escape {
+                            b'"' => text.push('"'),
+                            b'\\' => text.push('\\'),
+                            b'/' => text.push('/'),
+                            b'b' => text.push('\u{8}'),
+                            b'f' => text.push('\u{c}'),
+                            b'n' => text.push('\n'),
+                            b'r' => text.push('\r'),
+                            b't' => text.push('\t'),
+                            b'u' => self.unicode_escape(&mut text)?,
+                            _ => return Err(self.error("this escape names no character")),
+                        }
+                        continue;
+                    }
+                    let character = self.text[self.at..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| self.error("a string ends the document"))?;
+                    if (character as u32) < 0x20 {
+                        return Err(self.error("a control character must be escaped"));
+                    }
+                    self.at += character.len_utf8();
+                    text.push(character);
+                }
+            }
+
+            fn unicode_escape(&mut self, text: &mut String) -> Result<(), String> {
+                let high = self.hex4()?;
+                let code = if (0xd800..0xdc00).contains(&high) {
+                    if !self.text[self.at.min(self.text.len())..].starts_with("\\u") {
+                        return Err(self.error("a high surrogate needs its pair"));
+                    }
+                    self.at += 2;
+                    let low = self.hex4()?;
+                    if !(0xdc00..0xe000).contains(&low) {
+                        return Err(self.error("a high surrogate needs its pair"));
+                    }
+                    0x1_0000 + ((high as u32 - 0xd800) << 10) + (low as u32 - 0xdc00)
+                } else {
+                    high as u32
+                };
+                text.push(
+                    char::from_u32(code)
+                        .ok_or_else(|| self.error("this escape is not a character"))?,
+                );
+                Ok(())
+            }
+
+            fn hex4(&mut self) -> Result<u16, String> {
+                let end = self.at + 4;
+                let digits = self
+                    .text
+                    .as_bytes()
+                    .get(self.at..end)
+                    .and_then(|slice| std::str::from_utf8(slice).ok())
+                    .ok_or_else(|| self.error("a `\\u` escape needs four hex digits"))?;
+                let code = u16::from_str_radix(digits, 16)
+                    .map_err(|_| self.error("a `\\u` escape needs four hex digits"))?;
+                self.at = end;
+                Ok(code)
+            }
+
+            fn number(&mut self) -> Result<Value, String> {
+                if self.peek() == Some(b'-') {
+                    self.at += 1;
+                }
+                fn digits(parser: &mut Parser<'_>) -> bool {
+                    let start = parser.at;
+                    while matches!(parser.peek(), Some(b'0'..=b'9')) {
+                        parser.at += 1;
+                    }
+                    parser.at > start
+                }
+                if !digits(self) {
+                    return Err(self.error("a number needs a digit"));
+                }
+                if self.peek() == Some(b'.') {
+                    self.at += 1;
+                    if !digits(self) {
+                        return Err(self.error("a fraction needs a digit"));
+                    }
+                }
+                if matches!(self.peek(), Some(b'e' | b'E')) {
+                    self.at += 1;
+                    if matches!(self.peek(), Some(b'+' | b'-')) {
+                        self.at += 1;
+                    }
+                    if !digits(self) {
+                        return Err(self.error("an exponent needs a digit"));
+                    }
+                }
+                Ok(Value::Number)
+            }
+        }
     }
 }
