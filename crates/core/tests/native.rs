@@ -887,8 +887,8 @@ use std::time::SystemTime;
 
 use reviewgraph_core::native::dependencies::{
     AdvisoryCache, CACHE_FILE, CacheState, DependencyFile, Ecosystem, LockedPackage, MAX_AGE_DAYS,
-    READS as DEPENDENCY_READS, RULE_SET_VERSION as DEPENDENCY_RULE_SET, consult, day_text, file_of,
-    utc_day_number,
+    MAX_NESTING_DEPTH, READS as DEPENDENCY_READS, RULE_SET_VERSION as DEPENDENCY_RULE_SET, consult,
+    day_text, file_of, lockfile_packages, utc_day_number,
 };
 
 /// A `Cargo.lock` with two resolved packages, in the shape Cargo writes.
@@ -1007,8 +1007,9 @@ fn the_dependencies_module_reads_configuration_files_and_its_rule_set_is_version
         "the module's version is the version of the rule set it consults"
     );
     assert_eq!(
-        DEPENDENCY_RULE_SET, 2,
-        "the rule set moved to two when the analyzer shipped"
+        DEPENDENCY_RULE_SET, 3,
+        "the rule set moved to three when the readers stopped guessing at the shapes \
+         they read"
     );
 
     for path in [
@@ -1195,8 +1196,8 @@ fn a_fresh_cache_matches_a_locked_package_and_yields_one_hit() {
     let detail = hits[0].detail(DEPENDENCY_RULE_SET);
     for line in [
         "origin: native",
-        "module: dependencies version 2",
-        "rule_set: 2",
+        "module: dependencies version 3",
+        "rule_set: 3",
         "ecosystem: cargo",
         "package: openssl",
         "version: 0.10.55",
@@ -1374,4 +1375,231 @@ fn a_cache_shape_the_engine_does_not_understand_is_refused_with_the_reason() {
         0,
         "a version only the range names is not matched"
     );
+}
+
+/// B: a `fetched_at` names a real calendar day or it is refused with the field named.
+/// A day the month does not have is not a date, and a leap day depends on its year.
+#[test]
+fn a_date_that_is_not_a_calendar_day_is_refused_and_a_leap_day_depends_on_its_year() {
+    for text in [
+        "2026-02-30",
+        "2026-11-31",
+        "2026-02-29",
+        "2026-04-31",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-01-00",
+        "1900-02-29",
+    ] {
+        let failure = AdvisoryCache::parse(&cache_text(text, ""))
+            .expect_err("a day the calendar does not have is refused");
+        assert!(
+            failure.contains("fetched_at"),
+            "the refusal names the field: {failure}"
+        );
+        assert!(
+            failure.contains(text),
+            "the refusal names the value it refused: {failure}"
+        );
+    }
+
+    // A leap year's 29 February is a day, and the cache that states one is read.
+    let leap = AdvisoryCache::parse(&cache_text("2024-02-29", ""))
+        .expect("2024 is a leap year, so its 29 February is a date");
+    assert_eq!(leap.fetched_at, "2024-02-29");
+    // 2000 is a leap year too (divisible by 400), 1900 is not (divisible by 100).
+    assert!(
+        AdvisoryCache::parse(&cache_text("2000-02-29", "")).is_ok(),
+        "2000-02-29 is a day"
+    );
+}
+
+/// C: a key stated twice at one level is ambiguous. Picking one of the two statements
+/// silently resolves a conflict the reader cannot resolve, so it is refused instead.
+#[test]
+fn a_key_stated_twice_at_one_level_is_refused_as_ambiguous() {
+    // The cache: one list of advisories and then a second, empty one.
+    let cache = format!(
+        "{{\"fetched_at\": \"{t}\", \"advisories\": [{OPENSSL_ADVISORY}], \"advisories\": []}}",
+        t = today()
+    );
+    let failure = AdvisoryCache::parse(&cache)
+        .expect_err("a cache that states its advisories twice is ambiguous");
+    assert!(
+        failure.contains("advisories"),
+        "the refusal names the key: {failure}"
+    );
+
+    // The same key inside one advisory entry, which no reader may resolve either.
+    let nested = cache_text(
+        &today(),
+        "{\"ecosystem\": \"cargo\", \"package\": \"openssl\", \"package\": \"x\", \
+         \"id\": \"A\", \"severity\": \"high\", \"published\": \"2023-01-01\", \
+         \"affected\": [\"1.0.0\"]}",
+    );
+    let failure = AdvisoryCache::parse(&nested).expect_err("a repeated entry key is ambiguous");
+    assert!(
+        failure.contains("package"),
+        "the refusal names the key: {failure}"
+    );
+
+    // The lockfile reader: a repeated key at the root and one inside an install.
+    for lockfile in [
+        "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/lodash\": {\"version\": \"4.17.20\"}}, \
+         \"packages\": []}",
+        "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/lodash\": \
+         {\"version\": \"4.17.20\", \"version\": \"4.17.21\"}}}",
+    ] {
+        assert_eq!(
+            lockfile_packages(DependencyFile::NpmLock, lockfile),
+            None,
+            "a lockfile that states a key twice is refused, not resolved: {lockfile}"
+        );
+    }
+}
+
+/// A cache with `levels` arrays nested inside one field, which is the hostile shape a
+/// document can use to exhaust the reader's stack.
+fn nested_cache(levels: usize) -> String {
+    format!(
+        "{{\"fetched_at\": \"{}\", \"advisories\": [], \"extra\": {} {}}}",
+        today(),
+        "[".repeat(levels),
+        "]".repeat(levels)
+    )
+}
+
+/// E: the reader has a documented maximum nesting depth, and a value past it is a
+/// refusal rather than a crash. A module must not abort on hostile input.
+#[test]
+fn a_value_nested_past_the_documented_limit_is_refused_instead_of_aborting() {
+    assert_eq!(
+        MAX_NESTING_DEPTH, 64,
+        "the documented limit is generous for real JSON and stated exactly"
+    );
+
+    // The shape the defect used — 100,000 levels — is refused, and refusing it is the
+    // statement that the reader stops before its stack does.
+    let hostile = nested_cache(100_000);
+    let failure = AdvisoryCache::parse(&hostile).expect_err("a hostile document is refused");
+    assert!(
+        failure.contains(&MAX_NESTING_DEPTH.to_string()),
+        "the hostile document is refused, naming the limit: {failure}"
+    );
+
+    // At the limit the document is read: the root is a container and each array inside
+    // it is one level deeper.
+    let at_limit = nested_cache(MAX_NESTING_DEPTH - 1);
+    AdvisoryCache::parse(&at_limit).expect("a document exactly at the limit is read");
+
+    // One level past the limit is refused, and the refusal names the limit.
+    let past = nested_cache(MAX_NESTING_DEPTH);
+    let failure = AdvisoryCache::parse(&past).expect_err("one level past the limit is refused");
+    assert!(
+        failure.contains(&MAX_NESTING_DEPTH.to_string()),
+        "the refusal names the limit it enforced: {failure}"
+    );
+    assert!(
+        failure.to_lowercase().contains("nest"),
+        "the refusal says what it refused: {failure}"
+    );
+}
+
+/// The `(name, version, first line, last line)` of every package a lockfile names.
+fn named(packages: &[LockedPackage]) -> Vec<(&str, &str, usize, usize)> {
+    packages
+        .iter()
+        .map(|package| {
+            (
+                package.name.as_str(),
+                package.version.as_str(),
+                package.line_start,
+                package.line_end,
+            )
+        })
+        .collect()
+}
+
+/// D: a lockfile block is read only where a `[[package]]` marker opens one, and only
+/// when the reader understands every field it reads. A shape it cannot decode is
+/// refused, never truncated into something that names another package.
+#[test]
+fn a_package_block_is_read_between_markers_only_and_an_undecodable_field_is_refused() {
+    // Fields outside any block belong to no package: a preamble states no package, and
+    // neither does the `[metadata]` table a real lockfile ends with.
+    let stray = "name = \"openssl\"\nversion = \"0.10.55\"\n\n\
+                 [[package]]\nname = \"anyhow\"\nversion = \"1.0.75\"\n";
+    let packages = lockfile_packages(DependencyFile::CargoLock, stray)
+        .expect("a lockfile with one block is read");
+    assert_eq!(
+        named(&packages),
+        [("anyhow", "1.0.75", 5, 6)],
+        "a field outside a block names no package"
+    );
+
+    let metadata = "[[package]]\nname = \"anyhow\"\nversion = \"1.0.75\"\n\n\
+                    [metadata]\nname = \"openssl\"\nversion = \"0.10.55\"\n";
+    let packages = lockfile_packages(DependencyFile::CargoLock, metadata)
+        .expect("a lockfile with a metadata table is read");
+    assert_eq!(
+        named(&packages),
+        [("anyhow", "1.0.75", 2, 3)],
+        "a table header closes the block, so the metadata table's fields belong to no package"
+    );
+
+    // An escape this reader cannot decode exactly is refused: a truncated prefix would
+    // name a different package than the lockfile does.
+    for escaped in [
+        "[[package]]\nname = \"open\\\"ssl\"\nversion = \"0.10.55\"\n",
+        "[[package]]\nname = \"openssl\"\nversion = \"0.10.5\\u0035\"\n",
+    ] {
+        assert_eq!(
+            lockfile_packages(DependencyFile::CargoLock, escaped),
+            None,
+            "an escape the reader cannot decode is refused, not truncated: {escaped}"
+        );
+    }
+
+    // The field order states nothing about the range: it is the two field lines in
+    // document order, so a reversed block still spans an ordered range.
+    let reversed = "[[package]]\nversion = \"0.10.55\"\nname = \"openssl\"\n";
+    let packages =
+        lockfile_packages(DependencyFile::CargoLock, reversed).expect("a reversed block is read");
+    assert_eq!(
+        named(&packages),
+        [("openssl", "0.10.55", 2, 3)],
+        "the range is the two field lines in document order"
+    );
+
+    // A block that states one field twice is ambiguous, like a repeated JSON key.
+    let twice = "[[package]]\nname = \"openssl\"\nname = \"OpenSSL\"\nversion = \"0.10.55\"\n";
+    assert_eq!(
+        lockfile_packages(DependencyFile::CargoLock, twice),
+        None,
+        "a block that states its name twice is refused"
+    );
+
+    // A lockfile this build cannot parse names no package at all, so the caller reports
+    // the path as one it cannot read instead of as a change with nothing to check.
+    for (file, text) in [
+        (DependencyFile::CargoLock, ""),
+        (DependencyFile::CargoLock, "   \n"),
+        (DependencyFile::CargoLock, "version = 3\n"),
+        (DependencyFile::NpmLock, ""),
+        (
+            DependencyFile::NpmLock,
+            "{\"lockfileVersion\": 3, \"packages\": []}",
+        ),
+        (
+            DependencyFile::NpmLock,
+            "{\"lockfileVersion\": 3, \"name\": \"app\"}",
+        ),
+    ] {
+        assert_eq!(
+            lockfile_packages(file, text),
+            None,
+            "`{}` with `{text}` states no package this build understands",
+            file.name()
+        );
+    }
 }

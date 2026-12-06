@@ -155,7 +155,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
         let version = if id == "secrets" {
             4
         } else if id == "dependencies" {
-            2
+            3
         } else {
             1
         };
@@ -343,7 +343,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
         let version = if module == "secrets" {
             4
         } else if module == "dependencies" {
-            2
+            3
         } else {
             1
         };
@@ -1222,16 +1222,20 @@ fn an_unreadable_file_leaves_the_run_a_successful_report() {
         .expect("the secrets module is reported")
         .clone();
     assert_eq!(
-        secrets["status"], "stale",
-        "the close report states that the scan no longer describes the head the change grew: \
-         {secrets}"
+        secrets["status"], "completed",
+        "the rerun re-judged the credential it re-found, so the candidate's judgement \
+         describes the head the change grew: {secrets}"
     );
     let reason = secrets["reason"]
         .as_str()
         .expect("the close report states what the module did");
     assert!(
-        reason.contains("lib.ts"),
-        "the reason names the source file the scan read that moved: {reason}"
+        reason.contains("security/secret_exposure"),
+        "the reason names the check the candidate's judgement covers: {reason}"
+    );
+    assert!(
+        reason.contains("failed"),
+        "the reason states the outcome the rerun reached: {reason}"
     );
     assert!(
         !String::from_utf8_lossy(&printed).contains("missing_finding"),
@@ -1607,7 +1611,9 @@ fn a_close_reads_its_own_unit_version_after_another_candidate_runs() {
 
 use std::time::SystemTime;
 
-use reviewgraph_core::native::dependencies::{CACHE_FILE, day_text, utc_day_number};
+use reviewgraph_core::native::dependencies::{
+    CACHE_FILE, MAX_NESTING_DEPTH, day_text, utc_day_number,
+};
 
 /// A `Cargo.lock` whose resolved `openssl` is `version`.
 fn cargo_lock(version: &str) -> String {
@@ -1697,7 +1703,7 @@ fn a_dependency_advisory_is_reported_by_the_run_and_stored_proposed() {
         .expect("the dependencies module is reported")
         .1;
     assert_eq!(dependencies["status"], "completed");
-    assert_eq!(dependencies["version"], json!(2));
+    assert_eq!(dependencies["version"], json!(3));
     let scan = &dependencies["scan"];
     assert_eq!(scan["files_read"], json!(2));
     assert_eq!(scan["config_files"], json!(2));
@@ -1751,12 +1757,128 @@ fn a_dependency_advisory_is_reported_by_the_run_and_stored_proposed() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "  dependencies enabled (default) version 2 status completed",
+        "  dependencies enabled (default) version 3 status completed",
         "    reason read 1 manifest(s) and 1 lockfile(s)",
         "    finding RUSTSEC-2023-0071 Cargo.lock:9-10 openssl@0.10.55 medium/high",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
     }
+}
+
+/// A: the defect the independent verification found (D8). The lockfile keeps its hit while
+/// the manifest moves, so the judgement goes stale and the rerun has to judge the
+/// advisory its own scan re-found. Before the fix the rerun reported `completed` with "this
+/// run judges nothing" and the coverage stayed stale for ever.
+#[test]
+fn a_rerun_after_a_manifest_change_judges_the_advisory_its_scan_re_found() {
+    let fixture = dependencies_fixture();
+    write_cache(&fixture);
+    let db = database(&fixture);
+    let first = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let dependencies = modules(&envelope(&first))
+        .into_iter()
+        .find(|(id, _)| id == "dependencies")
+        .expect("the dependencies module is reported")
+        .1;
+    assert_eq!(dependencies["status"], "completed");
+    assert_eq!(dependencies["scan"]["new_findings"], json!(1));
+
+    // The manifest moves; the lockfile and its advisory hit do not.
+    write(
+        fixture.repo(),
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nopenssl = \"0.10.55\"\n",
+    );
+    let moved = commit(fixture.repo(), "move the manifest");
+    let stale = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(stale.status.code(), Some(0), "{}", stderr(&stale));
+    let stale = modules(&envelope(&stale))
+        .into_iter()
+        .find(|(id, _)| id == "dependencies")
+        .expect("the dependencies module is reported")
+        .1;
+    assert_eq!(
+        stale["status"], "stale",
+        "the judgement no longer describes the pinned head"
+    );
+
+    // The rerun re-finds the hit in its own scan, so it judges it again at the new head.
+    let second = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "the rerun states a result instead of refusing its own judgement: {}",
+        stderr(&second)
+    );
+    let second = envelope(&second);
+    assert_eq!(second["data"]["commit"], moved);
+    let dependencies = modules(&second)
+        .into_iter()
+        .find(|(id, _)| id == "dependencies")
+        .expect("the dependencies module is reported")
+        .1;
+    assert_eq!(dependencies["status"], "completed");
+    let reason = dependencies["reason"]
+        .as_str()
+        .expect("a completed run states what it did");
+    assert!(
+        !reason.contains("judges nothing"),
+        "the rerun judges the hit it re-found: {reason}"
+    );
+    assert_eq!(dependencies["scan"]["findings"], json!(1));
+    assert_eq!(dependencies["scan"]["new_findings"], json!(0));
+    assert_eq!(
+        dependencies["findings"][0]["new"],
+        json!(false),
+        "the hit is the finding the candidate already holds"
+    );
+
+    // One finding, not two, and the unit it judged describes the new head.
+    assert_eq!(store_count(&db, "SELECT count(*) FROM findings;"), "1");
+    assert_eq!(
+        store_count(
+            &db,
+            &format!(
+                "SELECT count(*) FROM coverage_units
+                  WHERE check_id = 'security/dependency_risk' AND outcome = 'failed'
+                    AND judged_commit = '{moved}'"
+            )
+        ),
+        "1",
+        "the rerun recorded a fresh judgement at the new head"
+    );
+
+    // The module reports completed again, because its unit describes the pinned head.
+    let after = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr(&after));
+    let after = modules(&envelope(&after))
+        .into_iter()
+        .find(|(id, _)| id == "dependencies")
+        .expect("the dependencies module is reported")
+        .1;
+    assert_eq!(
+        after["status"], "completed",
+        "the coverage is current again: {after}"
+    );
 }
 
 #[test]
@@ -1819,9 +1941,80 @@ fn an_absent_advisory_cache_is_reported_stale_and_never_silently_passed() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "  dependencies enabled (default) version 2 status stale",
+        "  dependencies enabled (default) version 3 status stale",
         "    reason the advisory cache is absent",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
     }
+}
+
+/// E: a hostile cache must not abort the process. The reader refuses a document nested
+/// past its documented limit, so the module reports `failed`, the report is printed and
+/// the command exits as a runtime failure — never as the stack overflow (exit 134, no
+/// report, no dependency row) the defect produced.
+#[test]
+fn a_deeply_nested_cache_fails_the_module_instead_of_aborting() {
+    let fixture = dependencies_fixture();
+    let db = database(&fixture);
+    let store =
+        reviewgraph_storage::store_directory(fixture.repo()).expect("resolve the store directory");
+    fs::create_dir_all(&store).expect("create the store directory");
+    let levels = MAX_NESTING_DEPTH;
+    let fetched_at = day_text(utc_day_number(SystemTime::now()));
+    fs::write(
+        store.join(CACHE_FILE),
+        format!(
+            "{{\"fetched_at\": \"{fetched_at}\", \"advisories\": [], \"extra\": {} {}}}",
+            "[".repeat(levels),
+            "]".repeat(levels)
+        ),
+    )
+    .expect("write the hostile advisory cache");
+
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        executed.status.code(),
+        Some(5),
+        "a module that could not read its input is a reported runtime failure: {}",
+        stderr(&executed)
+    );
+    let report = envelope(&executed);
+    assert_eq!(
+        report["ok"], true,
+        "the run reports before it exits: {report}"
+    );
+    let dependencies = modules(&report)
+        .into_iter()
+        .find(|(id, _)| id == "dependencies")
+        .expect("the dependencies module is reported")
+        .1;
+    assert_eq!(dependencies["status"], "failed");
+    let reason = dependencies["reason"]
+        .as_str()
+        .expect("a failed module states why");
+    assert!(
+        reason.contains("could not be read"),
+        "the reason states that the cache could not be read: {reason}"
+    );
+    assert!(
+        reason.contains(&MAX_NESTING_DEPTH.to_string()),
+        "the reason names the limit the reader enforced: {reason}"
+    );
+    assert_eq!(
+        store_count(
+            &db,
+            "SELECT count(*) FROM coverage_units WHERE check_id = 'security/dependency_risk'"
+        ),
+        "0",
+        "nothing about the change is claimed from a cache nobody could read"
+    );
 }

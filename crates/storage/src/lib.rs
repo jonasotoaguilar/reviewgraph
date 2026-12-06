@@ -846,7 +846,7 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
     SELECT id, 'secrets', 1, 4, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'dependencies', 1, 2, datetime('now') FROM repositories;
+    SELECT id, 'dependencies', 1, 3, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'rules', 1, 1, datetime('now') FROM repositories;
@@ -1549,6 +1549,41 @@ pub struct CoverageSubmission<'a> {
     pub missing: Option<&'a str>,
     /// True when the caller states the judgement is history, never the current verdict.
     pub historical: bool,
+}
+
+/// What a `failed` outcome rests on, which the outcome gate checks before the judgement
+/// becomes coverage.
+///
+/// The gate requires a failure to have a finding behind it, because a failure states
+/// that a defect exists. What that finding has to be differs between the two things that
+/// can state a failure, and the difference is stated here rather than inferred from the
+/// check's owner, so no caller can drift into the weaker rule by accident:
+///
+/// - A reviewer's failure rests on a finding **first seen at the judged commit** (W7). A
+///   finding reported at an earlier commit is not evidence that the defect is still
+///   there, and letting a reviewer restate an old finding at a new head would turn
+///   presence into a fresh verdict. That is [`FailedSupport::JudgedCommit`], and it is
+///   what [`Database::record_coverage`] states.
+/// - A native module re-runs its own scan, so it has contact a reviewer does not: at a new
+///   head its scan may re-find, character for character, a hit whose finding this
+///   candidate already holds from the commit that first saw it. Restating the failure
+///   would otherwise be impossible, and the coverage unit would stay stale for a defect
+///   the engine can still see. That is [`FailedSupport::ReFoundScan`], reachable only
+///   through [`Database::record_native_coverage`].
+///
+/// Neither is sufficiency. The module case is *presence plus contact*: the finding is this
+/// candidate's own and still open (presence), and the scan that is judging produced that
+/// finding's deduplication key at the judged commit (contact). The gate still does not
+/// learn that the finding proves the failure; it learns that the analyzer looked again and
+/// found the same thing at the same place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedSupport<'a> {
+    /// A reviewer's failure: a finding of this candidate first seen at the judged commit.
+    JudgedCommit,
+    /// A native module's re-judgement: every deduplication key its own scan produced at
+    /// the judged commit. A failure may rest on a finding this candidate already holds
+    /// when that finding is open and its key is one of these.
+    ReFoundScan(&'a [String]),
 }
 
 /// One current coverage unit and the state its row has now.
@@ -4292,7 +4327,9 @@ impl Database {
     ///   lists each entry still missing. `not_applicable` and `inconclusive` claim no
     ///   result and state only what they read.
     /// - A `failed` outcome has to have a finding behind it: at least one finding of
-    ///   this candidate first seen at the judged commit.
+    ///   this candidate first seen at the judged commit ([`FailedSupport::JudgedCommit`],
+    ///   the only support a reviewer's submission has; [`Self::record_native_coverage`]
+    ///   is the module path that also accepts a hit its own scan re-found).
     /// - `not_applicable` has to state why the check does not apply, and
     ///   `inconclusive` what it is missing. Both are stored and reported as
     ///   themselves; neither is ever a pass.
@@ -4317,6 +4354,56 @@ impl Database {
         check: &str,
         commit: &str,
         submission: CoverageSubmission<'_>,
+    ) -> Result<RecordedCoverage, Error> {
+        self.record_coverage_with(
+            candidate,
+            check,
+            commit,
+            submission,
+            FailedSupport::JudgedCommit,
+        )
+    }
+
+    /// Record one native analysis module's judgement of `check` for `candidate`.
+    ///
+    /// This is [`Self::record_coverage`] with the one support a module has and a reviewer
+    /// does not: a `failed` outcome may rest on a hit the module's own scan re-found at
+    /// `commit`, whose finding this candidate already holds from the commit that first saw
+    /// it ([`FailedSupport::ReFoundScan`] states the rule exactly). `scan_keys` is every
+    /// deduplication key that scan produced, so a judgement cannot rest on a finding the
+    /// scan did not produce, and the finding has to be this candidate's own and still
+    /// open.
+    ///
+    /// Everything else is the gate a reviewer's submission passes, unchanged: the head,
+    /// the outcome, the evidence ids, the set the check's record requires, and the
+    /// statements `not_applicable` and `inconclusive` cannot omit. A module calls this
+    /// instead of [`Self::record_coverage`] for every judgement it makes, `passed`
+    /// included, so one code path decides what a module's judgement rests on.
+    pub fn record_native_coverage(
+        &mut self,
+        candidate: &str,
+        check: &str,
+        commit: &str,
+        submission: CoverageSubmission<'_>,
+        scan_keys: &[String],
+    ) -> Result<RecordedCoverage, Error> {
+        self.record_coverage_with(
+            candidate,
+            check,
+            commit,
+            submission,
+            FailedSupport::ReFoundScan(scan_keys),
+        )
+    }
+
+    /// The outcome gate and the write, for whichever [`FailedSupport`] the caller states.
+    fn record_coverage_with(
+        &mut self,
+        candidate: &str,
+        check: &str,
+        commit: &str,
+        submission: CoverageSubmission<'_>,
+        support: FailedSupport<'_>,
     ) -> Result<RecordedCoverage, Error> {
         let record = catalog::get(check).ok_or_else(|| Error::UnknownCheck {
             check: check.to_owned(),
@@ -4346,8 +4433,15 @@ impl Database {
         // before the gate. The gate itself writes nothing, so a refusal leaves no
         // transaction behind either.
         let surface = change_surface(self.repository.common_dir(), &stored.base_commit, commit)?;
-        let (reason, missing) =
-            self.coverage_gate(record, &stored, commit, outcome, &submission, &surface)?;
+        let (reason, missing) = self.coverage_gate(
+            record,
+            &stored,
+            commit,
+            outcome,
+            &submission,
+            &surface,
+            support,
+        )?;
         let (symbols, path_kinds) = declared_dependencies(record, &surface);
         let mut judgement = CoverageJudgement {
             candidate_id: candidate.to_owned(),
@@ -4748,11 +4842,13 @@ impl Database {
     ///   `proposed`, carries `origin: native` in its detail, and appears as unverified
     ///   in the close report instead of being published (D2, W7 D4);
     /// - the module records its judgement of `security/secret_exposure` through
-    ///   [`Self::record_coverage`], so it passes the same gate a reviewer's does: a hit
-    ///   is `failed` and a clean scan `passed`, each resting on the check's own
+    ///   [`Self::record_native_coverage`], so it passes the same gate a reviewer's does:
+    ///   a hit is `failed` and a clean scan `passed`, each resting on the check's own
     ///   evidence label. A hit whose finding this candidate already carries from an
-    ///   earlier commit is reported, not judged again: a failure rests on a finding at
-    ///   the judged commit, and the module never states one it cannot rest on;
+    ///   earlier commit is judged again only when this scan re-found it and the finding is
+    ///   still open (the presence-plus-contact rule
+    ///   [`FailedSupport::ReFoundScan`] states); the module never states a failure it
+    ///   cannot rest on, and says so in its reason instead;
     /// - the result — including the counts it read — is recorded with the module's
     ///   version, so the coverage unit is current rather than stale (D7).
     ///
@@ -4905,12 +5001,19 @@ impl Database {
         };
         // The judgement is the module's own: its check, its outcome and the evidence its
         // record declares, so it passes the same gate a reviewer's submission does. A
-        // failure states that a defect exists, so it rests on a finding of this candidate
-        // at the commit being judged: a hit whose finding was first seen at an earlier
-        // commit is already reported, and judging it again here is a claim the gate
-        // refuses (W7). The module states that rather than failing the run.
+        // failure states that a defect exists, so it has to rest on a finding: one first
+        // seen at the commit being judged, or one this scan re-found there and this
+        // candidate still holds open (FailedSupport::ReFoundScan states that rule). The
+        // keys this scan produced are what it offers as contact, so the module can never
+        // rest on a finding its own scan did not find.
+        let scan_keys: Vec<String> = scan
+            .hits()
+            .iter()
+            .map(native::secrets::SecretHit::deduplication_key)
+            .collect();
+        let support = FailedSupport::ReFoundScan(&scan_keys);
         let rests_on_finding = outcome != Outcome::Failed
-            || self.candidate_has_finding(&candidate.id, scan.commit())?;
+            || self.failure_rests_on_finding(&candidate.id, scan.commit(), support)?;
         let judgement = ModuleJudgement {
             check: "security/secret_exposure".to_owned(),
             outcome,
@@ -4921,7 +5024,7 @@ impl Database {
         let mut reason = scan.summary(new_findings);
         if !rests_on_finding {
             reason.push_str(
-                "; every hit is already recorded as a finding first seen at an earlier commit, so this run judges nothing",
+                "; every hit is already recorded as a finding this candidate no longer holds open, so this run judges nothing",
             );
         }
         let mut module = self.record_analysis_result(
@@ -4931,7 +5034,7 @@ impl Database {
         )?;
         if rests_on_finding {
             let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
-            self.record_coverage(
+            self.record_native_coverage(
                 &candidate.id,
                 &judgement.check,
                 scan.commit(),
@@ -4942,6 +5045,7 @@ impl Database {
                     missing: None,
                     historical: false,
                 },
+                &scan_keys,
             )?;
             module.judgements = vec![judgement];
         }
@@ -5120,12 +5224,17 @@ impl Database {
             Outcome::Failed
         };
         // The judgement is the module's own and passes the same gate a reviewer's does.
-        // A failure states that a defect exists, so it rests on a finding of this
-        // candidate at the commit being judged; a hit whose finding was first seen at an
-        // earlier commit is already reported, and judging it again is a claim the gate
-        // refuses (W7). The module states that rather than failing the run.
+        // A failure states that a defect exists, so it has to rest on a finding: one first
+        // seen at the commit being judged, or one this scan re-found there and this
+        // candidate still holds open (FailedSupport::ReFoundScan states that rule). The
+        // keys this scan produced are what it offers as contact.
+        let scan_keys: Vec<String> = hits
+            .iter()
+            .map(native::dependencies::AdvisoryHit::deduplication_key)
+            .collect();
+        let support = FailedSupport::ReFoundScan(&scan_keys);
         let rests_on_finding = outcome != Outcome::Failed
-            || self.candidate_has_finding(&candidate.id, scan.commit())?;
+            || self.failure_rests_on_finding(&candidate.id, scan.commit(), support)?;
         let judgement = ModuleJudgement {
             check: "security/dependency_risk".to_owned(),
             outcome,
@@ -5142,7 +5251,7 @@ impl Database {
         });
         if !rests_on_finding {
             reason.push_str(
-                "; every hit is already recorded as a finding first seen at an earlier commit, so this run judges nothing",
+                "; every hit is already recorded as a finding this candidate no longer holds open, so this run judges nothing",
             );
         }
         let mut module = self.record_analysis_result(
@@ -5152,7 +5261,7 @@ impl Database {
         )?;
         if rests_on_finding {
             let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
-            self.record_coverage(
+            self.record_native_coverage(
                 &candidate.id,
                 &judgement.check,
                 scan.commit(),
@@ -5163,6 +5272,7 @@ impl Database {
                     missing: None,
                     historical: false,
                 },
+                &scan_keys,
             )?;
             module.judgements = vec![judgement];
         }
@@ -5220,6 +5330,7 @@ impl Database {
     /// submission order — the fields the outcome cannot omit first, then each
     /// evidence id — so the reason a reader sees is the first thing that made the
     /// submission unusable rather than an arbitrary one.
+    #[allow(clippy::too_many_arguments)]
     fn coverage_gate(
         &self,
         record: &reviewgraph_core::catalog::CheckRecord,
@@ -5228,6 +5339,7 @@ impl Database {
         outcome: Outcome,
         submission: &CoverageSubmission<'_>,
         surface: &ChangeSurface,
+        support: FailedSupport<'_>,
     ) -> Result<(Option<String>, Option<String>), Error> {
         let refuse = |reason: String| Error::CoverageRefused {
             check: record.id.to_owned(),
@@ -5244,7 +5356,9 @@ impl Database {
             Outcome::Passed if submission.evidence.is_empty() => {
                 return Err(refuse(COVERAGE_MISSING_EVIDENCE_REASON.to_owned()));
             }
-            Outcome::Failed if !self.candidate_has_finding(&candidate.id, commit)? => {
+            Outcome::Failed
+                if !self.failure_rests_on_finding(&candidate.id, commit, support)? =>
+            {
                 return Err(refuse(COVERAGE_MISSING_FINDING_REASON.to_owned()));
             }
             Outcome::NotApplicable if reason.is_none() => {
@@ -5291,6 +5405,51 @@ impl Database {
             params![self.repository.id, candidate, commit],
             |row| row.get::<_, bool>(0),
         )?)
+    }
+
+    /// Whether one candidate holds, open, a finding this repository recorded under
+    /// `deduplication_key`.
+    ///
+    /// The key is unique within one candidate, and the candidate is named here as well as
+    /// the repository, so another candidate's finding is never presence for this one.
+    fn candidate_holds_open_finding(
+        &self,
+        candidate: &str,
+        deduplication_key: &str,
+    ) -> Result<bool, Error> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM findings
+                             WHERE repository_id = ?1 AND candidate_id = ?2
+                               AND deduplication_key = ?3 AND state = 'open')",
+            params![self.repository.id, candidate, deduplication_key],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    /// Whether a `failed` outcome has a finding behind it, under the [`FailedSupport`] the
+    /// caller states.
+    ///
+    /// This is the one place both the gate and a module's own pre-run check ask the
+    /// question, so a module never records a judgement the gate would refuse, and the
+    /// reviewer's rule never widens.
+    fn failure_rests_on_finding(
+        &self,
+        candidate: &str,
+        commit: &str,
+        support: FailedSupport<'_>,
+    ) -> Result<bool, Error> {
+        if self.candidate_has_finding(candidate, commit)? {
+            return Ok(true);
+        }
+        let FailedSupport::ReFoundScan(keys) = support else {
+            return Ok(false);
+        };
+        for key in keys {
+            if self.candidate_holds_open_finding(candidate, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Mark a job failed, releasing its lease and recording why.

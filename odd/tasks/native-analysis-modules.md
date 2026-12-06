@@ -78,6 +78,8 @@ Two deliveries.
 - Round 5: found three — the close report using the repository's module status, a unit with unrecorded module facts reading current, and a store from an earlier build of schema sixteen failing with a bare SQL error.
 - Final round: every row passed, including a store from the earlier build refused at open with the missing column, the claimed version and the file to delete.
 
+- T3 — delivered `06371a5`, then fixed after the independent verification found five defects. An invalidated dependency judgement could never be renewed: a native re-judgement now rests on a hit its own scan re-found at the judged commit, stated as `FailedSupport::ReFoundScan` — presence plus contact — while a reviewer's failure still needs a finding first seen at the judged commit. Impossible calendar dates, duplicate JSON keys and a 100 000-deep cache were refused (depth limit 64) or aborted. The Cargo reader read fields outside a `[[package]]` block, truncated escaped names, gave reversed ranges, and an unreadable lockfile passed clean; it now refuses what it cannot read and the module reports `unsupported`. Rule set moved to 3.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.

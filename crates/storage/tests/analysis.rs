@@ -1223,11 +1223,14 @@ fn a_change_whose_only_scannable_file_is_unreadable_reports_unsupported_and_name
     );
 }
 
+/// A: the secrets module re-runs its own scan, so a credential it re-finds at a new head
+/// is judged again there — presence (this candidate's finding, still open) plus contact
+/// (this scan produced its key) — instead of leaving the unit stale for a credential the
+/// engine can still see.
 #[test]
-fn a_scan_that_cannot_rest_on_a_finding_does_not_claim_a_failure() {
+fn a_rescan_at_a_new_head_re_judges_the_credential_its_own_scan_re_found() {
     // The credential arrives with the first change and the branch moves on: the next
-    // run still hits it, but its finding was first seen at the earlier commit, so a
-    // `failed` judgement at the new head has no finding of its own to rest on.
+    // run still hits it, and this time the hit is a finding the scan re-found.
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -1304,41 +1307,146 @@ fn a_scan_that_cannot_rest_on_a_finding_does_not_claim_a_failure() {
         "the reason names the unreadable path: {reason}"
     );
     assert!(
-        reason.contains("earlier commit"),
-        "the reason states why no judgement was recorded: {reason}"
+        !reason.contains("judges nothing"),
+        "the rerun judges the hit it re-found: {reason}"
     );
-    assert!(
-        secrets.module.judgements.is_empty(),
-        "a failure the store cannot rest on is not claimed"
+    assert_eq!(
+        secrets
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| (judgement.check.as_str(), judgement.outcome.as_str()))
+            .collect::<Vec<_>>(),
+        [("security/secret_exposure", "failed")],
+        "the re-found hit is judged at the head it was re-found at"
     );
 
-    // The finding is unchanged: it still belongs to the commit that introduced it.
+    // The finding is unchanged: it still belongs to the commit that introduced it, and
+    // the rerun recorded no second one.
     let rows = finding_rows(&path);
     assert_eq!(rows.len(), 1, "one finding per hit: {rows:?}");
     assert_eq!(rows[0].4, credential, "the finding keeps its first commit");
-    // And the judgement recorded at that commit still stands.
+    // The unit is the fresh judgement, and it describes the pinned head.
     let units = database
         .coverage_state(&candidate.id)
         .expect("read the coverage units");
     let unit = units
         .iter()
         .find(|unit| unit.judgement.check == "security/secret_exposure")
-        .expect("the earlier judgement is still the unit");
+        .expect("the re-judged unit is reported");
     assert_eq!(
         unit.judgement.outcome.map(|outcome| outcome.as_str()),
         Some("failed")
     );
+    assert_eq!(unit.judgement.judged_commit, head);
     assert_eq!(
-        unit.judgement.judged_commit, credential,
-        "the unit keeps judging the commit its finding was first seen at"
+        unit.state,
+        CoverageState::Current,
+        "the fresh judgement describes the pinned head: {:?}",
+        unit.staleness
     );
+}
+
+/// A: presence is not only a key. A finding this candidate no longer holds open is not a
+/// finding a failure may rest on, so a scan whose every re-found hit is closed states that
+/// and claims no failure.
+#[test]
+fn a_scan_whose_re_found_hit_is_no_longer_open_does_not_claim_a_failure() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    commit_changes(
+        repo,
+        &[
+            Change::Text(
+                "lib.ts",
+                "export function value() { return 1; }\n// one more line\n",
+            ),
+            Change::Text("config/prod.env", &env_file()),
+        ],
+    );
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+    };
+    let mut database = Database::open(repo).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .run_analysis(&candidate.id)
+        .expect("run the analysis at the first change");
+    let key = finding_rows(&path)[0].0.clone();
+    // W7 lets a reviewer resolve a finding; the state a resolve leaves is what this
+    // stands in for, so the scan re-finds a hit whose finding is no longer open.
+    resolve_finding(&path, &key);
+
+    let head = commit_changes(
+        repo,
+        &[Change::Text(
+            "lib.ts",
+            "export function value() { return 1; }\n// two more lines\n",
+        )],
+    );
+    let runs = database
+        .run_analysis(&candidate.id)
+        .expect("the run states a result instead of refusing its own judgement");
+    let secrets = run_of(&runs, ModuleId::Secrets);
+    assert_eq!(secrets.module.status, ModuleStatus::Completed);
+    assert_eq!(secrets.commit, head);
+    assert_eq!(
+        secrets.scan.as_ref().map(|scan| scan.new_findings),
+        Some(0),
+        "the hit is re-found and is not reported again"
+    );
+    let reason = secrets
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("judges nothing"),
+        "the reason states why no judgement was recorded: {reason}"
+    );
+    assert!(
+        reason.contains("no longer holds open"),
+        "the reason names the shape that stopped it: {reason}"
+    );
+    assert!(
+        secrets.module.judgements.is_empty(),
+        "a failure the store cannot rest on is not claimed"
+    );
+    let unit = database
+        .coverage_state(&candidate.id)
+        .expect("read the coverage units")
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the earlier judgement is still the unit");
     assert_eq!(
         unit.state,
         CoverageState::Stale,
-        "the change grew a source file the scan read after the judgement, so the unit no \
-         longer describes the pinned head: {:?}",
-        unit.staleness
+        "nothing was re-judged, so the unit still does not describe the pinned head"
     );
+}
+
+/// Mark one stored finding resolved, which is the state a reviewer's resolve leaves.
+fn resolve_finding(path: &Path, key: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE findings SET state = 'resolved' WHERE deduplication_key = ?1",
+            [key],
+        )
+        .expect("resolve the finding");
 }
 
 #[test]
@@ -2317,7 +2425,7 @@ fn the_dependencies_module_matches_a_locked_version_and_stores_a_proposed_findin
         .expect("run the analysis");
     let dependencies = run_of(&runs, ModuleId::Dependencies);
     assert_eq!(dependencies.module.status, ModuleStatus::Completed);
-    assert_eq!(dependencies.module.version, 2);
+    assert_eq!(dependencies.module.version, 3);
     assert_eq!(dependencies.commit, fixture.head);
     let scan = dependencies
         .scan
@@ -2368,8 +2476,8 @@ fn the_dependencies_module_matches_a_locked_version_and_stores_a_proposed_findin
     assert!(title.contains("openssl@0.10.55"), "{title}");
     for line in [
         "origin: native",
-        "module: dependencies version 2",
-        "rule_set: 2",
+        "module: dependencies version 3",
+        "rule_set: 3",
         "ecosystem: cargo",
         "package: openssl",
         "version: 0.10.55",
@@ -2396,7 +2504,7 @@ fn the_dependencies_module_matches_a_locked_version_and_stores_a_proposed_findin
     );
     assert_eq!(unit.judgement.evidence, ["assets-and-config".to_owned()]);
     assert_eq!(unit.state, CoverageState::Current);
-    assert_eq!(unit.judgement.module_version, Some(2));
+    assert_eq!(unit.judgement.module_version, Some(3));
     assert_eq!(
         dependencies
             .module
@@ -2607,6 +2715,261 @@ fn a_change_with_no_dependency_file_reports_unsupported_and_names_what_it_reads(
     assert!(reason.contains("1 manifest(s)"), "{reason}");
     assert!(reason.contains("no resolved version"), "{reason}");
     assert!(dependencies.findings.is_empty());
+}
+
+/// D: a lockfile this build cannot read states nothing about the change, so the module
+/// reports `unsupported` with the path named. Reading it as a lockfile with no packages
+/// would be a clean pass on a file nobody understood.
+#[test]
+fn a_lockfile_this_build_cannot_read_is_unsupported_and_never_a_clean_pass() {
+    for (path, contents) in [
+        ("Cargo.lock", ""),
+        ("Cargo.lock", "version = 3\n"),
+        (
+            "Cargo.lock",
+            "[[package]]\nname = \"open\\\"ssl\"\nversion = \"0.10.55\"\n",
+        ),
+        (
+            "package-lock.json",
+            "{\"lockfileVersion\": 3, \"packages\": []}",
+        ),
+    ] {
+        let fixture = repository(
+            &[("lib.ts", "export function value() { return 1; }\n")],
+            &[
+                ("lib.ts", "export function value() { return 3; }\n"),
+                (path, contents),
+            ],
+        );
+        write_cache(&fixture, &today(), &openssl_advisory("0.10.55"));
+        let mut database = Database::open(fixture.repo()).expect("open store");
+        let runs = database
+            .run_analysis(&fixture.candidate.id)
+            .expect("an unreadable lockfile is a stated result, not a runtime failure");
+        let dependencies = run_of(&runs, ModuleId::Dependencies);
+        assert_eq!(
+            dependencies.module.status,
+            ModuleStatus::Unsupported,
+            "`{path}` with `{contents}` is no lockfile this build understands: {dependencies:?}"
+        );
+        let reason = dependencies
+            .module
+            .reason
+            .as_deref()
+            .expect("an unsupported module states why");
+        assert!(
+            reason.contains(path),
+            "the reason names the path it could not read: {reason}"
+        );
+        assert!(dependencies.findings.is_empty());
+        assert!(
+            units_of(&database, &fixture)
+                .iter()
+                .all(|unit| unit.judgement.check != "security/dependency_risk"),
+            "no judgement is recorded for a lockfile nobody read"
+        );
+    }
+}
+
+/// The `security/dependency_risk` unit one fixture's candidate holds.
+fn dependency_unit(
+    database: &Database,
+    fixture: &Fixture,
+) -> Option<reviewgraph_storage::CoverageUnit> {
+    units_of(database, fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/dependency_risk")
+}
+
+/// A `Cargo.toml` that moves the manifest without moving the resolved lockfile.
+const MOVED_MANIFEST: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nopenssl = \"0.10.55\"\n";
+
+/// A: a rerun at a new head re-finds the hit this candidate already reported, so it
+/// judges it again and the unit describes the pinned head. The finding is not
+/// duplicated, and a rescan of the unchanged head still writes nothing.
+#[test]
+fn a_rescan_at_a_new_head_re_judges_the_hit_its_own_scan_re_found() {
+    let fixture = cargo_change("0.10.55");
+    write_cache(&fixture, &today(), &openssl_advisory("0.10.55"));
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    assert_eq!(
+        run_of(&runs, ModuleId::Dependencies).module.status,
+        ModuleStatus::Completed
+    );
+    assert_eq!(finding_rows(&path).len(), 1);
+    let unit = dependency_unit(&database, &fixture).expect("the module judged its own check");
+    assert_eq!(unit.state, CoverageState::Current);
+    assert_eq!(unit.judgement.judged_commit, fixture.head);
+
+    // The branch moves on: the manifest changes and the lockfile, with its hit, does
+    // not. The judgement no longer describes the pinned head.
+    let moved = commit_changes(
+        fixture.repo(),
+        &[Change::Text("Cargo.toml", MOVED_MANIFEST)],
+    );
+    assert_ne!(moved, fixture.head);
+    assert_eq!(
+        dependency_unit(&database, &fixture).map(|unit| unit.state),
+        Some(CoverageState::Stale),
+        "the manifest move invalidates the judgement"
+    );
+
+    // The rerun re-finds the same hit in its own scan, so it judges it again: the
+    // finding is this candidate's own and still open, and this scan produced its key.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("the rerun judges the hit it re-found");
+    let dependencies = run_of(&runs, ModuleId::Dependencies);
+    assert_eq!(dependencies.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        dependencies.module.judgements.len(),
+        1,
+        "the rerun records a judgement: {dependencies:?}"
+    );
+    assert_eq!(dependencies.module.judgements[0].outcome.as_str(), "failed");
+    assert_eq!(
+        dependencies
+            .findings
+            .iter()
+            .map(|finding| (finding.identifier.as_str(), finding.new))
+            .collect::<Vec<_>>(),
+        [("openssl@0.10.55", false)],
+        "the hit is re-found, not recorded again"
+    );
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "no duplicate finding: {rows:?}");
+    assert_eq!(
+        rows[0].4, fixture.head,
+        "the finding keeps the commit that first saw it"
+    );
+
+    let unit = dependency_unit(&database, &fixture).expect("the module judged its own check");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(unit.judgement.judged_commit, moved);
+    assert_eq!(
+        unit.state,
+        CoverageState::Current,
+        "the fresh judgement describes the pinned head: {:?}",
+        unit.staleness
+    );
+    let reported = database
+        .analysis()
+        .expect("read the module results")
+        .into_iter()
+        .find(|result| result.module == ModuleId::Dependencies)
+        .expect("the dependencies module is reported");
+    assert_eq!(reported.status, ModuleStatus::Completed);
+
+    // A rescan of the same, unchanged head is the same judgement again, so it writes
+    // nothing: no unit row, no history row and no finding.
+    let history = count(&path, "coverage_history");
+    let units = units_of(&database, &fixture).len();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("rescan the unchanged head");
+    let dependencies = run_of(&runs, ModuleId::Dependencies);
+    assert_eq!(dependencies.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        dependencies.scan.as_ref().map(|scan| scan.new_findings),
+        Some(0)
+    );
+    assert!(
+        !dependencies.module.judgements.is_empty(),
+        "the stored judgement is the one the run states"
+    );
+    assert_eq!(count(&path, "coverage_history"), history, "no history row");
+    assert_eq!(units_of(&database, &fixture).len(), units, "no new unit");
+    assert_eq!(finding_rows(&path).len(), 1, "no new finding");
+}
+
+/// A: the weaker rule is a property of a native scan, stated explicitly and reachable
+/// only through it. A reviewer's failure still has to rest on a finding first seen at the
+/// judged commit, and a native judgement cannot rest on a key its own scan did not produce,
+/// nor on a finding this candidate no longer holds open.
+#[test]
+fn only_a_native_scan_may_rest_on_the_hit_it_re_found() {
+    let fixture = cargo_change("0.10.55");
+    write_cache(&fixture, &today(), &openssl_advisory("0.10.55"));
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let key = finding_rows(&path)[0].0.clone();
+    let moved = commit_changes(
+        fixture.repo(),
+        &[Change::Text("Cargo.toml", MOVED_MANIFEST)],
+    );
+    let check = "security/dependency_risk";
+    let submission = CoverageSubmission {
+        outcome: "failed",
+        evidence: &["assets-and-config"],
+        reason: None,
+        missing: None,
+        historical: false,
+    };
+    let history = count(&path, "coverage_history");
+
+    // A reviewer's failure at the new head rests on no finding first seen there.
+    let refused = database
+        .record_coverage(&fixture.candidate.id, check, &moved, submission)
+        .expect_err("a reviewer's failure keeps the stricter rule");
+    assert!(
+        matches!(refused, Error::CoverageRefused { .. }),
+        "{refused:?}"
+    );
+
+    // A native judgement may not rest on a key its own scan did not produce.
+    let foreign = ["native:dependencies:no-scan-produced-this".to_owned()];
+    let refused = database
+        .record_native_coverage(&fixture.candidate.id, check, &moved, submission, &foreign)
+        .expect_err("a key no scan produced is no contact");
+    assert!(
+        matches!(refused, Error::CoverageRefused { .. }),
+        "{refused:?}"
+    );
+
+    // Nor on a finding this candidate no longer holds open.
+    resolve_finding(&path, &key);
+    let keys = [key.clone()];
+    let refused = database
+        .record_native_coverage(&fixture.candidate.id, check, &moved, submission, &keys)
+        .expect_err("a resolved finding is not presence");
+    assert!(
+        matches!(refused, Error::CoverageRefused { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(
+        count(&path, "coverage_history"),
+        history,
+        "every refusal writes nothing"
+    );
+
+    // The one support the native path accepts: an open finding whose key this candidate
+    // holds and the scan produced.
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE findings SET state = 'open' WHERE deduplication_key = ?1",
+            [&key],
+        )
+        .expect("reopen the finding");
+    drop(connection);
+    let recorded = database
+        .record_native_coverage(&fixture.candidate.id, check, &moved, submission, &keys)
+        .expect("the scan re-found the hit its judgement rests on");
+    assert!(!recorded.duplicate);
+    assert_eq!(recorded.judgement.judged_commit, moved);
+    assert_eq!(recorded.state, CoverageState::Current);
 }
 
 /// The coverage units of one fixture's candidate.

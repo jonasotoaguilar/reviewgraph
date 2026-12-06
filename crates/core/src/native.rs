@@ -1631,8 +1631,14 @@ pub mod dependencies {
     /// names in [`DependencyFile`], the shapes [`lockfile_packages`] reads, the cache
     /// schema, the exact lookup rule and the freshness limit. Any of those changing is
     /// a version move, so a judgement made under the earlier set is stale (D7). It moved
-    /// to two when the analyzer shipped.
-    pub const RULE_SET_VERSION: u32 = 2;
+    /// to two when the analyzer shipped, and to three when the readers it consults
+    /// stopped guessing: the Cargo reader reads a package block only between
+    /// `[[package]]` markers and refuses a field it cannot decode exactly, both readers
+    /// refuse a key stated twice and a value nested past
+    /// [`MAX_NESTING_DEPTH`], and a lockfile either reader cannot understand is reported
+    /// as unreadable instead of as a change with nothing to check. Every one of those
+    /// decides a judgement, so an earlier one describes less than what this build reads.
+    pub const RULE_SET_VERSION: u32 = 3;
 
     /// The file name of the advisory cache inside the store directory.
     pub const CACHE_FILE: &str = "advisories.json";
@@ -1646,6 +1652,17 @@ pub mod dependencies {
 
     /// The severities the cache may state, worst first.
     pub const SEVERITIES: &[&str] = &["critical", "high", "medium", "low"];
+
+    /// How deeply a value in a cache or a lockfile may nest.
+    ///
+    /// Sixty-four levels, the document root counted as one: real JSON nests a handful
+    /// of levels (an advisory's `affected` list inside an entry inside the document is
+    /// three), and a document that nests far deeper than that is describing no lockfile
+    /// or cache this build reads. The reader recurses once per level, so the limit is
+    /// what keeps a hostile document from exhausting the stack: past it the reader
+    /// refuses the document with the limit named, and the module reports a read failure
+    /// instead of the process aborting.
+    pub const MAX_NESTING_DEPTH: usize = 64;
 
     /// The advisory cache path inside one store directory, existing or not.
     ///
@@ -1775,16 +1792,18 @@ pub mod dependencies {
         pub line_end: usize,
     }
 
-    /// The packages `text` resolves as `file`, or `None` when it is a manifest.
+    /// The packages `text` resolves as `file`, or `None` when it is a manifest or a
+    /// lockfile this build cannot read.
     ///
     /// A lockfile in neither documented shape parses to an error rather than to an
     /// empty list: the store reports that path as one it cannot read, and never as a
-    /// change with nothing to check.
+    /// change with nothing to check. [`scan_change`] states which shapes are "no
+    /// lockfile to read" and which are "a lockfile this build does not understand".
     pub fn lockfile_packages(file: DependencyFile, text: &str) -> Option<Vec<LockedPackage>> {
         let ecosystem = file.ecosystem();
         let mut packages = match file {
             DependencyFile::CargoManifest | DependencyFile::NpmManifest => return None,
-            DependencyFile::CargoLock => cargo_packages(text, "", ecosystem),
+            DependencyFile::CargoLock => cargo_packages(text, "", ecosystem).ok()?,
             DependencyFile::NpmLock => npm_packages(text, "", ecosystem).ok()?,
         };
         sort_packages(&mut packages);
@@ -1847,9 +1866,7 @@ pub mod dependencies {
             let root = json::parse(text)?;
             let fetched_at = field(&root, "fetched_at", "")?;
             if day_number(&fetched_at).is_none() {
-                return Err(format!(
-                    "`fetched_at` is `{fetched_at}`, which is not a `YYYY-MM-DD` date"
-                ));
+                return Err(not_a_date(&fetched_at));
             }
             let entries = root
                 .member("advisories")
@@ -2131,12 +2148,8 @@ pub mod dependencies {
         let text = String::from_utf8(bytes)
             .map_err(|_| failure("the file is not UTF-8 text".to_owned()))?;
         let cache = AdvisoryCache::parse(&text).map_err(failure)?;
-        let fetched = day_number(&cache.fetched_at).ok_or_else(|| {
-            failure(format!(
-                "`fetched_at` is `{}`, which is not a `YYYY-MM-DD` date",
-                cache.fetched_at
-            ))
-        })?;
+        let fetched =
+            day_number(&cache.fetched_at).ok_or_else(|| failure(not_a_date(&cache.fetched_at)))?;
         let age_days = today - fetched;
         if age_days > MAX_AGE_DAYS {
             return Ok(CacheState::Aged {
@@ -2162,7 +2175,20 @@ pub mod dependencies {
         format!("{year:04}-{month:02}-{date:02}")
     }
 
+    /// The refusal a `fetched_at` that names no calendar day is quoted with.
+    fn not_a_date(text: &str) -> String {
+        format!(
+            "`fetched_at` is `{text}`, which is not a day of the calendar: \
+             the schema writes a real day as `YYYY-MM-DD`"
+        )
+    }
+
     /// The day number `YYYY-MM-DD` names, or `None` when it names no date.
+    ///
+    /// A day the month does not have names no date, so the civil date the fields
+    /// spell is converted back and has to be the same date: `2026-02-30` and
+    /// `2026-11-31` are refused while `2024-02-29` — a leap year's February — is a
+    /// day. Nothing here is a month table, so no month length is restated.
     fn day_number(text: &str) -> Option<i64> {
         let bytes = text.as_bytes();
         if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -2179,7 +2205,11 @@ pub mod dependencies {
         if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
             return None;
         }
-        Some(days_from_civil(year, month as u32, day as u32))
+        let days = days_from_civil(year, month as u32, day as u32);
+        if civil_from_days(days) != (year, month as u32, day as u32) {
+            return None;
+        }
+        Some(days)
     }
 
     /// Days since the Unix epoch to a civil date, without a date library.
@@ -2376,10 +2406,24 @@ pub mod dependencies {
     /// The change is the committed delta of `base..head` — never worktree state — and
     /// the text comes from [`read_committed_files`], the committed-tree reader. A path
     /// the change deleted is not read, and a renamed path is read at its head path for
-    /// the reason the secrets scan reads it there. A path the commit does not carry as
-    /// UTF-8 text, and a lockfile whose text is in neither documented shape, are
-    /// reported as unreadable instead of failing the module (D4). A Git failure is an
-    /// error: that is the one real failure the module can hit.
+    /// the reason the secrets scan reads it there. A Git failure is an error: that is
+    /// the one real failure the module can hit.
+    ///
+    /// **What is "no lockfile to read" and what is "a lockfile this build does not
+    /// understand"**, because the two are different statements and neither is a pass:
+    ///
+    /// - *No lockfile to read*: the change moves no dependency file at all, or moves a
+    ///   manifest and no lockfile. A manifest names requirements, never a resolved
+    ///   version, so there is nothing to check; the module reports `unsupported` and
+    ///   [`DependencyScan::unsupported_reason`] names the four files it reads.
+    /// - *A lockfile this build does not understand*: the changed lockfile's committed
+    ///   text is not UTF-8, or is a shape the module's Cargo and npm readers refuse
+    ///   — an empty file, a `Cargo.lock` with no `[[package]]` block, a `packages` member
+    ///   that is a list rather than a map of installed paths, a document stating neither
+    ///   documented shape, a field holding an escape this build does not decode, a key
+    ///   stated twice, or a value nested past [`MAX_NESTING_DEPTH`]. The path is reported
+    ///   as unreadable, the module reports `unsupported`, and the reason names it, so a
+    ///   lockfile nobody could read is never a clean change.
     pub fn scan_change(repo: &Path, base: &str, head: &str) -> Result<DependencyScan, Error> {
         let delta = read_commit_delta(repo, base, head)?;
         let mut wanted = Vec::new();
@@ -2407,7 +2451,13 @@ pub mod dependencies {
             match wanted.file {
                 DependencyFile::CargoManifest | DependencyFile::NpmManifest => {}
                 DependencyFile::CargoLock => {
-                    packages.extend(cargo_packages(text, &wanted.path, wanted.file.ecosystem()));
+                    match cargo_packages(text, &wanted.path, wanted.file.ecosystem()) {
+                        Ok(mut found) => packages.append(&mut found),
+                        Err(_) => {
+                            unreadable.push(wanted.path);
+                            continue;
+                        }
+                    }
                 }
                 DependencyFile::NpmLock => {
                     match npm_packages(text, &wanted.path, wanted.file.ecosystem()) {
@@ -2432,57 +2482,165 @@ pub mod dependencies {
 
     /// The packages a `Cargo.lock` resolves, one `[[package]]` block at a time.
     ///
-    /// A block names a package on its `name` line and its version on its `version`
-    /// line, and a block missing either names no package this module can check.
-    fn cargo_packages(text: &str, path: &str, ecosystem: Ecosystem) -> Vec<LockedPackage> {
+    /// A package block is read only between a `[[package]]` marker and the next marker
+    /// or table header, so a `name`/`version` pair in a preamble or in the `[metadata]`
+    /// table a real lockfile ends with belongs to no package. A block names a package
+    /// on its `name` line and its version on its `version` line; the range is those two
+    /// lines in document order, whichever field comes first, so a block written with
+    /// `version` before `name` still spans an ordered range. A block missing either
+    /// field, or stating one twice, names no package this module can check.
+    ///
+    /// A field's value is an escape-free TOML basic string. A value holding an escape
+    /// is refused with the line that holds it rather than truncated, because a prefix of
+    /// an escaped name names a different package than the lockfile states. A lockfile
+    /// with no `[[package]]` block at all is refused for the same reason — this build
+    /// understands no package in it — so the caller reports the path as one it cannot
+    /// read instead of as a change with nothing to check ([`scan_change`] states which
+    /// shapes are "no lockfile to read" and which are "a lockfile this build does not
+    /// understand").
+    fn cargo_packages(
+        text: &str,
+        path: &str,
+        ecosystem: Ecosystem,
+    ) -> Result<Vec<LockedPackage>, String> {
         let mut packages = Vec::new();
-        let mut name: Option<(String, usize)> = None;
-        let mut version: Option<(String, usize)> = None;
-        let flush = |packages: &mut Vec<LockedPackage>,
-                     name: &mut Option<(String, usize)>,
-                     version: &mut Option<(String, usize)>| {
-            if let (Some((name, named)), Some((version, numbered))) = (name.take(), version.take())
-            {
-                packages.push(LockedPackage {
-                    ecosystem,
-                    name,
-                    version,
-                    path: path.to_owned(),
-                    line_start: named,
-                    line_end: numbered,
-                });
-            }
-        };
+        let mut block: Option<BlockFields> = None;
+        let mut blocks = 0;
         for (index, line) in text.lines().enumerate() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let trimmed = line.trim();
+            let number = index + 1;
+            let trimmed = line.strip_suffix('\r').unwrap_or(line).trim();
             if trimmed == "[[package]]" {
-                flush(&mut packages, &mut name, &mut version);
+                if let Some(fields) = block.take() {
+                    push_block(&mut packages, fields, path, ecosystem);
+                }
+                blocks += 1;
+                block = Some(BlockFields::default());
                 continue;
             }
-            if let Some(value) = toml_string(trimmed, "name") {
-                name.get_or_insert((value, index + 1));
-            } else if let Some(value) = toml_string(trimmed, "version") {
-                version.get_or_insert((value, index + 1));
+            if trimmed.starts_with('[') {
+                // Any other table header closes the open block: what follows it is
+                // that table's, not the package's.
+                if let Some(fields) = block.take() {
+                    push_block(&mut packages, fields, path, ecosystem);
+                }
+                continue;
+            }
+            let Some(fields) = block.as_mut() else {
+                continue;
+            };
+            for key in ["name", "version"] {
+                if let Some(value) = toml_field(trimmed, key, number)? {
+                    fields.set(key, value, number)?;
+                }
             }
         }
-        flush(&mut packages, &mut name, &mut version);
-        packages
+        if let Some(fields) = block.take() {
+            push_block(&mut packages, fields, path, ecosystem);
+        }
+        if blocks == 0 {
+            return Err("the file states no `[[package]]` block, so it resolves no package this build reads".to_owned());
+        }
+        Ok(packages)
     }
 
-    /// The value of a `key = "value"` line of a `Cargo.lock` block.
-    fn toml_string(line: &str, key: &str) -> Option<String> {
-        let rest = line.strip_prefix(key)?.trim_start().strip_prefix('=')?;
-        let rest = rest.trim_start().strip_prefix('"')?;
-        let end = rest.find('"')?;
-        let value = &rest[..end];
-        (!value.is_empty()).then(|| value.to_owned())
+    /// The two fields one `[[package]]` block states, and the lines that state them.
+    #[derive(Default)]
+    struct BlockFields {
+        name: Option<(String, usize)>,
+        version: Option<(String, usize)>,
+    }
+
+    impl BlockFields {
+        /// Record the `key` field this line states, refusing a second statement of it.
+        fn set(&mut self, key: &str, value: String, line: usize) -> Result<(), String> {
+            let slot = match key {
+                "name" => &mut self.name,
+                _ => &mut self.version,
+            };
+            if slot.is_some() {
+                return Err(format!(
+                    "line {line}: this block states `{key}` twice, which is ambiguous"
+                ));
+            }
+            *slot = Some((value, line));
+            Ok(())
+        }
+    }
+
+    /// The package one closed block states, when it states a whole one.
+    fn push_block(
+        packages: &mut Vec<LockedPackage>,
+        fields: BlockFields,
+        path: &str,
+        ecosystem: Ecosystem,
+    ) {
+        let (Some((name, named)), Some((version, numbered))) = (fields.name, fields.version) else {
+            return;
+        };
+        packages.push(LockedPackage {
+            ecosystem,
+            name,
+            version,
+            path: path.to_owned(),
+            line_start: named.min(numbered),
+            line_end: named.max(numbered),
+        });
+    }
+
+    /// The value a `key = "value"` line states, or `None` when the line states no such
+    /// key.
+    ///
+    /// The reader decodes no TOML escape, so a value holding a `\` is refused with the
+    /// line rather than read as the prefix before it: a truncated name is a different
+    /// package. A value that is not one quoted string on the line — an empty string, an
+    /// unclosed one, trailing text — is refused the same way.
+    fn toml_field(line: &str, key: &str, number: usize) -> Result<Option<String>, String> {
+        let Some(rest) = line.strip_prefix(key) else {
+            return Ok(None);
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            return Ok(None);
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('"') else {
+            return Err(format!(
+                "line {number}: `{key}` is not a quoted string this build reads"
+            ));
+        };
+        let mut value = String::new();
+        let mut characters = rest.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '"' => {
+                    let rest = characters.as_str().trim_start();
+                    if !rest.is_empty() && !rest.starts_with('#') {
+                        return Err(format!(
+                            "line {number}: `{key}` is followed by text this build does not read"
+                        ));
+                    }
+                    if value.is_empty() {
+                        return Err(format!("line {number}: `{key}` is empty"));
+                    }
+                    return Ok(Some(value));
+                }
+                '\\' => {
+                    return Err(format!(
+                        "line {number}: `{key}` holds an escape this build does not decode, so \
+                         the package is refused instead of read as a prefix"
+                    ));
+                }
+                other => value.push(other),
+            }
+        }
+        Err(format!("line {number}: `{key}` is not closed on its line"))
     }
 
     /// The packages a `package-lock.json` resolves, in either documented shape.
     ///
-    /// A document that is not JSON, or whose root is not an object, is an error: the
-    /// caller reports that path as one it cannot read.
+    /// A document that is not JSON, or whose root states neither a `packages` map nor a
+    /// `dependencies` tree, is an error: the caller reports that path as one it cannot
+    /// read, never as a lockfile with nothing to check. A `packages` member that is a
+    /// list rather than a map of installed paths is refused the same way: no install is
+    /// named by a list.
     fn npm_packages(
         text: &str,
         path: &str,
@@ -2491,35 +2649,52 @@ pub mod dependencies {
         let root = json::parse(text)?;
         let lines = Lines::new(text);
         let mut packages = Vec::new();
-        if let Some(entries) = root.member("packages").and_then(json::Node::members) {
-            // Lockfile versions two and three: one object per installed path.
-            for entry in entries {
-                let Some(name) = installed_name(&entry.key) else {
-                    continue;
+        match root.member("packages") {
+            Some(node) => {
+                // Lockfile versions two and three: one object per installed path.
+                let Some(entries) = node.members() else {
+                    return Err(
+                        "`packages` is a map of installed paths, not a list, so it names no \
+                         installed package this build reads"
+                            .to_owned(),
+                    );
                 };
-                let Some(version) = entry.value.member("version") else {
-                    continue;
-                };
-                let Some(version) = version.as_str() else {
-                    continue;
-                };
-                let named_at = entry
-                    .value
-                    .member("version")
-                    .map(|node| node.start)
-                    .unwrap_or(entry.key_start);
-                packages.push(LockedPackage {
-                    ecosystem,
-                    name: name.to_owned(),
-                    version: version.to_owned(),
-                    path: path.to_owned(),
-                    line_start: lines.line(entry.key_start),
-                    line_end: lines.line(named_at),
-                });
+                for entry in entries {
+                    let Some(name) = installed_name(&entry.key) else {
+                        continue;
+                    };
+                    let Some(version) = entry.value.member("version") else {
+                        continue;
+                    };
+                    let Some(version) = version.as_str() else {
+                        continue;
+                    };
+                    let named_at = entry
+                        .value
+                        .member("version")
+                        .map(|node| node.start)
+                        .unwrap_or(entry.key_start);
+                    packages.push(LockedPackage {
+                        ecosystem,
+                        name: name.to_owned(),
+                        version: version.to_owned(),
+                        path: path.to_owned(),
+                        line_start: lines.line(entry.key_start),
+                        line_end: lines.line(named_at),
+                    });
+                }
             }
-        } else if let Some(tree) = root.member("dependencies") {
-            // Lockfile version one: a tree, one object per level of nesting.
-            collect_npm_tree(tree, ecosystem, path, &lines, &mut packages);
+            None => {
+                // Lockfile version one: a tree, one object per level of nesting.
+                let Some(tree) = root.member("dependencies") else {
+                    return Err(
+                        "the file states neither a `packages` map nor a `dependencies` tree, \
+                         which are the two lockfile shapes this build reads"
+                            .to_owned(),
+                    );
+                };
+                collect_npm_tree(tree, ecosystem, path, &lines, &mut packages);
+            }
         }
         Ok(packages)
     }
@@ -2617,6 +2792,16 @@ pub mod dependencies {
     /// language a lockfile and the cache are written in — objects, arrays, strings,
     /// numbers, `true`, `false`, `null` — and refuses anything else with the byte it
     /// stopped at.
+    ///
+    /// Two shapes are refused rather than resolved, because choosing would state
+    /// something the document does not:
+    ///
+    /// - A key stated twice at one level. Two statements about one key are ambiguous,
+    ///   and picking the first or the last would silently drop one.
+    /// - A value nested deeper than [`super::MAX_NESTING_DEPTH`] containers. The reader
+    ///   recurses once per level, so the limit is what keeps a hostile document from
+    ///   exhausting the stack: past it the document is refused and the module reports a
+    ///   read failure instead of the process aborting.
     mod json {
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum Value {
@@ -2680,7 +2865,11 @@ pub mod dependencies {
         }
 
         pub fn parse(text: &str) -> Result<Node, String> {
-            let mut parser = Parser { text, at: 0 };
+            let mut parser = Parser {
+                text,
+                at: 0,
+                depth: 0,
+            };
             let node = parser.value()?;
             parser.whitespace();
             if parser.at != text.len() {
@@ -2692,6 +2881,9 @@ pub mod dependencies {
         struct Parser<'a> {
             text: &'a str,
             at: usize,
+            /// How many containers enclose the value being parsed, the outermost
+            /// counted as one.
+            depth: usize,
         }
 
         impl Parser<'_> {
@@ -2713,8 +2905,25 @@ pub mod dependencies {
                 self.whitespace();
                 let start = self.at;
                 let value = match self.peek() {
-                    Some(b'{') => self.object()?,
-                    Some(b'[') => self.array()?,
+                    // One recursion per level of nesting, so the depth is counted
+                    // here, where a container starts: past the documented limit the
+                    // reader refuses the document instead of recursing into it.
+                    Some(b'{' | b'[') => {
+                        if self.depth >= super::MAX_NESTING_DEPTH {
+                            return Err(self.error(&format!(
+                                "this value nests deeper than the {}-level limit",
+                                super::MAX_NESTING_DEPTH
+                            )));
+                        }
+                        self.depth += 1;
+                        let value = if self.peek() == Some(b'{') {
+                            self.object()?
+                        } else {
+                            self.array()?
+                        };
+                        self.depth -= 1;
+                        value
+                    }
                     Some(b'"') => Value::String(self.string()?),
                     Some(b't') => {
                         self.literal("true")?;
@@ -2751,6 +2960,10 @@ pub mod dependencies {
             fn object(&mut self) -> Result<Value, String> {
                 self.at += 1;
                 let mut members = Vec::new();
+                // A key stated twice at one level is ambiguous: this reader does not
+                // pick one statement over the other, it refuses the document.
+                let mut keys: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
                 self.whitespace();
                 if self.peek() == Some(b'}') {
                     self.at += 1;
@@ -2763,6 +2976,11 @@ pub mod dependencies {
                     }
                     let key_start = self.at;
                     let key = self.string()?;
+                    if !keys.insert(key.clone()) {
+                        return Err(self.error(&format!(
+                            "the key `{key}` is stated twice in one object, which is ambiguous"
+                        )));
+                    }
                     self.whitespace();
                     if self.peek() != Some(b':') {
                         return Err(self.error("an object member needs a `:` after its key"));
