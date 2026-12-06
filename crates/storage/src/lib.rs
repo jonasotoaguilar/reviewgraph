@@ -1406,6 +1406,9 @@ pub const MISSING_HYPOTHESIS_REASON: &str = "missing_hypothesis";
 /// Refusal: a named hypothesis is not a target of this verify job.
 pub const HYPOTHESIS_NOT_TARGET_REASON: &str = "hypothesis_not_target";
 
+/// Refusal: the decision names the same hypothesis more than once.
+pub const DUPLICATE_HYPOTHESIS_REASON: &str = "duplicate_hypothesis";
+
 /// Refusal: the submission holds more hypotheses than one batch may carry.
 pub const BATCH_TOO_LARGE_REASON: &str = "batch_too_large";
 
@@ -1489,6 +1492,9 @@ impl VerificationStatus {
 pub enum VerificationOutcome {
     /// The finding was `pending` and the decision moved its verification state.
     Applied,
+    /// This claim attempt already recorded this identical decision, so nothing was
+    /// written and the finding still holds what that decision left it in.
+    Replayed,
     /// The finding's revision or fingerprint moved after the hand-over.
     Stale,
     /// The finding already held a decision that this submission does not repeat.
@@ -1502,6 +1508,7 @@ impl VerificationOutcome {
     pub fn name(self) -> &'static str {
         match self {
             Self::Applied => "applied",
+            Self::Replayed => "replayed",
             Self::Stale => "stale",
             Self::AlreadyDecided => "already_decided",
             Self::Closed => "closed",
@@ -3238,12 +3245,15 @@ impl Database {
     /// one decision to every hypothesis, so a stale or already-decided member never
     /// blocks the members that still hold.
     ///
-    /// Idempotency is per job, attempt and finding. An identical repeat of a decision
-    /// already recorded — applied or refused — is a replay that writes no row and
-    /// reports the same acknowledgement; a different decision or payload for the same
-    /// finding in the same attempt is refused as [`CONFLICTING_RESUBMISSION_REASON`]
-    /// (class A), so it writes nothing. A new attempt of the same job repeats the
-    /// same check, and an identical decision there is also a replay.
+    /// Idempotency is per job, attempt and finding. One claim may decide its
+    /// hypotheses over several calls, because a document carries one decision, so a
+    /// batch that names a finding this attempt already decided with the same payload
+    /// reports [`VerificationOutcome::Replayed`]: it adds no run and changes
+    /// nothing, while the members it newly names apply or are recorded as usual. A
+    /// different decision or payload for a finding this attempt already recorded is
+    /// refused as [`CONFLICTING_RESUBMISSION_REASON`] (class A), so the whole call
+    /// writes nothing, including members it newly names. A new attempt of the same
+    /// job repeats the same check, and an identical decision there is also a replay.
     ///
     /// Nothing here writes a `runtime_*` state: D6 keeps both unreachable until an
     /// executor with a tested isolation backend exists, and the payload layer
@@ -3260,6 +3270,17 @@ impl Database {
         let submission = verification_payload(payload).map_err(VerificationError::Payload)?;
         if submission.hypotheses.is_empty() {
             return Err(refusal(MISSING_HYPOTHESIS_REASON));
+        }
+        // A target named twice would be acknowledged twice for one write. The
+        // payload layer refuses it too; this keeps a caller that reaches the store
+        // with an already-parsed document from acknowledging the first copy.
+        let mut named = BTreeSet::new();
+        if !submission
+            .hypotheses
+            .iter()
+            .all(|hypothesis| named.insert(hypothesis))
+        {
+            return Err(refusal(DUPLICATE_HYPOTHESIS_REASON));
         }
         let repository_id = self.repository.id;
         let transaction = self
@@ -6927,15 +6948,20 @@ fn apply_verification(
     submission: &Submission,
 ) -> Result<(VerificationOutcome, VerificationStatus, bool), VerificationError> {
     // One decision per finding per attempt. The same decision and payload again is
-    // a replay; a different one would make the attempt mean two things, so it is
-    // refused whole.
+    // a replay, which wrote nothing: reporting it as applied would acknowledge a
+    // write that never happened. A different one would make the attempt mean two
+    // things, so it is refused whole.
     if let Some(run) = attempt_verification_run(connection, &job.id, attempt, finding_id)? {
         if run.matches(submission, job, target) {
             let finding =
                 select_finding(connection, finding_id)?.ok_or_else(|| Error::FindingNotFound {
                     id: finding_id.to_owned(),
                 })?;
-            return Ok((run.outcome(), finding.verification_status, true));
+            return Ok((
+                VerificationOutcome::Replayed,
+                finding.verification_status,
+                true,
+            ));
         }
         return Err(refusal(CONFLICTING_RESUBMISSION_REASON));
     }

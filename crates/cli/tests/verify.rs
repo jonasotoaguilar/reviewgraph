@@ -187,8 +187,8 @@ const MIDDLEWARE: &str = "export function authorize() { return true; }\n";
 /// The deduplication key of the finding the fixture creates.
 const KEY: &str = "missing-ownership-check";
 
-/// A repository a reviewer has proposed one finding in, with it handed to a
-/// claimed verify job.
+/// A repository a reviewer has proposed findings in, all handed to one claimed
+/// verify job. `finding` is the finding the fixture's first key created.
 struct Fixture {
     dir: tempfile::TempDir,
     candidate: String,
@@ -207,6 +207,12 @@ impl Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(&[KEY]).0
+}
+
+/// A fixture whose one reconciliation created one finding per key, all handed to
+/// the same verify job; the ids are returned in `keys` order.
+fn fixture_with(keys: &[&str]) -> (Fixture, Vec<String>) {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -231,15 +237,25 @@ fn fixture() -> Fixture {
         "the fixture's reviewer has no history to read"
     );
 
-    let reconciled = reconcile(repo, &review_job, &review_token, &create(KEY, &head));
+    let operations: Vec<Value> = keys.iter().map(|key| create(key, &head)).collect();
+    let reconciled = reconcile_all(repo, &review_job, &review_token, &operations);
     assert_eq!(reconciled.status.code(), Some(0), "{}", stderr(&reconciled));
-    let finding = envelope(&reconciled)["data"]["operations"][0]["finding_id"]
-        .as_str()
-        .expect("the create's finding id")
-        .to_owned();
+    let ids: Vec<String> = envelope(&reconciled)["data"]["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .map(|operation| {
+            operation["finding_id"]
+                .as_str()
+                .expect("the create's finding id")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(ids.len(), keys.len(), "every create was applied");
+    let finding = ids[0].clone();
 
-    // The create handed the finding to a queued verify job, which is the next due
-    // job: the reviewer job still holds its own lease.
+    // The creates handed the findings to one queued verify job, which is the next
+    // due job: the reviewer job still holds its own lease.
     let claimed = run(repo, &["job", "claim", "--lease-seconds", "300", "--json"]);
     assert_eq!(claimed.status.code(), Some(0), "{}", stderr(&claimed));
     let claimed = envelope(&claimed);
@@ -254,16 +270,19 @@ fn fixture() -> Fixture {
     assert_eq!(claimed["data"]["job"]["kind"], "verify");
     assert_ne!(verify_job, review_job);
 
-    Fixture {
-        dir,
-        candidate,
-        head,
-        review_job,
-        review_token,
-        verify_job,
-        verify_token,
-        finding,
-    }
+    (
+        Fixture {
+            dir,
+            candidate,
+            head,
+            review_job,
+            review_token,
+            verify_job,
+            verify_token,
+            finding,
+        },
+        ids,
+    )
 }
 
 fn claim_lease(repo: &Path) -> String {
@@ -347,12 +366,17 @@ fn read_history(repo: &Path, job: &str, token: &str) -> Vec<Value> {
         .clone()
 }
 
-/// Reconcile one `rg_submit` document, returning the outcome.
+/// Reconcile one `rg_submit` document naming one operation, returning the outcome.
 fn reconcile(repo: &Path, job: &str, token: &str, operation: &Value) -> Output {
+    reconcile_all(repo, job, token, std::slice::from_ref(operation))
+}
+
+/// Reconcile one `rg_submit` document naming every operation, in order.
+fn reconcile_all(repo: &Path, job: &str, token: &str, operations: &[Value]) -> Output {
     let path = repo.join("submission.json");
     fs::write(
         &path,
-        json!({ "verdict": "passed", "operations": [operation] }).to_string(),
+        json!({ "verdict": "passed", "operations": operations }).to_string(),
     )
     .expect("write the submission");
     run(
@@ -444,6 +468,24 @@ fn decision(
     })
 }
 
+/// One `rg_verify_submit` document naming a batch of hypotheses.
+fn batch_decision(
+    hypotheses: &[&str],
+    decision: &str,
+    evidence: &[&str],
+    counterevidence: &[&str],
+    rationale: &str,
+) -> Value {
+    json!({
+        "hypothesis_ids": hypotheses,
+        "decision": decision,
+        "evidence_ids": evidence,
+        "preconditions": [],
+        "counterevidence": counterevidence,
+        "rationale": rationale,
+    })
+}
+
 /// Submit one decision document, and return the run.
 fn verify(fixture: &Fixture, job: &str, token: &str, document: &Value, json_flag: bool) -> Output {
     let path = fixture.path().join("verification.json");
@@ -527,7 +569,8 @@ fn a_confirmation_citing_the_judged_tree_is_applied() {
     assert!(!stdout(&output).contains(&fixture.verify_token));
     assert!(!stderr(&output).contains(&fixture.verify_token));
 
-    // The human report names the hypothesis, its outcome and its new state.
+    // The human report names the hypothesis, its outcome and its new state. This
+    // call is an identical repeat, so its outcome is the replay it is.
     let human = verify(
         &fixture,
         &fixture.verify_job,
@@ -538,7 +581,7 @@ fn a_confirmation_citing_the_judged_tree_is_applied() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     assert!(text.contains(&fixture.finding), "{text}");
-    assert!(text.contains("applied"), "{text}");
+    assert!(text.contains("replayed"), "{text}");
     assert!(text.contains("static_verified"), "{text}");
     assert!(!text.contains(&fixture.verify_token), "{text}");
 
@@ -753,10 +796,10 @@ fn an_identical_repeat_is_a_replay_and_a_different_decision_is_a_conflict() {
         hypothesis_report(&repeat),
         json!({
             "finding_id": fixture.finding,
-            "outcome": "applied",
+            "outcome": "replayed",
             "verification_status": "static_verified",
         }),
-        "a replay reports the same acknowledgement"
+        "a replay adds no run and says so"
     );
     assert_eq!(counts(&database), after_first, "a replay writes no row");
 
@@ -782,6 +825,134 @@ fn an_identical_repeat_is_a_replay_and_a_different_decision_is_a_conflict() {
         .to_owned();
     assert!(message.contains("conflicting_resubmission"), "{message}");
     assert_eq!(counts(&database), after_first, "a conflict writes no row");
+}
+
+#[test]
+fn a_batch_extending_an_earlier_decision_reports_the_decided_member_as_replayed() {
+    let (fixture, ids) = fixture_with(&["earlier-decision", "later-decision"]);
+    let database = database_path(&fixture);
+    let earlier = ids[0].clone();
+    let later = ids[1].clone();
+    let cited = citation(&fixture.head, "src/api.ts");
+    let evidence = [cited.as_str()];
+    let rationale = "the ownership check runs on every path the change reaches";
+
+    let single = decision(&earlier, "confirmed", &evidence, &[], rationale);
+    let first = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &single,
+        true,
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    assert_eq!(envelope(&first)["data"]["duplicate"], false);
+    assert_eq!(count(&database, "verification_runs"), 1);
+
+    // One claim decides its hypotheses over several calls, because one call
+    // carries one decision.
+    let both = [earlier.as_str(), later.as_str()];
+    let extended = batch_decision(&both, "confirmed", &evidence, &[], rationale);
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &extended,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(
+        body["data"]["duplicate"], false,
+        "only a wholly replayed call is a duplicate"
+    );
+    assert_eq!(
+        body["data"]["hypotheses"],
+        json!([
+            {
+                "finding_id": earlier,
+                "outcome": "replayed",
+                "verification_status": "static_verified",
+            },
+            {
+                "finding_id": later,
+                "outcome": "applied",
+                "verification_status": "static_verified",
+            },
+        ])
+    );
+    assert_eq!(
+        count(&database, "verification_runs"),
+        2,
+        "the decided member adds no second run"
+    );
+    assert_eq!(stored_verification(&database, &earlier), "static_verified");
+    assert_eq!(stored_verification(&database, &later), "static_verified");
+
+    // The human report prints the same distinction: this repeat replays both.
+    let human = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &extended,
+        false,
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for member in [&earlier, &later] {
+        let line = format!("replayed {member} static_verified");
+        assert!(text.contains(&line), "`{text}` carries `{line}`");
+    }
+}
+
+#[test]
+fn a_batch_naming_one_hypothesis_twice_is_refused_before_the_store_is_opened() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let before_hash = store_hash(&database);
+    let before_counts = counts(&database);
+    let finding = fixture.finding.clone();
+    let duplicates = [finding.as_str(), finding.as_str()];
+    let document = batch_decision(
+        &duplicates,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+
+    let output = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &document,
+        true,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(message.contains("duplicate_hypothesis"), "{message}");
+    assert!(
+        stderr(&output).contains("duplicate_hypothesis"),
+        "the reason is printed for a human reader: {}",
+        stderr(&output)
+    );
+
+    assert_eq!(
+        counts(&database),
+        before_counts,
+        "a refused batch writes no row"
+    );
+    assert_eq!(
+        store_hash(&database),
+        before_hash,
+        "a shape refusal never opens the store, so the closed file is byte identical"
+    );
+    assert_eq!(stored_verification(&database, &finding), "pending");
 }
 
 #[test]

@@ -122,6 +122,22 @@ fn the_contract_refuses_both_targets_and_an_empty_batch() {
 }
 
 #[test]
+fn a_batch_naming_one_hypothesis_twice_is_refused() {
+    let refused = verification_payload(&document(
+        None,
+        Some(vec!["finding-a", "finding-b", "finding-a"]),
+        "confirmed",
+        vec!["identity-paths"],
+        vec![],
+        "because",
+    ))
+    .expect_err("a batch names each hypothesis once");
+    let message = refused.to_string();
+    assert!(message.contains("duplicate_hypothesis"), "{message}");
+    assert!(message.contains("finding-a"), "{message}");
+}
+
+#[test]
 fn a_runtime_decision_is_refused_with_the_reason_d6_states() {
     for decision in ["runtime_confirmed", "runtime_refuted"] {
         let refused = verification_payload(&document(

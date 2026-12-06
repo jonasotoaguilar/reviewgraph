@@ -16,6 +16,9 @@
 //!   (`hypothesis_ids`), never both. The contract refuses both and an empty
 //!   batch; this module refuses a document that names neither, because an
 //!   omitted target would leave the store to guess what the decision is about.
+//! - A batch naming the same hypothesis twice is refused here as
+//!   `duplicate_hypothesis`. One decision applied to one finding twice would make
+//!   a single call mean two things, and the store acknowledges a target once.
 //! - The batch limit is the store's configured target (FR-23 S7), not a shape
 //!   the contract can know, so it is enforced where the hand-over rows are.
 //! - A `runtime_confirmed` or `runtime_refuted` value is refused here, before
@@ -98,7 +101,8 @@ pub struct Submission {
 /// answered with D6's reason instead of the contract's generic "not one of"
 /// message. The contract then checks the fields, both-or-neither target rule and
 /// the empty batch; this function adds the "neither" case the contract leaves to
-/// the capability, and turns the accepted document into the store's own type.
+/// the capability, refuses a batch that names one hypothesis twice, and turns the
+/// accepted document into the store's own type.
 pub fn verification_payload(document: &Document<'_>) -> Result<Submission, Error> {
     refuse_runtime_decision(document)?;
     contract::tool_contract(SUBMIT_TOOL)?.validate(document)?;
@@ -131,6 +135,11 @@ pub fn verification_payload(document: &Document<'_>) -> Result<Submission, Error
             "`hypothesis_ids` is empty, so the batch names no hypothesis",
         ));
     }
+    if let Some(duplicate) = first_repeated(&hypotheses) {
+        return Err(refuse(format!(
+            "duplicate_hypothesis: `{duplicate}` is named more than once; a batch names each hypothesis once"
+        )));
+    }
     let name = text(fields, "decision").unwrap_or_default();
     let decision = Decision::from_name(&name).ok_or_else(|| {
         refuse(format!(
@@ -146,6 +155,15 @@ pub fn verification_payload(document: &Document<'_>) -> Result<Submission, Error
         counterevidence: texts(fields, "counterevidence"),
         rationale: text(fields, "rationale").unwrap_or_default(),
     })
+}
+
+/// The first hypothesis a batch names more than once, in document order.
+fn first_repeated(hypotheses: &[String]) -> Option<&str> {
+    let mut seen = std::collections::BTreeSet::new();
+    hypotheses
+        .iter()
+        .find(|hypothesis| !seen.insert(hypothesis.as_str()))
+        .map(String::as_str)
 }
 
 /// Refuse a document that names a runtime outcome, naming D6.

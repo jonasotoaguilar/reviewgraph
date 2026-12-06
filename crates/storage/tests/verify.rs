@@ -19,10 +19,10 @@ use reviewgraph_core::reconcile::{
 };
 use reviewgraph_storage::{
     ALREADY_DECIDED_REASON, BATCH_TOO_LARGE_REASON, CONFLICTING_RESUBMISSION_REASON,
-    COUNTEREVIDENCE_NOT_CODE_REASON, Candidate, Claim, Database, EVIDENCE_BARE_COMMIT_REASON,
-    EVIDENCE_NOT_ATTACHED_REASON, Error, HYPOTHESIS_NOT_TARGET_REASON, JOB_NOT_VERIFY_REASON, Job,
-    MISSING_COUNTEREVIDENCE_REASON, OpenCandidate, Reconciliation, Verification, VerificationError,
-    VerificationOutcome, VerificationStatus, database_path,
+    COUNTEREVIDENCE_NOT_CODE_REASON, Candidate, Claim, DUPLICATE_HYPOTHESIS_REASON, Database,
+    EVIDENCE_BARE_COMMIT_REASON, EVIDENCE_NOT_ATTACHED_REASON, Error, HYPOTHESIS_NOT_TARGET_REASON,
+    JOB_NOT_VERIFY_REASON, Job, MISSING_COUNTEREVIDENCE_REASON, OpenCandidate, Reconciliation,
+    Verification, VerificationError, VerificationOutcome, VerificationStatus, database_path,
 };
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -1246,7 +1246,7 @@ fn an_identical_repeat_is_a_replay_and_a_different_payload_is_a_conflict() {
 
     let replay = attempt(&prepared, &payload).expect("an identical repeat is a replay");
     assert!(replay.duplicate, "{replay:?}");
-    assert_eq!(replay.outcomes[0].outcome, VerificationOutcome::Applied);
+    assert_eq!(replay.outcomes[0].outcome, VerificationOutcome::Replayed);
     assert_eq!(
         replay.outcomes[0].verification_status,
         VerificationStatus::StaticVerified
@@ -1277,6 +1277,149 @@ fn an_identical_repeat_is_a_replay_and_a_different_payload_is_a_conflict() {
         after_first,
         "a conflicting resubmission writes nothing"
     );
+}
+
+#[test]
+fn a_batch_naming_one_hypothesis_twice_is_refused_and_writes_nothing() {
+    let prepared = prepare(&["twice-key"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let finding = prepared.id("twice-key");
+    let before = snapshot(&path);
+    let evidence = vec![citation(&prepared.review.head, "src/api.ts")];
+    let hypotheses = vec![finding.clone(), finding];
+    let payload = batch(
+        &hypotheses,
+        "confirmed",
+        &evidence,
+        &[],
+        "the guard is present",
+    );
+    match attempt(&prepared, &payload) {
+        Err(error) => {
+            let message = error.to_string();
+            assert!(
+                message.contains(DUPLICATE_HYPOTHESIS_REASON),
+                "expected `{DUPLICATE_HYPOTHESIS_REASON}` in `{message}`"
+            );
+        }
+        Ok(verification) => panic!("a duplicated target was accepted: {verification:?}"),
+    }
+    assert_eq!(
+        snapshot(&path),
+        before,
+        "a duplicated target writes no finding, run or transition"
+    );
+}
+
+#[test]
+fn a_batch_extending_an_earlier_decision_replays_the_decided_member() {
+    let prepared = prepare(&["decided-first", "decided-later"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let first = prepared.id("decided-first");
+    let later = prepared.id("decided-later");
+    let evidence = vec![citation(&prepared.review.head, "src/api.ts")];
+
+    // One claim decides its hypotheses over several calls, because the contract
+    // carries one decision per call.
+    let single = vec![first.clone()];
+    let decided = batch(&single, "confirmed", &evidence, &[], "the guard is present");
+    let first_call = decide(
+        &prepared,
+        &decided,
+        VerificationOutcome::Applied,
+        VerificationStatus::StaticVerified,
+    );
+    assert!(!first_call.duplicate);
+    assert_eq!(runs(&path).len(), 1);
+
+    let both = vec![first.clone(), later.clone()];
+    let extended = batch(&both, "confirmed", &evidence, &[], "the guard is present");
+    let verification = attempt(&prepared, &extended).expect("the batch is accepted");
+    assert_eq!(verification.outcomes.len(), 2, "{verification:?}");
+    assert!(
+        !verification.duplicate,
+        "only the members that were replayed make a whole call a duplicate: {verification:?}"
+    );
+    assert_eq!(verification.outcomes[0].finding_id, first);
+    assert_eq!(
+        verification.outcomes[0].outcome,
+        VerificationOutcome::Replayed,
+        "the decided member was not written again"
+    );
+    assert_eq!(
+        verification.outcomes[0].verification_status,
+        VerificationStatus::StaticVerified
+    );
+    assert_eq!(verification.outcomes[1].finding_id, later);
+    assert_eq!(
+        verification.outcomes[1].outcome,
+        VerificationOutcome::Applied
+    );
+    assert_eq!(
+        verification.outcomes[1].verification_status,
+        VerificationStatus::StaticVerified
+    );
+
+    let recorded = runs(&path);
+    assert_eq!(
+        recorded.len(),
+        2,
+        "the replay adds no run row: {recorded:?}"
+    );
+    assert_eq!(
+        stored_by_key(&path, "decided-later").verification,
+        "static_verified"
+    );
+    assert_eq!(
+        stored_by_key(&path, "decided-first").verification,
+        "static_verified"
+    );
+}
+
+#[test]
+fn a_batch_changing_a_decided_members_payload_is_refused_with_its_new_member() {
+    let prepared = prepare(&["unchanged-member", "pending-member"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let unchanged = prepared.id("unchanged-member");
+    let pending = prepared.id("pending-member");
+    let evidence = vec![citation(&prepared.review.head, "src/api.ts")];
+    let single = vec![unchanged.clone()];
+    let decided = batch(&single, "confirmed", &evidence, &[], "the guard is present");
+    decide(
+        &prepared,
+        &decided,
+        VerificationOutcome::Applied,
+        VerificationStatus::StaticVerified,
+    );
+    let after_first = snapshot(&path);
+
+    // The same attempt would now mean two things for the first member, so the
+    // whole call is refused, including the member it newly names.
+    let counterevidence = vec![citation(&prepared.review.head, "src/middleware.ts")];
+    let both = vec![unchanged, pending.clone()];
+    let conflicting = batch(
+        &both,
+        "rejected",
+        &[],
+        &counterevidence,
+        "the guard is absent",
+    );
+    match attempt(&prepared, &conflicting) {
+        Err(VerificationError::Refused { reason }) => {
+            assert_eq!(reason, CONFLICTING_RESUBMISSION_REASON);
+        }
+        other => panic!("expected the conflict to be refused, got {other:?}"),
+    }
+    assert_eq!(
+        snapshot(&path),
+        after_first,
+        "a conflicting resubmission writes nothing, including the new member"
+    );
+    assert_eq!(
+        stored_by_key(&path, "pending-member").verification,
+        "pending"
+    );
+    assert_eq!(runs(&path).len(), 1);
 }
 
 #[test]
