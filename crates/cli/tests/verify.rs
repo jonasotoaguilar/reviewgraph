@@ -1324,3 +1324,42 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
         "the human report shows no rejected finding: {text}"
     );
 }
+
+/// A conflict on a decided member refuses the whole call, including a new member
+/// listed before it: nothing of the batch is written.
+#[test]
+fn a_conflict_after_a_new_batch_member_rolls_back_the_whole_call() {
+    let (fixture, ids) = fixture_with(&["decided", "new"]);
+    let database = database_path(&fixture);
+    let call = |document: &Value| {
+        verify(
+            &fixture,
+            &fixture.verify_job,
+            &fixture.verify_token,
+            document,
+            true,
+        )
+    };
+    let source = citation(&fixture.head, "src/api.ts");
+    let guard = citation(&fixture.head, "src/middleware.ts");
+    let first = call(&decision(&ids[0], "confirmed", &[&source], &[], "r"));
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+
+    let before = (store_hash(&database), counts(&database));
+    let conflict = call(&batch_decision(
+        &[ids[1].as_str(), ids[0].as_str()],
+        "rejected",
+        &[&source],
+        &[&guard],
+        "r",
+    ));
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
+    assert!(
+        stdout(&conflict).contains("conflicting_resubmission"),
+        "the refusal names its reason: {}",
+        stdout(&conflict)
+    );
+    assert_eq!((store_hash(&database), counts(&database)), before);
+    assert_eq!(stored_verification(&database, &ids[1]), "pending");
+    assert_eq!(count(&database, "verification_runs"), 1);
+}

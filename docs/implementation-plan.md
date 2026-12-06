@@ -38,7 +38,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Outcome gate and evidence | Implemented and verified | A claim needs the evidence its record names, touching the change at the judged revision; refusals write nothing |
 | Coverage units and invalidation | Implemented and verified | `coverage`, `coverage record`; a unit is stale when its check's digest or a declared path kind moved; schema fourteen |
 | Candidate finalization report | Implemented and verified | `candidate close` reports published, unverified, triage, rejected count, auto-resolved and elsewhere-recorded findings |
-| Independent challenge: staging and decision (W7a) | Implemented, verification pending | `create` stores a finding `pending` and hands it to a `verify` job; `job verify` records `static_verified`, `rejected` or `inconclusive`; schema fifteen |
+| Independent challenge: staging and decision (W7a) | Implemented and verified | `create` stores a finding `pending` and hands it to a `verify` job; `job verify` records `static_verified`, `rejected` or `inconclusive`; schema fifteen |
 
 ## Workstreams and dependencies
 
