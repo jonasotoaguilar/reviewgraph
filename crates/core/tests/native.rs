@@ -274,8 +274,8 @@ fn the_secret_rule_set_is_fixed_documented_and_carries_the_module_version() {
         "the rule set is the documented list, in order"
     );
     assert_eq!(
-        RULE_SET_VERSION, 2,
-        "the rule set this module ships is version two"
+        RULE_SET_VERSION, 3,
+        "the rule set this module ships is version three"
     );
     assert_eq!(
         module(ModuleId::Secrets).version(),
@@ -302,11 +302,11 @@ fn the_secret_rule_set_is_fixed_documented_and_carries_the_module_version() {
     assert_eq!(
         RULES
             .iter()
-            .filter(|rule| rule.config_only)
+            .filter(|rule| rule.excludes_source)
             .map(|rule| rule.id)
             .collect::<Vec<_>>(),
         ["secrets/password_assignment"],
-        "only the assignment rule reads configuration files alone"
+        "only the assignment rule keeps out of source code"
     );
 }
 
@@ -372,6 +372,51 @@ fn a_private_key_block_with_no_end_line_is_one_hit_on_its_own_line() {
         hits[0].masked,
         mask("private_key_block", "-----BEGIN RSA PRIVATE KEY-----"),
         "the material is the header line"
+    );
+}
+
+/// A block's `END` line has to name the same key the `BEGIN` line does. A header
+/// closed by another key's `END` is unterminated, so it is one hit on its own line and
+/// the lines between are scanned on their own instead of disappearing into the block.
+#[test]
+fn a_private_key_block_closed_by_another_label_does_not_swallow_what_it_wraps() {
+    let mismatched = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n\
+         aws_access_key_id = {AWS_KEY}\n\
+         -----END EC PRIVATE KEY-----\n"
+    );
+    let hits = scan_file("certs/server.pem", SecretFileKind::Artifact, &mismatched);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [
+            ("secrets/private_key_block", 1, 1),
+            ("secrets/aws_access_key_id", 2, 2),
+        ],
+        "the header is the finding and the wrapped line is scanned on its own: {hits:?}"
+    );
+    assert_eq!(
+        hits[0].masked,
+        mask("private_key_block", "-----BEGIN RSA PRIVATE KEY-----"),
+        "the unterminated header alone is the block's material"
+    );
+    assert_eq!(
+        hits[1].line_start, 2,
+        "the credential between the two lines is reported where it is"
+    );
+
+    // The same key on both lines is one block, covering its own lines.
+    let matching = format!(
+        "-----BEGIN EC PRIVATE KEY-----\n{PRIVATE_KEY_BODY}\n-----END EC PRIVATE KEY-----\n"
+    );
+    let hits = scan_file("certs/server.pem", SecretFileKind::Artifact, &matching);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [("secrets/private_key_block", 1, 3)],
+        "matching labels are one block over its three lines: {hits:?}"
     );
 }
 
@@ -493,11 +538,11 @@ fn a_finding_states_its_provenance_in_the_words_the_store_keeps() {
         .iter()
         .find(|hit| hit.rule_id() == "secrets/aws_access_key_id")
         .expect("the AWS shape is a hit");
-    let detail = aws.detail(2);
+    let detail = aws.detail(3);
     for line in [
         "origin: native",
-        "module: secrets version 2",
-        "rule_set: 2",
+        "module: secrets version 3",
+        "rule_set: 3",
         "rule: secrets/aws_access_key_id",
         "path: config/prod.env",
         "lines: 4-4",
@@ -548,12 +593,38 @@ fn the_module_reads_source_config_and_artifact_files_and_nothing_else() {
     }
 }
 
+/// The assignment rule reads configuration, environment and artifact files, because a
+/// literal credential assignment is exactly its shape wherever it is written down. It
+/// never reads source code: a `password =` there is usually a variable name or a
+/// reference, and that false-positive rate is why the rule stays out of `Source`.
 #[test]
-fn an_assignment_rule_reads_configuration_only_and_placeholders_are_not_hits() {
-    let source = format!("const password = \"{PASSWORD}\";\n");
+fn an_assignment_rule_reads_config_and_artifact_files_and_never_source_code() {
+    let json = format!("{{\"password\":\"{PASSWORD}\"}}");
+    let hits = scan_file("cfg/app.json", SecretFileKind::Artifact, &json);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [("secrets/password_assignment", 1, 1)],
+        "a literal assignment in an artifact is the rule's shape: {hits:?}"
+    );
+    assert_eq!(
+        scan_file(
+            "cfg/app.json",
+            SecretFileKind::Artifact,
+            "{\"password\":\"hunter2hunter2\"}"
+        )
+        .iter()
+        .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+        .collect::<Vec<_>>(),
+        [("secrets/password_assignment", 1, 1)],
+        "a JSON document on one line is read as the assignment rule's shape"
+    );
+
+    let placeholder = r#"{"password":"${PASSWORD}","api_key":"changeme","token":"abc"}"#;
     assert!(
-        scan_file("src/lib.ts", SecretFileKind::Source, &source).is_empty(),
-        "an assignment in source code is not the rule's shape"
+        scan_file("cfg/app.json", SecretFileKind::Artifact, placeholder).is_empty(),
+        "a reference, a placeholder and a short value are not credentials"
     );
     let placeholders = "api_key = \"${API_KEY}\"\npassword = \"changeme\"\ntoken = abc\n";
     let hits = scan_file("config/app.env", SecretFileKind::Config, placeholders);
@@ -561,11 +632,55 @@ fn an_assignment_rule_reads_configuration_only_and_placeholders_are_not_hits() {
         hits.is_empty(),
         "a reference, a placeholder and a short value are not credentials: {hits:?}"
     );
+
+    let source = format!("const password = \"{PASSWORD}\";\n");
+    assert!(
+        scan_file("src/lib.ts", SecretFileKind::Source, &source).is_empty(),
+        "an assignment in source code is not the rule's shape"
+    );
     let entropy = format!("value = \"{ENTROPY_TOKEN}\"\n");
     assert!(
         scan_file("artifacts/export.jsonl", SecretFileKind::Artifact, &entropy)
             .iter()
             .any(|hit| hit.rule_id() == "secrets/high_entropy_token"),
         "an artifact is read for a high-entropy token"
+    );
+}
+
+/// The finding's identity is the rule, the masked value, the path and the line. The
+/// same value written twice on one line is one credential recorded once; two distinct
+/// values on one line are two credentials and two findings.
+#[test]
+fn a_value_repeated_on_one_line_is_one_finding_and_two_values_are_two() {
+    let repeated = format!("keys = {AWS_KEY} {AWS_KEY}\n");
+    let hits = scan_file("config/app.env", SecretFileKind::Config, &repeated);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [("secrets/aws_access_key_id", 1, 1)],
+        "the same value twice on one line is one finding: {hits:?}"
+    );
+
+    let distinct = format!("keys = {AWS_KEY} AKIAIOSFODNN7EXAMPLF\n");
+    let hits = scan_file("config/app.env", SecretFileKind::Config, &distinct);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [
+            ("secrets/aws_access_key_id", 1, 1),
+            ("secrets/aws_access_key_id", 1, 1),
+        ],
+        "two distinct values on one line are two findings: {hits:?}"
+    );
+    assert_ne!(
+        hits[0].masked, hits[1].masked,
+        "the two findings are told apart by their masks"
+    );
+    assert_ne!(
+        hits[0].deduplication_key(),
+        hits[1].deduplication_key(),
+        "and therefore by their deduplication keys"
     );
 }

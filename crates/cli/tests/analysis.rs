@@ -152,7 +152,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
         let enabled_by_default = matches!(id.as_str(), "secrets" | "dependencies" | "rules");
         assert_eq!(row["enabled"], json!(enabled_by_default), "{id}");
         assert_eq!(row["enabled_by_default"], json!(enabled_by_default), "{id}");
-        let version = if id == "secrets" { 2 } else { 1 };
+        let version = if id == "secrets" { 3 } else { 1 };
         assert_eq!(row["version"], json!(version), "{id}");
         let reason = row["reason"].as_str().expect("a status states why");
         if id == "secrets" {
@@ -177,7 +177,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
     let text = stdout(&human);
     for line in [
         "modules 5",
-        "  secrets enabled (default) version 2 status unsupported",
+        "  secrets enabled (default) version 3 status unsupported",
         "    reason module `secrets` has not run for this repository yet",
         "  documentation disabled (default) version 1 status skipped",
         "    reason module `documentation` is disabled",
@@ -259,7 +259,7 @@ fn disabling_a_module_reports_skipped_and_leaves_its_checks_unreviewed() {
     let text = stdout(&human);
     for line in [
         "analysis 5 modules",
-        "  secrets disabled (not the default) version 2 status skipped",
+        "  secrets disabled (not the default) version 3 status skipped",
         "    reason module `secrets` is disabled",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
@@ -334,7 +334,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
     for row in analysis {
         let module = row["module"].as_str().expect("module id");
         assert!(row["enabled_by_default"].is_boolean(), "{module}");
-        let version = if module == "secrets" { 2 } else { 1 };
+        let version = if module == "secrets" { 3 } else { 1 };
         assert_eq!(row["version"], json!(version), "{module}");
         assert!(
             row["reason"].as_str().is_some(),
@@ -658,7 +658,7 @@ fn a_credential_in_the_change_is_reported_redacted_and_never_stored_or_printed()
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "  secrets enabled (default) version 2 status completed",
+        "  secrets enabled (default) version 3 status completed",
         "    finding secrets/aws_access_key_id config/prod.env:1-1",
         "    finding secrets/private_key_block certs/server.pem:1-3",
     ] {
@@ -674,7 +674,7 @@ fn a_credential_in_the_change_is_reported_redacted_and_never_stored_or_printed()
         .expect("the secrets module is reported")
         .1;
     assert_eq!(secrets["status"], "completed");
-    assert_eq!(secrets["version"], json!(2));
+    assert_eq!(secrets["version"], json!(3));
     let reason = secrets["reason"]
         .as_str()
         .expect("a result states its counts");
@@ -830,6 +830,203 @@ fn a_disabled_secrets_module_is_skipped_by_the_run_and_records_nothing() {
         .expect("the secrets module is reported")
         .clone();
     assert_eq!(analysis["status"], "skipped");
+}
+
+#[test]
+fn close_reports_the_module_stale_after_its_scanned_configuration_changes() {
+    let fixture = secrets_fixture();
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let executed = envelope(&executed);
+    assert_eq!(
+        executed["data"]["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .find(|row| row["module"] == "secrets")
+            .expect("the secrets module is reported")["status"],
+        "completed"
+    );
+
+    // The very configuration file the scan read changes, and the branch moves with it.
+    write(fixture.repo(), "config/prod.env", "# rotated\n");
+    git(fixture.repo(), &["add", "-f", "--", "config/prod.env"]);
+    let moved = commit(fixture.repo(), "rotate the credential");
+    assert_ne!(moved, fixture.head, "the fixture really committed");
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    assert_eq!(coverage["data"]["units"][0]["state"], "stale");
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status_body = envelope(&status);
+    let secrets = modules(&status_body)
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(
+        secrets["status"], "stale",
+        "a module whose scan is stale does not report completed: {secrets}"
+    );
+    let reason = secrets["reason"]
+        .as_str()
+        .expect("a stale module states why");
+    assert!(reason.contains("config/prod.env"), "{reason}");
+
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed_body = envelope(&closed);
+    assert_eq!(closed_body["data"]["coverage"][0]["state"], "stale");
+    assert!(
+        closed_body["data"]["coverage"][0]["stale_reason"]
+            .as_str()
+            .expect("a stale unit states why")
+            .contains("configuration"),
+        "{}",
+        closed_body["data"]["coverage"][0]
+    );
+    let analysis = closed_body["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(analysis["status"], "stale", "{analysis}");
+    assert!(
+        analysis["reason"]
+            .as_str()
+            .expect("a stale module states why")
+            .contains("security/secret_exposure"),
+        "{analysis}"
+    );
+
+    let human = run(
+        fixture.repo(),
+        &["candidate", "close", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("  secrets enabled (default) version 3 status stale"),
+        "{text}"
+    );
+}
+
+#[test]
+fn disabling_a_module_after_a_run_invalidates_the_judgement_it_made() {
+    let fixture = secrets_fixture();
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    assert_eq!(envelope(&coverage)["data"]["units"][0]["state"], "current");
+
+    let disabled = run(
+        fixture.repo(),
+        &["analysis", "disable", "secrets", "--json"],
+    );
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    assert_eq!(envelope(&disabled)["data"]["module"]["status"], "skipped");
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    let unit = &coverage["data"]["units"][0];
+    assert_eq!(
+        unit["state"], "stale",
+        "the judgement of a module that will not run again is not current: {unit}"
+    );
+    let reason = unit["stale_reason"]
+        .as_str()
+        .expect("a stale unit states why");
+    assert!(reason.contains("secrets"), "{reason}");
+    assert!(reason.contains("disabled"), "{reason}");
+
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let secrets = modules(&envelope(&status))
+        .into_iter()
+        .find(|(id, _)| id == "secrets")
+        .expect("the secrets module is reported")
+        .1;
+    assert_eq!(secrets["status"], "skipped");
+
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed_body = envelope(&closed);
+    assert_eq!(
+        closed_body["data"]["coverage"][0]["state"], "stale",
+        "the close report shows the unit stale instead of current"
+    );
+    let analysis = closed_body["data"]["analysis"]
+        .as_array()
+        .expect("the module section")
+        .iter()
+        .find(|row| row["module"] == "secrets")
+        .expect("the secrets module is reported")
+        .clone();
+    assert_eq!(analysis["status"], "skipped");
+
+    let human = run(
+        fixture.repo(),
+        &["candidate", "close", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("  secrets disabled (not the default) version 3 status skipped"),
+        "{text}"
+    );
+    assert!(text.contains("stale"), "{text}");
 }
 
 #[test]

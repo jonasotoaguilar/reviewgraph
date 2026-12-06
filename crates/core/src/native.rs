@@ -398,7 +398,9 @@ pub fn result(definition: &ModuleDefinition, state: &ModuleState) -> ModuleResul
 /// The rule set is fixed and versioned ([`secrets::RULE_SET_VERSION`]):
 ///
 /// - `secrets/private_key_block` — a PEM private key block, from its `BEGIN … PRIVATE
-///   KEY` line to its `END` line; critical, high confidence.
+///   KEY` line to the `END` line that names the same key; critical, high confidence.
+///   A header closed by another key's `END` is unterminated, and running into an
+///   unterminated header is itself a finding.
 /// - `secrets/aws_access_key_id` — an AWS key id: twenty uppercase characters starting
 ///   with one of the documented prefixes; critical, high.
 /// - `secrets/gcp_api_key` — `AIza` and thirty-five further base64url characters; high,
@@ -411,7 +413,8 @@ pub fn result(definition: &ModuleDefinition, state: &ModuleState) -> ModuleResul
 ///   high, high.
 /// - `secrets/password_assignment` — a `password`, `secret`, `token`, `api_key` or one
 ///   of their siblings assigned a literal value of at least six characters, in
-///   configuration and environment files only; high, medium.
+///   configuration, environment and artifact files but never in source code; high,
+///   medium.
 /// - `secrets/high_entropy_token` — a token of at least thirty-two characters with four
 ///   bits of entropy per character, at least one digit and one letter; medium, low.
 ///
@@ -431,7 +434,7 @@ pub mod secrets {
     /// It is the module's own version ([`super::ModuleDefinition::version`]), so a
     /// rule-set change is a module change and a judgement made under the earlier set
     /// is stale (D7).
-    pub const RULE_SET_VERSION: u32 = 2;
+    pub const RULE_SET_VERSION: u32 = 3;
 
     /// How many hex characters of the digest a masked identifier keeps.
     ///
@@ -484,7 +487,9 @@ pub mod secrets {
     /// [`is_source_code`], a configuration or environment path is `config`, and a
     /// `data` path — the classifier's fallback, which is where a `.pem`, `.key`, `.crt`,
     /// `.tfstate` or loose `.jsonl` artifact lands — is `artifact`. Documentation
-    /// (`*.md`, `*.txt`, `docs/…`) is read by no rule here and reports `None`.
+    /// (`*.md`, `*.txt`, `docs/…`) is read by no rule here and reports `None`; that is
+    /// deliberate, because a documentation file is prose about a credential rather than
+    /// a place one is configured, and the rule set has no shape for it.
     pub fn file_kind(path: &str) -> Option<SecretFileKind> {
         if is_source_code(path) {
             return Some(SecretFileKind::Source);
@@ -509,8 +514,13 @@ pub mod secrets {
         pub severity: &'static str,
         /// How sure the shape is: `high`, `medium` or `low`.
         pub confidence: &'static str,
-        /// Whether the rule reads configuration and environment files only.
-        pub config_only: bool,
+        /// Whether the rule reads only files that are not source code.
+        ///
+        /// A literal assignment is a configuration, environment or artifact shape. In
+        /// source code the same text is usually a variable name or a reference, and
+        /// that false-positive rate is why the assignment rule stays out of `Source`
+        /// while every other rule reads all three kinds.
+        pub excludes_source: bool,
     }
 
     static RULE_PRIVATE_KEY: SecretRule = SecretRule {
@@ -518,7 +528,7 @@ pub mod secrets {
         description: "a PEM private key block",
         severity: "critical",
         confidence: "high",
-        config_only: false,
+        excludes_source: false,
     };
 
     static RULE_AWS: SecretRule = SecretRule {
@@ -526,7 +536,7 @@ pub mod secrets {
         description: "an AWS access key id",
         severity: "critical",
         confidence: "high",
-        config_only: false,
+        excludes_source: false,
     };
 
     static RULE_GCP: SecretRule = SecretRule {
@@ -534,7 +544,7 @@ pub mod secrets {
         description: "a Google API key",
         severity: "high",
         confidence: "high",
-        config_only: false,
+        excludes_source: false,
     };
 
     static RULE_AZURE: SecretRule = SecretRule {
@@ -542,7 +552,7 @@ pub mod secrets {
         description: "an Azure storage account key",
         severity: "critical",
         confidence: "high",
-        config_only: false,
+        excludes_source: false,
     };
 
     static RULE_BEARER: SecretRule = SecretRule {
@@ -550,7 +560,7 @@ pub mod secrets {
         description: "a bearer token",
         severity: "high",
         confidence: "medium",
-        config_only: false,
+        excludes_source: false,
     };
 
     static RULE_JWT: SecretRule = SecretRule {
@@ -558,7 +568,7 @@ pub mod secrets {
         description: "a JSON Web Token",
         severity: "high",
         confidence: "high",
-        config_only: false,
+        excludes_source: false,
     };
 
     static RULE_PASSWORD: SecretRule = SecretRule {
@@ -566,7 +576,7 @@ pub mod secrets {
         description: "a password or secret assigned a literal value",
         severity: "high",
         confidence: "medium",
-        config_only: true,
+        excludes_source: true,
     };
 
     static RULE_HIGH_ENTROPY: SecretRule = SecretRule {
@@ -574,7 +584,7 @@ pub mod secrets {
         description: "a long high-entropy token",
         severity: "medium",
         confidence: "low",
-        config_only: false,
+        excludes_source: false,
     };
 
     /// The rule set this module ships, in the order S4 states it.
@@ -619,8 +629,11 @@ pub mod secrets {
 
         /// The key the store deduplicates this finding by within one candidate.
         ///
-        /// It binds the rule, the path, the mask and the line range, so a re-run at the
-        /// same commit names the same finding and a credential that moves is a new one.
+        /// It binds the rule, the masked value, the path and the line range, so a
+        /// re-run at the same commit names the same finding and a credential that moves
+        /// is a new one. The same value written twice on one line is therefore one
+        /// finding — one credential recorded once — while two distinct values on one
+        /// line are two findings, told apart by their masks.
         pub fn deduplication_key(&self) -> String {
             format!(
                 "native:secrets:{}:{}:{}:{}-{}",
@@ -757,9 +770,10 @@ pub mod secrets {
     /// Scan the committed text of one file, reporting each shape once.
     ///
     /// The value itself never leaves this function: a hit keeps the rule, the place and
-    /// the mask. A private key header with no `END` line is itself the finding — the
-    /// block claims a key and never closes it — so its hit covers the header line alone
-    /// and the scan carries on after it.
+    /// the mask. A private key block runs from its `BEGIN` line to the `END` line that
+    /// names the same key; a header with no such `END` line — because the file ends, or
+    /// because the next `END` names another key — is itself the finding, so its hit
+    /// covers the header line alone and the scan carries on after it.
     pub fn scan_file(path: &str, file_kind: SecretFileKind, text: &str) -> Vec<SecretHit> {
         let lines: Vec<&str> = text
             .lines()
@@ -769,12 +783,15 @@ pub mod secrets {
         let mut block_lines: BTreeSet<usize> = BTreeSet::new();
         let mut index = 0;
         while index < lines.len() {
-            if !is_private_key_begin(lines[index]) {
+            let Some(label) = private_key_label(lines[index], "BEGIN") else {
                 index += 1;
                 continue;
-            }
+            };
+            // Only the `END` line naming the same key closes the block. Another key's
+            // `END` leaves this header unterminated, so what sits between the two
+            // stays scannable instead of disappearing into a block that never closed.
             let end = (index + 1..lines.len())
-                .find(|&other| is_private_key_end(lines[other]))
+                .find(|&other| private_key_label(lines[other], "END").as_deref() == Some(&label))
                 .unwrap_or(index);
             let body: Vec<&str> = if end > index {
                 lines[index + 1..end]
@@ -973,10 +990,11 @@ pub mod secrets {
         scan.hits
     }
 
-    /// Whether `rule` reads a line of `kind`: a config-only rule reads configuration and
-    /// environment files, and every other rule reads all three kinds.
+    /// Whether `rule` reads a line of `kind`: a rule that excludes source reads
+    /// configuration, environment and artifact files, and every other rule reads all
+    /// three kinds.
     fn applies(rule: &SecretRule, kind: SecretFileKind) -> bool {
-        !rule.config_only || kind == SecretFileKind::Config
+        !rule.excludes_source || kind != SecretFileKind::Source
     }
 
     /// Every run of characters `accept` accepts, as byte spans into `line`.
@@ -1166,6 +1184,29 @@ pub mod secrets {
         "token",
     ];
 
+    /// The byte offset and the character of the `=` or `:` that assigns the key name
+    /// ending at `from`, or `None` when the name is not followed by one.
+    ///
+    /// A quoted name closes before the separator, as a JSON document writes it
+    /// (`"password": "value"`), and whitespace may sit on either side of both, so all
+    /// of that is skipped before the separator is read.
+    fn assignment_separator(line: &str, from: usize) -> Option<(usize, char)> {
+        let mut rest = &line[from..];
+        let mut offset = from;
+        loop {
+            let trimmed = rest.trim_start();
+            offset += rest.len() - trimmed.len();
+            rest = trimmed;
+            let Some(quoted) = rest.strip_prefix('"') else {
+                break;
+            };
+            offset += 1;
+            rest = quoted;
+        }
+        let separator = rest.chars().next()?;
+        matches!(separator, '=' | ':').then_some((offset, separator))
+    }
+
     /// The `key = value` assignments on one line, as the value's span and its text.
     fn password_assignments(line: &str) -> Vec<((usize, usize), &str)> {
         let lower = line.to_ascii_lowercase();
@@ -1184,16 +1225,10 @@ pub mod secrets {
                 {
                     continue;
                 }
-                let after = &line[from..];
-                let trimmed = after.trim_start();
-                let separator_offset = from + (after.len() - trimmed.len());
-                let Some(separator) = trimmed.chars().next() else {
+                let Some((separator_offset, separator)) = assignment_separator(line, from) else {
                     continue;
                 };
-                if !matches!(separator, '=' | ':') {
-                    continue;
-                }
-                let rest = &trimmed[separator.len_utf8()..];
+                let rest = &line[separator_offset + separator.len_utf8()..];
                 let rest_trimmed = rest.trim_start();
                 let offset =
                     separator_offset + separator.len_utf8() + (rest.len() - rest_trimmed.len());
@@ -1274,18 +1309,17 @@ pub mod secrets {
             .sum()
     }
 
-    fn is_private_key_begin(line: &str) -> bool {
-        let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        upper.starts_with("-----BEGIN ")
-            && upper.contains("PRIVATE KEY")
-            && upper.ends_with("-----")
-    }
-
-    fn is_private_key_end(line: &str) -> bool {
-        let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        upper.starts_with("-----END ") && upper.contains("PRIVATE KEY") && upper.ends_with("-----")
+    /// The key description between `BEGIN `/`END ` and the closing dashes, uppercased.
+    ///
+    /// The description is what a `BEGIN` and its `END` line have to agree on, so a
+    /// header closed by another kind of key is not that header's block.
+    fn private_key_label(line: &str, edge: &str) -> Option<String> {
+        let trimmed = line.trim().to_ascii_uppercase();
+        let label = trimmed
+            .strip_prefix(&format!("-----{edge} "))?
+            .strip_suffix("-----")?
+            .trim();
+        (label.contains("PRIVATE KEY") && !label.is_empty()).then(|| label.to_owned())
     }
 
     /// SHA-256 of `bytes`.

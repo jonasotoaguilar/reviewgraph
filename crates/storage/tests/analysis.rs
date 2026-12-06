@@ -778,7 +778,7 @@ fn the_secrets_module_reads_the_committed_change_and_stores_a_redacted_finding()
         .expect("run the analysis");
     let secrets = run_of(&runs, ModuleId::Secrets);
     assert_eq!(secrets.module.status, ModuleStatus::Completed);
-    assert_eq!(secrets.module.version, 2);
+    assert_eq!(secrets.module.version, 3);
     assert_eq!(secrets.commit, fixture.head);
     let scan = secrets
         .scan
@@ -824,7 +824,7 @@ fn the_secrets_module_reads_the_committed_change_and_stores_a_redacted_finding()
         assert_eq!(status, "proposed", "{key}");
         assert_eq!(first_seen, &fixture.head, "{key}");
         assert!(detail.contains("origin: native"), "{detail}");
-        assert!(detail.contains("rule_set: 2"), "{detail}");
+        assert!(detail.contains("rule_set: 3"), "{detail}");
         assert!(
             !title.contains(FAKE_AWS_KEY) && !detail.contains(FAKE_AWS_KEY),
             "no finding field carries the value"
@@ -1371,4 +1371,210 @@ fn a_credential_beside_an_unreadable_file_is_still_reported_unchanged() {
         assert!(detail.contains(line), "`{detail}` carries `{line}`");
     }
     assert!(!detail.contains(FAKE_AWS_KEY), "{detail}");
+}
+
+#[test]
+fn a_module_whose_scanned_configuration_moved_reports_stale() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "the run judged the change it read"
+    );
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    assert_eq!(
+        units
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported")
+            .state,
+        CoverageState::Current
+    );
+
+    // The very configuration file the scan read changes, and the branch moves with it.
+    let moved = commit_changes(
+        fixture.repo(),
+        &[Change::Text("config/prod.env", "AWS_ACCESS_KEY_ID=\n")],
+    );
+    assert_ne!(moved, fixture.head, "the fixture really committed");
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the moved units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module-owned check is reported");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "the scan no longer describes the pinned head"
+    );
+
+    let results = database.analysis().expect("read the module results");
+    let secrets = results
+        .iter()
+        .find(|result| result.module == ModuleId::Secrets)
+        .expect("the secrets module is reported");
+    assert_eq!(
+        secrets.status,
+        ModuleStatus::Stale,
+        "a module whose scan is stale reports stale, not completed: {secrets:?}"
+    );
+    let reason = secrets
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(reason.contains("security/secret_exposure"), "{reason}");
+    assert!(
+        reason.contains("config/prod.env"),
+        "the reason names the file that moved: {reason}"
+    );
+    assert!(reason.contains("configuration"), "{reason}");
+
+    // The recorded scan stays readable: it is what the module ran, and the derived
+    // status is the honest statement about it.
+    let (status, recorded) = recorded_result(&path, "secrets");
+    assert_eq!(status.as_deref(), Some("completed"));
+    assert!(
+        recorded.unwrap_or_default().contains("1 finding(s)"),
+        "the recorded scan keeps its counts"
+    );
+}
+
+#[test]
+fn disabling_a_module_invalidates_the_judgement_it_made_until_the_next_run() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            ("config/prod.env", &env_file()),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let current = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the coverage units");
+    assert_eq!(
+        current
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported")
+            .state,
+        CoverageState::Current
+    );
+
+    let disabled = database
+        .set_module_enabled("secrets", false)
+        .expect("disable the module");
+    assert!(disabled.changed);
+    assert_eq!(
+        disabled.module.status,
+        ModuleStatus::Skipped,
+        "a disabled module reports skipped"
+    );
+
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the invalidated units");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module-owned check is reported");
+    assert_eq!(
+        unit.state,
+        CoverageState::Stale,
+        "a module that never runs again must not keep passing by inheritance"
+    );
+    match unit.staleness.as_ref().expect("a stale unit states why") {
+        Staleness::ModuleInvalidated {
+            module,
+            status,
+            reason,
+        } => {
+            assert_eq!(module, "secrets");
+            assert_eq!(*status, ModuleStatus::Skipped);
+            assert!(reason.contains("disabled"), "{reason}");
+        }
+        other => panic!("the unit is stale through the disablement, not {other:?}"),
+    }
+
+    // Re-enabling restores the module, not the judgement it made before.
+    let enabled = database
+        .set_module_enabled("secrets", true)
+        .expect("enable the module");
+    assert!(enabled.changed);
+    assert_eq!(
+        enabled.module.status,
+        ModuleStatus::Stale,
+        "re-enabling does not resurrect the old result"
+    );
+    let reason = enabled
+        .module
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(reason.contains("disabled"), "{reason}");
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the units after re-enabling");
+    let unit = units
+        .iter()
+        .find(|unit| unit.judgement.check == "security/secret_exposure")
+        .expect("the module-owned check is reported");
+    assert_eq!(unit.state, CoverageState::Stale);
+    assert!(
+        matches!(
+            unit.staleness.as_ref().expect("a stale unit states why"),
+            Staleness::ModuleInvalidated { status, .. } if *status == ModuleStatus::Stale
+        ),
+        "{:?}",
+        unit.staleness
+    );
+
+    // The next run judges again, and only then is the unit current.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    assert_eq!(
+        run_of(&runs, ModuleId::Secrets).module.status,
+        ModuleStatus::Completed,
+        "the run re-judges the check"
+    );
+    let units = database
+        .coverage_state(&fixture.candidate.id)
+        .expect("read the re-judged units");
+    assert_eq!(
+        units
+            .iter()
+            .find(|unit| unit.judgement.check == "security/secret_exposure")
+            .expect("the module-owned check is reported")
+            .state,
+        CoverageState::Current
+    );
+    let results = database.analysis().expect("read the module results");
+    assert_eq!(
+        results
+            .iter()
+            .find(|result| result.module == ModuleId::Secrets)
+            .expect("the secrets module is reported")
+            .status,
+        ModuleStatus::Completed
+    );
 }

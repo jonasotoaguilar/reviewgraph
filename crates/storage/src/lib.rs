@@ -825,7 +825,7 @@ CREATE TABLE analysis_modules (
 );
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'secrets', 1, 2, datetime('now') FROM repositories;
+    SELECT id, 'secrets', 1, 3, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'dependencies', 1, 1, datetime('now') FROM repositories;
@@ -1269,6 +1269,16 @@ pub const COVERAGE_EVIDENCE_REQUIRED_PREFIX: &str = "evidence_required_missing:"
 /// evidence *touches* the change, never that it proves the claim.
 pub const COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX: &str = "evidence_not_in_change:";
 
+/// The reason a module's last result carries once the module is disabled.
+///
+/// Disabling invalidates the result rather than deleting it: the module never runs
+/// again until a person enables it, and a result that stayed `completed` would keep
+/// passing by inheritance, which D1 forbids. The reason states what happened and that a
+/// later run is what restores the judgement, so a re-enabled module reports `stale`
+/// instead of inheriting its old verdict.
+pub const DISABLED_RESULT_REASON: &str =
+    "the module was disabled after this result, so it no longer stands; the next run judges again";
+
 /// What a coverage unit's recorded judgement currently means for the candidate.
 ///
 /// The state is derived on every read from the stored row, the check's catalog
@@ -1339,6 +1349,20 @@ pub enum Staleness {
         /// The version the engine declares now.
         declared: u32,
     },
+    /// The module that owns the judged check does not stand behind a completed run.
+    ///
+    /// It is `skipped` because a person disabled it, or `stale` because it was disabled
+    /// after its last result and has not run since: neither is a completed run, so the
+    /// judgement it produced is not current and the check has to be judged again (D1,
+    /// D7).
+    ModuleInvalidated {
+        /// The module whose judgement no longer stands.
+        module: String,
+        /// The status the module reports now.
+        status: ModuleStatus,
+        /// Why the module reports that status.
+        reason: String,
+    },
 }
 
 impl Staleness {
@@ -1363,6 +1387,14 @@ impl Staleness {
                 declared,
             } => format!(
                 "the `{module}` module version changed: version {declared} is declared, {recorded} was recorded"
+            ),
+            Staleness::ModuleInvalidated {
+                module,
+                status,
+                reason,
+            } => format!(
+                "the `{module}` module reports `{}`: {reason}",
+                status.as_str()
             ),
         }
     }
@@ -4113,7 +4145,7 @@ impl Database {
         let head = self.pinned_head(&stored)?;
         let judgements =
             select_coverage_judgements(&self.connection, self.repository.id, candidate)?;
-        let modules = recorded_module_versions(&self.connection, self.repository.id)?;
+        let modules = recorded_modules(&self.connection, self.repository.id)?;
         let mut surfaces: BTreeMap<String, ChangeSurface> = BTreeMap::new();
         let mut units = Vec::with_capacity(judgements.len());
         for (_, judgement) in judgements {
@@ -4344,18 +4376,87 @@ impl Database {
     /// module that is disabled reports `skipped`, one whose recorded version moved
     /// reports `stale`, one that recorded a result reports that result, and one with no
     /// analyzer reports `unsupported` — never a completed run and never a pass.
+    ///
+    /// A completed run is reported as `stale` when the newest judgement of a check the
+    /// module owns no longer describes its candidate's pinned head: the coverage unit
+    /// is the record of the scan, and a scan whose input moved since is not a completed
+    /// run any more (D7, S2). The reason is the staleness message, so it names what
+    /// moved.
     pub fn analysis(&self) -> Result<Vec<ModuleResult>, Error> {
         let recorded = recorded_modules(&self.connection, self.repository.id)?;
-        Ok(native::MODULES
-            .iter()
-            .map(|definition| {
-                let state = recorded
-                    .get(definition.id().as_str())
-                    .cloned()
-                    .unwrap_or_else(|| ModuleState::unrecorded(definition));
-                native::result(definition, &state)
-            })
-            .collect())
+        let mut surfaces = BTreeMap::new();
+        let mut results = Vec::with_capacity(native::MODULES.len());
+        for definition in native::MODULES {
+            let state = recorded
+                .get(definition.id().as_str())
+                .cloned()
+                .unwrap_or_else(|| ModuleState::unrecorded(definition));
+            let mut result = native::result(definition, &state);
+            if result.status.is_completed()
+                && let Some((check, staleness)) =
+                    self.module_judgement_staleness(definition, &recorded, &mut surfaces)?
+            {
+                result.status = ModuleStatus::Stale;
+                result.reason = Some(format!(
+                    "the last judgement of `{check}` is stale: {}",
+                    staleness.message()
+                ));
+            }
+            results.push(result);
+        }
+        Ok(results)
+    }
+
+    /// Why the newest judgement of a check `definition` owns no longer describes its
+    /// candidate's pinned head, with the check it belongs to.
+    ///
+    /// The newest unit is the module's last recorded scan, and it belongs to the
+    /// candidate it judged. Nothing is written: the read derives the state from the
+    /// stored unit and the candidate's branch, exactly as [`Self::coverage_state`]
+    /// does for the checks a reader asks about directly.
+    fn module_judgement_staleness(
+        &self,
+        definition: &native::ModuleDefinition,
+        modules: &BTreeMap<&'static str, ModuleState>,
+        surfaces: &mut BTreeMap<String, ChangeSurface>,
+    ) -> Result<Option<(String, Staleness)>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT candidate_id, check_id FROM coverage_units
+              WHERE repository_id = ?1 ORDER BY id DESC",
+        )?;
+        let rows = statement.query_map([self.repository.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (candidate_id, check) = row?;
+            if !definition.checks().contains(&check.as_str()) {
+                continue;
+            }
+            let Some(candidate) =
+                select_candidate(&self.connection, self.repository.id, &candidate_id)?
+            else {
+                continue;
+            };
+            let Some((_, judgement)) = select_coverage_judgement(
+                &self.connection,
+                self.repository.id,
+                &candidate_id,
+                &check,
+            )?
+            else {
+                continue;
+            };
+            let head = pinned_head(self.repository.common_dir(), &candidate)?;
+            let staleness = coverage_staleness(
+                self.repository.common_dir(),
+                &judgement,
+                &head,
+                modules,
+                surfaces,
+            )?;
+            return Ok(staleness.map(|staleness| (check, staleness)));
+        }
+        Ok(None)
     }
 
     /// Enable or disable one native analysis module for this repository.
@@ -4365,6 +4466,13 @@ impl Database {
     /// reports the state the store already holds. A module nobody has run yet reports
     /// `skipped` once disabled (D1), so its checks keep the coverage they had instead
     /// of passing by silence.
+    ///
+    /// Disabling also invalidates the module's last result: a module that never runs
+    /// again must not keep passing by inheritance (D1), so the result becomes `stale`
+    /// with the reason naming the disablement and the coverage units it produced are
+    /// stale for as long as that stands (D7). Re-enabling restores the module, not the
+    /// judgement: the invalidated result stays `stale` until the next run records a
+    /// completed one.
     pub fn set_module_enabled(
         &mut self,
         module: &str,
@@ -4372,12 +4480,33 @@ impl Database {
     ) -> Result<ModuleChange, Error> {
         let definition = module_definition(module)?;
         ensure_modules(&self.connection, self.repository.id)?;
-        let changed = self.connection.execute(
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
             "UPDATE analysis_modules
                 SET enabled = ?1, updated_at = datetime('now')
               WHERE repository_id = ?2 AND module_id = ?3 AND enabled <> ?1",
             params![enabled, self.repository.id, definition.id().as_str()],
         )? > 0;
+        if changed && !enabled {
+            // The result a module recorded no longer stands once a person disabled it,
+            // so it is invalidated in the same transaction: a module that never runs
+            // again must not keep passing by inheritance (D1).
+            transaction.execute(
+                "UPDATE analysis_modules
+                    SET last_status = ?1, last_reason = ?2, updated_at = datetime('now')
+                  WHERE repository_id = ?3 AND module_id = ?4
+                    AND last_status IS NOT NULL AND last_status <> ?1",
+                params![
+                    ModuleStatus::Stale.as_str(),
+                    DISABLED_RESULT_REASON,
+                    self.repository.id,
+                    definition.id().as_str()
+                ],
+            )?;
+        }
+        transaction.commit()?;
         Ok(ModuleChange {
             module: self.module_result(definition.id())?,
             changed,
@@ -4429,14 +4558,17 @@ impl Database {
         self.module_result(definition.id())
     }
 
-    /// The result one module reports now.
+    /// The result one module reports now, from the state the registry records.
+    ///
+    /// This is what a run or a lifecycle change just wrote, so it reads the registry
+    /// alone: whether the module's last judgement still describes its candidate's head
+    /// is what [`Self::analysis`] derives for a reader, not what the write reports.
     fn module_result(&self, module: ModuleId) -> Result<ModuleResult, Error> {
-        self.analysis()?
-            .into_iter()
-            .find(|result| result.module == module)
-            .ok_or_else(|| Error::UnknownAnalysisModule {
-                module: module.as_str().to_owned(),
-            })
+        let definition = native::module(module);
+        let state = recorded_modules(&self.connection, self.repository.id)?
+            .remove(module.as_str())
+            .unwrap_or_else(|| ModuleState::unrecorded(definition));
+        Ok(native::result(definition, &state))
     }
 
     /// Run every native analysis module this build ships against one candidate's
@@ -7162,20 +7294,6 @@ fn recorded_modules(
     Ok(modules)
 }
 
-/// The module versions this repository recorded, keyed by module identifier.
-///
-/// A judgement of a check one of these modules owns was made under the version beside
-/// it, so a module version this build no longer declares stales that judgement (D7).
-fn recorded_module_versions(
-    connection: &Connection,
-    repository_id: i64,
-) -> Result<BTreeMap<&'static str, u32>, Error> {
-    Ok(recorded_modules(connection, repository_id)?
-        .into_iter()
-        .map(|(module, state)| (module, state.version))
-        .collect())
-}
-
 /// The candidate rows, joined to the pinned base commit they reference.
 const CANDIDATE_SELECT: &str = "
 SELECT c.id, c.branch_ref, c.base_revision, r.commit_sha, c.head_commit,
@@ -8808,8 +8926,9 @@ fn insert_coverage_children(
 ///
 /// An unreviewed unit has nothing to invalidate. A judged one is stale when the
 /// check's own definition version moved (the digest of what it asks, so editing one
-/// check moves only its units), or when a recorded dependency changed between the
-/// commit it was judged at and `head`.
+/// check moves only its units), when the module that owns the check no longer stands
+/// behind a completed run, or when a recorded dependency changed between the commit it
+/// was judged at and `head`.
 ///
 /// A symbol dependency is the exact identity that changed. A file dependency is a
 /// path kind, so it is stale as soon as any changed file shows a kind the unit
@@ -8821,7 +8940,7 @@ fn coverage_staleness(
     repo: &Path,
     judgement: &CoverageJudgement,
     head: &str,
-    modules: &BTreeMap<&'static str, u32>,
+    modules: &BTreeMap<&'static str, ModuleState>,
     surfaces: &mut BTreeMap<String, ChangeSurface>,
 ) -> Result<Option<Staleness>, Error> {
     if judgement.outcome.is_none() {
@@ -8839,21 +8958,33 @@ fn coverage_staleness(
             installed: record.version(),
         }));
     }
-    // A module's own version is the second definition a judgement of its checks rests
-    // on: a unit of a check the module owns was made under the version the store
-    // recorded, and a build that declares another one describes more than it did, so
-    // the unit is stale exactly as a catalog change stales one (D7). A unit carries no
-    // judgement provenance, so the gate applies to every unit of the check the module
-    // owns, whether a reviewer or the module made it.
+    // A module's own result is the second definition a judgement of its checks rests
+    // on. A unit of a check the module owns was made under the version and the
+    // enablement the store recorded, and a build that declares another version, or a
+    // repository whose module is no longer enabled and standing behind that result,
+    // describes more than it did, so the unit is stale exactly as a catalog change
+    // stales one (D7). A unit carries no judgement provenance, so the gate applies to
+    // every unit of the check the module owns, whether a reviewer or the module made
+    // it.
     if let Some(definition) = native::module_of_check(&judgement.check)
-        && let Some(recorded) = modules.get(definition.id().as_str())
-        && *recorded != definition.version()
+        && let Some(state) = modules.get(definition.id().as_str())
     {
-        return Ok(Some(Staleness::ModuleVersion {
-            module: definition.id().as_str().to_owned(),
-            recorded: *recorded,
-            declared: definition.version(),
-        }));
+        let module = definition.id().as_str().to_owned();
+        if state.version != definition.version() {
+            return Ok(Some(Staleness::ModuleVersion {
+                module,
+                recorded: state.version,
+                declared: definition.version(),
+            }));
+        }
+        let computed = native::result(definition, state);
+        if matches!(computed.status, ModuleStatus::Skipped | ModuleStatus::Stale) {
+            return Ok(Some(Staleness::ModuleInvalidated {
+                module,
+                status: computed.status,
+                reason: computed.reason.unwrap_or_default(),
+            }));
+        }
     }
     if judgement.judged_commit == head {
         return Ok(None);
@@ -8931,7 +9062,7 @@ fn stale_coverage(
             }
         })?;
     let head = pinned_head(repo, &candidate)?;
-    let modules = recorded_module_versions(connection, repository_id)?;
+    let modules = recorded_modules(connection, repository_id)?;
     let mut surfaces = BTreeMap::new();
     for review in &plan.reviews {
         for check in &review.checks {
