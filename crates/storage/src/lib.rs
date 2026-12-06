@@ -815,8 +815,9 @@ CREATE INDEX verification_runs_by_attempt
 ///
 /// This is a forward migration: a schema-fifteen store is upgraded in place, no row it
 /// holds is rewritten, and every repository it already stores is registered at the D5
-/// defaults. A repository created afterwards is registered when its store is opened,
-/// through the same function, so a row a person disabled is never reset.
+/// defaults and at the version each module declares here. A repository created afterwards
+/// is registered when its store is opened, through the same function, so a row a person
+/// disabled is never reset and a recorded version is never rewritten.
 ///
 /// This version is still unmerged and was written in place. A store created by an earlier
 /// schema-16 build advertises version 16 without `coverage_units.module_version` and
@@ -849,7 +850,7 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
     SELECT id, 'dependencies', 1, 3, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'rules', 1, 1, datetime('now') FROM repositories;
+    SELECT id, 'rules', 1, 2, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'documentation', 0, 1, datetime('now') FROM repositories;
@@ -1684,7 +1685,8 @@ pub struct NativeScan {
     /// Of those, data artifacts.
     pub artifact_files: usize,
     /// The hits the scan found: a credential shape for the secrets module, a matched
-    /// advisory for the dependencies module.
+    /// advisory for the dependencies module, and a rule match the base commit did not
+    /// already hold for the rules module.
     pub findings: usize,
     /// Hits the store did not already hold.
     pub new_findings: usize,
@@ -1704,13 +1706,15 @@ pub struct NativeFinding {
     pub line_start: usize,
     /// Last line of the hit, 1-based.
     pub line_end: usize,
-    /// The module's identifier for the hit: the masked value for a credential shape, and
-    /// `package@version` for a dependency advisory.
+    /// The module's identifier for the hit: the masked value for a credential shape,
+    /// `package@version` for a dependency advisory, and the catalog check a matched rule
+    /// maps to for a rule match.
     pub identifier: String,
     /// How bad the hit is: the rule's severity, or the advisory's.
     pub severity: String,
-    /// How sure the hit is: the rule's confidence for a credential shape, and `high` for
-    /// an advisory matched exactly against a fresh cache.
+    /// How sure the hit is: the rule's confidence for a credential shape, `high` for an
+    /// advisory matched exactly against a fresh cache, and the rule's own confidence —
+    /// never `high` — for a rule match.
     pub confidence: String,
     /// The key the store deduplicated it by.
     pub deduplication_key: String,
@@ -4874,6 +4878,10 @@ impl Database {
     /// The dependencies module reads the change's manifest and lockfile deltas and
     /// consults the engine's own advisory cache ([`Self::run_dependencies`]).
     ///
+    /// The rules module matches its catalog against the change's committed source and
+    /// reports only the matches the base commit did not already hold, judging the check
+    /// each rule maps to ([`Self::run_rules`]).
+    ///
     /// The order is findings, then the result, then the judgement. A store failure
     /// part-way therefore never leaves a `completed` module with no finding behind it:
     /// the run reports the error and the module keeps the result it had.
@@ -4896,6 +4904,7 @@ impl Database {
                 match result.module {
                     ModuleId::Secrets => self.run_secrets(&stored, &head)?,
                     ModuleId::Dependencies => self.run_dependencies(&stored, &head)?,
+                    ModuleId::Rules => self.run_rules(&stored, &head)?,
                     // Every module whose analyzer this build ships is handled above;
                     // a module without one never reaches this arm.
                     _ => NativeAnalysisRun {
@@ -5299,6 +5308,221 @@ impl Database {
             module,
             commit: scan.commit().to_owned(),
             scan: Some(scan_report(hits.len(), new_findings)),
+            findings,
+        })
+    }
+
+    /// Scan one candidate's change at `head` with the rules module and record what it
+    /// found.
+    ///
+    /// The statuses are the module's own (S7):
+    ///
+    /// - `unsupported` when the change adds or changes no source in a language the rule
+    ///   set covers, with the languages it did hold named in the reason (D4), and when the
+    ///   covered source it holds cannot be read at the head commit or at the base commit —
+    ///   a match with no readable baseline establishes nothing the predicate asks for.
+    ///   Nothing is judged, so the checks the module owns stay unreviewed;
+    /// - `failed` only for a real read error — the committed tree — quoted in the reason;
+    /// - `completed` otherwise, with the counts it read.
+    ///
+    /// A rule match the base commit's version of the same file did not already hold
+    /// becomes a `proposed` finding through the same record path the secrets module uses,
+    /// stating its rule, the one check that rule maps to, its path and line range, the
+    /// fragments it matched and the baseline that made it a finding. The check that rule
+    /// maps to is then judged `failed`; a check whose rules this run evaluated and which
+    /// introduced no match is judged `passed`, with the pre-existing matches stated in the
+    /// module's reason; a check with no rule for the languages this change holds records no
+    /// judgement at all, so its coverage stays `unreviewed` instead of passing by silence
+    /// (D1).
+    ///
+    /// A `failed` judgement rests on a finding exactly as the other modules' do: on one of
+    /// this module's own that this scan re-found at the commit being judged and this
+    /// candidate still holds open ([`FailedSupport::re_found_scan`]), offered as the keys
+    /// of that check's own matches. A check whose every match is already closed is not
+    /// judged, and the reason says so.
+    fn run_rules(&mut self, candidate: &Candidate, head: &str) -> Result<NativeAnalysisRun, Error> {
+        let definition = native::module(ModuleId::Rules);
+        let scan = match native::rules::scan_change(
+            self.repository.common_dir(),
+            &candidate.base_commit,
+            head,
+        ) {
+            Ok(scan) => scan,
+            Err(error) => {
+                // A Git failure is the one real error this module can hit: the pinned
+                // commit cannot be resolved, the delta cannot be attributed, or the
+                // committed blobs cannot be read. Nothing about the change is claimed.
+                let module = self.record_analysis_result(
+                    ModuleId::Rules.as_str(),
+                    ModuleStatus::Failed.as_str(),
+                    Some(&format!("the committed-tree reader failed: {error}")),
+                )?;
+                return Ok(NativeAnalysisRun {
+                    module,
+                    commit: head.to_owned(),
+                    scan: None,
+                    findings: Vec::new(),
+                });
+            }
+        };
+        // Every file this module reads is source, so the shared scan shape reports the
+        // same number twice and a zero in the other two.
+        let scan_report = |findings: usize, new_findings: usize| NativeScan {
+            files_read: scan.files().len(),
+            source_files: scan.files().len(),
+            config_files: 0,
+            artifact_files: 0,
+            findings,
+            new_findings,
+        };
+        if scan.files().is_empty() {
+            // D4: no source in a covered language, so no rule read anything. That is a
+            // statement, not a failure, and no judgement is recorded.
+            let reason = scan.unsupported_reason();
+            let module = self.record_analysis_result(
+                ModuleId::Rules.as_str(),
+                ModuleStatus::Unsupported.as_str(),
+                Some(&reason),
+            )?;
+            return Ok(NativeAnalysisRun {
+                module,
+                commit: scan.commit().to_owned(),
+                scan: Some(scan_report(0, 0)),
+                findings: Vec::new(),
+            });
+        }
+        let mut findings = Vec::with_capacity(scan.hits().len());
+        let mut new_findings = 0;
+        // The keys each check's own matches produced, so a `failed` judgement can only
+        // rest on the hits of the check it judges.
+        let mut keys_by_check: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+        for hit in scan.hits() {
+            let key = hit.deduplication_key();
+            keys_by_check
+                .entry(hit.rule.check)
+                .or_default()
+                .push(key.clone());
+            let existing =
+                finding_by_key(&self.connection, self.repository.id, &candidate.id, &key)?;
+            let created = existing.is_none();
+            if created {
+                let title = hit.title();
+                let detail = hit.detail(definition.version(), scan.base(), scan.commit());
+                let recorded = self.record_finding(&NewFinding {
+                    candidate: &candidate.id,
+                    deduplication_key: &key,
+                    state: "open",
+                    first_seen_commit: scan.commit(),
+                    evidence_fingerprint: "",
+                    title: &title,
+                    detail: &detail,
+                    symbols: &[],
+                })?;
+                // The fingerprint is the store's own, bound to the identifier it
+                // minted, so a reviewer can echo it but cannot compute it.
+                let fingerprint = finding_fingerprint(&recorded.id, recorded.revision, "open", &[]);
+                self.connection.execute(
+                    "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
+                    params![fingerprint, recorded.id],
+                )?;
+                new_findings += 1;
+            }
+            findings.push(NativeFinding {
+                rule: hit.rule_id().to_owned(),
+                path: hit.path.clone(),
+                line_start: hit.line_start,
+                line_end: hit.line_end,
+                identifier: hit.check().to_owned(),
+                severity: hit.rule.severity.to_owned(),
+                confidence: hit.rule.confidence.to_owned(),
+                deduplication_key: key,
+                new: created,
+            });
+        }
+        // The checks this run can judge are the ones whose rule read a language this
+        // change holds. A check nothing had a rule for is not judged, so it stays
+        // unreviewed instead of passing by silence.
+        let evaluated = scan.evaluated_checks();
+        let mut judgements = Vec::with_capacity(evaluated.len());
+        let mut unjudged: Vec<&'static str> = Vec::new();
+        for check in evaluated.iter().copied() {
+            let keys = keys_by_check.get(check).cloned().unwrap_or_default();
+            let outcome = if keys.is_empty() {
+                Outcome::Passed
+            } else {
+                Outcome::Failed
+            };
+            let support = FailedSupport::re_found_scan(check, &keys);
+            let rests_on_finding = outcome != Outcome::Failed
+                || self.failure_rests_on_finding(&candidate.id, scan.commit(), support)?;
+            if !rests_on_finding {
+                unjudged.push(check);
+                continue;
+            }
+            judgements.push(ModuleJudgement {
+                check: check.to_owned(),
+                outcome,
+                evidence: vec!["source-to-sink".to_owned()],
+                reason: None,
+                missing: None,
+            });
+        }
+        let mut reason = scan.summary(new_findings);
+        reason.push_str(&format!(
+            "; judged {} of {} check(s)",
+            judgements.len(),
+            definition.checks().len()
+        ));
+        let no_rule: Vec<&str> = definition
+            .checks()
+            .iter()
+            .copied()
+            .filter(|check| !evaluated.contains(check))
+            .collect();
+        if !no_rule.is_empty() {
+            reason.push_str(&format!(
+                "; {} check(s) unreviewed, with no rule for the languages this change holds: {}",
+                no_rule.len(),
+                no_rule.join(", ")
+            ));
+        }
+        if !unjudged.is_empty() {
+            reason.push_str(&format!(
+                "; {} check(s) unreviewed, because every match this run found is already recorded as a finding the candidate no longer holds open: {}",
+                unjudged.len(),
+                unjudged.join(", ")
+            ));
+        }
+        let mut module = self.record_analysis_result(
+            ModuleId::Rules.as_str(),
+            ModuleStatus::Completed.as_str(),
+            Some(&reason),
+        )?;
+        for judgement in &judgements {
+            let keys = keys_by_check
+                .get(judgement.check.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
+            self.record_native_coverage(
+                &candidate.id,
+                &judgement.check,
+                scan.commit(),
+                CoverageSubmission {
+                    outcome: judgement.outcome.as_str(),
+                    evidence: &evidence,
+                    reason: None,
+                    missing: None,
+                    historical: false,
+                },
+                &keys,
+            )?;
+        }
+        module.judgements = judgements;
+        Ok(NativeAnalysisRun {
+            module,
+            commit: scan.commit().to_owned(),
+            scan: Some(scan_report(scan.hits().len(), new_findings)),
             findings,
         })
     }

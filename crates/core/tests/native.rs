@@ -136,14 +136,21 @@ fn the_status_set_is_exactly_the_five_the_field_states() {
 
 #[test]
 fn a_module_with_no_analyzer_reports_unsupported_and_names_itself() {
-    let rules = module(ModuleId::Rules);
-    let computed = result(rules, &unrecorded(rules));
+    let documentation = module(ModuleId::Documentation);
+    // A person enabled a module this build ships no analyzer for, so it cannot answer.
+    let enabled = ModuleState {
+        enabled: true,
+        version: documentation.version(),
+        last_status: None,
+        last_reason: None,
+    };
+    let computed = result(documentation, &enabled);
     assert_eq!(computed.status, ModuleStatus::Unsupported);
     assert!(computed.enabled);
-    assert_eq!(computed.version, rules.version());
+    assert_eq!(computed.version, documentation.version());
     let reason = computed.reason.expect("an unsupported module states why");
     assert!(reason.contains("no analyzer"), "{reason}");
-    assert!(reason.contains("rules"), "{reason}");
+    assert!(reason.contains("documentation"), "{reason}");
     assert!(
         computed.judgements.is_empty(),
         "a module with no analyzer produces no judgement"
@@ -1602,4 +1609,280 @@ fn a_package_block_is_read_between_markers_only_and_an_undecodable_field_is_refu
             file.name()
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The rules module: S7's catalog, the languages it covers and the precedence
+// that keeps one span one finding.
+// ---------------------------------------------------------------------------
+
+use reviewgraph_core::native::rules::{
+    Language, READS as RULES_READS, RULES as RULE_CATALOG, RuleHit, language_name,
+    scan_file as scan_rules,
+};
+
+/// Every check the module owns, and how many languages its rules cover it in.
+const OWNED_CHECKS: &[&str] = &[
+    "security/command_injection",
+    "security/input_validation",
+    "security/path_traversal",
+    "security/sql_injection",
+    "security/ssrf",
+    "security/unsafe_deserialization",
+    "security/xss",
+];
+
+#[test]
+fn the_rule_catalog_is_fixed_ordered_and_maps_each_rule_to_one_owned_check() {
+    let definition = module(ModuleId::Rules);
+    assert!(definition.has_analyzer());
+    assert_eq!(
+        definition.version(),
+        reviewgraph_core::native::rules::RULE_SET_VERSION,
+        "the rule set's version is the module's own (D7)"
+    );
+    assert_eq!(
+        definition.checks(),
+        OWNED_CHECKS,
+        "the module owns exactly the checks T4 names"
+    );
+
+    let mut ids: Vec<&str> = Vec::new();
+    for rule in RULE_CATALOG {
+        assert!(
+            ids.iter().all(|id| *id != rule.id),
+            "`{}` is stated once",
+            rule.id
+        );
+        ids.push(rule.id);
+        assert!(
+            rule.id.starts_with("rules/"),
+            "`{}` is a stable rule id",
+            rule.id
+        );
+        assert!(
+            OWNED_CHECKS.contains(&rule.check),
+            "`{}` maps to `{}`, which the module owns",
+            rule.id,
+            rule.check
+        );
+        assert!(
+            !rule.shapes.is_empty() && rule.shapes.iter().all(|shape| !shape.is_empty()),
+            "`{}` states the shape it matches",
+            rule.id
+        );
+        assert!(
+            rule.confidence != "high",
+            "`{}` claims no high confidence: a match is a shape, not a proof",
+            rule.id
+        );
+    }
+    // The order decides the precedence, so it is stated mechanically: by the check's
+    // position in the module's own list, then by rule id.
+    let mut sorted = RULE_CATALOG.to_vec();
+    sorted.sort_by_key(|rule| {
+        (
+            OWNED_CHECKS
+                .iter()
+                .position(|check| *check == rule.check)
+                .expect("every rule maps to an owned check"),
+            rule.id,
+        )
+    });
+    assert_eq!(
+        sorted.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+        RULE_CATALOG.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+        "the catalog is listed in its documented precedence order"
+    );
+
+    // Every check has a TypeScript/JavaScript rule, so a covered TypeScript change is
+    // judged for all of them, and the Rust rules cover a stated subset.
+    for check in OWNED_CHECKS {
+        assert!(
+            RULE_CATALOG
+                .iter()
+                .any(|rule| rule.check == *check && rule.reads(Language::TypeScript)),
+            "`{check}` has a TypeScript rule"
+        );
+        assert!(
+            RULE_CATALOG
+                .iter()
+                .any(|rule| rule.check == *check && rule.reads(Language::JavaScript)),
+            "`{check}` has a JavaScript rule"
+        );
+    }
+    let rust: Vec<&str> = OWNED_CHECKS
+        .iter()
+        .copied()
+        .filter(|check| {
+            RULE_CATALOG
+                .iter()
+                .any(|rule| rule.check == *check && rule.reads(Language::Rust))
+        })
+        .collect();
+    assert_eq!(
+        rust,
+        [
+            "security/command_injection",
+            "security/path_traversal",
+            "security/sql_injection",
+            "security/unsafe_deserialization",
+        ],
+        "the Rust rules cover these checks and no others, so the rest stay unreviewed"
+    );
+}
+
+#[test]
+fn the_rule_set_covers_typescript_javascript_and_rust_and_names_the_languages_it_does_not() {
+    for (path, expected) in [
+        ("lib.ts", Some(Language::TypeScript)),
+        ("src/deep/module.tsx", Some(Language::TypeScript)),
+        ("esm/index.mts", Some(Language::TypeScript)),
+        ("cjs/index.cts", Some(Language::TypeScript)),
+        ("lib.js", Some(Language::JavaScript)),
+        ("src/App.jsx", Some(Language::JavaScript)),
+        ("esm/index.mjs", Some(Language::JavaScript)),
+        ("cjs/index.cjs", Some(Language::JavaScript)),
+        ("crates/core/src/lib.rs", Some(Language::Rust)),
+        ("LIB.TS", Some(Language::TypeScript)),
+        ("app.py", None),
+        ("main.go", None),
+        ("README.md", None),
+        ("config/settings.yaml", None),
+        ("db/schema.sql", None),
+    ] {
+        assert_eq!(
+            Language::of_path(path),
+            expected,
+            "`{path}` is read as {expected:?}"
+        );
+        // The read the judgement declares covers every path the scan reads.
+        assert!(
+            Language::of_path(path).is_none()
+                || reviewgraph_core::native::ModuleRead::Source.matches(path),
+            "`{path}` is a source file, so the declared read covers it"
+        );
+    }
+    for (path, expected) in [
+        ("app.py", "python"),
+        ("main.go", "go"),
+        ("lib.rb", "ruby"),
+        ("src/lib.rs", "rust"),
+        ("lib.ts", "typescript"),
+        ("esm/index.mjs", "javascript"),
+        ("weird.xyz", "xyz"),
+    ] {
+        assert_eq!(language_name(path), expected, "`{path}` is named");
+    }
+    assert_eq!(
+        module(ModuleId::Rules).reads(),
+        RULES_READS,
+        "the registry names the module's own declaration"
+    );
+    assert_eq!(
+        RULES_READS,
+        [reviewgraph_core::native::ModuleRead::Source],
+        "the rules module reads source code and nothing else"
+    );
+}
+
+#[test]
+fn a_rule_matches_its_documented_shape_and_not_a_safe_call_of_the_same_sink() {
+    let interpolated = "db.query(`SELECT * FROM users WHERE id = ${id}`);\n";
+    let constant = "db.query(\"SELECT * FROM users WHERE id = ?\", [id]);\n";
+    let hits = scan_rules("query.ts", Language::TypeScript, interpolated);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.rule_id(), hit.check(), hit.line_start, hit.line_end))
+            .collect::<Vec<_>>(),
+        [(
+            "rules/js/sql_injection/interpolated_query",
+            "security/sql_injection",
+            1,
+            1
+        )]
+    );
+    assert_eq!(
+        hits[0].matched, "query( and ${",
+        "the hit states the fragments it matched, not the line"
+    );
+    assert!(
+        scan_rules("query.ts", Language::TypeScript, constant).is_empty(),
+        "a parameterized query of the same sink is not the shape"
+    );
+    // A shape is one line: a sink and its interpolation on different lines is not a
+    // match, and the module states exactly that much.
+    assert!(
+        scan_rules(
+            "query.ts",
+            Language::TypeScript,
+            "const sql = `SELECT ${id}`;\ndb.query(sql);\n"
+        )
+        .is_empty(),
+        "the shape is matched within one line"
+    );
+    // The rules of one language only: a Rust rule never reads a TypeScript file.
+    assert!(scan_rules("lib.rs", Language::Rust, interpolated).is_empty());
+}
+
+#[test]
+fn one_line_two_rules_is_one_hit_that_states_the_rule_the_precedence_passed_over() {
+    let line = "const limit = Number(req.query.limit); const rows = db.query(`SELECT * FROM t LIMIT ${limit}`);\n";
+    let hits = scan_rules("query.ts", Language::TypeScript, line);
+    assert_eq!(hits.len(), 1, "one span is one hit: {hits:?}");
+    let hit: &RuleHit = &hits[0];
+    assert_eq!(
+        hit.rule_id(),
+        "rules/js/input_validation/unvalidated_request_value",
+        "the earlier rule in catalog order wins"
+    );
+    assert_eq!(
+        hit.also_matched,
+        ["rules/js/sql_injection/interpolated_query"],
+        "the hit states the rule the precedence passed over"
+    );
+    assert_eq!(
+        hit.check(),
+        "security/input_validation",
+        "the minted hit maps to the winning rule's check"
+    );
+}
+
+#[test]
+fn a_rule_hit_states_the_baseline_that_made_it_a_finding_and_what_a_match_is() {
+    let hit = scan_rules(
+        "query.ts",
+        Language::TypeScript,
+        "db.query(`SELECT ${id}`);\n",
+    )
+    .pop()
+    .expect("the shape matches");
+    assert_eq!(
+        hit.deduplication_key(),
+        "native:rules:rules/js/sql_injection/interpolated_query:query.ts:1-1"
+    );
+    assert_eq!(
+        hit.title(),
+        "rules/js/sql_injection/interpolated_query: query.ts:1"
+    );
+    let detail = hit.detail(2, "base-commit", "head-commit");
+    for line in [
+        "origin: native",
+        "module: rules version 2",
+        "rule_set: 2",
+        "rule: rules/js/sql_injection/interpolated_query",
+        "check: security/sql_injection",
+        "path: query.ts",
+        "lines: 1-1",
+        "language: typescript",
+        "matched: query( and ${",
+        "baseline: absent at the base commit base-commit, so this match is introduced at head-commit",
+        "note: a rule match states the shape is present, not that the value is untrusted, unsanitized or reachable",
+    ] {
+        assert!(detail.contains(line), "`{detail}` carries `{line}`");
+    }
+    assert!(
+        !detail.contains("const") && !detail.contains("SELECT"),
+        "the finding carries no text of the line: {detail}"
+    );
 }

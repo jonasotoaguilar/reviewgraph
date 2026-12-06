@@ -4,9 +4,9 @@
 //! A module is analysis the engine performs itself, without a model (FR-15). This
 //! module owns the lifecycle half of that — which modules exist, which one a person has
 //! to ask for, which version each one is, and what status a module reports — and the
-//! analysis the engine ships: the secrets module ([`secrets`]) and the dependencies
-//! module ([`dependencies`]). The rules, documentation and tests modules have no
-//! analyzer yet; nothing here writes the store.
+//! analysis the engine ships: the secrets module ([`secrets`]), the dependencies
+//! module ([`dependencies`]) and the rules module ([`rules`]). The documentation and
+//! tests modules have no analyzer yet; nothing here writes the store.
 //!
 //! Three rules are structural rather than conventional:
 //!
@@ -33,11 +33,12 @@ use crate::paths::{PathKind, is_source_code, path_kinds};
 ///
 /// **How the declaration is made.** A module declares its reads by filling in the
 /// `reads` field of its [`ModuleDefinition`] in this file, next to the analyzer that
-/// performs them: [`SECRETS`] declares [`secrets::READS`] and [`DEPENDENCIES`] declares
-/// [`dependencies::READS`], and a module whose analyzer this build does not ship yet
-/// declares none (W8b declares its own there). The declaration is a promise about the
-/// module's analyzer, so a test pins it against the analyzer's own file classifier
-/// ([`secrets::file_kind`], [`dependencies::file_of`]).
+/// performs them: [`SECRETS`] declares [`secrets::READS`], [`DEPENDENCIES`] declares
+/// [`dependencies::READS`] and [`RULES`] declares [`rules::READS`], and a module whose
+/// analyzer this build does not ship yet declares none. The declaration is a promise
+/// about the module's analyzer, so a test pins it against the analyzer's own file
+/// classifier ([`secrets::file_kind`], [`dependencies::file_of`],
+/// [`rules::Language::of_path`]).
 ///
 /// **What uses it.** The store records one dependency per declared read on every
 /// judgement the module makes, so a change to any of those classes stales the coverage
@@ -273,9 +274,9 @@ const DEPENDENCIES: ModuleDefinition = ModuleDefinition {
 
 const RULES: ModuleDefinition = ModuleDefinition {
     id: ModuleId::Rules,
-    version: 1,
+    version: rules::RULE_SET_VERSION,
     enabled_by_default: true,
-    has_analyzer: false,
+    has_analyzer: true,
     checks: &[
         "security/command_injection",
         "security/input_validation",
@@ -285,7 +286,7 @@ const RULES: ModuleDefinition = ModuleDefinition {
         "security/unsafe_deserialization",
         "security/xss",
     ],
-    reads: &[],
+    reads: rules::READS,
 };
 
 const DOCUMENTATION: ModuleDefinition = ModuleDefinition {
@@ -3174,5 +3175,878 @@ pub mod dependencies {
                 Ok(Value::Number)
             }
         }
+    }
+}
+
+/// The rules module of FR-15 (S7): a small native rule catalog over the change's
+/// committed source, with the before/after baseline the field requires.
+///
+/// **What it is.** A rule is a documented shape: a small set of literal fragments that
+/// must all appear on one line of the file. A rule that matches says *the shape is
+/// here*; it never says a defect is proven. The value may be a constant, already
+/// sanitized, or unreachable, and nothing here follows a value from where it enters the
+/// program to the sink it reaches — that would be taint analysis, and it is not what
+/// this module claims. So every hit is reported as a match, with the fragments it
+/// matched, and it is published `proposed` (D2): a reader, or a challenge, decides
+/// whether it is a defect (S12).
+///
+/// **What it covers.** The two languages the corpus this project reviews is written in
+/// — TypeScript and JavaScript, by the repository's one source classifier — plus Rust,
+/// and nothing else. A source file of another language is named in the result's reason
+/// with its language and never read; a change that holds no covered source is
+/// `unsupported` with the languages it did hold named (D4). A mix runs on the covered
+/// files and states the uncovered ones, so a partial scan is visible, never silent.
+///
+/// **The before/after baseline (S7).** A finding is minted only when a rule matches at
+/// the head commit's version of a file the change added or modified *and* the same rule
+/// matched nowhere in the base commit's version of that same file. A rule that matches
+/// at both ends is the pre-existing state: the module reports what the change did, so
+/// the base match is counted and stated in the reason and never published as a finding.
+/// A match only at the base, a deleted file, and a file that is not covered source are
+/// not findings either.
+///
+/// **One span is one finding.** Two rules can match the same line — a coerced request
+/// value reaching a query matches both the `input_validation` and the `sql_injection`
+/// rule. Exactly one finding is minted for the span: the rule listed first in
+/// [`RULES`] wins, [`RULES`] is ordered by the check's position in the module's `checks`
+/// list and then by rule id, and the finding states the rule the precedence passed over
+/// ([`RuleHit::detail`]). That keeps the store's deduplication key, which binds a rule
+/// to a place, from recording one line twice.
+///
+/// **Versioning.** [`RULE_SET_VERSION`] is the module's own version, so any change to
+/// the rule set, the covered languages or the baseline rule re-judges: a judgement made
+/// under an earlier set is stale (D7).
+pub mod rules {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use crate::Error;
+    use crate::git::{DeltaChange, read_commit_delta, read_committed_files};
+    use crate::native::ModuleRead;
+
+    /// The version of the rule set this module ships.
+    ///
+    /// It is the module's own version ([`super::ModuleDefinition::version`]), and it
+    /// covers everything that decides a judgement: the catalog, the languages it reads,
+    /// the sources of the checks it maps to and the baseline rule. It moved to two when
+    /// the analyzer shipped — an earlier store's `rules` result was recorded by a build
+    /// that read no source at all — so a judgement made under one describes less than
+    /// what this build reads (D7).
+    pub const RULE_SET_VERSION: u32 = 2;
+
+    /// The file classes this module reads, declared once for the registry.
+    ///
+    /// The rule catalog is a scan of source code and nothing else, so this is the one
+    /// class the judgement depends on: a source file the change moves after the judged
+    /// commit stales the unit and the module ([`ModuleRead`] states the mechanism).
+    pub const READS: &[ModuleRead] = &[ModuleRead::Source];
+
+    /// One language the rule set covers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Language {
+        /// `*.ts`, `*.tsx`, `*.mts`, `*.cts`.
+        TypeScript,
+        /// `*.js`, `*.jsx`, `*.mjs`, `*.cjs`.
+        JavaScript,
+        /// `*.rs`.
+        Rust,
+    }
+
+    impl Language {
+        /// Every language the rule set covers, in reporting order.
+        pub const ALL: [Language; 3] = [Language::TypeScript, Language::JavaScript, Language::Rust];
+
+        /// The stable name a reason and a finding use.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Language::TypeScript => "typescript",
+                Language::JavaScript => "javascript",
+                Language::Rust => "rust",
+            }
+        }
+
+        /// The language `path` is written in, or `None` when the rule set covers none of
+        /// its kind.
+        ///
+        /// The match is on the extension the repository's one source classifier reads,
+        /// case-insensitively, so this and `is_source_code` cannot disagree about which
+        /// files are source: a path this answers for is source, and a source path of
+        /// another language answers `None` and is therefore reported as uncovered rather
+        /// than read.
+        pub fn of_path(path: &str) -> Option<Language> {
+            let extension = extension(path);
+            let names = |extensions: &[&str]| {
+                extensions
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            };
+            if names(&["ts", "tsx", "mts", "cts"]) {
+                return Some(Language::TypeScript);
+            }
+            if names(&["js", "jsx", "mjs", "cjs"]) {
+                return Some(Language::JavaScript);
+            }
+            names(&["rs"]).then_some(Language::Rust)
+        }
+    }
+
+    /// The language names a reason states for a source file this rule set does not
+    /// cover.
+    ///
+    /// The table names every source extension the repository's classifier reads, so an
+    /// uncovered file is reported as `python` rather than as `py`. A path whose extension
+    /// is in no row is named by the extension itself, so nothing is reported without a
+    /// language.
+    const LANGUAGE_NAMES: &[(&str, &str)] = &[
+        ("py", "python"),
+        ("pyi", "python"),
+        ("go", "go"),
+        ("rb", "ruby"),
+        ("java", "java"),
+        ("kt", "kotlin"),
+        ("kts", "kotlin"),
+        ("c", "c"),
+        ("h", "c"),
+        ("cc", "c++"),
+        ("cpp", "c++"),
+        ("cxx", "c++"),
+        ("hpp", "c++"),
+        ("hh", "c++"),
+        ("cs", "csharp"),
+        ("swift", "swift"),
+        ("scala", "scala"),
+        ("php", "php"),
+        ("sh", "shell"),
+        ("bash", "shell"),
+        ("zsh", "shell"),
+        ("fish", "shell"),
+        ("lua", "lua"),
+        ("pl", "perl"),
+        ("pm", "perl"),
+        ("ex", "elixir"),
+        ("exs", "elixir"),
+        ("erl", "erlang"),
+        ("hrl", "erlang"),
+        ("hs", "haskell"),
+        ("ml", "ocaml"),
+        ("mli", "ocaml"),
+        ("clj", "clojure"),
+        ("cljs", "clojure"),
+        ("dart", "dart"),
+        ("vue", "vue"),
+        ("svelte", "svelte"),
+        ("sql", "sql"),
+        ("proto", "protobuf"),
+        ("graphql", "graphql"),
+        ("gql", "graphql"),
+        ("asm", "assembly"),
+        ("s", "assembly"),
+        ("zig", "zig"),
+        ("nim", "nim"),
+        ("r", "r"),
+        ("jl", "julia"),
+        ("groovy", "groovy"),
+        ("gradle", "groovy"),
+        ("cmake", "cmake"),
+        ("mk", "make"),
+        ("wat", "webassembly"),
+        ("ts", "typescript"),
+        ("tsx", "typescript"),
+        ("mts", "typescript"),
+        ("cts", "typescript"),
+        ("js", "javascript"),
+        ("jsx", "javascript"),
+        ("mjs", "javascript"),
+        ("cjs", "javascript"),
+        ("rs", "rust"),
+    ];
+
+    /// The name a reason states `path`'s language with: the language its extension
+    /// names, or the extension itself when the table has no row for it.
+    pub fn language_name(path: &str) -> &str {
+        let extension = extension(path);
+        match LANGUAGE_NAMES
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(extension))
+        {
+            Some((_, language)) => language,
+            None => extension,
+        }
+    }
+
+    /// The extension of `path`, as written, empty when it has none.
+    fn extension(path: &str) -> &str {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        name.rsplit_once('.')
+            .map(|(_, extension)| extension)
+            .unwrap_or_default()
+    }
+
+    /// One rule of the catalog.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Rule {
+        /// The stable identifier a finding names this rule with.
+        pub id: &'static str,
+        /// The one catalog check this rule maps to.
+        pub check: &'static str,
+        /// The languages this rule reads.
+        pub languages: &'static [Language],
+        /// What the rule matches, in the words a finding's detail uses.
+        pub description: &'static str,
+        /// How bad a match is when it is a defect: `critical`, `high` or `medium`.
+        pub severity: &'static str,
+        /// How likely a match is to be the defect it names: `medium` or `low`. No rule
+        /// claims `high`, because a match is a shape and not a proof.
+        pub confidence: &'static str,
+        /// The shapes the rule matches, each a set of literal fragments that must all
+        /// appear on one line.
+        pub shapes: &'static [&'static [&'static str]],
+    }
+
+    impl Rule {
+        /// Whether this rule reads `language`.
+        pub fn reads(&self, language: Language) -> bool {
+            self.languages.contains(&language)
+        }
+
+        /// Whether any documented shape of this rule matches `line`.
+        pub fn matches(&self, line: &str) -> Option<&'static [&'static str]> {
+            self.shapes
+                .iter()
+                .find(|shape| shape.iter().all(|fragment| line.contains(fragment)))
+                .copied()
+        }
+    }
+
+    static RULE_JS_COMMAND: Rule = Rule {
+        id: "rules/js/command_injection/dynamic_shell",
+        check: "security/command_injection",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a shell exec or spawn call whose command text is built by \
+                      interpolating a value into it",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[
+            &["exec(", "${"],
+            &["exec(", " + "],
+            &["execSync(", "${"],
+            &["spawn(", "${"],
+        ],
+    };
+
+    static RULE_RUST_COMMAND: Rule = Rule {
+        id: "rules/rust/command_injection/formatted_command",
+        check: "security/command_injection",
+        languages: &[Language::Rust],
+        description: "a process spawned with a command line built by `format!`, or a \
+                      shell invoked with a command string",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[
+            &["Command::new", "format!"],
+            &["Command::new(\"sh\")", "\"-c\""],
+        ],
+    };
+
+    static RULE_JS_INPUT_VALIDATION: Rule = Rule {
+        id: "rules/js/input_validation/unvalidated_request_value",
+        check: "security/input_validation",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a request field coerced with `Number`/`parseInt`, or cast with \
+                      `as`, instead of being validated",
+        severity: "medium",
+        confidence: "low",
+        shapes: &[
+            &["Number(", "req."],
+            &["parseInt(", "req."],
+            &["req.body", " as "],
+        ],
+    };
+
+    static RULE_JS_PATH: Rule = Rule {
+        id: "rules/js/path_traversal/request_path",
+        check: "security/path_traversal",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a file read whose path is built by joining or interpolating a \
+                      value into it",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[
+            &["readFile(", "path.join("],
+            &["readFile(", "${"],
+            &["sendFile(", "${"],
+            &["createReadStream(", "${"],
+        ],
+    };
+
+    static RULE_RUST_PATH: Rule = Rule {
+        id: "rules/rust/path_traversal/formatted_path",
+        check: "security/path_traversal",
+        languages: &[Language::Rust],
+        description: "a file or path opened from a path built by `format!`",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[&["File::open", "format!"], &["Path::new", "format!"]],
+    };
+
+    static RULE_JS_SQL: Rule = Rule {
+        id: "rules/js/sql_injection/interpolated_query",
+        check: "security/sql_injection",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a query call whose statement text is built by interpolating a \
+                      value into it",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[&["query(", "${"], &["query(", " + "], &["execute(", "${"]],
+    };
+
+    static RULE_RUST_SQL: Rule = Rule {
+        id: "rules/rust/sql_injection/formatted_query",
+        check: "security/sql_injection",
+        languages: &[Language::Rust],
+        description: "a query executed from a statement built by `format!`",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[&["query(", "format!"], &["execute(", "format!"]],
+    };
+
+    static RULE_JS_SSRF: Rule = Rule {
+        id: "rules/js/ssrf/request_url",
+        check: "security/ssrf",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "an HTTP client call whose URL is built by interpolating a \
+                      request value into it",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[
+            &["fetch(", "${"],
+            &["fetch(", "req."],
+            &["axios.get(", "${"],
+        ],
+    };
+
+    static RULE_JS_DESERIALIZE: Rule = Rule {
+        id: "rules/js/unsafe_deserialization/untrusted_parse",
+        check: "security/unsafe_deserialization",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a parse or unserialize call whose input is request data",
+        severity: "high",
+        confidence: "low",
+        shapes: &[
+            &["JSON.parse(", "req."],
+            &["JSON.parse(", "input"],
+            &["unserialize(", "req."],
+        ],
+    };
+
+    static RULE_RUST_DESERIALIZE: Rule = Rule {
+        id: "rules/rust/unsafe_deserialization/untrusted_deserialize",
+        check: "security/unsafe_deserialization",
+        languages: &[Language::Rust],
+        description: "a deserialization call over a byte slice or string",
+        severity: "high",
+        confidence: "low",
+        shapes: &[
+            &["serde_json::from_str"],
+            &["serde_json::from_slice"],
+            &["bincode::deserialize"],
+        ],
+    };
+
+    static RULE_JS_XSS: Rule = Rule {
+        id: "rules/js/xss/inner_html",
+        check: "security/xss",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "an HTML sink assigned a value, or a dynamic document write",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[
+            &["innerHTML", "="],
+            &["dangerouslySetInnerHTML"],
+            &["document.write(", "${"],
+        ],
+    };
+
+    /// The rule catalog this module ships.
+    ///
+    /// The order is the precedence (see the module docs): a rule is listed by the
+    /// position of its check in [`super::RULES`]'s `checks` field and then by rule id,
+    /// so two rules that match one span are told apart mechanically. Every rule maps to
+    /// exactly one of the checks the module owns, and every check the module owns has a
+    /// rule in at least one language — a check without a rule for the languages a change
+    /// holds is therefore unreviewed, never passed by silence (D1).
+    pub const RULES: &[Rule] = &[
+        RULE_JS_COMMAND,
+        RULE_RUST_COMMAND,
+        RULE_JS_INPUT_VALIDATION,
+        RULE_JS_PATH,
+        RULE_RUST_PATH,
+        RULE_JS_SQL,
+        RULE_RUST_SQL,
+        RULE_JS_SSRF,
+        RULE_JS_DESERIALIZE,
+        RULE_RUST_DESERIALIZE,
+        RULE_JS_XSS,
+    ];
+
+    /// One rule match in one file, with the fragments it matched and nothing of the
+    /// line's text.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RuleHit {
+        /// The rule that matched.
+        pub rule: &'static Rule,
+        /// Repository-relative path of the file the match is in.
+        pub path: String,
+        /// The language the file was read as.
+        pub language: Language,
+        /// First line of the match, 1-based.
+        pub line_start: usize,
+        /// Last line of the match, 1-based. A shape is matched within one line, so this
+        /// is the first line.
+        pub line_end: usize,
+        /// The fragments of the shape that matched, in the words the finding states.
+        pub matched: String,
+        /// The rules that matched the same span and are not minted, in catalog order.
+        /// The store deduplicates one span by one rule, so the precedence keeps them
+        /// out of the store and states them here instead.
+        pub also_matched: Vec<&'static str>,
+    }
+
+    impl RuleHit {
+        /// The stable rule identifier this match reports.
+        pub fn rule_id(&self) -> &'static str {
+            self.rule.id
+        }
+
+        /// The catalog check this match maps to.
+        pub fn check(&self) -> &'static str {
+            self.rule.check
+        }
+
+        /// The key the store deduplicates this finding by within one candidate.
+        ///
+        /// It binds the rule, the path and the line range, so a rescan at the same
+        /// commit names the same finding and a match that moves is a new one. It opens
+        /// with [`super::native_key_prefix`], which is what attributes the finding to
+        /// this module.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}{}:{}:{}-{}",
+                super::native_key_prefix(super::ModuleId::Rules),
+                self.rule.id,
+                self.path,
+                self.line_start,
+                self.line_end
+            )
+        }
+
+        /// The short title a report shows: the rule id, the path and the first line.
+        pub fn title(&self) -> String {
+            format!("{}: {}:{}", self.rule.id, self.path, self.line_start)
+        }
+
+        /// The stored detail: provenance, the rule, the check it maps to, the place, the
+        /// fragments that matched, the baseline that made it a finding, and what a match
+        /// does and does not say.
+        pub fn detail(&self, module_version: u32, base: &str, head: &str) -> String {
+            let mut detail = format!(
+                "origin: native\n\
+                 module: rules version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 rule: {}\n\
+                 check: {}\n\
+                 description: {}\n\
+                 path: {}\n\
+                 lines: {}-{}\n\
+                 language: {}\n\
+                 matched: {}\n\
+                 baseline: absent at the base commit {base}, so this match is introduced at {head}",
+                self.rule.id,
+                self.rule.check,
+                self.rule.description,
+                self.path,
+                self.line_start,
+                self.line_end,
+                self.language.name(),
+                self.matched,
+            );
+            if !self.also_matched.is_empty() {
+                detail.push_str(&format!("\nalso_matched: {}", self.also_matched.join(", ")));
+            }
+            detail.push_str(&format!(
+                "\nseverity: {}\n\
+                 confidence: {}\n\
+                 note: a rule match states the shape is present, not that the value is \
+                 untrusted, unsanitized or reachable",
+                self.rule.severity, self.rule.confidence,
+            ));
+            detail
+        }
+    }
+
+    /// One covered source file the scan read.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RuleFile {
+        /// Repository-relative path.
+        pub path: String,
+        /// The language it was read as.
+        pub language: Language,
+    }
+
+    /// One source file the change touched that no rule of the catalog reads.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UncoveredSource {
+        /// Repository-relative path.
+        pub path: String,
+        /// The language its extension names.
+        pub language: String,
+    }
+
+    /// What one committed change holds for the rules module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RuleScan {
+        commit: String,
+        base: String,
+        files: Vec<RuleFile>,
+        uncovered: Vec<UncoveredSource>,
+        unreadable: Vec<String>,
+        unbaselined: Vec<String>,
+        hits: Vec<RuleHit>,
+        pre_existing: usize,
+    }
+
+    impl RuleScan {
+        /// The full object id of the head commit the scan read.
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        /// The full object id of the base commit each file's baseline was read at.
+        pub fn base(&self) -> &str {
+            &self.base
+        }
+
+        /// The covered source files the scan read, in path order.
+        pub fn files(&self) -> &[RuleFile] {
+            &self.files
+        }
+
+        /// The source files the change touched that no rule of the catalog reads.
+        pub fn uncovered(&self) -> &[UncoveredSource] {
+            &self.uncovered
+        }
+
+        /// The covered source paths the commit carries no readable text for.
+        pub fn unreadable(&self) -> &[String] {
+            &self.unreadable
+        }
+
+        /// The covered source paths whose base-commit version carries no readable text.
+        ///
+        /// Nothing in such a file can be baselined, so no match in it becomes a finding:
+        /// the predicate requires that the same rule did not match the base version of
+        /// that file, and that cannot be established here. The path is stated rather than
+        /// read as "no match at the base".
+        pub fn unbaselined(&self) -> &[String] {
+            &self.unbaselined
+        }
+
+        /// The matches the base commit did not already hold, in path and line order.
+        /// Every one of them becomes a finding.
+        pub fn hits(&self) -> &[RuleHit] {
+            &self.hits
+        }
+
+        /// How many matches the base commit's version of the same file already held, and
+        /// which are therefore stated but never published.
+        pub fn pre_existing(&self) -> usize {
+            self.pre_existing
+        }
+
+        /// How many covered files were read as `language`.
+        pub fn count(&self, language: Language) -> usize {
+            self.files
+                .iter()
+                .filter(|file| file.language == language)
+                .count()
+        }
+
+        /// The checks this run could evaluate: every check the module owns whose catalog
+        /// rule reads a language this change holds, in the module's check order.
+        ///
+        /// A check whose rules this run did not evaluate records no judgement, so its
+        /// coverage stays `unreviewed` (D1). That is the module's rule for "matched
+        /// nothing": a check is judged `passed` only when a rule of it actually read this
+        /// change, and a match nothing had a rule for is never a pass.
+        pub fn evaluated_checks(&self) -> Vec<&'static str> {
+            let present: BTreeSet<Language> = self.files.iter().map(|file| file.language).collect();
+            super::module(super::ModuleId::Rules)
+                .checks()
+                .iter()
+                .copied()
+                .filter(|check| {
+                    RULES.iter().any(|rule| {
+                        rule.check == *check
+                            && rule
+                                .languages
+                                .iter()
+                                .any(|language| present.contains(language))
+                    })
+                })
+                .collect()
+        }
+
+        /// The reason a completed run states: what it read, both ends of the baseline,
+        /// what it found, and each shape of gap it left.
+        pub fn summary(&self, new_findings: usize) -> String {
+            let mut breakdown = Vec::new();
+            for language in Language::ALL {
+                let count = self.count(language);
+                if count > 0 {
+                    breakdown.push(format!("{count} {}", language.name()));
+                }
+            }
+            let mut summary = format!(
+                "scanned {} source file(s) ({}): {} rule match(es) introduced, {} pre-existing match(es) at the base, {new_findings} new finding(s)",
+                self.files.len(),
+                breakdown.join(", "),
+                self.hits.len(),
+                self.pre_existing,
+            );
+            if !self.uncovered.is_empty() {
+                summary.push_str(&format!(
+                    "; {} source file(s) in a language this rule set does not cover: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} covered source file(s) carry no readable text at the head commit: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", ")
+                ));
+            }
+            if !self.unbaselined.is_empty() {
+                summary.push_str(&format!(
+                    "; {} covered source file(s) carry no readable text at the base commit, so no match in them can be baselined or reported: {}",
+                    self.unbaselined.len(),
+                    self.unbaselined.join(", ")
+                ));
+            }
+            summary
+        }
+
+        /// The reason an `unsupported` run states: why no rule could read anything.
+        ///
+        /// A module that needs a file the commit does not carry, a language it does not
+        /// cover, or a base version it cannot read is `unsupported`, never `failed` (D4),
+        /// so this states every shape of "nothing to read" and names what the change did
+        /// hold.
+        pub fn unsupported_reason(&self) -> String {
+            let covers = format!(
+                "this rule set covers {} source",
+                Language::ALL
+                    .iter()
+                    .map(|language| language.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let mut gaps = Vec::new();
+            if !self.uncovered.is_empty() {
+                gaps.push(format!(
+                    "{} source file(s) in a language this rule set does not cover: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                gaps.push(format!(
+                    "{} covered source file(s) carry no readable text at the head commit: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", ")
+                ));
+            }
+            if !self.unbaselined.is_empty() {
+                gaps.push(format!(
+                    "{} covered source file(s) carry no readable text at the base commit, so no match in them can be baselined: {}",
+                    self.unbaselined.len(),
+                    self.unbaselined.join(", ")
+                ));
+            }
+            if gaps.is_empty() {
+                return format!(
+                    "the change adds or changes no source file: {covers}, and the delta holds none"
+                );
+            }
+            format!(
+                "the change gives this rule set no covered source it can read and baseline: {}; {covers}",
+                gaps.join("; ")
+            )
+        }
+    }
+
+    /// Match the catalog against one file's committed text.
+    ///
+    /// Every line is matched on its own: all fragments of a shape must appear on that
+    /// line, so a hit's range is that line. When several rules match one line, the one
+    /// listed first in [`RULES`] is minted and the rest are stated on its hit
+    /// ([`RuleHit::also_matched`]), which is the precedence the module documents.
+    pub fn scan_file(path: &str, language: Language, text: &str) -> Vec<RuleHit> {
+        let mut hits = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let number = index + 1;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let mut matched: Vec<(&'static Rule, &'static [&'static str])> = Vec::new();
+            for rule in RULES.iter().filter(|rule| rule.reads(language)) {
+                if let Some(shape) = rule.matches(line) {
+                    matched.push((rule, shape));
+                }
+            }
+            let Some(((rule, shape), others)) = matched.split_first() else {
+                continue;
+            };
+            hits.push(RuleHit {
+                rule,
+                path: path.to_owned(),
+                language,
+                line_start: number,
+                line_end: number,
+                matched: shape.join(" and "),
+                also_matched: others.iter().map(|(rule, _)| rule.id).collect(),
+            });
+        }
+        hits
+    }
+
+    /// Scan the source one committed change added or modified, at the pinned commit.
+    ///
+    /// The change is the committed delta of `base..head` — never worktree state — and
+    /// the text comes from [`read_committed_files`], the committed-tree reader. The
+    /// baseline is the base commit's version of the same file: a rule that matches
+    /// anywhere in it is pre-existing, so only a match the change introduced is kept. A
+    /// path the change deleted is not read. A renamed path is read at its head path and
+    /// its baseline at its base path, because Git's rename record does not say whether
+    /// the content changed too. Only a source path of a covered language is asked for; a
+    /// path the head commit does not carry as UTF-8 text is reported as unreadable, and a
+    /// changed path whose *base* version is not readable text is reported as unbaselined
+    /// ([`RuleScan::unbaselined`]) — nothing in it becomes a finding — instead of failing
+    /// the module (D4). A Git failure is an error: that is the one real failure the module
+    /// can hit.
+    pub fn scan_change(repo: &Path, base: &str, head: &str) -> Result<RuleScan, Error> {
+        let delta = read_commit_delta(repo, base, head)?;
+        let mut wanted: Vec<Wanted> = Vec::new();
+        let mut uncovered = Vec::new();
+        for file in delta.files() {
+            if matches!(file.change(), DeltaChange::Deleted) {
+                continue;
+            }
+            if !crate::paths::is_source_code(file.path()) {
+                continue;
+            }
+            let path = file.path().to_owned();
+            match Language::of_path(&path) {
+                Some(language) => wanted.push(Wanted {
+                    baseline: match file.change() {
+                        DeltaChange::Renamed => file.previous_path().map(str::to_owned),
+                        _ => Some(path.clone()),
+                    },
+                    // A file the change adds has no base version, so it needs none: a rule
+                    // that matches its head version is introduced by definition. Any
+                    // other change has a base version, and it decides the baseline.
+                    needs_baseline: !matches!(file.change(), DeltaChange::Added),
+                    path,
+                    language,
+                }),
+                None => uncovered.push(UncoveredSource {
+                    language: language_name(&path).to_owned(),
+                    path,
+                }),
+            }
+        }
+        let head_paths: Vec<String> = wanted.iter().map(|file| file.path.clone()).collect();
+        let base_paths: Vec<String> = wanted
+            .iter()
+            .filter_map(|file| file.baseline.clone())
+            .collect();
+        let committed = read_committed_files(repo, delta.head(), &head_paths)?;
+        let baseline = read_committed_files(repo, delta.base(), &base_paths)?;
+        let mut files = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut unbaselined = Vec::new();
+        let mut hits = Vec::new();
+        let mut pre_existing = 0;
+        for file in wanted {
+            let Some(text) = committed.files().get(&file.path) else {
+                unreadable.push(file.path);
+                continue;
+            };
+            let base_text = file
+                .baseline
+                .as_ref()
+                .and_then(|baseline_path| baseline.files().get(baseline_path));
+            if file.needs_baseline && base_text.is_none() {
+                // The predicate needs the base version to say this rule did not match it;
+                // an unreadable base version establishes nothing, so nothing in this file
+                // is reported instead of reading silence as a clean baseline.
+                unbaselined.push(file.path);
+                continue;
+            }
+            let already: BTreeSet<&'static str> = base_text
+                .map(|text| matched_rules(file.language, text))
+                .unwrap_or_default();
+            for hit in scan_file(&file.path, file.language, text) {
+                if already.contains(hit.rule.id) {
+                    pre_existing += 1;
+                } else {
+                    hits.push(hit);
+                }
+            }
+            files.push(RuleFile {
+                path: file.path,
+                language: file.language,
+            });
+        }
+        Ok(RuleScan {
+            commit: delta.head().to_owned(),
+            base: delta.base().to_owned(),
+            files,
+            uncovered,
+            unreadable,
+            unbaselined,
+            hits,
+            pre_existing,
+        })
+    }
+
+    /// One covered source file the scan reads, and the base version that decides its
+    /// baseline.
+    struct Wanted {
+        path: String,
+        baseline: Option<String>,
+        language: Language,
+        needs_baseline: bool,
+    }
+
+    /// Every rule of `language` that matches anywhere in `text`.
+    fn matched_rules(language: Language, text: &str) -> BTreeSet<&'static str> {
+        let mut matched = BTreeSet::new();
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            for rule in RULES.iter().filter(|rule| rule.reads(language)) {
+                if rule.matches(line).is_some() {
+                    matched.insert(rule.id);
+                }
+            }
+        }
+        matched
     }
 }

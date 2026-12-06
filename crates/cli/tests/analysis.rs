@@ -152,16 +152,15 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
         let enabled_by_default = matches!(id.as_str(), "secrets" | "dependencies" | "rules");
         assert_eq!(row["enabled"], json!(enabled_by_default), "{id}");
         assert_eq!(row["enabled_by_default"], json!(enabled_by_default), "{id}");
-        let version = if id == "secrets" {
-            4
-        } else if id == "dependencies" {
-            3
-        } else {
-            1
+        let version = match id.as_str() {
+            "secrets" => 4,
+            "dependencies" => 3,
+            "rules" => 2,
+            _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{id}");
         let reason = row["reason"].as_str().expect("a status states why");
-        if matches!(id.as_str(), "secrets" | "dependencies") {
+        if matches!(id.as_str(), "secrets" | "dependencies" | "rules") {
             // The build ships these analyzers; they have not run in this store yet.
             assert_eq!(row["status"], "unsupported", "{id}");
             assert!(reason.contains("has not run"), "{id}: {reason}");
@@ -340,12 +339,11 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
     for row in analysis {
         let module = row["module"].as_str().expect("module id");
         assert!(row["enabled_by_default"].is_boolean(), "{module}");
-        let version = if module == "secrets" {
-            4
-        } else if module == "dependencies" {
-            3
-        } else {
-            1
+        let version = match module {
+            "secrets" => 4,
+            "dependencies" => 3,
+            "rules" => 2,
+            _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{module}");
         assert!(
@@ -909,10 +907,14 @@ fn a_disabled_secrets_module_is_skipped_by_the_run_and_records_nothing() {
         &["coverage", "--candidate", &fixture.candidate, "--json"],
     );
     assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
-    assert_eq!(
-        envelope(&coverage)["data"]["units"],
-        json!([]),
-        "the checks stay unreviewed"
+    let coverage = envelope(&coverage);
+    assert!(
+        coverage["data"]["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .all(|unit| unit["check"] != "security/secret_exposure"),
+        "the disabled module's check stays unreviewed: {coverage}"
     );
     let closed = run(
         fixture.repo(),
@@ -978,7 +980,10 @@ fn close_reports_the_module_stale_after_its_scanned_configuration_changes() {
     );
     assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
     let coverage = envelope(&coverage);
-    assert_eq!(coverage["data"]["units"][0]["state"], "stale");
+    assert_eq!(
+        unit_of(&coverage, "security/secret_exposure")["state"],
+        "stale"
+    );
 
     let status = run(fixture.repo(), &["analysis", "status", "--json"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
@@ -1009,14 +1014,14 @@ fn close_reports_the_module_stale_after_its_scanned_configuration_changes() {
     );
     assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
     let closed_body = envelope(&closed);
-    assert_eq!(closed_body["data"]["coverage"][0]["state"], "stale");
+    let closed_unit = closed_unit_of(&closed_body, "security/secret_exposure");
+    assert_eq!(closed_unit["state"], "stale");
     assert!(
-        closed_body["data"]["coverage"][0]["stale_reason"]
+        closed_unit["stale_reason"]
             .as_str()
             .expect("a stale unit states why")
             .contains("configuration"),
-        "{}",
-        closed_body["data"]["coverage"][0]
+        "{closed_unit}"
     );
     let analysis = closed_body["data"]["analysis"]
         .as_array()
@@ -1065,7 +1070,10 @@ fn disabling_a_module_after_a_run_invalidates_the_judgement_it_made() {
         &["coverage", "--candidate", &fixture.candidate, "--json"],
     );
     assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
-    assert_eq!(envelope(&coverage)["data"]["units"][0]["state"], "current");
+    assert_eq!(
+        unit_of(&envelope(&coverage), "security/secret_exposure")["state"],
+        "current"
+    );
 
     let disabled = run(
         fixture.repo(),
@@ -1080,7 +1088,7 @@ fn disabling_a_module_after_a_run_invalidates_the_judgement_it_made() {
     );
     assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
     let coverage = envelope(&coverage);
-    let unit = &coverage["data"]["units"][0];
+    let unit = unit_of(&coverage, "security/secret_exposure");
     assert_eq!(
         unit["state"], "stale",
         "the judgement of a module that will not run again is not current: {unit}"
@@ -1113,7 +1121,8 @@ fn disabling_a_module_after_a_run_invalidates_the_judgement_it_made() {
     assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
     let closed_body = envelope(&closed);
     assert_eq!(
-        closed_body["data"]["coverage"][0]["state"], "stale",
+        closed_unit_of(&closed_body, "security/secret_exposure")["state"],
+        "stale",
         "the close report shows the unit stale instead of current"
     );
     let analysis = closed_body["data"]["analysis"]
@@ -1397,15 +1406,28 @@ fn two_candidates() -> TwoCandidates {
     }
 }
 
-/// The state and stale reason `coverage` reports for one candidate's single unit.
+/// The coverage unit a close report states for `check`.
+fn closed_unit_of<'a>(closed: &'a Value, check: &str) -> &'a Value {
+    closed["data"]["coverage"]
+        .as_array()
+        .and_then(|units| units.iter().find(|unit| unit["check"] == check))
+        .unwrap_or_else(|| panic!("`{check}` carries a unit: {closed}"))
+}
+
+/// The coverage unit `coverage` reports for `check`.
+fn unit_of<'a>(coverage: &'a Value, check: &str) -> &'a Value {
+    coverage["data"]["units"]
+        .as_array()
+        .and_then(|units| units.iter().find(|unit| unit["check"] == check))
+        .unwrap_or_else(|| panic!("`{check}` carries a unit: {coverage}"))
+}
+
+/// The state and stale reason `coverage` reports for one candidate's credential unit.
 fn coverage_state_of(repo: &Path, candidate: &str) -> (String, String) {
     let coverage = run(repo, &["coverage", "--candidate", candidate, "--json"]);
     assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
     let coverage = envelope(&coverage);
-    let unit = coverage["data"]["units"]
-        .as_array()
-        .and_then(|units| units.first())
-        .unwrap_or_else(|| panic!("`{candidate}` carries a unit: {coverage}"));
+    let unit = unit_of(&coverage, "security/secret_exposure");
     (
         unit["state"].as_str().unwrap_or_default().to_owned(),
         unit["stale_reason"].as_str().unwrap_or_default().to_owned(),
@@ -1647,7 +1669,7 @@ fn a_close_reads_its_own_unit_version_after_another_candidate_runs() {
         connection
             .execute(
                 "UPDATE coverage_units SET module_version = module_version - 1 \
-                 WHERE candidate_id = ?1",
+                 WHERE candidate_id = ?1 AND check_id = 'security/secret_exposure'",
                 [&fixture.a],
             )
             .expect("age one candidate's unit version"),
@@ -2103,4 +2125,101 @@ fn a_deeply_nested_cache_fails_the_module_instead_of_aborting() {
         "0",
         "nothing about the change is claimed from a cache nobody could read"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The rules module end to end: S7's rule match in the run report.
+// ---------------------------------------------------------------------------
+
+/// One TypeScript line the `security/sql_injection` rule matches.
+const INTERPOLATED_QUERY: &str = "export function find(req) { return db.query(`SELECT * FROM users WHERE id = ${req.query.id}`); }\n";
+
+/// A repository whose change adds one TypeScript file holding that line.
+fn rules_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    write(repo, "query.ts", INTERPOLATED_QUERY);
+    let head = commit(repo, "add a query");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn a_rule_match_is_reported_by_the_run_with_its_rule_check_path_and_lines() {
+    let fixture = rules_fixture();
+    let db = database(&fixture);
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(stderr(&executed), "");
+    let report = envelope(&executed);
+    assert_eq!(report["data"]["commit"], json!(fixture.head));
+    let rules = modules(&report)
+        .into_iter()
+        .find(|(id, _)| id == "rules")
+        .expect("the rules module is reported")
+        .1;
+    assert_eq!(rules["status"], "completed");
+    assert_eq!(rules["version"], 2);
+    assert_eq!(rules["scan"]["source_files"], 1);
+    assert_eq!(rules["findings"].as_array().map(Vec::len), Some(1));
+    let finding = &rules["findings"][0];
+    assert_eq!(finding["rule"], "rules/js/sql_injection/interpolated_query");
+    assert_eq!(finding["path"], "query.ts");
+    assert_eq!(finding["line_start"], 1);
+    assert_eq!(finding["line_end"], 1);
+    assert_eq!(finding["identifier"], "security/sql_injection");
+    assert_eq!(finding["new"], true);
+    assert!(
+        finding["deduplication_key"]
+            .as_str()
+            .expect("a finding states its key")
+            .starts_with("native:rules:"),
+        "the key attributes the finding to this module: {finding}"
+    );
+
+    // D2: the finding is stored `proposed`, so a later reconciliation cannot erase it
+    // by silence and it never skips the challenge.
+    assert_eq!(
+        store_count(
+            &db,
+            "SELECT verification_status FROM findings WHERE deduplication_key = \
+             'native:rules:rules/js/sql_injection/interpolated_query:query.ts:1-1'"
+        ),
+        "proposed"
+    );
+
+    let human = run(
+        fixture.repo(),
+        &["analysis", "run", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        "  rules enabled (default) version 2 status completed",
+        "    finding rules/js/sql_injection/interpolated_query query.ts:1-1 security/sql_injection",
+        "judged 7 of 7 check(s)",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
 }

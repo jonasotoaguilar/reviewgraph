@@ -1035,8 +1035,9 @@ fn a_disabled_module_reports_skipped_and_records_nothing() {
         database
             .coverage_state(&fixture.candidate.id)
             .expect("read the coverage units")
-            .is_empty(),
-        "the checks stay unreviewed"
+            .iter()
+            .all(|unit| unit.judgement.check != "security/secret_exposure"),
+        "the disabled module's check stays unreviewed"
     );
 }
 
@@ -1120,10 +1121,12 @@ fn a_rerun_at_the_same_commit_adds_no_finding_and_states_what_it_did() {
 /// Bytes that are not UTF-8 text, so the committed-tree reader cannot read the file.
 const NOT_TEXT: &[u8] = b"\x00\x01\x02binary\xff\xfe";
 
-/// One file a change commits: text, or raw bytes the module cannot read.
+/// One file a change commits: text, raw bytes the module cannot read, or the
+/// deletion of a path the base carried.
 enum Change<'a> {
     Text(&'a str, &'a str),
     Bytes(&'a str, &'a [u8]),
+    Deleted(&'a str),
 }
 
 fn write_bytes(repo: &Path, path: &str, contents: &[u8]) {
@@ -1142,6 +1145,10 @@ fn commit_changes(repo: &Path, changed: &[Change<'_>]) -> String {
             }
             Change::Bytes(path, contents) => {
                 write_bytes(repo, path, contents);
+                git(repo, &["add", "-f", "--", path]);
+            }
+            Change::Deleted(path) => {
+                fs::remove_file(repo.join(path)).expect("remove the fixture file");
                 git(repo, &["add", "-f", "--", path]);
             }
         }
@@ -2717,10 +2724,6 @@ fn a_change_with_no_dependency_file_reports_unsupported_and_names_what_it_reads(
     assert!(dependencies.findings.is_empty());
 }
 
-/// D: a lockfile this build cannot read states nothing about the change, so the module
-/// reports `unsupported` with the path named. Reading it as a lockfile with no packages
-/// would be a clean pass on a file nobody understood.
-#[test]
 #[test]
 fn an_unreadable_lockfile_states_the_reason_it_could_not_be_read() {
     // A refusal that names only the path leaves a person guessing which of the many
@@ -2759,6 +2762,10 @@ fn an_unreadable_lockfile_states_the_reason_it_could_not_be_read() {
     assert!(dependencies.findings.is_empty());
 }
 
+/// D: a lockfile this build cannot read states nothing about the change, so the module
+/// reports `unsupported` with the path named. Reading it as a lockfile with no packages
+/// would be a clean pass on a file nobody understood.
+#[test]
 fn a_lockfile_this_build_cannot_read_is_unsupported_and_never_a_clean_pass() {
     for (path, contents) in [
         ("Cargo.lock", ""),
@@ -3696,5 +3703,635 @@ fn a_javascript_lockfile_is_read_and_matched_the_same_way() {
         rows[0].2.contains("ecosystem: npm"),
         "the stored detail pins the ecosystem: {}",
         rows[0].2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The rules module: S7's rule matches, their before/after baseline and the
+// languages the rule set does not cover.
+// ---------------------------------------------------------------------------
+
+use reviewgraph_core::native::module;
+
+/// A line the `security/sql_injection` rule matches: a query built by interpolating a
+/// request field into the statement.
+const INTERPOLATED_QUERY: &str = "export function find(req) { return db.query(`SELECT * FROM users WHERE id = ${req.query.id}`); }\n";
+
+/// A line the `security/command_injection` rule matches: a shell command built by
+/// interpolating a request field into it.
+const INTERPOLATED_COMMAND: &str =
+    "export function run(req) { return exec(`ls ${req.query.dir}`); }\n";
+
+/// One line two rules match: the request field is coerced without validation (the
+/// `input_validation` rule) and the coerced value reaches a query (the `sql_injection`
+/// rule). The catalog order decides which one is minted.
+const TWO_RULES_ONE_LINE: &str = "const limit = Number(req.query.limit); const rows = db.query(`SELECT * FROM t LIMIT ${limit}`);\n";
+
+/// Rust source no rule of the catalog matches.
+const PLAIN_RUST: &str = "pub fn answer() -> u32 {\n    41 + 1\n}\n";
+
+/// The module-owned checks the rule set has a Rust rule for, in module order.
+const RUST_CHECKS: &[&str] = &[
+    "security/command_injection",
+    "security/path_traversal",
+    "security/sql_injection",
+    "security/unsafe_deserialization",
+];
+
+/// The module-owned checks a Rust-only change cannot judge: the catalog has no rule for
+/// them in that language.
+const RUST_UNJUDGED: &[&str] = &["security/input_validation", "security/ssrf", "security/xss"];
+
+/// The judgement one check holds, when the candidate holds one.
+fn judged_outcome(
+    database: &Database,
+    fixture: &Fixture,
+    check: &str,
+) -> Option<(String, CoverageState)> {
+    units_of(database, fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == check)
+        .map(|unit| {
+            (
+                unit.judgement
+                    .outcome
+                    .map(|outcome| outcome.as_str().to_owned())
+                    .unwrap_or_default(),
+                unit.state,
+            )
+        })
+}
+
+#[test]
+fn an_introduced_rule_match_is_one_proposed_finding_with_its_rule_check_and_lines() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("query.ts", INTERPOLATED_QUERY)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert_eq!(rules.module.version, 2);
+    assert_eq!(rules.commit, fixture.head);
+    let scan = rules.scan.expect("a completed run states what it read");
+    assert_eq!(
+        (
+            scan.files_read,
+            scan.source_files,
+            scan.config_files,
+            scan.artifact_files
+        ),
+        (1, 1, 0, 0),
+        "the one changed source file is what the rules module reads"
+    );
+    assert_eq!((scan.findings, scan.new_findings), (1, 1));
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "scanned 1 source file(s) (1 typescript)",
+        "1 rule match(es) introduced",
+        "0 pre-existing match(es) at the base",
+        "1 new finding(s)",
+        "judged 7 of 7 check(s)",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+
+    assert_eq!(rules.findings.len(), 1);
+    let finding = &rules.findings[0];
+    assert_eq!(finding.rule, "rules/js/sql_injection/interpolated_query");
+    assert_eq!(finding.path, "query.ts");
+    assert_eq!((finding.line_start, finding.line_end), (1, 1));
+    assert_eq!(finding.identifier, "security/sql_injection");
+    assert!(!finding.severity.is_empty());
+    assert!(finding.new);
+    assert_eq!(
+        finding.deduplication_key,
+        "native:rules:rules/js/sql_injection/interpolated_query:query.ts:1-1",
+        "the key names the module, the rule, the path and the line range"
+    );
+
+    // D2: a rule match becomes a finding through the same record path, so it is
+    // `proposed` and never skips the challenge.
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "one match is one finding: {rows:?}");
+    let (key, title, detail, status, first_seen) = &rows[0];
+    assert_eq!(key, &finding.deduplication_key);
+    assert_eq!(status, "proposed");
+    assert_eq!(first_seen, &fixture.head);
+    assert!(title.contains("query.ts:1"), "{title}");
+    for line in [
+        "origin: native",
+        "module: rules version 2",
+        "rule_set: 2",
+        "rule: rules/js/sql_injection/interpolated_query",
+        "check: security/sql_injection",
+        "path: query.ts",
+        "lines: 1-1",
+        "language: typescript",
+        "matched: query( and ${",
+        "baseline: absent at the base commit",
+        "note: a rule match states the shape is present, not that the value is \
+         untrusted, unsanitized or reachable",
+    ] {
+        assert!(detail.contains(line), "`{detail}` carries `{line}`");
+    }
+
+    // The judgement is the check the rule maps to, through the same gate.
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/sql_injection")
+        .expect("the rule's check is judged");
+    assert_eq!(
+        unit.judgement.outcome.map(|outcome| outcome.as_str()),
+        Some("failed")
+    );
+    assert_eq!(unit.judgement.evidence, ["source-to-sink".to_owned()]);
+    assert_eq!(unit.state, CoverageState::Current);
+    assert_eq!(unit.judgement.module_version, Some(2));
+    assert_eq!(
+        rules
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| judgement.check.as_str())
+            .collect::<Vec<_>>(),
+        module(ModuleId::Rules).checks().to_vec(),
+        "a TypeScript change is covered by a rule for every check the module owns"
+    );
+}
+
+#[test]
+fn a_match_the_base_commit_already_held_is_not_a_finding_and_a_new_one_beside_it_is() {
+    let changed = format!("{INTERPOLATED_QUERY}{INTERPOLATED_COMMAND}");
+    let fixture = repository(&[("lib.ts", INTERPOLATED_QUERY)], &[("lib.ts", &changed)]);
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        rules
+            .findings
+            .iter()
+            .map(|finding| finding.rule.as_str())
+            .collect::<Vec<_>>(),
+        ["rules/js/command_injection/dynamic_shell"],
+        "only the match the change introduced is a finding"
+    );
+    let finding = &rules.findings[0];
+    assert_eq!((finding.line_start, finding.line_end), (2, 2));
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("1 rule match(es) introduced")
+            && reason.contains("1 pre-existing match(es) at the base"),
+        "the reason states both ends of the baseline: {reason}"
+    );
+
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "the pre-existing match is not a finding");
+    assert!(
+        !rows[0].0.contains("sql_injection"),
+        "no finding is minted for a rule that matched at the base too: {}",
+        rows[0].0
+    );
+
+    // The check whose rule matched only at the base is judged `passed` for this change,
+    // and the reason says which match was already there.
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("passed".to_owned(), CoverageState::Current))
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/command_injection"),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn a_deleted_file_yields_no_finding() {
+    let fixture = repository_of(
+        &[
+            ("lib.ts", INTERPOLATED_QUERY),
+            ("keep.ts", "export const keep = 1;\n"),
+        ],
+        &[
+            Change::Deleted("lib.ts"),
+            Change::Text("keep.ts", "export const keep = 2;\n"),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert!(rules.findings.is_empty(), "a deleted file is not scanned");
+    assert_eq!(finding_rows(&path).len(), 0);
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        !reason.contains("lib.ts"),
+        "the deleted path is neither read nor reported: {reason}"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("passed".to_owned(), CoverageState::Current)),
+        "the check is judged for the source the run did read"
+    );
+}
+
+#[test]
+fn a_change_with_no_covered_source_is_unsupported_and_names_the_language_it_found() {
+    let fixture = repository(
+        &[("README.md", "# fixture\n")],
+        &[("app.py", "import os\n")],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Unsupported);
+    assert!(rules.findings.is_empty());
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(
+        reason.contains("`app.py` (python)"),
+        "the reason names the uncovered file and its language: {reason}"
+    );
+    for covered in ["typescript", "rust"] {
+        assert!(
+            reason.contains(covered),
+            "the reason names what the rule set covers: {reason}"
+        );
+    }
+    assert_eq!(
+        recorded_result(&path, "rules"),
+        (Some("unsupported".to_owned()), Some(reason.to_owned()))
+    );
+    let units = units_of(&database, &fixture);
+    for check in module(ModuleId::Rules).checks() {
+        assert!(
+            units.iter().all(|unit| unit.judgement.check != *check),
+            "`{check}` stays unreviewed when the run cannot judge it"
+        );
+    }
+}
+
+#[test]
+fn a_mixed_change_runs_on_the_covered_files_and_names_the_uncovered_ones() {
+    let fixture = repository_of(
+        &[("README.md", "# fixture\n")],
+        &[
+            Change::Text("query.ts", INTERPOLATED_QUERY),
+            Change::Text("app.py", "import os\n"),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert_eq!(rules.findings.len(), 1);
+    assert_eq!(rules.findings[0].path, "query.ts");
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("`app.py` (python)"),
+        "an uncovered file is named in the reason, never silently skipped: {reason}"
+    );
+    assert!(
+        reason.contains("does not cover"),
+        "the reason states that the rule set does not cover it: {reason}"
+    );
+}
+
+#[test]
+fn a_disabled_rules_module_is_skipped_and_its_checks_stay_unreviewed() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("query.ts", INTERPOLATED_QUERY)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    database
+        .set_module_enabled("rules", false)
+        .expect("disable the rules module");
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Skipped);
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a skipped module states why");
+    assert!(reason.contains("disabled"), "{reason}");
+    assert!(rules.findings.is_empty());
+    let units = units_of(&database, &fixture);
+    for check in module(ModuleId::Rules).checks() {
+        assert!(
+            units.iter().all(|unit| unit.judgement.check != *check),
+            "`{check}` stays unreviewed when the module is disabled"
+        );
+    }
+    assert_eq!(
+        recorded_result(database.path(), "rules"),
+        (None, None),
+        "a skipped module is not a module that ran"
+    );
+}
+
+#[test]
+fn a_source_change_stales_the_rules_judgement_and_a_rescan_adds_no_duplicate() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("query.ts", INTERPOLATED_QUERY)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    assert_eq!(finding_rows(&path).len(), 1);
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+
+    // A source file the module read moves: the judgement no longer describes the pinned
+    // head, so the module declares `ModuleRead::Source` and the unit goes stale.
+    let moved_to = commit_changes(
+        fixture.repo(),
+        &[Change::Text(
+            "query.ts",
+            &format!("{INTERPOLATED_QUERY}// moved\n"),
+        )],
+    );
+    assert_ne!(moved_to, fixture.head);
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/sql_injection")
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let reason = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit states why")
+        .message();
+    assert!(
+        reason.contains("source") && reason.contains("query.ts"),
+        "the reason names the source change: {reason}"
+    );
+    let results = database.analysis().expect("read the module results");
+    let rules = results
+        .iter()
+        .find(|result| result.module == ModuleId::Rules)
+        .expect("the rules module is reported");
+    assert_eq!(rules.status, ModuleStatus::Stale);
+
+    // A rescan at the new head re-judges the checks and adds no duplicate finding.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("rescan the new head");
+    let rescanned = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rescanned.module.status, ModuleStatus::Completed);
+    assert_eq!(rescanned.findings.len(), 1);
+    assert!(
+        !rescanned.findings[0].new,
+        "the store already held the same match"
+    );
+    assert_eq!(finding_rows(&path).len(), 1, "a rescan adds no duplicate");
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn two_rules_matching_one_span_yield_one_finding_by_the_documented_precedence() {
+    let fixture = repository(
+        &[("lib.ts", "export const value = 1;\n")],
+        &[("query.ts", TWO_RULES_ONE_LINE)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        rules.findings.len(),
+        1,
+        "one span is one finding: {:?}",
+        rules.findings
+    );
+    let finding = &rules.findings[0];
+    assert_eq!(
+        finding.rule, "rules/js/input_validation/unvalidated_request_value",
+        "the earlier rule in catalog order wins"
+    );
+    assert_eq!((finding.line_start, finding.line_end), (1, 1));
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0]
+            .2
+            .contains("also_matched: rules/js/sql_injection/interpolated_query"),
+        "the finding states the rule the precedence passed over: {}",
+        rows[0].2
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/input_validation"),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, "security/sql_injection"),
+        Some(("passed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn a_rules_judgement_recorded_under_an_earlier_rule_set_reports_stale_with_the_remedy() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[("query.ts", INTERPOLATED_QUERY)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+
+    // A store that outlived its build recorded the version it judged under, in the
+    // registry and on the units that hold the judgements.
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute_batch(
+            "UPDATE analysis_modules SET version = 1 WHERE module_id = 'rules';
+             UPDATE coverage_units SET module_version = 1
+              WHERE check_id IN ('security/command_injection', 'security/input_validation',
+                                 'security/path_traversal', 'security/sql_injection',
+                                 'security/ssrf', 'security/unsafe_deserialization',
+                                 'security/xss');",
+        )
+        .expect("move the recorded rule set version");
+    drop(connection);
+
+    let results = database.analysis().expect("read the module results");
+    let rules = results
+        .iter()
+        .find(|result| result.module == ModuleId::Rules)
+        .expect("the rules module is reported");
+    assert_eq!(rules.status, ModuleStatus::Stale);
+    assert_eq!(rules.version, 2);
+    let reason = rules.reason.as_deref().expect("a stale module states why");
+    assert!(
+        reason.contains("moved from 1 to 2"),
+        "the reason states the move: {reason}"
+    );
+    assert!(
+        reason.contains("run analysis again"),
+        "the reason states the remedy: {reason}"
+    );
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == "security/sql_injection")
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let moved = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit states why")
+        .message();
+    assert!(
+        moved.contains("rules") && moved.contains("version 2"),
+        "the unit states the module version move: {moved}"
+    );
+}
+
+#[test]
+fn a_run_judges_the_checks_it_evaluated_and_leaves_the_rest_unreviewed() {
+    let fixture = repository(
+        &[("lib.ts", "export const value = 1;\n")],
+        &[("src/lib.rs", PLAIN_RUST)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let rules = run_of(&runs, ModuleId::Rules);
+    assert_eq!(rules.module.status, ModuleStatus::Completed);
+    assert!(
+        rules.findings.is_empty(),
+        "the rule set matched nothing in this change"
+    );
+    // The rule the module follows: a check whose rule this run evaluated is judged, and
+    // one it had no rule for in the languages present stays unreviewed. A match nothing
+    // produced is therefore never a pass.
+    for check in RUST_CHECKS {
+        assert_eq!(
+            judged_outcome(&database, &fixture, check),
+            Some(("passed".to_owned(), CoverageState::Current)),
+            "`{check}` has a Rust rule, so the run judged it"
+        );
+    }
+    let units = units_of(&database, &fixture);
+    for check in RUST_UNJUDGED {
+        assert!(
+            units.iter().all(|unit| unit.judgement.check != *check),
+            "`{check}` has no Rust rule, so it stays unreviewed"
+        );
+    }
+    let reason = rules
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("judged 4 of 7 check(s)"),
+        "the reason states what it judged: {reason}"
+    );
+    for check in RUST_UNJUDGED {
+        assert!(
+            reason.contains(check),
+            "the reason names the unreviewed check `{check}`: {reason}"
+        );
+    }
+    assert_eq!(
+        rules
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| judgement.check.as_str())
+            .collect::<Vec<_>>(),
+        RUST_CHECKS.to_vec()
+    );
+}
+
+#[test]
+fn a_file_whose_base_version_cannot_be_read_is_not_baselined_and_says_so() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write_bytes(repo, "query.ts", NOT_TEXT);
+    git(repo, &["add", "-f", "--", "query.ts"]);
+    let base = commit(repo, "base");
+    write(repo, "query.ts", INTERPOLATED_QUERY);
+    git(repo, &["add", "-f", "--", "query.ts"]);
+    let head = commit(repo, "change");
+
+    // The predicate needs the base version to say the same rule did not match it, so an
+    // unreadable base version establishes nothing. The scan therefore reports the path
+    // instead of reading the missing baseline as a clean one.
+    let scan = reviewgraph_core::native::rules::scan_change(repo, &base, &head)
+        .expect("scan the committed change");
+    assert_eq!(scan.commit(), head);
+    assert!(
+        scan.files().is_empty(),
+        "a file with no readable baseline is not read"
+    );
+    assert_eq!(scan.unbaselined(), ["query.ts".to_owned()]);
+    assert!(scan.hits().is_empty(), "nothing in it becomes a finding");
+    let reason = scan.unsupported_reason();
+    assert!(
+        reason.contains("query.ts") && reason.contains("base commit"),
+        "the reason names the file and the baseline it could not read: {reason}"
     );
 }

@@ -84,6 +84,8 @@ Two deliveries.
 
 - T3 round 3 — three renewals in a row, the reviewer refusal unchanged with the store byte-identical, both cross-credit directions refused, attribution confirmed as mechanical from the key's module segment. Two loose ends: an unreadable lockfile now states the cause beside the path (a duplicate JSON key is named), and the rule for the surface that reports a version move is recorded — `analysis status` and the close report state the move and the remedy because they read without judging, while `analysis run` judges and therefore reports the run.
 
+- T4 — delivered: a native catalog of eleven rules over committed TypeScript, JavaScript and Rust source, each rule naming one of the seven checks the module owns, each stating why a match is not a proof. The baseline compares the rule against the base version of the same file, so a pattern already present is not a finding of this change; one finding per line by documented catalog precedence, with the passed-over rules named; a check is judged only when one of its rules read a language the change holds, and the rest stay `unreviewed` with the reason naming them. A dead test was found next to it and revived: a duplicated attribute made one dependency test run twice while the lockfile-refusal test beside it never ran at all.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.
