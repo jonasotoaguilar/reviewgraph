@@ -524,12 +524,22 @@ fn close_reports_pending_and_automatically_resolved_findings_with_evidence() {
         keys(&report["data"]["findings"]),
         BTreeSet::from([
             "already_recorded_elsewhere",
+            "outstanding_verifications",
             "pending",
             "rejected_count",
             "resolved_automatically",
             "triage",
             "unverified",
+            "verification_complete",
         ])
+    );
+    assert_eq!(
+        (
+            report["data"]["findings"]["verification_complete"].clone(),
+            report["data"]["findings"]["outstanding_verifications"].clone()
+        ),
+        (serde_json::json!(true), serde_json::json!(0)),
+        "a finding nobody handed to a verifier leaves nothing outstanding"
     );
 
     assert_eq!(
@@ -816,11 +826,20 @@ fn a_candidate_without_findings_reports_empty_sections_and_exits_zero() {
         serde_json::json!([]),
         "a candidate with nothing routed or judged reports no coverage"
     );
+    assert_eq!(
+        (
+            report["data"]["findings"]["verification_complete"].clone(),
+            report["data"]["findings"]["outstanding_verifications"].clone()
+        ),
+        (serde_json::json!(true), serde_json::json!(0)),
+        "a candidate with no findings owes no verifier anything"
+    );
 
     let human = close(&fixture, false);
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
+        "verification complete (0 outstanding)",
         "published 0",
         "resolved automatically 0",
         "already recorded elsewhere 0",

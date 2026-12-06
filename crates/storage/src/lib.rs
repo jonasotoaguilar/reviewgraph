@@ -1785,6 +1785,30 @@ pub struct CandidateFinalization {
     /// One row per check in scope: a stored unit with the state it has now, or a
     /// routed check nobody judged, which is `unreviewed` and never a pass.
     pub coverage: Vec<FinalizationCoverage>,
+    /// True when [`Self::outstanding_verifications`] is zero: S8's completeness,
+    /// which a reader must not mistake for a clean report while it is false.
+    pub verification_complete: bool,
+    /// How many hypotheses still wait for a verifier decision, counted per
+    /// hypothesis and never per job (S8, AC-33).
+    ///
+    /// A hypothesis counts while its `verification_status` is `pending` and either
+    ///
+    /// - its finding is `open` or `needs_revalidation`, whatever became of the job
+    ///   that holds it: still queued, claimed under a live lease, claimed after its
+    ///   lease ran out, finished, failed, or gone. A lease that expired with no
+    ///   result therefore leaves the hypothesis outstanding, never clean; or
+    /// - a live verify job still holds it as a target, which is the only way a
+    ///   hypothesis whose finding was closed meanwhile keeps counting. Live means
+    ///   the job's kind family is `verify` (`verify`, `verify:2`, …) and it is
+    ///   `queued`, or `claimed` under a lease that has not run out.
+    ///
+    /// A decided hypothesis never counts, whatever a job still holds: it is no
+    /// longer `pending` once a verifier confirmed it (`static_verified`,
+    /// `runtime_confirmed`), refuted it (`rejected`, `runtime_refuted`) or answered
+    /// `inconclusive`. A job's own state is never counted on its own, so a batch that
+    /// is queued or claimed with every hypothesis it was handed already decided
+    /// leaves nothing outstanding.
+    pub outstanding_verifications: usize,
     /// Published findings in `open` or `needs_revalidation`, ordered by
     /// deduplication key. Published means `static_verified` or `runtime_confirmed`.
     pub pending: Vec<FinalizationEntry>,
@@ -2930,10 +2954,19 @@ impl Database {
     /// this store, so a finding closed by anything other than a reconciliation is
     /// omitted from the report's finding sections; a later seam must give it its own
     /// section rather than counting it as automatic.
+    ///
+    /// The report says whether verification is complete and how many challenges are
+    /// still outstanding (S8, AC-33), so a caller never reads a clean report while a
+    /// verifier still owes a decision. Nothing is waited for: a job that is queued,
+    /// claimed, or claimed past its lease is reported as outstanding work instead.
     pub fn finalization(&self, candidate: &str) -> Result<CandidateFinalization, Error> {
         let repository_id = self.repository.id;
         candidate_generation(&self.connection, repository_id, candidate)?;
         let coverage = self.finalization_coverage(repository_id, candidate)?;
+        // Read before the sections are built, so the completeness a reader sees is
+        // the one the rows state, not one derived from the report they landed in.
+        let outstanding_verifications =
+            outstanding_verifications(&self.connection, repository_id, candidate)?;
         let mut pending = Vec::new();
         let mut unverified = Vec::new();
         let mut triage = Vec::new();
@@ -2982,6 +3015,8 @@ impl Database {
         resolved.sort_by(|left, right| key_order(&left.finding, &right.finding));
         Ok(CandidateFinalization {
             coverage,
+            verification_complete: outstanding_verifications == 0,
+            outstanding_verifications,
             pending,
             unverified,
             triage,
@@ -6026,6 +6061,41 @@ fn key_order(left: &Finding, right: &Finding) -> std::cmp::Ordering {
     left.deduplication_key
         .cmp(&right.deduplication_key)
         .then_with(|| left.id.cmp(&right.id))
+}
+
+/// How many hypotheses of one candidate still wait for a verifier decision.
+///
+/// This is [`CandidateFinalization::outstanding_verifications`], whose doc comment
+/// states what counts. It is read from the findings and their hand-overs, never
+/// from a job's own state alone, because a job that holds nothing undecided has no
+/// work left however it is queued or claimed.
+///
+/// The verify-family predicate is the one the store already resolves jobs with:
+/// the part of the kind before the first colon, spelled as the two kinds the
+/// hand-over writes.
+fn outstanding_verifications(
+    connection: &Connection,
+    repository_id: i64,
+    candidate: &str,
+) -> Result<usize, Error> {
+    let outstanding = connection.query_row(
+        "SELECT count(*) FROM findings
+          WHERE repository_id = ?1 AND candidate_id = ?2
+            AND verification_status = 'pending'
+            AND (state IN ('open', 'needs_revalidation')
+                 OR EXISTS (
+                      SELECT 1 FROM verification_targets AS targets
+                        JOIN jobs ON jobs.id = targets.job_id
+                       WHERE targets.finding_id = findings.id
+                         AND (jobs.kind = 'verify' OR jobs.kind LIKE 'verify:%')
+                         AND (jobs.state = 'queued'
+                              OR (jobs.state = 'claimed'
+                                  AND jobs.lease_expires_at IS NOT NULL
+                                  AND jobs.lease_expires_at > datetime('now')))))",
+        params![repository_id, candidate],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok(usize::try_from(outstanding).unwrap_or(usize::MAX))
 }
 
 /// Creates one candidate's claims refused because another candidate records the

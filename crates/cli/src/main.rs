@@ -41,6 +41,15 @@ const SCHEMA_VERSION: u32 = 1;
 const EXIT_INVALID_USAGE: u8 = 2;
 const EXIT_RUNTIME_FAILURE: u8 = 5;
 
+/// The exit status of a command whose report is printed but whose work is not
+/// complete: `candidate close` leaves a hypothesis awaiting its verifier.
+///
+/// `2` would claim the caller used the command wrongly and `5` that the command
+/// failed, and neither is true: the report was produced and is on stdout. The
+/// project's own contract reserves `4` for "incomplete/policy unmet" (PRD.md, the
+/// recommended exit codes), which is exactly this case and no other today.
+const EXIT_INCOMPLETE: u8 = 4;
+
 /// The stable failure kind of a stored job whose commit is not a pinned id.
 const COMMIT_NOT_PINNED_KIND: &str = "job_commit_not_pinned";
 
@@ -169,6 +178,11 @@ enum CandidateAction {
     /// Report the candidates this repository stores.
     Status(CandidateStatusArgs),
     /// Close a candidate, keeping its record and binding as history.
+    ///
+    /// The report says whether verification is complete: `verification incomplete`
+    /// means a hypothesis the candidate proposed still waits for its verifier. The
+    /// command never waits for one; it prints the report and exits with status 4
+    /// (incomplete) while any challenge is outstanding, and 0 once none is.
     Close(CandidateCloseArgs),
 }
 
@@ -859,7 +873,14 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 } else {
                     print_close_human(&closed);
                 }
-                Ok(())
+                // An unfinished challenge is not a command failure: the report is
+                // on stdout and only the exit code says a verifier still owes a
+                // decision. Nothing is waited for.
+                if closed.findings.verification_complete {
+                    Ok(())
+                } else {
+                    Err(Failure::reported(EXIT_INCOMPLETE))
+                }
             }
         },
         Command::Gc(args) => {
@@ -2351,6 +2372,15 @@ fn print_candidate_human(candidate: &CandidateReport) {
 /// cannot take an unchallenged or inconclusive hypothesis for a confirmed finding. A
 /// rejected one is only counted: D4 forbids showing it as a finding.
 fn print_findings_human(report: &FindingsReport) {
+    let completeness = if report.verification_complete {
+        "complete"
+    } else {
+        "incomplete"
+    };
+    println!(
+        "verification {completeness} ({} outstanding)",
+        report.outstanding_verifications
+    );
     println!("published {}", report.pending.len());
     for entry in &report.pending {
         println!("  {}", entry.deduplication_key);
@@ -3353,6 +3383,10 @@ impl From<&FinalizationCoverage> for FinalizationCoverageReport {
 /// showing any of them as a finding (D4).
 #[derive(Serialize)]
 struct FindingsReport {
+    /// True when no hypothesis of the closed candidate still waits for a verifier.
+    verification_complete: bool,
+    /// How many hypotheses still wait for a verifier decision: S8's count.
+    outstanding_verifications: usize,
     pending: Vec<FinalizationEntryReport>,
     unverified: Vec<FinalizationEntryReport>,
     triage: Vec<FinalizationEntryReport>,
@@ -3364,6 +3398,8 @@ struct FindingsReport {
 impl From<CandidateFinalization> for FindingsReport {
     fn from(finalization: CandidateFinalization) -> Self {
         Self {
+            verification_complete: finalization.verification_complete,
+            outstanding_verifications: finalization.outstanding_verifications,
             pending: finalization
                 .pending
                 .into_iter()

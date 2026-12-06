@@ -1108,8 +1108,12 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
     );
 }
 
-/// Close the fixture's candidate and return the report body.
-fn close(fixture: &Fixture) -> Value {
+/// The exit code `candidate close` uses for a verification-incomplete report.
+const EXIT_INCOMPLETE: i32 = 4;
+
+/// Close the fixture's candidate and return the report body, asserting the exit
+/// code the report's verification completeness implies.
+fn close(fixture: &Fixture, code: i32) -> Value {
     let output = run(
         fixture.path(),
         &[
@@ -1122,12 +1126,12 @@ fn close(fixture: &Fixture) -> Value {
             "--json",
         ],
     );
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
     envelope(&output)
 }
 
 /// The close report's human form, for the same candidate and reason.
-fn close_human(fixture: &Fixture) -> String {
+fn close_human(fixture: &Fixture, code: i32) -> String {
     let output = run(
         fixture.path(),
         &[
@@ -1139,7 +1143,7 @@ fn close_human(fixture: &Fixture) -> String {
             "reporting",
         ],
     );
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
     stdout(&output)
 }
 
@@ -1177,7 +1181,7 @@ fn apply(fixture: &Fixture, document: &Value) -> Value {
 fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one_as_published() {
     // A finding a create staged and nobody challenged is not a published finding.
     let unverified = fixture();
-    let body = close(&unverified);
+    let body = close(&unverified, EXIT_INCOMPLETE);
     let findings = &body["data"]["findings"];
     assert_eq!(
         keys(findings),
@@ -1188,8 +1192,18 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
             "rejected_count",
             "resolved_automatically",
             "already_recorded_elsewhere",
+            "verification_complete",
+            "outstanding_verifications",
         ]),
         "the findings report carries exactly the documented sections"
+    );
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(false), json!(1)),
+        "a hypothesis nobody decided leaves the report incomplete"
     );
     assert_eq!(findings["pending"], json!([]));
     assert_eq!(findings["triage"], json!([]));
@@ -1207,8 +1221,9 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
     );
 
     // The human report labels the block so it cannot be taken for confirmed findings.
-    let text = close_human(&unverified);
+    let text = close_human(&unverified, EXIT_INCOMPLETE);
     for line in [
+        "verification incomplete (1 outstanding)",
         "published 0",
         "unverified 1 (not yet challenged: not findings)",
         "  missing-ownership-check",
@@ -1230,7 +1245,7 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
     let applied = apply(&published, &confirmation);
     assert_eq!(applied["verification_status"], "static_verified");
 
-    let body = close(&published);
+    let body = close(&published, 0);
     let findings = &body["data"]["findings"];
     let pending = findings["pending"].as_array().expect("pending findings");
     assert_eq!(pending.len(), 1, "{pending:?}");
@@ -1240,9 +1255,18 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
     assert_eq!(findings["unverified"], json!([]));
     assert_eq!(findings["triage"], json!([]));
     assert_eq!(findings["rejected_count"], json!(0));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "a decided hypothesis leaves nothing outstanding"
+    );
 
-    let text = close_human(&published);
+    let text = close_human(&published, 0);
     for line in [
+        "verification complete (0 outstanding)",
         "published 1",
         "  missing-ownership-check",
         "unverified 0 (not yet challenged: not findings)",
@@ -1267,7 +1291,7 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
     let applied = apply(&undecided, &inconclusive);
     assert_eq!(applied["verification_status"], "inconclusive");
 
-    let body = close(&undecided);
+    let body = close(&undecided, 0);
     let findings = &body["data"]["findings"];
     let triage = findings["triage"].as_array().expect("triage findings");
     assert_eq!(triage.len(), 1, "{triage:?}");
@@ -1277,9 +1301,18 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
     assert_eq!(findings["pending"], json!([]));
     assert_eq!(findings["unverified"], json!([]));
     assert_eq!(findings["rejected_count"], json!(0));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "an inconclusive answer is a decision: no verifier still owes it"
+    );
 
-    let text = close_human(&undecided);
+    let text = close_human(&undecided, 0);
     for line in [
+        "verification complete (0 outstanding)",
         "published 0",
         "unverified 0 (not yet challenged: not findings)",
         "triage 1 (challenge inconclusive)",
@@ -1301,12 +1334,20 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
     let applied = apply(&refused, &rejection);
     assert_eq!(applied["verification_status"], "rejected");
 
-    let body = close(&refused);
+    let body = close(&refused, 0);
     let findings = &body["data"]["findings"];
     assert_eq!(findings["rejected_count"], json!(1));
     assert_eq!(findings["pending"], json!([]));
     assert_eq!(findings["unverified"], json!([]));
     assert_eq!(findings["triage"], json!([]));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "a rejection is a decision: no verifier still owes it"
+    );
     assert!(
         !body["data"].to_string().contains(KEY),
         "a rejected finding is shown nowhere in the report: {body}"
@@ -1317,12 +1358,130 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
         "the rejected hypothesis is retained with its counterevidence"
     );
 
-    let text = close_human(&refused);
+    let text = close_human(&refused, 0);
+    assert!(
+        text.contains("verification complete (0 outstanding)"),
+        "{text}"
+    );
     assert!(text.contains("rejected 1"), "{text}");
     assert!(
         !text.contains(KEY),
         "the human report shows no rejected finding: {text}"
     );
+}
+
+/// One `candidate close` naming the fixture's candidate and a reason.
+fn close_with(repo: &Path, candidate: &str, reason: &str, json: bool) -> Output {
+    let mut args = vec![
+        "candidate",
+        "close",
+        "--candidate",
+        candidate,
+        "--reason",
+        reason,
+    ];
+    if json {
+        args.push("--json");
+    }
+    run(repo, &args)
+}
+
+/// S8 and AC-33: closing while a hypothesis is still undecided reports the
+/// incompleteness and exits with its own code, without waiting for the verifier.
+/// The report, the recorded reason and the state transition are the ones close
+/// always wrote.
+#[test]
+fn a_close_with_an_undecided_hypothesis_reports_incomplete_and_exits_four() {
+    // The fixture's one finding was created, handed to a claimed verify job and
+    // never decided: closing now reports that, and only the exit code carries it.
+    let fixture = fixture();
+    let output = close_with(fixture.path(), &fixture.candidate, "reporting", true);
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_INCOMPLETE),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stderr(&output),
+        "",
+        "the report is the answer, not a message"
+    );
+    let body = envelope(&output);
+    assert_eq!(body["ok"], true, "the close itself succeeded: {body}");
+    let findings = &body["data"]["findings"];
+    assert_eq!(findings["verification_complete"], json!(false));
+    assert_eq!(findings["outstanding_verifications"], json!(1));
+
+    // The reason and the state transition are exactly what a complete close writes.
+    assert_eq!(body["data"]["candidate"]["state"], "closed");
+    assert_eq!(body["data"]["candidate"]["closed_reason"], "reporting");
+    let stored = run(
+        fixture.path(),
+        &[
+            "candidate",
+            "status",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(stored.status.code(), Some(0), "{}", stderr(&stored));
+    let stored = envelope(&stored);
+    assert_eq!(stored["data"]["candidates"][0]["state"], "closed");
+    assert_eq!(
+        stored["data"]["candidates"][0]["closed_reason"],
+        "reporting"
+    );
+    // A different reason is still refused against the recorded one, so the record
+    // is the same one close always kept.
+    let conflict = close_with(fixture.path(), &fixture.candidate, "another reason", true);
+    assert_eq!(conflict.status.code(), Some(5), "{}", stderr(&conflict));
+    assert!(
+        stderr(&conflict).contains("reporting"),
+        "{}",
+        stderr(&conflict)
+    );
+
+    // The human report says the same thing, in the line the JSON field mirrors.
+    let human = close_with(fixture.path(), &fixture.candidate, "reporting", false);
+    assert_eq!(human.status.code(), Some(EXIT_INCOMPLETE));
+    assert!(
+        stdout(&human).contains("verification incomplete (1 outstanding)"),
+        "the human report says what the exit code means: {}",
+        stdout(&human)
+    );
+}
+
+/// The other half of the same rule: once the verifier has decided, the close is
+/// complete and exits zero, with the sections the partition always reported.
+#[test]
+fn a_close_after_the_hypothesis_was_decided_is_complete_and_exits_zero() {
+    let fixture = fixture();
+    let confirmation = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let applied = apply(&fixture, &confirmation);
+    assert_eq!(applied["verification_status"], "static_verified");
+
+    let output = close_with(fixture.path(), &fixture.candidate, "reporting", true);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let body = envelope(&output);
+    let findings = &body["data"]["findings"];
+    assert_eq!(findings["verification_complete"], json!(true));
+    assert_eq!(findings["outstanding_verifications"], json!(0));
+    assert_eq!(findings["pending"].as_array().map(Vec::len), Some(1));
+    assert_eq!(findings["unverified"], json!([]));
+
+    // A repeated close reports the same completed report and the same exit code.
+    let repeated = close_with(fixture.path(), &fixture.candidate, "reporting", true);
+    assert_eq!(repeated.status.code(), Some(0), "{}", stderr(&repeated));
+    assert_eq!(envelope(&repeated)["data"], body["data"]);
 }
 
 /// A conflict on a decided member refuses the whole call, including a new member

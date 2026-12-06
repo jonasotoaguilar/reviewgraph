@@ -1808,3 +1808,352 @@ fn each_finalization_section_is_ordered_by_deduplication_key() {
     assert_eq!(keys_of(&report, "triage"), ["alpha"]);
     assert_eq!(report.rejected_count, 1);
 }
+
+/// Whether the report says every challenge is decided, and how many are not.
+fn completeness(report: &CandidateFinalization) -> (bool, usize) {
+    (
+        report.verification_complete,
+        report.outstanding_verifications,
+    )
+}
+
+#[test]
+fn a_hypothesis_nobody_decided_leaves_the_report_incomplete() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("undecided", &symbol, &citation(&review.head))],
+    );
+
+    // S8: a hypothesis handed to a verifier and not yet decided is outstanding, so
+    // the report is incomplete and says how many challenges remain.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert!(
+        !report.verification_complete,
+        "a hypothesis nobody decided is not a clean report"
+    );
+    assert_eq!(report.outstanding_verifications, 1);
+}
+
+#[test]
+fn a_decided_hypothesis_completes_the_report() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("decided", &symbol, &cited)],
+    );
+    let finding = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization")
+        .unverified[0]
+        .finding
+        .id
+        .clone();
+    let (job, token) = claim_verify(&mut database);
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &finding,
+            "confirmed",
+            &[&cited],
+            &[],
+            "the ownership check covers every path the change reaches",
+        ),
+    );
+
+    // The decided hypothesis is no longer outstanding. The job that decided it is
+    // still claimed with a live lease, so the job's own state is what the report
+    // must not read as unfinished work.
+    let jobs = database.jobs().expect("list the jobs");
+    assert_eq!(
+        jobs.iter()
+            .filter(|job| job.kind.split(':').next() == Some("verify"))
+            .map(|job| (job.kind.as_str(), job.state.as_str()))
+            .collect::<Vec<_>>(),
+        [("verify", "claimed")],
+        "the deciding job keeps its claim until it is finished: {jobs:?}"
+    );
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(completeness(&report), (true, 0));
+    assert_eq!(
+        report.pending[0].finding.verification_status,
+        VerificationStatus::StaticVerified
+    );
+}
+
+#[test]
+fn a_verify_job_holding_nothing_undecided_leaves_the_report_complete() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![
+            create("first", &symbol, &cited),
+            create("second", &symbol, &cited),
+        ],
+    );
+    let ids: Vec<String> = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization")
+        .unverified
+        .iter()
+        .map(|entry| entry.finding.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2, "both hypotheses share one verify job");
+    let (job, token) = claim_verify(&mut database);
+    for finding in &ids {
+        submit_decision(
+            &mut database,
+            &review,
+            &job,
+            &token,
+            &decision(
+                finding,
+                "confirmed",
+                &[&cited],
+                &[],
+                "the ownership check covers every path the change reaches",
+            ),
+        );
+    }
+    // A verify job nobody was ever handed a hypothesis for is queued work with
+    // nothing to decide, so it cannot make the report incomplete either.
+    database
+        .submit_job(&review.candidate.id, &review.head, "verify:2")
+        .expect("submit a verify batch with no hypothesis");
+
+    let jobs = database.jobs().expect("list the jobs");
+    assert_eq!(
+        jobs.iter()
+            .filter(|job| job.kind.split(':').next() == Some("verify"))
+            .map(|job| (job.kind.as_str(), job.state.as_str()))
+            .collect::<Vec<_>>(),
+        [("verify", "claimed"), ("verify:2", "queued")],
+        "the decided batch keeps its claim and the empty one waits: {jobs:?}"
+    );
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(completeness(&report), (true, 0));
+}
+
+#[test]
+fn an_expired_verify_lease_with_no_result_still_reports_incomplete() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("waiting", &symbol, &cited)],
+    );
+
+    // A verifier claims the job and never answers; the lease runs out.
+    let (job, _token) = match database
+        .claim_job(Duration::from_secs(1))
+        .expect("claim the verify job")
+    {
+        Claim::Claimed { job, token } => (job, token),
+        other => panic!("expected a claimed verify job, got {other:?}"),
+    };
+    assert_eq!(job.kind, "verify");
+    std::thread::sleep(Duration::from_secs(2));
+
+    // S8: a lease that expired without a result leaves the hypothesis outstanding,
+    // never clean.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert!(
+        !report.verification_complete,
+        "an expired lease is never a pass"
+    );
+    assert_eq!(report.outstanding_verifications, 1);
+
+    // The next claimant decides it, and only then is the report complete.
+    let (reclaimed, token) = claim_verify(&mut database);
+    assert_eq!(reclaimed.id, job.id);
+    assert_eq!(reclaimed.attempts, 2);
+    let finding = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization")
+        .unverified[0]
+        .finding
+        .id
+        .clone();
+    submit_decision(
+        &mut database,
+        &review,
+        &reclaimed,
+        &token,
+        &decision(
+            &finding,
+            "confirmed",
+            &[&cited],
+            &[],
+            "the ownership check covers every path the change reaches",
+        ),
+    );
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(completeness(&report), (true, 0));
+}
+
+#[test]
+fn a_rejected_and_an_inconclusive_hypothesis_do_not_make_the_report_incomplete() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![
+            create("refuted", &symbol, &cited),
+            create("undecided", &symbol, &cited),
+        ],
+    );
+    let ids: Vec<String> = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization")
+        .unverified
+        .iter()
+        .map(|entry| entry.finding.id.clone())
+        .collect();
+    let (job, token) = claim_verify(&mut database);
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &ids[0],
+            "rejected",
+            &[],
+            &[&cited],
+            "the global middleware enforces ownership before this handler",
+        ),
+    );
+    submit_decision(
+        &mut database,
+        &review,
+        &job,
+        &token,
+        &decision(
+            &ids[1],
+            "inconclusive",
+            &[],
+            &[],
+            "no runtime harness exists, so the guard cannot be observed",
+        ),
+    );
+
+    // A rejection and an inconclusive answer are decisions: they are not work a
+    // verifier still owes, so neither leaves the report incomplete.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(report.rejected_count, 1);
+    assert_eq!(keys_of(&report, "triage"), ["undecided"]);
+    assert_eq!(completeness(&report), (true, 0));
+}
+
+#[test]
+fn a_candidate_with_no_findings_reports_complete() {
+    let review = review();
+    let database = Database::open(review.repo()).expect("open store");
+
+    // Nothing was proposed, so no verifier owes anything: the report is complete and
+    // counts nothing, and a queued verify job of its own would not change that.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert!(report.pending.is_empty(), "{:?}", report.pending);
+    assert!(report.unverified.is_empty(), "{:?}", report.unverified);
+    assert_eq!(completeness(&report), (true, 0));
+}
+
+#[test]
+fn a_live_verify_job_holding_a_closed_hypothesis_keeps_the_report_incomplete() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head);
+    let mut database = Database::open(review.repo()).expect("open store");
+    reconcile(
+        &mut database,
+        &review,
+        vec![create("closed-while-unchallenged", &symbol, &cited)],
+    );
+    // A verifier claims the hand-over and answers nothing, so the job holds the
+    // hypothesis under a live lease while its finding is closed by a reviewer.
+    let (verify_job, _token) = claim_verify(&mut database);
+    assert_eq!(verify_job.kind, "verify");
+    // The closure has to be justified by code that moved, so the reviewer reads and
+    // reconciles at the commit after the finding was recorded.
+    write(review.repo(), "src/api.ts", REVIEW_HEAD_AGAIN);
+    let head = commit(review.repo(), "second head");
+    let closing = citation(&head);
+    let (job, token) = claim_lens(
+        &mut database,
+        review.repo(),
+        &review.candidate.id,
+        &head,
+        "review.correctness",
+    );
+    let related = database
+        .related_findings(review.repo(), &job.id, &token)
+        .expect("read the related history");
+    let shown = related
+        .findings
+        .iter()
+        .find(|finding| finding.deduplication_key == "closed-while-unchallenged")
+        .expect("the pending finding is history this read shows")
+        .evidence_fingerprint
+        .clone();
+    let reconciliation = reconcile_as(
+        &mut database,
+        review.repo(),
+        &job,
+        &token,
+        vec![resolve("closed-while-unchallenged", &shown, &closing)],
+    );
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
+
+    // The closure is reported as itself (D5), but the verifier still owes this
+    // hypothesis a decision, so the report is not clean while the job is live. The
+    // lifecycle state is what the finding's own section reads; it does not decide
+    // whether the work is outstanding.
+    let report = database
+        .finalization(&review.candidate.id)
+        .expect("read the finalization");
+    assert_eq!(keys_of(&report, "resolved"), ["closed-while-unchallenged"]);
+    assert_eq!(
+        report.resolved[0].finding.verification_status,
+        VerificationStatus::Pending
+    );
+    assert_eq!(completeness(&report), (false, 1));
+}
