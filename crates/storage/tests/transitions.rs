@@ -270,6 +270,27 @@ fn create_operation<'a>(
     ])
 }
 
+/// The same create, judged by `check` instead of the security default.
+fn create_under<'a>(
+    key: &'a str,
+    check: &'a str,
+    path: &'a str,
+    symbol: &'a str,
+    evidence: &[&'a str],
+) -> Document<'a> {
+    match create_operation(key, path, symbol, evidence) {
+        Document::Object(mut fields) => {
+            for (name, value) in fields.iter_mut() {
+                if *name == "check_id" {
+                    *value = Document::Text(check);
+                }
+            }
+            Document::Object(fields)
+        }
+        other => other,
+    }
+}
+
 /// A commit-path citation of `path` at `commit`: the only form a closure accepts.
 fn citation(commit: &str, path: &str) -> String {
     format!("{commit}:{path}")
@@ -667,7 +688,12 @@ fn applied_operations_change_their_finding_and_leave_an_unnamed_one_untouched() 
                     &["evidence-1"],
                     Some("the sink is reachable twice"),
                 ),
-                create_operation("new-key", "src/api.ts", "target", &[&changed(&fixture)]),
+                create_operation(
+                    "new-key",
+                    "src/api.ts",
+                    "target",
+                    &["identity-paths", &changed(&fixture)],
+                ),
             ]),
         )
         .expect("apply the operations");
@@ -710,7 +736,7 @@ fn applied_operations_change_their_finding_and_leave_an_unnamed_one_untouched() 
             &created.id,
             0,
             "open",
-            std::slice::from_ref(&changed(&fixture))
+            &["identity-paths".to_owned(), changed(&fixture)]
         )
     );
     let created_transition = reconciliation
@@ -1329,7 +1355,7 @@ fn a_duplicate_create_is_refused_with_the_finding_it_duplicates() {
                 "already-open",
                 "src/api.ts",
                 "target",
-                &[&changed(&fixture)],
+                &["identity-paths", &changed(&fixture)],
             )]),
         )
         .expect("a duplicate is a refusal, not an error");
@@ -1742,7 +1768,12 @@ fn one_bad_operation_does_not_drop_the_good_ones() {
             &fixture.job.id,
             &fixture.token,
             &submission(vec![
-                create_operation("new-key", "src/api.ts", "target", &[&changed(&fixture)]),
+                create_operation(
+                    "new-key",
+                    "src/api.ts",
+                    "target",
+                    &["identity-paths", &changed(&fixture)],
+                ),
                 operation(
                     "resolve",
                     "target",
@@ -2031,7 +2062,12 @@ fn the_whole_submission_is_atomic_when_an_operation_fails_midway() {
             &fixture.job.id,
             &fixture.token,
             &submission(vec![
-                create_operation("new-key", "src/api.ts", "target", &[&changed(&fixture)]),
+                create_operation(
+                    "new-key",
+                    "src/api.ts",
+                    "target",
+                    &["identity-paths", &changed(&fixture)],
+                ),
                 operation(
                     "resolve",
                     "target",
@@ -2957,7 +2993,7 @@ fn a_create_needs_a_symbol_the_pinned_commit_defines() {
                 "gone-key",
                 "src/api.ts",
                 "target",
-                &[&changed(&fixture)],
+                &["identity-paths", &changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -2982,7 +3018,7 @@ fn a_create_needs_a_symbol_the_pinned_commit_defines() {
                 "kept-key",
                 "src/loose.ts",
                 "loose",
-                &[&changed(&fixture)],
+                &["identity-paths", &changed(&fixture)],
             )]),
         )
         .expect("a symbol the pin defines is a finding's scope");
@@ -3458,7 +3494,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "own-key",
                 "src/api.ts",
                 "target",
-                &[&changed(&fixture)],
+                &["identity-paths", &changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -3481,7 +3517,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "side-key",
                 "src/api.ts",
                 "target",
-                &[&changed(&fixture)],
+                &["identity-paths", &changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -3533,7 +3569,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "hidden-own",
                 "src/loose.ts",
                 "loose",
-                &[&changed(&fixture)],
+                &["identity-paths", &changed(&fixture)],
             )]),
         )
         .expect("the refusal is data");
@@ -3572,7 +3608,7 @@ fn a_create_deduplicates_against_what_the_claim_was_shown() {
                 "hidden-key",
                 "src/loose.ts",
                 "loose",
-                &[&changed(&fixture)],
+                &["identity-paths", &changed(&fixture)],
             )]),
         )
         .expect("apply the create");
@@ -4618,6 +4654,89 @@ fn a_closure_needs_a_citation_the_engine_can_verify() {
         Some(format!("{EVIDENCE_NOT_AT_COMMIT_REASON}::src/api.ts").as_str()),
         "a colon makes a citation, this one names no commit, and the refusal names it"
     );
+}
+
+#[test]
+fn a_create_with_a_partial_evidence_set_records_no_finding() {
+    let fixture = fixture();
+    let mut database = fixture.database();
+    read_history(&mut database, &fixture, &fixture.job, &fixture.token);
+    // The finding's own text admits callers and dynamic dispatch were never checked,
+    // and its evidence matches: reachability is one requirement of its check, not the
+    // whole set that check asks for.
+    let reconciliation = database
+        .reconcile(
+            fixture.repo(),
+            &fixture.job.id,
+            &fixture.token,
+            &submission(vec![create_under(
+                "dead-key",
+                "maintainability/dead_code",
+                "src/api.ts",
+                "target",
+                &["reachability", &changed(&fixture)],
+            )]),
+        )
+        .expect("the refusal is data");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (0, 1),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    let reason = reconciliation.transitions[0]
+        .rejection_reason
+        .as_deref()
+        .expect("the create is refused with a reason");
+    assert_eq!(
+        reason,
+        "evidence_required_missing:maintainability/dead_code: missing entrypoints-exports, dynamic-dispatch",
+        "the refusal names the check and every requirement still missing"
+    );
+    assert_eq!(
+        stored_keys(database.path(), "dead-key"),
+        0,
+        "a partial evidence set never writes a finding"
+    );
+    let finalization = database
+        .finalization(&fixture.candidate.id)
+        .expect("read the finalization");
+    assert!(
+        finalization.pending.is_empty(),
+        "a partial evidence set never reaches finalization as pending: {:?}",
+        finalization.pending
+    );
+
+    // The check's whole set is what writes the finding.
+    let complete = self::fixture();
+    let mut database = complete.database();
+    read_history(&mut database, &complete, &complete.job, &complete.token);
+    let reconciliation = database
+        .reconcile(
+            complete.repo(),
+            &complete.job.id,
+            &complete.token,
+            &submission(vec![create_under(
+                "dead-key",
+                "maintainability/dead_code",
+                "src/api.ts",
+                "target",
+                &[
+                    "reachability",
+                    "entrypoints-exports",
+                    "dynamic-dispatch",
+                    &changed(&complete),
+                ],
+            )]),
+        )
+        .expect("the complete create is applied");
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "{:#?}",
+        reconciliation.transitions
+    );
+    assert_eq!(stored_keys(database.path(), "dead-key"), 1);
 }
 
 #[test]

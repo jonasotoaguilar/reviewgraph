@@ -62,14 +62,17 @@
 //! revision — the base included — an unrelated file, a touched file of a kind the check
 //! does not read, an unchanged neighbour of the change and an opaque label are refused
 //! with a reason naming them, at the coverage gate and at `create` alike.
+//! A claim also has to name the whole set its check's record requires: reachability
+//! alone does not satisfy a dead-code judgement that also asks for entrypoints and
+//! dynamic dispatch, and the reason lists every requirement still missing.
 //! `not_applicable` has to state why the check does not apply and `inconclusive` what
 //! it is missing; both are stored, reported, and never a pass. A `failed` outcome has
 //! to have a finding behind it, because a failure with no finding is a claim about
 //! nothing.
 //!
-//! That rule checks that evidence touches the change, never that it proves the claim.
-//! Sufficiency is the reviewer's judgement, and the independent challenge of a
-//! finding is W7.
+//! That rule checks that the required evidence is present and touches the change,
+//! never that it proves the claim. Sufficiency is the reviewer's judgement, and the
+//! independent challenge of a finding is W7.
 //!
 //! Three things this model deliberately does not do. The independent challenge of a
 //! finding before it is published is W7; native analyzers, secrets and dependency
@@ -1094,6 +1097,14 @@ pub const COVERAGE_EVIDENCE_NO_PATH_PREFIX: &str = "evidence_no_path:";
 /// code or a kind the check's own record declares: a touched note is not what a
 /// behavior judgement reads.
 pub const COVERAGE_EVIDENCE_KIND_PREFIX: &str = "evidence_kind_not_declared:";
+
+/// Prefix of the reason a submission earns when it leaves one of its check's required
+/// evidence entries unsatisfied.
+///
+/// A check's record names the evidence it reads, so a claim that omits one of those
+/// entries rests on less than the check states. The reason lists every entry still
+/// missing, because "something is absent" tells the reviewer nothing they can act on.
+pub const COVERAGE_EVIDENCE_REQUIRED_PREFIX: &str = "evidence_required_missing:";
 
 /// Prefix of the reason an evidence id earns when it resolves but does not touch the
 /// reviewed change.
@@ -3332,15 +3343,20 @@ impl Database {
     ///   unchanged neighbour of the change, an identifier only another check declares
     ///   or another candidate's finding carries, and an opaque label are refused with
     ///   the id they named.
-    ///
-    ///   Touching the change is all this establishes: the engine does not and cannot
-    ///   check that the evidence proves the claim. Sufficiency stays the reviewer's
-    ///   judgement and the independent challenge is W7.
+    /// - A `passed` or `failed` outcome names every evidence entry its check's record
+    ///   requires, because the row states the whole set the claim rests on; the refusal
+    ///   lists each entry still missing. `not_applicable` and `inconclusive` claim no
+    ///   result and state only what they read.
     /// - A `failed` outcome has to have a finding behind it: at least one finding of
     ///   this candidate first seen at the judged commit.
     /// - `not_applicable` has to state why the check does not apply, and
     ///   `inconclusive` what it is missing. Both are stored and reported as
     ///   themselves; neither is ever a pass.
+    ///
+    /// Touching the change and naming the set are all this establishes: the engine
+    /// does not and cannot check that the evidence proves the claim, and it does not
+    /// judge whether the right file was cited for a check. Sufficiency stays the
+    /// reviewer's judgement and the independent challenge is W7.
     ///
     /// The dependencies recorded are what the judgement rested on, at the scope the
     /// check's `invalidation` field declares: the symbols and files the change shows
@@ -3566,6 +3582,16 @@ impl Database {
         };
         for evidence_id in submission.evidence {
             if let Some(reason) = evidence.refusal(evidence_id)? {
+                return Err(refuse(reason));
+            }
+        }
+        // A pass or a failure is a claim the check's row governs, so it names every
+        // requirement that row states. `not_applicable` and `inconclusive` claim no
+        // result: they say the check does not apply or that something is missing, and
+        // requiring the whole set there would demand evidence for a judgement they do
+        // not make.
+        if matches!(outcome, Outcome::Passed | Outcome::Failed) {
+            if let Some(reason) = evidence.requirements_refusal(submission.evidence) {
                 return Err(refuse(reason));
             }
         }
@@ -4783,6 +4809,20 @@ fn apply_operation(
                     None,
                 );
             }
+        }
+        // A new finding is a claim about the check's own defect, so it rests on every
+        // piece of evidence the check's row asks for: a finding that admits callers and
+        // dynamic dispatch were never checked is not the check's finding.
+        let cited: Vec<&str> = operation.evidence_ids.iter().map(String::as_str).collect();
+        if let Some(rejection) = evidence_scope.requirements_refusal(&cited) {
+            return record(
+                None,
+                None,
+                Some("open".to_owned()),
+                false,
+                Some(rejection),
+                None,
+            );
         }
         // A create names the symbol its finding lives in, so the pinned commit has
         // to define it: a finding scoped to a symbol that never existed describes
@@ -6597,9 +6637,13 @@ fn replace_coverage_children(
 /// the check's own record says it reads that kind. Anything else has to be source code
 /// the change shows: a touched note is not what a behavior judgement reads.
 ///
-/// The engine checks that evidence *touches* the change, not that it proves the
-/// claim. Sufficiency stays the reviewer's judgement, and the independent challenge of
-/// a finding is W7.
+/// The set the record requires is checked beside each item: a claim that names only
+/// some of what its check asks for is refused and told which entries are missing.
+///
+/// The engine checks that the required evidence is *present* and touches the change,
+/// not that it proves the claim, and it does not judge whether the right file was
+/// cited for a check. Sufficiency stays the reviewer's judgement, and the independent
+/// challenge of a finding is W7.
 struct EvidenceScope<'a> {
     /// Store the findings' own evidence is read from.
     connection: &'a Connection,
@@ -6735,6 +6779,30 @@ impl EvidenceScope<'_> {
         Some(format!(
             "{COVERAGE_EVIDENCE_KIND_PREFIX}{evidence_id}: `{path}` is not source code and the check declares no such kind"
         ))
+    }
+
+    /// Why the submission does not name every piece of evidence its check requires.
+    ///
+    /// Each `evidence_required` entry is one requirement, satisfied by naming its
+    /// label. A citation of a file the change shows is a valid item, but it is not the
+    /// evidence a check's row states, so it does not stand in for that entry. The limit
+    /// is the one the whole rule carries: the engine checks that the required evidence
+    /// is present, not that it proves the claim, and it does not judge whether the right
+    /// file was cited for a check. That stays the reviewer's judgement, and challenging
+    /// it independently is W7.
+    fn requirements_refusal(&self, evidence: &[&str]) -> Option<String> {
+        let record = self.record?;
+        let missing: Vec<&str> = reviewgraph_core::catalog::required_evidence(record)
+            .into_iter()
+            .filter(|label| !evidence.contains(label))
+            .collect();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "{COVERAGE_EVIDENCE_REQUIRED_PREFIX}{}: missing {}",
+                record.id,
+                missing.join(", ")
+            )
+        })
     }
 
     /// Whether `path` is a kind the judged check's record declares.

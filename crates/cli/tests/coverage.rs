@@ -381,7 +381,7 @@ fn a_stale_unit_reports_the_path_kind_and_the_files_that_moved_it() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     );
     assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
 

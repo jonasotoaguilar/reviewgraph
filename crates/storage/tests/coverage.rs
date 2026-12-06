@@ -229,17 +229,12 @@ fn seed_finding(database: &mut Database, fixture: &Fixture, commit: &str, key: &
         .expect("record the finding")
 }
 
-/// The first evidence name the check's record declares.
+/// Every evidence name the check's record declares.
 ///
-/// The gate refuses evidence the judged check does not name, so a fixture that judges
-/// an arbitrary check uses what that check's row actually requires.
-fn declared_evidence(check: &str) -> &'static str {
-    catalog::get(check)
-        .expect("the check is in the catalog")
-        .evidence_required
-        .first()
-        .expect("a check declares evidence")
-        .id
+/// A claim names the whole set its check's row states, so a fixture that judges an
+/// arbitrary check uses what that check's row actually requires.
+fn declared_evidence(check: &str) -> Vec<&'static str> {
+    catalog::required_evidence(catalog::get(check).expect("the check is in the catalog"))
 }
 
 fn state_of<'a>(
@@ -757,7 +752,7 @@ fn not_applicable_and_inconclusive_are_stored_and_reported_as_themselves() {
         "correctness/test_determinism",
         &fixture.head,
         "inconclusive",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         None,
         Some("the tests read an unseeded clock"),
         false,
@@ -905,7 +900,7 @@ fn a_judgement_at_a_commit_that_is_not_the_pinned_head_needs_the_historical_flag
         "maintainability/dead_code",
         &fixture.head,
         "passed",
-        &["reachability"],
+        &["reachability", "entrypoints-exports", "dynamic-dispatch"],
         false,
     )
     .expect_err("the candidate is pinned at a newer commit");
@@ -931,7 +926,7 @@ fn a_judgement_at_a_commit_that_is_not_the_pinned_head_needs_the_historical_flag
         "maintainability/dead_code",
         &fixture.head,
         "passed",
-        &["reachability"],
+        &["reachability", "entrypoints-exports", "dynamic-dispatch"],
         true,
     )
     .expect("a stated historical record is accepted");
@@ -1167,7 +1162,7 @@ fn a_touched_file_the_check_does_not_declare_does_not_stale_test_coverage() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record the test judgement");
@@ -1210,7 +1205,7 @@ fn a_changed_fixture_stales_the_test_check_and_the_router_refuses_it() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record the test judgement");
@@ -1273,7 +1268,7 @@ fn editing_a_note_does_not_stale_test_rollback_or_slo_coverage() {
             check,
             &fixture.head,
             "passed",
-            &[declared_evidence(check)],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1570,7 +1565,7 @@ fn a_changed_data_file_stales_the_test_check_whatever_the_code_does_with_it() {
             "correctness/test_determinism",
             &head,
             "passed",
-            &["test-source"],
+            &["test-source", "uncontrolled-inputs", "seeding-isolation"],
             false,
         )
         .expect("record a current judgement");
@@ -1637,7 +1632,7 @@ fn a_migration_that_was_not_judged_stales_rollback_only() {
             check,
             &fixture.head,
             "passed",
-            &[declared_evidence(check)],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1683,7 +1678,7 @@ fn a_changed_slo_configuration_stales_slo_and_every_configuration_check() {
             check,
             &fixture.head,
             "passed",
-            &[declared_evidence(check)],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1734,7 +1729,7 @@ fn two_checks_declaring_the_same_path_kind_both_stale() {
             check,
             &fixture.head,
             "passed",
-            &[declared_evidence(check)],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -1768,7 +1763,7 @@ fn the_stale_reason_names_the_path_kind_and_the_files_that_moved_it() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -1853,7 +1848,7 @@ fn a_determinism_test_reading_a_csv_data_file_is_staled_when_it_changes() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -1887,7 +1882,7 @@ fn an_optimization_judged_on_a_benchmark_data_file_is_staled_when_it_changes() {
         "performance/unmeasured_optimization",
         &fixture.head,
         "passed",
-        &["workload-assumptions"],
+        &["change", "workload-assumptions", "benchmark-measurement"],
         false,
     )
     .expect("record an optimization judgement");
@@ -1919,7 +1914,7 @@ fn a_rollback_after_a_metrics_configuration_change_is_staled() {
         "resilience/rollback_reversibility",
         &fixture.head,
         "passed",
-        &[declared_evidence("resilience/rollback_reversibility")],
+        &declared_evidence("resilience/rollback_reversibility"),
         false,
     )
     .expect("record a rollback judgement");
@@ -2001,7 +1996,7 @@ fn a_build_only_csv_stales_determinism_and_leaves_crypto_current() {
             check,
             &fixture.head,
             "passed",
-            &[declared_evidence(check)],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -2047,7 +2042,7 @@ fn a_build_only_csv_stales_determinism_and_leaves_crypto_current() {
             "correctness/test_determinism",
             &repo_head(repo),
             "passed",
-            &["test-source"],
+            &["test-source", "uncontrolled-inputs", "seeding-isolation"],
             false,
         )
         .expect("re-judge the test");
@@ -2065,7 +2060,7 @@ fn a_data_file_with_no_recognized_extension_stales_the_test_check() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -2271,7 +2266,7 @@ fn a_build_project_file_stales_dependency_risk_and_rollback() {
             check,
             &fixture.head,
             "passed",
-            &[declared_evidence(check)],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -2312,7 +2307,7 @@ fn changing_configuration_stales_a_test_and_the_environment_keeps_its_scope() {
             check,
             &fixture.head,
             "passed",
-            &[declared_evidence(check)],
+            &declared_evidence(check),
             false,
         )
         .expect("record a judgement");
@@ -2351,7 +2346,7 @@ fn changing_configuration_stales_a_test_and_the_environment_keeps_its_scope() {
         "correctness/test_determinism",
         &repo_head(repo),
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("re-judge the test");
@@ -2386,7 +2381,7 @@ fn changing_configuration_read_by_a_test_stales_determinism() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         false,
     )
     .expect("record a judgement");
@@ -2755,14 +2750,17 @@ fn a_citation_of_a_commit_other_than_the_judged_one_is_refused() {
         "correctness/behavior_contract",
         &fixture.head,
         "passed",
-        &[&judged],
+        &["intended-vs-observed", &judged],
         None,
         None,
         false,
     )
     .expect("the judged revision's own copy of the change is evidence");
     assert_eq!(recorded.state, CoverageState::Current);
-    assert_eq!(recorded.judgement.evidence, vec![judged]);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), judged]
+    );
 }
 
 #[test]
@@ -2811,7 +2809,7 @@ fn evidence_from_another_candidate_is_refused_and_its_owner_may_cite_it() {
         "correctness/test_determinism",
         "lib.ts",
         "value",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     );
     assert!(
         !finding.is_empty(),
@@ -2841,7 +2839,7 @@ fn evidence_from_another_candidate_is_refused_and_its_owner_may_cite_it() {
             &fixture.head,
             CoverageSubmission {
                 outcome: "passed",
-                evidence: &["test-source"],
+                evidence: &["intended-vs-observed", "test-source"],
                 reason: None,
                 missing: None,
                 historical: false,
@@ -2930,7 +2928,7 @@ fn inconclusive_without_what_is_missing_is_refused() {
         &fixture,
         "correctness/test_determinism",
         "inconclusive",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         None,
         None,
     );
@@ -2942,7 +2940,7 @@ fn inconclusive_without_what_is_missing_is_refused() {
         "correctness/test_determinism",
         &fixture.head,
         "inconclusive",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         None,
         Some("the tests read an unseeded clock"),
         false,
@@ -2969,20 +2967,20 @@ fn a_passed_judgement_with_stored_evidence_records_and_stays_current() {
         "correctness/test_determinism",
         "lib.ts",
         "value",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     );
     assert!(!finding.is_empty(), "the candidate stores the finding");
 
-    // `test-source` is not a label the judged check declares, so it is accepted
-    // because this candidate recorded it at the judged commit on a symbol the change
-    // shows.
+    // The check's own requirement is named, and `test-source` — which the judged check
+    // does not declare — is accepted because this candidate recorded it at the judged
+    // commit on a symbol the change shows.
     let recorded = submit(
         &mut database,
         &fixture,
         "correctness/behavior_contract",
         &fixture.head,
         "passed",
-        &["test-source"],
+        &["intended-vs-observed", "test-source"],
         None,
         None,
         false,
@@ -2990,7 +2988,10 @@ fn a_passed_judgement_with_stored_evidence_records_and_stays_current() {
     .expect("evidence this candidate's finding carries is real");
     assert_eq!(recorded.judgement.outcome, Some(Outcome::Passed));
     assert_eq!(recorded.state, CoverageState::Current);
-    assert_eq!(recorded.judgement.evidence, vec!["test-source".to_owned()]);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), "test-source".to_owned()]
+    );
 
     let units = database
         .coverage_state(&fixture.candidate.id)
@@ -2998,7 +2999,10 @@ fn a_passed_judgement_with_stored_evidence_records_and_stays_current() {
     let unit = state_of(&units, "correctness/behavior_contract");
     assert_eq!(unit.state, CoverageState::Current);
     assert_eq!(unit.judgement.outcome, Some(Outcome::Passed));
-    assert_eq!(unit.judgement.evidence, vec!["test-source".to_owned()]);
+    assert_eq!(
+        unit.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), "test-source".to_owned()]
+    );
 }
 
 #[test]
@@ -3023,7 +3027,7 @@ fn neither_non_pass_outcome_reads_as_passed_in_coverage_or_finalization() {
         "correctness/test_determinism",
         &fixture.head,
         "inconclusive",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
         None,
         Some("the fixture seeds nothing"),
         false,
@@ -3319,14 +3323,27 @@ fn a_path_of_a_kind_the_check_declares_is_evidence_the_change_does_not_show() {
         "correctness/test_determinism",
         &fixture.head,
         "passed",
-        &[&fixture_file],
+        &[
+            "test-source",
+            "uncontrolled-inputs",
+            "seeding-isolation",
+            &fixture_file,
+        ],
         None,
         None,
         false,
     )
     .expect("a declared kind is evidence even when the change does not show it");
     assert_eq!(recorded.state, CoverageState::Current);
-    assert_eq!(recorded.judgement.evidence, vec![fixture_file.clone()]);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec![
+            "test-source".to_owned(),
+            "uncontrolled-inputs".to_owned(),
+            "seeding-isolation".to_owned(),
+            fixture_file.clone(),
+        ]
+    );
 
     // A behavior check declares no such kind and a fixture is not source code, so the
     // same citation is not evidence for it.
@@ -3361,7 +3378,7 @@ fn a_stored_identifier_from_an_older_revision_cannot_justify_a_passed_judgement(
         "correctness/test_determinism",
         "lib.ts",
         "helper",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     );
     assert!(!finding.is_empty(), "the older finding is stored");
 
@@ -3400,7 +3417,7 @@ fn a_stored_identifier_bound_to_an_unchanged_symbol_cannot_justify_a_passed_judg
         "correctness/test_determinism",
         "lib.ts",
         "helper",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     );
     assert!(!finding.is_empty(), "the neighbouring finding is stored");
 
@@ -3438,7 +3455,7 @@ fn a_stored_identifier_bound_outside_the_change_cannot_justify_a_passed_judgemen
         "correctness/test_determinism",
         "util.ts",
         "utility",
-        &["test-source"],
+        &["test-source", "uncontrolled-inputs", "seeding-isolation"],
     );
     assert!(
         !finding.is_empty(),
@@ -3462,6 +3479,104 @@ fn a_stored_identifier_bound_outside_the_change_cannot_justify_a_passed_judgemen
         reason.contains("bound to no symbol the reviewed change shows"),
         "the refusal says why the binding is not evidence: {reason}"
     );
+}
+
+#[test]
+fn a_pass_with_a_partial_evidence_set_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    // Reachability alone is not what the dead-code row asks for: callers, exports and
+    // dynamic dispatch are the rest of the same judgement.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        "passed",
+        &["reachability"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        "evidence_required_missing:maintainability/dead_code: missing entrypoints-exports, dynamic-dispatch",
+        "the refusal names the check and every requirement still missing"
+    );
+    // The same hole under the SLO check, which the recheck also named.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "resilience/slo_compliance",
+        "passed",
+        &["slo-definition"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        "evidence_required_missing:resilience/slo_compliance: missing covered-path, measured-impact"
+    );
+    assert!(
+        database
+            .coverage_state(&fixture.candidate.id)
+            .expect("read the coverage")
+            .is_empty(),
+        "a partial evidence set writes no unit"
+    );
+
+    // The whole set is what records the judgement.
+    let evidence = ["reachability", "entrypoints-exports", "dynamic-dispatch"];
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        &fixture.head,
+        "passed",
+        &evidence,
+        None,
+        None,
+        false,
+    )
+    .expect("the check's whole evidence set is a pass");
+    assert_eq!(recorded.state, CoverageState::Current);
+    assert_eq!(recorded.judgement.evidence, evidence);
+}
+
+#[test]
+fn a_failure_with_a_partial_evidence_set_is_refused() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.dir.path()).expect("open store");
+    seed_finding(&mut database, &fixture, &fixture.head, "a-defect");
+    // A failure is the same claim in the other direction, so it names the same set:
+    // the finding behind it does not stand in for the check's own entries.
+    let reason = refused(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        "failed",
+        &["reachability"],
+        None,
+        None,
+    );
+    assert_eq!(
+        reason,
+        "evidence_required_missing:maintainability/dead_code: missing entrypoints-exports, dynamic-dispatch"
+    );
+    // A non-pass outcome that claims no result stays as it was: it says why it does
+    // not apply or what it is missing, and records that.
+    let recorded = submit(
+        &mut database,
+        &fixture,
+        "maintainability/dead_code",
+        &fixture.head,
+        "inconclusive",
+        &["reachability"],
+        None,
+        Some("entrypoints and dynamic dispatch were never read"),
+        false,
+    )
+    .expect("an inconclusive judgement states its gap, not a result");
+    assert_eq!(recorded.judgement.outcome, Some(Outcome::Inconclusive));
+    assert_eq!(recorded.state, CoverageState::Current);
 }
 
 #[test]
@@ -3578,7 +3693,7 @@ fn a_touched_source_file_is_accepted() {
         "correctness/behavior_contract",
         &fixture.head,
         "passed",
-        &[&source],
+        &["intended-vs-observed", &source],
         None,
         None,
         false,
@@ -3586,7 +3701,10 @@ fn a_touched_source_file_is_accepted() {
     .expect("source code the change shows is evidence");
     assert_eq!(recorded.judgement.outcome, Some(Outcome::Passed));
     assert_eq!(recorded.state, CoverageState::Current);
-    assert_eq!(recorded.judgement.evidence, vec![source]);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), source]
+    );
 }
 
 /// A repository whose reviewed change renames a source file and modifies another.
@@ -3641,12 +3759,15 @@ fn a_committed_rename_destination_is_evidence() {
         "correctness/behavior_contract",
         &fixture.head,
         "passed",
-        &[&destination],
+        &["intended-vs-observed", &destination],
         None,
         None,
         false,
     )
     .expect("a rename destination the change shows is evidence");
     assert_eq!(recorded.state, CoverageState::Current);
-    assert_eq!(recorded.judgement.evidence, vec![destination]);
+    assert_eq!(
+        recorded.judgement.evidence,
+        vec!["intended-vs-observed".to_owned(), destination]
+    );
 }

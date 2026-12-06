@@ -378,6 +378,41 @@ fn every_v2_finding_requires_the_evidence_its_row_names() {
 }
 
 #[test]
+fn the_required_evidence_of_a_record_is_every_entry_it_declares() {
+    // The gate reads this mapping to know what a claim has to name, so it resolves
+    // every declared entry and nothing the record does not declare.
+    for check in CHECKS {
+        let declared: Vec<&str> = check
+            .evidence_required
+            .iter()
+            .map(|evidence| evidence.id)
+            .collect();
+        assert_eq!(
+            catalog::required_evidence(check),
+            declared,
+            "`{}` requires exactly the evidence it declares",
+            check.id
+        );
+    }
+
+    // The rows the recheck named: each of these entries is a distinct requirement,
+    // not an alternative to another.
+    assert_eq!(
+        catalog::required_evidence(record("maintainability/dead_code")),
+        ["reachability", "entrypoints-exports", "dynamic-dispatch"]
+    );
+    assert_eq!(
+        catalog::required_evidence(record("resilience/slo_compliance")),
+        ["slo-definition", "covered-path", "measured-impact"]
+    );
+    // A v1 group names one label for the checks that share it.
+    assert_eq!(
+        catalog::required_evidence(record("security/authorization")),
+        ["identity-paths"]
+    );
+}
+
+#[test]
 fn a_lens_outside_the_registered_five_is_rejected() {
     let original = *record("resilience/slo_compliance");
 
