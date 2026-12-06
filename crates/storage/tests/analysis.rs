@@ -2721,6 +2721,44 @@ fn a_change_with_no_dependency_file_reports_unsupported_and_names_what_it_reads(
 /// reports `unsupported` with the path named. Reading it as a lockfile with no packages
 /// would be a clean pass on a file nobody understood.
 #[test]
+#[test]
+fn an_unreadable_lockfile_states_the_reason_it_could_not_be_read() {
+    // A refusal that names only the path leaves a person guessing which of the many
+    // ways a lockfile can be malformed this build tripped over. The cause travels in
+    // the same place an unsupported dependency run states why.
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            ("lib.ts", "export function value() { return 3; }\n"),
+            (
+                "package-lock.json",
+                "{\"lockfileVersion\": 3, \"packages\": {}, \"packages\": {}}\n",
+            ),
+        ],
+    );
+    write_cache(&fixture, &today(), &openssl_advisory("0.10.55"));
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("an unreadable lockfile is a stated result, not a runtime failure");
+    let dependencies = run_of(&runs, ModuleId::Dependencies);
+    assert_eq!(dependencies.module.status, ModuleStatus::Unsupported);
+    let reason = dependencies
+        .module
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    assert!(
+        reason.contains("package-lock.json"),
+        "the reason names the path: {reason}"
+    );
+    assert!(
+        reason.contains("`packages`") && reason.contains("twice"),
+        "the reason names the key it refused and why: {reason}"
+    );
+    assert!(dependencies.findings.is_empty());
+}
+
 fn a_lockfile_this_build_cannot_read_is_unsupported_and_never_a_clean_pass() {
     for (path, contents) in [
         ("Cargo.lock", ""),

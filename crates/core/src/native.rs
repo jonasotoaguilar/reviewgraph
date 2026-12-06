@@ -2490,8 +2490,8 @@ pub mod dependencies {
                 DependencyFile::CargoLock => {
                     match cargo_packages(text, &wanted.path, wanted.file.ecosystem()) {
                         Ok(mut found) => packages.append(&mut found),
-                        Err(_) => {
-                            unreadable.push(wanted.path);
+                        Err(cause) => {
+                            unreadable.push(format!("`{}` ({cause})", wanted.path));
                             continue;
                         }
                     }
@@ -2499,8 +2499,8 @@ pub mod dependencies {
                 DependencyFile::NpmLock => {
                     match npm_packages(text, &wanted.path, wanted.file.ecosystem()) {
                         Ok(mut found) => packages.append(&mut found),
-                        Err(_) => {
-                            unreadable.push(wanted.path);
+                        Err(cause) => {
+                            unreadable.push(format!("`{}` ({cause})", wanted.path));
                             continue;
                         }
                     }

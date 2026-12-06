@@ -82,6 +82,8 @@ Two deliveries.
 
 - T3 round 2 — the independent verification found that the D8 renewal could credit another module's finding: a dependency judgement was renewed off a credential hit. The native branch of the gate now accepts only a key its own scan produced at the judged commit, of an open finding of this candidate, attributable to the same module by the key's module segment, first seen at or before that commit. Reviewer support is unchanged. A store recorded under the earlier rule set now states the move and the remedy.
 
+- T3 round 3 — three renewals in a row, the reviewer refusal unchanged with the store byte-identical, both cross-credit directions refused, attribution confirmed as mechanical from the key's module segment. Two loose ends: an unreadable lockfile now states the cause beside the path (a duplicate JSON key is named), and the rule for the surface that reports a version move is recorded — `analysis status` and the close report state the move and the remedy because they read without judging, while `analysis run` judges and therefore reports the run.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.
