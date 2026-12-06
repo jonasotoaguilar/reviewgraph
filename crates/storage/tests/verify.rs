@@ -1,5 +1,6 @@
-//! FR-23 S3 to S6, D1, D2, D5 and D6: one verifier decision, judged against the
-//! verify job that was handed the hypothesis.
+//! FR-23 S3 to S6, D1, D2, D5, D6 and D9: one verifier decision, judged against the
+//! verify job that was handed the hypothesis, and the one further challenge new
+//! evidence earns.
 //!
 //! Every fixture is a real Git repository in a temporary directory. A finding is
 //! created through the store's own `create` reconciliation, so a target row and a
@@ -14,15 +15,17 @@ use std::time::Duration;
 
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::reconcile::{
-    CANDIDATE_CLOSED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_PATH_NOT_FOUND_REASON,
-    MISSING_EVIDENCE_REASON, STALE_REASON, symbol_id,
+    CANDIDATE_CLOSED_REASON, EVIDENCE_ALREADY_ATTACHED_REASON, EVIDENCE_NOT_AT_COMMIT_REASON,
+    EVIDENCE_PATH_NOT_FOUND_REASON, MISSING_EVIDENCE_REASON, STALE_REASON, symbol_id,
 };
+use reviewgraph_core::verify::RUNTIME_UNSUPPORTED_REASON;
 use reviewgraph_storage::{
     ALREADY_DECIDED_REASON, BATCH_TOO_LARGE_REASON, CONFLICTING_RESUBMISSION_REASON,
     COUNTEREVIDENCE_NOT_CODE_REASON, Candidate, Claim, DUPLICATE_HYPOTHESIS_REASON, Database,
     EVIDENCE_BARE_COMMIT_REASON, EVIDENCE_NOT_ATTACHED_REASON, Error, HYPOTHESIS_NOT_TARGET_REASON,
-    JOB_NOT_VERIFY_REASON, Job, MISSING_COUNTEREVIDENCE_REASON, OpenCandidate, Reconciliation,
-    Verification, VerificationError, VerificationOutcome, VerificationStatus, database_path,
+    JOB_NOT_VERIFY_REASON, Job, MISSING_COUNTEREVIDENCE_REASON, OpenCandidate,
+    RECHALLENGE_EXHAUSTED_REASON, Reconciliation, Verification, VerificationError,
+    VerificationOutcome, VerificationStatus, database_path,
 };
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -352,6 +355,20 @@ fn attempt(prepared: &Prepared, payload: &Document<'_>) -> Result<Verification, 
         &prepared.job.id,
         &prepared.token,
         payload,
+    )
+}
+
+/// Record one runtime verification request on a freshly opened store.
+fn request_runtime(
+    prepared: &Prepared,
+    hypotheses: &[String],
+) -> Result<Verification, VerificationError> {
+    let mut database = Database::open(prepared.review.repo()).expect("reopen the store");
+    database.request_runtime_verification(
+        prepared.review.repo(),
+        &prepared.job.id,
+        &prepared.token,
+        hypotheses,
     )
 }
 
@@ -700,6 +717,143 @@ fn an_inconclusive_decision_states_what_is_missing() {
             .is_some_and(|text| text.contains("runtime path")),
         "the gap is stored: {recorded:?}"
     );
+}
+
+#[test]
+fn a_runtime_request_is_recorded_inconclusive_with_the_no_backend_reason() {
+    // S12 and D6: the request is stored and answered `inconclusive`, with the
+    // reason this build can honestly give, and the state the request asked for is
+    // written nowhere. Nothing on this path executes a command.
+    let prepared = prepare(&["runtime-key"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let before = stored_by_key(&path, "runtime-key");
+    let before_snapshot = snapshot(&path);
+
+    let hypotheses = vec![prepared.id("runtime-key")];
+    let verification = request_runtime(&prepared, &hypotheses).expect("the request is accepted");
+    assert!(!verification.duplicate);
+    assert_eq!(verification.outcomes.len(), 1, "{verification:?}");
+    assert_eq!(
+        verification.outcomes[0].outcome,
+        VerificationOutcome::Applied
+    );
+    assert_eq!(
+        verification.outcomes[0].verification_status,
+        VerificationStatus::Inconclusive,
+        "no isolation backend is configured, so the answer is inconclusive"
+    );
+
+    let after = stored_by_key(&path, "runtime-key");
+    assert_eq!(after.verification, "inconclusive");
+    // D5: the request is not a decision about the hypothesis' lifecycle, and D3's
+    // hand-over pair is what it was judged against, so neither moved.
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.fingerprint, before.fingerprint);
+
+    let recorded = runs(&path);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert!(recorded[0].applied);
+    assert_eq!(recorded[0].rejection_reason, None);
+    assert_eq!(recorded[0].finding, prepared.id("runtime-key"));
+    assert_eq!(recorded[0].decision, "inconclusive");
+    assert_eq!(
+        recorded[0].rationale.as_deref(),
+        Some(RUNTIME_UNSUPPORTED_REASON),
+        "the run records the request and the reason it was answered with"
+    );
+    assert_eq!(recorded[0].evidence, "[]", "no evidence was produced");
+    assert_eq!(recorded[0].counterevidence, "[]");
+    assert_eq!(recorded[0].preconditions, "[]");
+    assert_eq!(recorded[0].commit, prepared.review.head);
+
+    let after_snapshot = snapshot(&path);
+    assert_eq!(after_snapshot.runs, before_snapshot.runs + 1);
+    assert_eq!(after_snapshot.transitions, before_snapshot.transitions);
+    assert_eq!(after_snapshot.coverage, before_snapshot.coverage);
+    assert_eq!(after_snapshot.targets, before_snapshot.targets);
+    assert_eq!(
+        after_snapshot.findings_evidence,
+        before_snapshot.findings_evidence
+    );
+}
+
+#[test]
+fn an_identical_runtime_request_is_a_replay_and_writes_one_run() {
+    let prepared = prepare(&["runtime-replay"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let hypotheses = vec![prepared.id("runtime-replay")];
+    let first = request_runtime(&prepared, &hypotheses).expect("the first request is accepted");
+    assert!(!first.duplicate);
+    assert_eq!(first.outcomes[0].outcome, VerificationOutcome::Applied);
+    let after_first = snapshot(&path);
+
+    let repeat = request_runtime(&prepared, &hypotheses).expect("the repeat is accepted");
+    assert!(repeat.duplicate, "the whole call replayed");
+    assert_eq!(repeat.outcomes[0].outcome, VerificationOutcome::Replayed);
+    assert_eq!(
+        repeat.outcomes[0].verification_status,
+        VerificationStatus::Inconclusive
+    );
+    assert_eq!(snapshot(&path), after_first, "a replay writes no row");
+    assert_eq!(runs(&path).len(), 1);
+}
+
+#[test]
+fn a_runtime_request_for_a_hypothesis_this_job_was_not_handed_writes_nothing() {
+    let prepared = prepare(&["held-key"]);
+    let repo = prepared.review.repo();
+    // A second finding at the same commit is handed to the next verify batch.
+    let foreign = {
+        let (job, token) = {
+            let mut database = Database::open(repo).expect("reopen the store");
+            claim_lens(
+                &mut database,
+                repo,
+                &prepared.review.candidate.id,
+                &prepared.review.head,
+                "review.correctness",
+            )
+        };
+        let symbol = symbol_id("src/api.ts", "target");
+        let cited = citation(&prepared.review.head, "src/api.ts");
+        let mut database = Database::open(repo).expect("reopen the store");
+        reconcile_as(
+            &mut database,
+            repo,
+            &job,
+            &token,
+            vec![create("foreign-key", &symbol, &cited)],
+        );
+        drop(database);
+        let path = database_path(repo).expect("resolve the database path");
+        let foreign = stored_by_key(&path, "foreign-key").id;
+        let foreign_job = targets(&path)
+            .into_iter()
+            .find(|target| target.finding == foreign)
+            .expect("the foreign finding is handed over")
+            .job;
+        assert_ne!(foreign_job, prepared.job.id, "it belongs to another job");
+        foreign
+    };
+
+    let path = database_path(repo).expect("resolve the database path");
+    let before = snapshot(&path);
+    for refused in [vec![foreign], vec!["no-such-finding".to_owned()]] {
+        match request_runtime(&prepared, &refused) {
+            Err(VerificationError::Refused { reason }) => {
+                assert_eq!(reason, HYPOTHESIS_NOT_TARGET_REASON);
+            }
+            other => panic!("expected a refused request, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        snapshot(&path),
+        before,
+        "a refused runtime request writes nothing"
+    );
+    assert_eq!(stored_by_key(&path, "held-key").verification, "pending");
+    assert_eq!(stored_by_key(&path, "foreign-key").verification, "pending");
 }
 
 #[test]
@@ -1577,5 +1731,768 @@ fn a_rejected_finding_still_blocks_a_create_of_the_same_key() {
         stored_by_key(&path, "shared-key").verification,
         "rejected",
         "a refused create leaves the rejected finding as it was"
+    );
+}
+
+/// One `enrich` operation that cites `evidence` for `finding`, at the fingerprint
+/// the claim was shown.
+fn enrichment<'a>(finding: &'a str, fingerprint: &'a str, evidence: &'a [&'a str]) -> Document<'a> {
+    Document::Object(vec![
+        ("operation", Document::Text("enrich")),
+        ("finding", Document::Text(finding)),
+        ("fingerprint", Document::Text(fingerprint)),
+        (
+            "evidence_ids",
+            Document::Array(evidence.iter().map(|id| Document::Text(id)).collect()),
+        ),
+        ("reason", Document::Text("the condition is still present")),
+    ])
+}
+
+/// End one job's lease without waiting for the clock.
+fn expire_lease(database: &Database, job: &str) {
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE jobs SET lease_expires_at = datetime('now', '-1 second') WHERE id = ?1",
+            [job],
+        )
+        .expect("expire the lease");
+}
+
+/// One `enrich` of `finding` that cites `evidence`, reconciled on a fresh claim of
+/// the review job the fixture holds.
+///
+/// One claim attempt reconciles once, so a second enrichment is a new attempt of the
+/// same reviewer job: the lease is ended and the job reclaimed.
+fn enrich_finding(review: &Review, finding: &str, evidence: &[&str]) -> Reconciliation {
+    let repo = review.repo();
+    let mut database = Database::open(repo).expect("reopen the store");
+    expire_lease(&database, &review.job.id);
+    let (job, token) = claim_of(&mut database);
+    assert_eq!(job.id, review.job.id, "the review job is reclaimed");
+    database
+        .record_analysis(&job.id, &token, &judged_analysis())
+        .expect("record the analysis");
+    let related = database
+        .related_findings(repo, &job.id, &token)
+        .expect("read the related history");
+    let fingerprint = related
+        .findings
+        .iter()
+        .find(|shown| shown.id == finding)
+        .expect("the finding intersects the change")
+        .evidence_fingerprint
+        .clone();
+    database
+        .reconcile(
+            repo,
+            &job.id,
+            &token,
+            &submission(vec![enrichment(finding, &fingerprint, evidence)]),
+        )
+        .expect("apply the enrichment")
+}
+
+/// Claim one lens's review job and answer what its related read showed for `finding`.
+fn claim_showing(review: &Review, lens: &str, finding: &str) -> (Job, String, String) {
+    let repo = review.repo();
+    let mut database = Database::open(repo).expect("reopen the store");
+    let (job, token) = claim_lens(
+        &mut database,
+        repo,
+        &review.candidate.id,
+        &review.head,
+        lens,
+    );
+    let related = database
+        .related_findings(repo, &job.id, &token)
+        .expect("read the related history");
+    let fingerprint = related
+        .findings
+        .iter()
+        .find(|shown| shown.id == finding)
+        .expect("the finding intersects the change")
+        .evidence_fingerprint
+        .clone();
+    (job, token, fingerprint)
+}
+
+/// One `verify`-family job, with how many findings it holds.
+#[derive(Debug, PartialEq, Eq)]
+struct VerifyJob {
+    id: String,
+    kind: String,
+    state: String,
+    candidate: String,
+    commit: String,
+    generation: i64,
+    targets: i64,
+}
+
+fn verify_jobs(path: &Path) -> Vec<VerifyJob> {
+    let connection = read_only(path);
+    connection
+        .prepare(
+            "SELECT jobs.id, jobs.kind, jobs.state, jobs.candidate_id, jobs.commit_sha,
+                    jobs.generation,
+                    (SELECT count(*) FROM verification_targets
+                      WHERE verification_targets.job_id = jobs.id)
+               FROM jobs
+              WHERE jobs.kind = 'verify' OR jobs.kind LIKE 'verify:%'
+              ORDER BY jobs.created_at, jobs.rowid",
+        )
+        .expect("prepare the job query")
+        .query_map([], |row| {
+            Ok(VerifyJob {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                state: row.get(2)?,
+                candidate: row.get(3)?,
+                commit: row.get(4)?,
+                generation: row.get(5)?,
+                targets: row.get(6)?,
+            })
+        })
+        .expect("query the verify jobs")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the verify jobs")
+}
+
+/// The part of a closed store a re-challenge writes: its findings, its hand-overs
+/// and its jobs, as counts and as a hash over every row.
+#[derive(Debug, PartialEq, Eq)]
+struct Challenge {
+    findings: i64,
+    targets: i64,
+    jobs: i64,
+    hash: u64,
+}
+
+fn challenge(path: &Path) -> Challenge {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let connection = read_only(path);
+    let count = |table: &str| {
+        connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("count the rows")
+    };
+    let mut hasher = DefaultHasher::new();
+    for table in ["findings", "verification_targets", "jobs"] {
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .expect("prepare the table read");
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).expect("query the table");
+        while let Some(row) = rows.next().expect("read the row") {
+            table.hash(&mut hasher);
+            for index in 0..columns {
+                format!("{:?}", row.get_ref(index).expect("read the value")).hash(&mut hasher);
+            }
+        }
+    }
+    Challenge {
+        findings: count("findings"),
+        targets: count("verification_targets"),
+        jobs: count("jobs"),
+        hash: hasher.finish(),
+    }
+}
+
+#[test]
+fn new_evidence_keeps_a_pending_finding_pending_and_hands_it_over_again() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let path = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![create(
+                "queued-key",
+                &symbol,
+                &citation(&review.head, "src/api.ts"),
+            )],
+        );
+        database.path().to_path_buf()
+    };
+    let before = stored_by_key(&path, "queued-key");
+    assert_eq!(before.verification, "pending");
+    let first = targets(&path);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].revision, before.revision);
+    let queued = verify_jobs(&path);
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(queued[0].state, "queued");
+
+    let reconciliation = enrich_finding(&review, &before.id, &["more-evidence"]);
+    assert_eq!(
+        (
+            reconciliation.applied,
+            reconciliation.refused,
+            reconciliation.stale
+        ),
+        (1, 0, 0)
+    );
+
+    // S4 and S6: the hypothesis is unverified again, and the enrichment itself is
+    // what the reconciliation already did to the finding's revision and fingerprint.
+    let after = stored_by_key(&path, "queued-key");
+    assert_eq!(after.verification, "pending");
+    assert_eq!(
+        after.revision,
+        before.revision + 1,
+        "the enrichment applied"
+    );
+    let hand_overs = targets(&path);
+    assert_eq!(hand_overs.len(), 2, "one further challenge: {hand_overs:?}");
+    let again = hand_overs
+        .iter()
+        .find(|target| target.revision == after.revision)
+        .expect("a hand-over carries the revision the finding has now");
+    assert_eq!(again.finding, after.id);
+    assert_eq!(again.fingerprint, after.fingerprint);
+
+    // D9: a job hands out the current revision, so the finding goes to a job that
+    // does not already hold it.
+    let jobs = verify_jobs(&path);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let holding = jobs
+        .iter()
+        .find(|job| job.id == again.job)
+        .expect("a verify job holds the new hand-over");
+    assert_eq!(holding.kind, "verify:2");
+    assert_eq!(holding.state, "queued");
+    assert_eq!(holding.candidate, review.candidate.id);
+    assert_eq!(holding.commit, review.head);
+    assert_eq!(holding.generation, review.job.generation);
+    assert_eq!(holding.targets, 1);
+}
+
+#[test]
+fn new_evidence_returns_a_rejected_finding_to_pending_and_keeps_the_rejection() {
+    let prepared = prepare(&["rejected-again"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let finding = prepared.id("rejected-again");
+    let counterevidence = vec![citation(&prepared.review.head, "src/middleware.ts")];
+    let hypotheses = vec![finding.clone()];
+    let payload = batch(
+        &hypotheses,
+        "rejected",
+        &[],
+        &counterevidence,
+        "the global middleware enforces ownership",
+    );
+    decide(
+        &prepared,
+        &payload,
+        VerificationOutcome::Applied,
+        VerificationStatus::Rejected,
+    );
+    let before = stored_by_key(&path, "rejected-again");
+    assert_eq!(before.verification, "rejected");
+    let handed = targets(&path);
+    assert_eq!(handed.len(), 1, "{handed:?}");
+
+    let reconciliation = enrich_finding(&prepared.review, &finding, &["more-evidence"]);
+    assert_eq!(
+        (
+            reconciliation.applied,
+            reconciliation.refused,
+            reconciliation.stale
+        ),
+        (1, 0, 0)
+    );
+
+    let after = stored_by_key(&path, "rejected-again");
+    assert_eq!(after.verification, "pending", "new evidence re-opens it");
+    assert_eq!(after.state, before.state, "lifecycle is not verification");
+    let hand_overs = targets(&path);
+    assert_eq!(hand_overs.len(), 2, "{hand_overs:?}");
+    let again = hand_overs
+        .iter()
+        .find(|target| target.job != handed[0].job)
+        .expect("the re-challenge is a second hand-over");
+    assert_eq!(again.finding, finding);
+    assert_eq!(again.revision, after.revision);
+    assert_eq!(again.fingerprint, after.fingerprint);
+
+    // D9: the earlier decision stays as it was recorded.
+    let recorded = runs(&path);
+    assert_eq!(recorded.len(), 1, "the rejection is history: {recorded:?}");
+    assert!(recorded[0].applied);
+    assert_eq!(recorded[0].decision, "rejected");
+    assert_eq!(recorded[0].revision_seen, Some(handed[0].revision));
+    assert_eq!(
+        recorded[0].fingerprint_seen.as_deref(),
+        Some(handed[0].fingerprint.as_str())
+    );
+    assert!(
+        recorded[0].counterevidence.contains("src/middleware.ts"),
+        "the decisive counterevidence is untouched: {recorded:?}"
+    );
+
+    let jobs = verify_jobs(&path);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let reopened = jobs
+        .iter()
+        .find(|job| job.id == again.job)
+        .expect("a job holds the re-challenge");
+    assert_eq!(reopened.kind, "verify:2");
+    assert_eq!(reopened.state, "queued");
+    assert_eq!(reopened.targets, 1);
+}
+
+#[test]
+fn new_evidence_returns_an_inconclusive_finding_to_pending() {
+    let prepared = prepare(&["inconclusive-again"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let finding = prepared.id("inconclusive-again");
+    let hypotheses = vec![finding.clone()];
+    let payload = batch(
+        &hypotheses,
+        "inconclusive",
+        &[],
+        &[],
+        "no isolation backend is configured, so the runtime path cannot be tested",
+    );
+    decide(
+        &prepared,
+        &payload,
+        VerificationOutcome::Applied,
+        VerificationStatus::Inconclusive,
+    );
+    let before = stored_by_key(&path, "inconclusive-again");
+    assert_eq!(before.verification, "inconclusive");
+
+    let reconciliation = enrich_finding(&prepared.review, &finding, &["more-evidence"]);
+    assert_eq!(
+        (
+            reconciliation.applied,
+            reconciliation.refused,
+            reconciliation.stale
+        ),
+        (1, 0, 0)
+    );
+
+    let after = stored_by_key(&path, "inconclusive-again");
+    assert_eq!(
+        after.verification, "pending",
+        "triage is re-opened by evidence"
+    );
+    assert_eq!(after.state, before.state);
+    let hand_overs = targets(&path);
+    assert_eq!(hand_overs.len(), 2, "{hand_overs:?}");
+    assert!(
+        hand_overs
+            .iter()
+            .any(|target| target.revision == after.revision
+                && target.fingerprint == after.fingerprint),
+        "the second hand-over names the current revision"
+    );
+    let recorded = runs(&path);
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].applied);
+    assert_eq!(recorded[0].decision, "inconclusive");
+}
+
+#[test]
+fn an_enrichment_with_nothing_new_never_rechallenges() {
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let path = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        reconcile(
+            &mut database,
+            &review,
+            vec![create(
+                "quiet-key",
+                &symbol,
+                &citation(&review.head, "src/api.ts"),
+            )],
+        );
+        database.path().to_path_buf()
+    };
+    let before = stored_by_key(&path, "quiet-key");
+    let hand_overs = targets(&path);
+    let jobs = verify_jobs(&path);
+
+    // Evidence the finding already holds: the store's own rule refuses the repeat.
+    let repeated = enrich_finding(&review, &before.id, &["identity-paths"]);
+    assert_eq!(
+        (repeated.applied, repeated.refused, repeated.stale),
+        (0, 1, 0)
+    );
+    assert_eq!(
+        repeated.transitions[0].rejection_reason.as_deref(),
+        Some(EVIDENCE_ALREADY_ATTACHED_REASON)
+    );
+
+    // An enrichment that only changes prose carries no evidence at all.
+    let prose = enrich_finding(&review, &before.id, &[]);
+    assert_eq!((prose.applied, prose.refused, prose.stale), (0, 1, 0));
+    assert_eq!(
+        prose.transitions[0].rejection_reason.as_deref(),
+        Some(MISSING_EVIDENCE_REASON)
+    );
+
+    // Neither is new evidence, so neither is a challenge: no target, no job, and the
+    // finding keeps its verification state exactly as it was.
+    assert_eq!(stored_by_key(&path, "quiet-key"), before);
+    assert_eq!(targets(&path), hand_overs);
+    assert_eq!(verify_jobs(&path), jobs);
+}
+
+#[test]
+fn a_second_enrichment_after_the_rechallenge_reports_it_exhausted_and_writes_no_third_target() {
+    let prepared = prepare(&["bounded-key"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let finding = prepared.id("bounded-key");
+    let counterevidence = vec![citation(&prepared.review.head, "src/middleware.ts")];
+    let hypotheses = vec![finding.clone()];
+    let payload = batch(
+        &hypotheses,
+        "rejected",
+        &[],
+        &counterevidence,
+        "the global middleware enforces ownership",
+    );
+    decide(
+        &prepared,
+        &payload,
+        VerificationOutcome::Applied,
+        VerificationStatus::Rejected,
+    );
+    enrich_finding(&prepared.review, &finding, &["more-evidence"]);
+    let before = stored_by_key(&path, "bounded-key");
+    assert_eq!(before.verification, "pending");
+    let hand_overs = targets(&path);
+    assert_eq!(hand_overs.len(), 2, "the one further challenge was spent");
+    let jobs = verify_jobs(&path);
+    let counted = snapshot(&path);
+
+    let reconciliation = enrich_finding(&prepared.review, &finding, &["even-more-evidence"]);
+    assert_eq!(
+        (
+            reconciliation.applied,
+            reconciliation.refused,
+            reconciliation.stale
+        ),
+        (1, 0, 0)
+    );
+    // D9's bound is reported, not dropped: the enrichment applies — its evidence is
+    // kept and its revision moves — and its transition says why no third challenge
+    // was opened.
+    let transition = &reconciliation.transitions[0];
+    assert!(transition.applied);
+    assert_eq!(
+        transition.reason.as_deref(),
+        Some(RECHALLENGE_EXHAUSTED_REASON)
+    );
+
+    let after = stored_by_key(&path, "bounded-key");
+    assert_eq!(after.verification, before.verification, "still `pending`");
+    assert_eq!(
+        after.revision,
+        before.revision + 1,
+        "the enrichment applied"
+    );
+    assert_eq!(targets(&path), hand_overs, "no third hand-over");
+    assert_eq!(verify_jobs(&path), jobs, "no job opened or joined");
+    let now = snapshot(&path);
+    assert_eq!(now.runs, counted.runs, "no decision was written");
+    assert_eq!(
+        now.findings_evidence,
+        counted.findings_evidence + 1,
+        "the new evidence is kept even though it opens no challenge"
+    );
+    assert_eq!(now.transitions, counted.transitions + 1);
+}
+
+#[test]
+fn an_enrichment_never_reopens_a_static_verified_finding() {
+    let prepared = prepare(&["verified-key"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let finding = prepared.id("verified-key");
+    let evidence = vec![citation(&prepared.review.head, "src/api.ts")];
+    let hypotheses = vec![finding.clone()];
+    let payload = batch(
+        &hypotheses,
+        "confirmed",
+        &evidence,
+        &[],
+        "the guard is present at the judged commit",
+    );
+    decide(
+        &prepared,
+        &payload,
+        VerificationOutcome::Applied,
+        VerificationStatus::StaticVerified,
+    );
+    let hand_overs = targets(&path);
+    let jobs = verify_jobs(&path);
+
+    let reconciliation = enrich_finding(&prepared.review, &finding, &["more-evidence"]);
+    assert_eq!(
+        (reconciliation.applied, reconciliation.refused),
+        (1, 0),
+        "the enrichment itself applies"
+    );
+    assert_eq!(
+        stored_by_key(&path, "verified-key").verification,
+        "static_verified",
+        "D9 names three states and this is not one of them"
+    );
+    assert_eq!(targets(&path), hand_overs);
+    assert_eq!(verify_jobs(&path), jobs);
+}
+
+#[test]
+fn the_rechallenge_never_adds_its_target_to_a_claimed_verify_job() {
+    let prepared = prepare(&["claimed-key"]);
+    let path = database_path(prepared.review.repo()).expect("resolve the database path");
+    let finding = prepared.id("claimed-key");
+    let claimed = verify_jobs(&path);
+    assert_eq!(claimed.len(), 1, "{claimed:?}");
+    assert_eq!(claimed[0].id, prepared.job.id);
+    assert_eq!(claimed[0].state, "claimed");
+    assert_eq!(claimed[0].targets, 1);
+
+    let reconciliation = enrich_finding(&prepared.review, &finding, &["more-evidence"]);
+    assert_eq!((reconciliation.applied, reconciliation.refused), (1, 0));
+
+    let after = stored_by_key(&path, "claimed-key");
+    let jobs = verify_jobs(&path);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let untouched = jobs
+        .iter()
+        .find(|job| job.id == prepared.job.id)
+        .expect("the claimed job is still there");
+    assert_eq!(untouched.state, "claimed");
+    assert_eq!(untouched.targets, 1, "a claimed job takes no new finding");
+    let opened = jobs
+        .iter()
+        .find(|job| job.id != prepared.job.id)
+        .expect("the next batch was opened");
+    assert_eq!(opened.kind, "verify:2");
+    assert_eq!(opened.state, "queued");
+    assert_eq!(opened.candidate, prepared.review.candidate.id);
+    assert_eq!(opened.commit, prepared.review.head);
+    assert_eq!(opened.generation, prepared.review.job.generation);
+    let held = targets(&path)
+        .into_iter()
+        .find(|target| target.job == opened.id)
+        .expect("the new job holds the re-challenge");
+    assert_eq!(held.finding, finding);
+    assert_eq!(held.revision, after.revision);
+    assert_eq!(held.fingerprint, after.fingerprint);
+}
+
+#[test]
+fn a_refused_enrichment_writes_no_challenge() {
+    // A delayed enrichment: two claims read the same state, the first one writes,
+    // and the second one describes what the finding has moved past.
+    let prepared = prepare(&["stale-enrich"]);
+    let repo = prepared.review.repo();
+    let path = database_path(repo).expect("resolve the database path");
+    let finding = prepared.id("stale-enrich");
+    let (first, first_token, shown) =
+        claim_showing(&prepared.review, "review.correctness", &finding);
+    let (delayed, delayed_token, delayed_shown) =
+        claim_showing(&prepared.review, "review.resilience", &finding);
+    assert_eq!(delayed_shown, shown, "both claims read the same state");
+    {
+        let mut database = Database::open(repo).expect("reopen the store");
+        let applied = reconcile_as(
+            &mut database,
+            repo,
+            &first,
+            &first_token,
+            vec![enrichment(&finding, &shown, &["more-evidence"])],
+        );
+        assert_eq!(applied.applied, 1, "{applied:?}");
+    }
+    let before = challenge(&path);
+    let stale = {
+        let mut database = Database::open(repo).expect("reopen the store");
+        reconcile_as(
+            &mut database,
+            repo,
+            &delayed,
+            &delayed_token,
+            vec![enrichment(&finding, &delayed_shown, &["other-evidence"])],
+        )
+    };
+    assert_eq!((stale.applied, stale.refused, stale.stale), (0, 0, 1));
+    assert_eq!(
+        stale.transitions[0].rejection_reason.as_deref(),
+        Some(STALE_REASON)
+    );
+    assert_eq!(
+        challenge(&path),
+        before,
+        "a stale enrichment writes no finding, target or job"
+    );
+
+    // The same enrichment proposed after the candidate closed is refused whole.
+    let closed = prepare(&["closed-enrich"]);
+    let repo = closed.review.repo();
+    let path = database_path(repo).expect("resolve the database path");
+    let finding = closed.id("closed-enrich");
+    let (job, token, shown) = claim_showing(&closed.review, "review.correctness", &finding);
+    {
+        let mut database = Database::open(repo).expect("reopen the store");
+        database
+            .close_candidate(&closed.review.candidate.id, Some("finalizing"))
+            .expect("close the candidate");
+    }
+    let before = challenge(&path);
+    let refused = {
+        let mut database = Database::open(repo).expect("reopen the store");
+        reconcile_as(
+            &mut database,
+            repo,
+            &job,
+            &token,
+            vec![enrichment(&finding, &shown, &["more-evidence"])],
+        )
+    };
+    assert_eq!((refused.applied, refused.refused), (0, 1));
+    assert_eq!(
+        refused.transitions[0].rejection_reason.as_deref(),
+        Some(CANDIDATE_CLOSED_REASON)
+    );
+    assert_eq!(
+        challenge(&path),
+        before,
+        "a closed candidate's enrichment writes no finding, target or job"
+    );
+}
+
+/// One `create` whose finding states an exploitable security claim: a
+/// high-consequence issue whose own exploitability says it can really be done.
+fn exploitable_create<'a>(key: &'a str, symbol: &'a str, citation: &'a str) -> Document<'a> {
+    let Document::Object(mut fields) = create(key, symbol, citation) else {
+        panic!("a create is an object document");
+    };
+    let evidence = |id: &'a str| {
+        Document::Object(vec![(
+            "evidence_ids",
+            Document::Array(vec![Document::Text(id)]),
+        )])
+    };
+    fields.push((
+        "security",
+        Document::Object(vec![
+            ("cwe_ids", Document::Array(vec![Document::Text("CWE-862")])),
+            ("reachability", Document::Text("external")),
+            ("exploitability", Document::Text("trivial")),
+            (
+                "blast_radius",
+                Document::Object(vec![
+                    ("level", Document::Text("high")),
+                    ("scope", Document::Text("the session service")),
+                ]),
+            ),
+            ("source_control", evidence("identity-paths")),
+            ("sink_decision", evidence("ownership-check")),
+            (
+                "missing_mitigation",
+                Document::Object(vec![(
+                    "description",
+                    Document::Text("no ownership check on the session read"),
+                )]),
+            ),
+            (
+                "preconditions",
+                Document::Array(vec![Document::Text("an authenticated session")]),
+            ),
+        ]),
+    ));
+    Document::Object(fields)
+}
+
+#[test]
+fn a_rejected_exploitable_hypothesis_is_never_published() {
+    // FR-22: a rejected hypothesis cannot become a published exploitable finding.
+    // Publication is derived from `verification_status` (D4), so the rejection is
+    // judged here through the real verify path and then read back through the
+    // report that makes findings visible.
+    let review = review();
+    let symbol = symbol_id("src/api.ts", "target");
+    let cited = citation(&review.head, "src/api.ts");
+    let (finding, job, token) = {
+        let mut database = Database::open(review.repo()).expect("open store");
+        let reconciled = reconcile(
+            &mut database,
+            &review,
+            vec![exploitable_create("exploitable", &symbol, &cited)],
+        );
+        assert_eq!(reconciled.applied, 1, "the claim is staged and challenged");
+        let finding = reconciled
+            .transitions
+            .iter()
+            .find(|transition| transition.applied)
+            .and_then(|transition| transition.finding_id.clone())
+            .expect("the applied create names its finding");
+        let (job, token) = claim_of(&mut database);
+        (finding, job, token)
+    };
+    let path = database_path(review.repo()).expect("resolve the database path");
+    assert_eq!(
+        stored_by_key(&path, "exploitable").verification,
+        "pending",
+        "a staged hypothesis is not published"
+    );
+
+    // The middleware is the guard AC-22 asks a verifier to cite, and it is the
+    // decisive counterevidence: the claimed path is stopped before the sink.
+    let counterevidence = vec![citation(&review.head, "src/middleware.ts")];
+    let hypotheses = [finding.clone()];
+    let rejection = batch(
+        &hypotheses,
+        "rejected",
+        &[],
+        &counterevidence,
+        "the global middleware enforces ownership before this handler",
+    );
+
+    let mut database = Database::open(review.repo()).expect("reopen the store");
+    let verified = database
+        .verify(review.repo(), &job.id, &token, &rejection)
+        .expect("the rejection is applied");
+    assert_eq!(
+        verified.outcomes[0].verification_status,
+        VerificationStatus::Rejected
+    );
+    let finalization = database
+        .finalization(&review.candidate.id)
+        .expect("the finalization report");
+    assert!(
+        finalization.pending.is_empty(),
+        "a rejected exploitable claim is never published: {:?}",
+        finalization.pending
+    );
+    assert!(
+        finalization.unverified.is_empty(),
+        "and it is not an undecided hypothesis either: {:?}",
+        finalization.unverified
+    );
+    assert!(finalization.triage.is_empty());
+    assert!(finalization.resolved.is_empty());
+    assert_eq!(
+        finalization.rejected_count, 1,
+        "the rejection stays counted as what it was"
+    );
+    drop(database);
+
+    let stored = stored_by_key(&path, "exploitable");
+    assert_eq!(stored.verification, "rejected");
+    assert_eq!(
+        stored.state, "open",
+        "a rejection moves the verification state and nothing else (D5)"
     );
 }

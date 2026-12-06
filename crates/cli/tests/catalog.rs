@@ -422,3 +422,80 @@ fn rendering_twice_produces_identical_bytes() {
         );
     }
 }
+
+/// The verifier prompt's envelope, from the command family the lens prompts use.
+fn verifier_prompt_json() -> Value {
+    let output = run(&["catalog", "verifier", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    envelope(&output)["data"].clone()
+}
+
+#[test]
+fn the_verifier_prompt_is_exposed_with_the_lens_prompts_and_versioned_with_the_catalog() {
+    // FR-23 S13: an independent fresh session challenges the hypothesis. Its prompt
+    // is derived the same way the lens prompts are and belongs to the same family,
+    // so a reader finds it where the reviewer prompt is.
+    let verifier = verifier_prompt_json();
+    assert_eq!(verifier["role"], "rg-verify");
+    assert_eq!(verifier["tool"], "rg_verify_submit");
+    assert_eq!(
+        verifier["catalog_version"],
+        prompt_json("security")["catalog_version"],
+        "the verifier prompt is versioned with the catalog, like the lens prompt"
+    );
+    let text = verifier["text"].as_str().expect("the prompt is text");
+    assert!(
+        text.contains(&format!(
+            "catalog version {}",
+            prompt_json("security")["catalog_version"]
+        )),
+        "the rendering names the version it belongs to: {text}"
+    );
+    for instruction in [
+        "never the reviewer's reasoning",
+        "guards",
+        "alternate paths",
+        "unrealistic preconditions",
+        "test-only or unreachable code",
+        "inconclusive",
+        "declare unrelated coverage passed",
+        "overwrite newer evidence",
+    ] {
+        assert!(
+            text.contains(instruction),
+            "the verifier prompt states `{instruction}`: {text}"
+        );
+    }
+    for decision in ["confirmed", "rejected", "inconclusive"] {
+        assert!(
+            text.contains(decision),
+            "the verifier prompt names the `{decision}` decision: {text}"
+        );
+    }
+
+    // The human form is the same text, and the reviewer prompt it sits beside is
+    // unchanged by it.
+    let human = run(&["catalog", "verifier"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    assert_eq!(stdout(&human), text.to_owned());
+
+    let lens = prompt_json("security");
+    assert_eq!(lens["lens"], "security");
+    let lens_text = lens["text"].as_str().expect("the lens prompt is text");
+    assert!(
+        lens_text.starts_with(&format!(
+            "Reviewer prompt for lens security (catalog version {}).\n\n",
+            lens["catalog_version"]
+        )),
+        "the reviewer prompt still opens as it did: {lens_text}"
+    );
+    assert!(
+        lens_text.contains("Order of work (FR-27):"),
+        "the reviewer prompt still carries FR-27's order: {lens_text}"
+    );
+    assert!(
+        !lens_text.contains("never the reviewer's reasoning"),
+        "the verifier's instructions are not folded into the reviewer's prompt: {lens_text}"
+    );
+}

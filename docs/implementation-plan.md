@@ -38,7 +38,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Outcome gate and evidence | Implemented and verified | A claim needs the evidence its record names, touching the change at the judged revision; refusals write nothing |
 | Coverage units and invalidation | Implemented and verified | `coverage`, `coverage record`; a unit is stale when its check's digest or a declared path kind moved; schema fourteen |
 | Candidate finalization report | Implemented and verified | `candidate close` reports published, unverified, triage, rejected count, auto-resolved and elsewhere-recorded findings |
-| Independent challenge: staging and decision (W7a) | Implemented and verified | `create` stores a finding `pending` and hands it to a `verify` job; `job verify` records `static_verified`, `rejected` or `inconclusive`; schema fifteen |
+| Independent challenge and verification (W7) | Implemented, verification pending | `create` stores a finding `pending` and hands it to a `verify` job; `job verify` records `static_verified`, `rejected` or `inconclusive`; schema fifteen; a close report states whether verification is complete and exits four when it is not; new evidence re-challenges once; four dimensions stay apart; `catalog verifier`; `job verify --runtime` answers inconclusive |
 
 ## Workstreams and dependencies
 
@@ -52,7 +52,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | W4 | Pi worker integration and tool contracts | W3, Pi spike | FR-16 to FR-21 |
 | W5 | Unbiased finding reconciliation (done) | W4 | FR-27 |
 | W6 | Check catalog v2 and lens manifests | W4 | FR-05, FR-28 |
-| W7 | Independent challenge and verification (W7a staging and decision, W7b completeness and payload) | W4 | FR-22, FR-23 |
+| W7 | Independent challenge and verification (done) | W4 | FR-22, FR-23 |
 | W8 | Native analyzers, secrets and dependencies | W1 | FR-15 |
 | W9 | Deep Scan | W5, W7 | FR-24, FR-25 |
 | W10 | Base promotion and reconciliation across candidates | W5 | FR-14 |
@@ -156,8 +156,8 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 
 **Tasks.** Feature document: `odd/tasks/independent-challenge.md`.
 
-1. W7a: schema fifteen with `verification_status`, hand-over targets and decision history; `create` stores `pending` and joins or opens a `verify` job; `job verify` records the decision; the finalization report separates published, unverified, triage and rejected.
-2. W7b: finalize waits for verify jobs and reports `incomplete` otherwise; new evidence re-queues a hypothesis; the payload keeps severity, confidence, reachability and exploitability apart; a runtime that cannot start is `inconclusive`.
+1. W7a: schema fifteen with `verification_status`, hand-over targets and decision history; `create` stores `pending` and joins or opens a `verify` job; `job verify` records the decision; the finalization report separates published, unverified, triage and rejected. Delivered in PR #8.
+2. W7b: the report states whether verification is complete and `candidate close` exits four when it is not, without waiting; new evidence re-challenges a hypothesis once; the payload keeps severity, confidence, reachability and exploitability apart and derives the verifier prompt from the contract; a runtime request is answered `inconclusive` and executes nothing.
 
 **Tests.** A hypothesis with a guard the reviewer missed is rejected by the challenger; a runtime check that cannot initialize is inconclusive; finalize never presents a tentative finding as confirmed.
 

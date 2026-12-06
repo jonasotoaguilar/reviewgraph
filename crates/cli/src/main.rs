@@ -18,6 +18,7 @@ use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::verify;
+use reviewgraph_core::verify::VerifierPrompt;
 use reviewgraph_core::worker;
 use reviewgraph_core::{
     ChangeImpact, CommitSize, FileSize, ReachGapReason, SymbolChange, read_commit_delta,
@@ -40,6 +41,15 @@ const SCHEMA_VERSION: u32 = 1;
 
 const EXIT_INVALID_USAGE: u8 = 2;
 const EXIT_RUNTIME_FAILURE: u8 = 5;
+
+/// The exit status of a command whose report is printed but whose work is not
+/// complete: `candidate close` leaves a hypothesis awaiting its verifier.
+///
+/// `2` would claim the caller used the command wrongly and `5` that the command
+/// failed, and neither is true: the report was produced and is on stdout. The
+/// project's own contract reserves `4` for "incomplete/policy unmet" (PRD.md, the
+/// recommended exit codes), which is exactly this case and no other today.
+const EXIT_INCOMPLETE: u8 = 4;
 
 /// The stable failure kind of a stored job whose commit is not a pinned id.
 const COMMIT_NOT_PINNED_KIND: &str = "job_commit_not_pinned";
@@ -169,6 +179,11 @@ enum CandidateAction {
     /// Report the candidates this repository stores.
     Status(CandidateStatusArgs),
     /// Close a candidate, keeping its record and binding as history.
+    ///
+    /// The report says whether verification is complete: `verification incomplete`
+    /// means a hypothesis the candidate proposed still waits for its verifier. The
+    /// command never waits for one; it prints the report and exits with status 4
+    /// (incomplete) while any challenge is outstanding, and 0 once none is.
     Close(CandidateCloseArgs),
 }
 
@@ -369,7 +384,8 @@ enum JobAction {
     Related(JobRelatedArgs),
     /// Validate a reviewer's `rg_submit` proposals and apply the ones that hold.
     Reconcile(JobReconcileArgs),
-    /// Validate an independent verifier's `rg_verify_submit` decision.
+    /// Validate an independent verifier's `rg_verify_submit` decision, or record a
+    /// runtime verification request.
     Verify(JobVerifyArgs),
     /// Report one finding's reconciliation history, oldest first.
     Transitions(JobTransitionsArgs),
@@ -518,8 +534,19 @@ struct JobVerifyArgs {
     lease_token: String,
 
     /// `rg_verify_submit` payload document, or `-` to read it from standard input.
-    #[arg(long, value_name = "PATH", default_value = "-")]
-    file: String,
+    #[arg(long, value_name = "PATH")]
+    file: Option<String>,
+
+    /// Ask for runtime validation instead of submitting a decision.
+    ///
+    /// The request is recorded and answered `inconclusive`: this build has no
+    /// tested isolation backend, so nothing is executed and no result is inferred.
+    #[arg(long)]
+    runtime: bool,
+
+    /// Hypothesis the `--runtime` request names; repeat for a batch.
+    #[arg(long = "hypothesis", value_name = "ID")]
+    hypothesis: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -651,6 +678,19 @@ enum CatalogAction {
     Manifest(CatalogRenderArgs),
     /// Render the reviewer prompt one lens's manifest produces.
     Prompt(CatalogRenderArgs),
+    /// Render the independent verifier prompt the catalog and the contract derive.
+    ///
+    /// It is versioned with the catalog exactly as the lens prompts are, and it is
+    /// the whole of what a verifier is told: the hypothesis and its evidence, what
+    /// to look for, what each decision means and what it may not touch.
+    Verifier(CatalogVerifierArgs),
+}
+
+#[derive(Debug, Args)]
+struct CatalogVerifierArgs {
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -859,7 +899,14 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                 } else {
                     print_close_human(&closed);
                 }
-                Ok(())
+                // An unfinished challenge is not a command failure: the report is
+                // on stdout and only the exit code says a verifier still owes a
+                // decision. Nothing is waited for.
+                if closed.findings.verification_complete {
+                    Ok(())
+                } else {
+                    Err(Failure::reported(EXIT_INCOMPLETE))
+                }
             }
         },
         Command::Gc(args) => {
@@ -1120,6 +1167,16 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     .prompt();
                 if args.json {
                     print_json(&PromptReport::from(&prompt), &[]);
+                } else {
+                    print!("{}", prompt.text);
+                }
+                Ok(())
+            }
+            CatalogAction::Verifier(args) => {
+                let prompt = verify::verifier_prompt()
+                    .map_err(|error| Failure::runtime(error.to_string()))?;
+                if args.json {
+                    print_json(&VerifierPromptReport::from(&prompt), &[]);
                 } else {
                     print!("{}", prompt.text);
                 }
@@ -1455,7 +1512,7 @@ fn close_candidate(args: &CandidateCloseArgs) -> Result<CloseReport, Failure> {
             .iter()
             .map(FinalizationCoverageReport::from)
             .collect(),
-        findings: FindingsReport::from(findings),
+        findings: FindingsReport::new(&database, findings),
     })
 }
 
@@ -1697,15 +1754,26 @@ fn reconcile_job(args: &JobReconcileArgs) -> Result<ReconcileReport, Failure> {
     })
 }
 
-/// Validate an independent verifier's decision and record what it does.
+/// Validate an independent verifier's decision and record what it does, or record a
+/// runtime verification request and answer it unsupported.
 ///
-/// The payload is checked against the `rg_verify_submit` contract before the store
-/// is opened, so a malformed document creates and writes nothing. A refusal inside
-/// the store is the answer, not a failure of the submission: nothing was written,
-/// so the finding, its runs, its transitions and the coverage are exactly as they
-/// were found.
+/// A decision's payload is checked against the `rg_verify_submit` contract before the
+/// store is opened, so a malformed document creates and writes nothing. A refusal
+/// inside the store is the answer, not a failure of the submission: nothing was
+/// written, so the finding, its runs, its transitions and the coverage are exactly as
+/// they were found.
 fn verify_job(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
-    let parsed = read_tool_document(verify::SUBMIT_TOOL, &args.file)?;
+    if args.runtime {
+        return runtime_request(args);
+    }
+    if !args.hypothesis.is_empty() {
+        return Err(Failure::invalid_usage(
+            "`--hypothesis` names what a `--runtime` request is about: a decision document names its own hypotheses"
+                .to_owned(),
+        ));
+    }
+    let file = args.file.as_deref().unwrap_or("-");
+    let parsed = read_tool_document(verify::SUBMIT_TOOL, file)?;
     let document = document_of(&parsed);
     verify::verification_payload(&document)
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
@@ -1723,10 +1791,65 @@ fn verify_job(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
         attempt: verified.attempt,
         commit: verified.commit,
         duplicate: verified.duplicate,
+        reason: None,
         hypotheses: verified
             .outcomes
             .into_iter()
-            .map(HypothesisReport::from)
+            .map(|outcome| HypothesisReport::new(&database, outcome))
+            .collect(),
+    })
+}
+
+/// Record one runtime verification request and report the answer.
+///
+/// FR-23 makes runtime verification optional and commits the engine to
+/// unsupported/inconclusive when the environment cannot be safely provisioned,
+/// never to a fallback against the live system; when an executor with a tested
+/// isolation backend exists its artifacts must be redacted as well. This build has
+/// no such backend, so the request is recorded as asked and answered with
+/// [`verify::RUNTIME_UNSUPPORTED_REASON`].
+///
+/// Nothing on this path executes anything: it reads the flags, and the store it
+/// hands them to records a row (see `Database::request_runtime_verification` for
+/// the one process below a decision's path that a request never reaches). That is
+/// the whole point of the answer: a claim that a test passed, an exit code in a
+/// hypothesis' prose or a rationale naming a command can never become a
+/// verification (AC-29), because nothing here ran to produce one.
+fn runtime_request(args: &JobVerifyArgs) -> Result<VerifyReport, Failure> {
+    if args.file.is_some() {
+        return Err(Failure::invalid_usage(
+            "`--runtime` and `--file` are two different submissions: a runtime request carries no decision document, and reading one to answer a request it must never become is the exit-code-only success AC-29 forbids"
+                .to_owned(),
+        ));
+    }
+    if args.hypothesis.is_empty() {
+        return Err(Failure::invalid_usage(
+            "`--runtime` needs at least one `--hypothesis`: a request names the hypothesis or batch it asks to have run"
+                .to_owned(),
+        ));
+    }
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let verified = database
+        .request_runtime_verification(
+            &args.target.repo,
+            &args.job,
+            &args.lease_token,
+            &args.hypothesis,
+        )
+        .map_err(verify_failure)?;
+    Ok(VerifyReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        job: verified.job_id,
+        attempt: verified.attempt,
+        commit: verified.commit,
+        duplicate: verified.duplicate,
+        reason: Some(verify::RUNTIME_UNSUPPORTED_REASON),
+        hypotheses: verified
+            .outcomes
+            .into_iter()
+            .map(|outcome| HypothesisReport::new(&database, outcome))
             .collect(),
     })
 }
@@ -2351,6 +2474,15 @@ fn print_candidate_human(candidate: &CandidateReport) {
 /// cannot take an unchallenged or inconclusive hypothesis for a confirmed finding. A
 /// rejected one is only counted: D4 forbids showing it as a finding.
 fn print_findings_human(report: &FindingsReport) {
+    let completeness = if report.verification_complete {
+        "complete"
+    } else {
+        "incomplete"
+    };
+    println!(
+        "verification {completeness} ({} outstanding)",
+        report.outstanding_verifications
+    );
     println!("published {}", report.pending.len());
     for entry in &report.pending {
         println!("  {}", entry.deduplication_key);
@@ -2548,6 +2680,9 @@ fn print_job_verify_human(report: &VerifyReport) {
             "{} {} {}",
             hypothesis.outcome, hypothesis.finding_id, hypothesis.verification_status
         );
+    }
+    if let Some(reason) = report.reason {
+        println!("reason {reason}");
     }
     println!("hypotheses {}", report.hypotheses.len());
 }
@@ -3353,6 +3488,10 @@ impl From<&FinalizationCoverage> for FinalizationCoverageReport {
 /// showing any of them as a finding (D4).
 #[derive(Serialize)]
 struct FindingsReport {
+    /// True when no hypothesis of the closed candidate still waits for a verifier.
+    verification_complete: bool,
+    /// How many hypotheses still wait for a verifier decision: S8's count.
+    outstanding_verifications: usize,
     pending: Vec<FinalizationEntryReport>,
     unverified: Vec<FinalizationEntryReport>,
     triage: Vec<FinalizationEntryReport>,
@@ -3361,29 +3500,31 @@ struct FindingsReport {
     already_recorded_elsewhere: Vec<DuplicateElsewhereReport>,
 }
 
-impl From<CandidateFinalization> for FindingsReport {
-    fn from(finalization: CandidateFinalization) -> Self {
+impl FindingsReport {
+    fn new(database: &Database, finalization: CandidateFinalization) -> Self {
         Self {
+            verification_complete: finalization.verification_complete,
+            outstanding_verifications: finalization.outstanding_verifications,
             pending: finalization
                 .pending
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             unverified: finalization
                 .unverified
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             triage: finalization
                 .triage
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             rejected_count: finalization.rejected_count,
             resolved_automatically: finalization
                 .resolved
                 .into_iter()
-                .map(FinalizationEntryReport::from)
+                .map(|entry| FinalizationEntryReport::new(database, entry))
                 .collect(),
             already_recorded_elsewhere: finalization
                 .duplicates
@@ -3402,12 +3543,24 @@ impl From<CandidateFinalization> for FindingsReport {
 /// has one reports the operation, evidence, reason, commit and claim attempt of its
 /// latest applied transition; for a resolved or obsolete finding that transition is
 /// the one that closed it.
+///
+/// `severity`, `confidence`, `reachability`, `exploitability` and `blast_radius` are
+/// the dimensions of the claim as its proposal stored them, each in its own field.
+/// They are four independent dimensions, never one label: severity says how bad,
+/// confidence how well supported, reachability whether a path gets there and
+/// exploitability whether it can be done, so `unknown` stays unknown instead of
+/// being read as the level beside it.
 #[derive(Serialize)]
 struct FinalizationEntryReport {
     finding_id: String,
     deduplication_key: String,
     state: String,
     verification_status: &'static str,
+    severity: Option<String>,
+    confidence: Option<String>,
+    reachability: Option<String>,
+    exploitability: Option<String>,
+    blast_radius: Option<String>,
     title: String,
     symbols: Vec<String>,
     operation: Option<String>,
@@ -3417,8 +3570,9 @@ struct FinalizationEntryReport {
     attempt: Option<i64>,
 }
 
-impl From<FinalizationEntry> for FinalizationEntryReport {
-    fn from(entry: FinalizationEntry) -> Self {
+impl FinalizationEntryReport {
+    fn new(database: &Database, entry: FinalizationEntry) -> Self {
+        let dimensions = StoredDimensions::of(database, &entry.finding.id);
         let (operation, evidence_ids, reason, commit, attempt) = match entry.transition {
             Some(transition) => (
                 Some(transition.operation),
@@ -3434,6 +3588,11 @@ impl From<FinalizationEntry> for FinalizationEntryReport {
             deduplication_key: entry.finding.deduplication_key,
             state: entry.finding.state,
             verification_status: entry.finding.verification_status.as_str(),
+            severity: dimensions.severity,
+            confidence: dimensions.confidence,
+            reachability: dimensions.reachability,
+            exploitability: dimensions.exploitability,
+            blast_radius: dimensions.blast_radius,
             title: entry.finding.title,
             symbols: entry.finding.symbols,
             operation,
@@ -3810,7 +3969,8 @@ struct ReconcileReport {
     operations: Vec<TransitionReport>,
 }
 
-/// One accepted verifier decision and what it did to every hypothesis it named.
+/// One accepted verifier decision and what it did to every hypothesis it named, or
+/// the answer one runtime verification request was recorded with.
 #[derive(Serialize)]
 struct VerifyReport {
     repository: String,
@@ -3819,24 +3979,109 @@ struct VerifyReport {
     attempt: i64,
     commit: String,
     duplicate: bool,
+    /// The stable reason a `--runtime` request was answered with, absent for a
+    /// verdict: a decision states its own rationale per hypothesis, and a request
+    /// has one answer for the whole call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
     hypotheses: Vec<HypothesisReport>,
 }
 
 /// One hypothesis as the store judged it: whether the decision was applied or only
-/// recorded, and the verification state the finding holds afterwards.
+/// recorded, the verification state the finding holds afterwards, and the four
+/// dimensions of the claim it was proposed as.
+///
+/// The dimensions are read from the finding's own proposal and reported as stored,
+/// never folded into one label and never derived from the decision: a `high`
+/// severity with `low` confidence says both things, and `unknown` says unknown.
 #[derive(Serialize)]
 struct HypothesisReport {
     finding_id: String,
     outcome: &'static str,
     verification_status: &'static str,
+    severity: Option<String>,
+    confidence: Option<String>,
+    reachability: Option<String>,
+    exploitability: Option<String>,
+    blast_radius: Option<String>,
 }
 
-impl From<HypothesisOutcome> for HypothesisReport {
-    fn from(outcome: HypothesisOutcome) -> Self {
+impl HypothesisReport {
+    fn new(database: &Database, outcome: HypothesisOutcome) -> Self {
+        let dimensions = StoredDimensions::of(database, &outcome.finding_id);
         Self {
             finding_id: outcome.finding_id,
             outcome: outcome.outcome.name(),
             verification_status: outcome.verification_status.as_str(),
+            severity: dimensions.severity,
+            confidence: dimensions.confidence,
+            reachability: dimensions.reachability,
+            exploitability: dimensions.exploitability,
+            blast_radius: dimensions.blast_radius,
+        }
+    }
+}
+
+/// The dimensions of one finding's claim, exactly as its proposal stored them.
+///
+/// Severity and confidence are fields of the finding; reachability, exploitability
+/// and the blast radius level are fields of its security payload, which a finding of
+/// another lens does not carry — so those three stay unstated instead of being
+/// filled in from something else. Each value is the stored string or nothing.
+#[derive(Default)]
+struct StoredDimensions {
+    severity: Option<String>,
+    confidence: Option<String>,
+    reachability: Option<String>,
+    exploitability: Option<String>,
+    blast_radius: Option<String>,
+}
+
+impl StoredDimensions {
+    /// The dimensions of the `create` the store applied for one finding.
+    ///
+    /// A finding no reconciliation proposed has no stored claim, so it has no
+    /// dimensions rather than invented ones.
+    fn of(database: &Database, finding: &str) -> Self {
+        let Some(proposal) = database.finding_proposal(finding).ok().flatten() else {
+            return Self::default();
+        };
+        let Ok(document) = serde_json::from_str::<serde_json::Value>(&proposal.payload) else {
+            return Self::default();
+        };
+        let Some(operation) = document
+            .get("operations")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|operations| {
+                operations.iter().find(|operation| {
+                    operation
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("create")
+                        && operation
+                            .get("deduplication_key")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(proposal.deduplication_key.as_str())
+                })
+            })
+        else {
+            return Self::default();
+        };
+        let text = |value: Option<&serde_json::Value>| {
+            value.and_then(serde_json::Value::as_str).map(str::to_owned)
+        };
+        let security = operation.get("security");
+        let security_text = |name: &str| text(security.and_then(|security| security.get(name)));
+        Self {
+            severity: text(operation.get("severity")),
+            confidence: text(operation.get("confidence")),
+            reachability: security_text("reachability"),
+            exploitability: security_text("exploitability"),
+            blast_radius: text(
+                security
+                    .and_then(|security| security.get("blast_radius"))
+                    .and_then(|blast| blast.get("level")),
+            ),
         }
     }
 }
@@ -4218,6 +4463,26 @@ impl From<&ReviewPrompt> for PromptReport {
     fn from(prompt: &ReviewPrompt) -> Self {
         Self {
             lens: prompt.lens,
+            catalog_version: prompt.catalog_version,
+            text: prompt.text.clone(),
+        }
+    }
+}
+
+/// The rendered verifier prompt, its role and the catalog version that produced it.
+#[derive(Serialize)]
+struct VerifierPromptReport {
+    role: &'static str,
+    tool: &'static str,
+    catalog_version: u32,
+    text: String,
+}
+
+impl From<&VerifierPrompt> for VerifierPromptReport {
+    fn from(prompt: &VerifierPrompt) -> Self {
+        Self {
+            role: prompt.role,
+            tool: prompt.tool,
             catalog_version: prompt.catalog_version,
             text: prompt.text.clone(),
         }

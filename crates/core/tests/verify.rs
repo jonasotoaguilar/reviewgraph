@@ -3,8 +3,12 @@
 //! These fixtures need no repository: the contract decides the shape, and this
 //! module only adds the "neither target" case and the typed decision.
 
+use reviewgraph_core::catalog;
 use reviewgraph_core::contract::Document;
-use reviewgraph_core::verify::{DECISIONS, Decision, verification_payload};
+use reviewgraph_core::verify::{
+    DECISIONS, Decision, RUNTIME_UNSUPPORTED_REASON, runtime_submission, verification_payload,
+    verifier_prompt,
+};
 
 fn document<'a>(
     hypotheses: Option<&'a str>,
@@ -159,6 +163,33 @@ fn a_runtime_decision_is_refused_with_the_reason_d6_states() {
 }
 
 #[test]
+fn a_runtime_request_is_an_inconclusive_submission_with_the_no_backend_reason() {
+    // S12, D6 and AC-29: a runtime request is answered with the one reason this
+    // build can honestly give, and that answer decides nothing about the claim.
+    let submission = runtime_submission(vec!["finding-a".to_owned(), "finding-b".to_owned()]);
+    assert_eq!(submission.hypotheses, ["finding-a", "finding-b"]);
+    assert_eq!(
+        submission.decision,
+        Decision::Inconclusive,
+        "no isolation backend means the hypothesis is undecided, not confirmed"
+    );
+    assert_eq!(submission.rationale, RUNTIME_UNSUPPORTED_REASON);
+    assert!(
+        submission.evidence_ids.is_empty(),
+        "a request cites nothing: nothing was executed to cite"
+    );
+    assert!(submission.counterevidence.is_empty());
+    assert!(submission.preconditions.is_empty());
+
+    // The reason is a stable constant, spelled here by name: every report and
+    // every run row carries this one text.
+    assert_eq!(
+        RUNTIME_UNSUPPORTED_REASON,
+        "runtime_requested: no tested isolation backend is configured, so runtime verification is unsupported and answered inconclusive; nothing was executed and no result is inferred"
+    );
+}
+
+#[test]
 fn a_decision_round_trips_through_its_stable_name() {
     for decision in [
         Decision::Confirmed,
@@ -169,4 +200,76 @@ fn a_decision_round_trips_through_its_stable_name() {
     }
     assert_eq!(Decision::from_name("runtime_confirmed"), None);
     assert_eq!(Decision::from_name("approved"), None);
+}
+
+#[test]
+fn the_verifier_prompt_states_what_it_receives_what_it_looks_for_and_what_it_decides() {
+    // S13 and FR-23: the verifier is a fresh session that receives the hypothesis
+    // and its evidence, and the prompt says so instead of leaving it to convention.
+    let prompt = verifier_prompt().expect("the verifier prompt derives");
+    assert_eq!(
+        prompt.role, "rg-verify",
+        "the role comes from the job table"
+    );
+    assert_eq!(prompt.tool, "rg_verify_submit");
+    assert_eq!(
+        prompt.catalog_version,
+        catalog::version(),
+        "the prompt is versioned with the catalog, as the lens prompts are"
+    );
+    let text = &prompt.text;
+    assert!(
+        text.contains(&format!("catalog version {}", catalog::version())),
+        "the rendering carries the version it belongs to: {text}"
+    );
+
+    // What it receives, and what it never receives.
+    for instruction in [
+        "the hypothesis and the evidence",
+        "never the reviewer's reasoning",
+    ] {
+        assert!(
+            text.contains(instruction),
+            "the prompt states `{instruction}`: {text}"
+        );
+    }
+    // What it must look for.
+    for instruction in [
+        "guards",
+        "alternate paths",
+        "unrealistic preconditions",
+        "test-only or unreachable code",
+    ] {
+        assert!(
+            text.contains(instruction),
+            "the prompt tells the verifier to look for `{instruction}`: {text}"
+        );
+    }
+    // What each decision means, from the decision set itself.
+    for decision in DECISIONS {
+        let decision = Decision::from_name(decision).expect("a contracted decision");
+        assert!(
+            text.contains(decision.name()),
+            "the prompt names `{}`: {text}",
+            decision.name()
+        );
+        assert!(
+            text.contains(decision.meaning()),
+            "the prompt states what `{}` means: {text}",
+            decision.name()
+        );
+    }
+    // Missing evidence decides nothing; unrelated coverage and newer evidence
+    // are outside what a verifier may touch.
+    for instruction in [
+        "If evidence is missing",
+        "inconclusive",
+        "declare unrelated coverage passed",
+        "overwrite newer evidence",
+    ] {
+        assert!(
+            text.contains(instruction),
+            "the prompt states `{instruction}`: {text}"
+        );
+    }
 }

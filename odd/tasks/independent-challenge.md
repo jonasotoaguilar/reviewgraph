@@ -9,7 +9,7 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 | Delivery | What a reader can do afterwards | Tasks |
 | --- | --- | --- |
 | W7a | A created finding is `pending`, a verifier decision moves it to `static_verified`, `rejected` or `inconclusive`, and the finalization report shows only verified findings as findings | T1 to T4 |
-| W7b | Finalize reports `incomplete` while a verify job is queued or running, a stale or inconclusive hypothesis is re-queued by new evidence, the finding payload keeps severity, confidence, reachability and exploitability apart, and a runtime that cannot start is `inconclusive` | T5 to T8 |
+| W7b | The report states whether verification is complete and the command exits four when it is not, without waiting; a decided hypothesis is re-challenged once when new evidence arrives; the four dimensions stay apart, both reports carry them and `catalog verifier` prints the verifier prompt; a runtime request is answered `inconclusive` and executes nothing | T5 to T8 |
 
 ## Starting point (main `9cbeb0b`, schema 14)
 
@@ -44,6 +44,8 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 - D5 — A rejection touches no check and no coverage. It does not move the finding's lifecycle state either; lifecycle is the reconciliation protocol's.
 - D6 — Nothing in W7 sets `runtime_confirmed` or `runtime_refuted`. The states exist in the schema, and the engine refuses to write them until an executor with a tested isolation backend exists. Writing them from a model's claim would be the exit-code-only success AC-29 forbids.
 - D7 — Legacy rows: a finding stored before this migration was never challenged, so it becomes `proposed`, not `static_verified`. Backfilling a verification is the same mistake as backfilling an existence claim in schema 12.
+- D8 — `candidate close` keeps reporting instead of waiting. It waits for nothing and refuses nothing because of a queued or claimed `verify` job; the report carries `verification_complete` and the count of outstanding verifications, and the command exits with the code the PRD reserves for an incomplete report only in that case, so a script cannot read a report with unfinished challenges as final. The count is per hypothesis, never per job: a batch whose hypotheses are all decided owes nothing, and a claimed batch whose lease ran out still owes every hypothesis it was handed.
+- D9 — Re-queue is bounded per hypothesis: one further challenge after new evidence. An `enrich` that adds evidence the finding did not hold returns a `pending`, `inconclusive` or `rejected` finding to `pending`, writes a new target and opens or joins a verify job; the earlier decision stays. Nothing opens a third challenge in this delivery.
 
 ## Tasks
 
@@ -56,8 +58,8 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 
 ### W7b — the report waits and the payload is strict
 
-- T5 — S8, S9 — Writer: finalization reports `incomplete` while a `verify` job for the candidate is queued or claimed, or while a finding is `pending` with no live job. A lease that expired without a result and a timeout yield incomplete, never clean.
-- T6 — S4, S6 — Writer: re-queue. New evidence on a `pending`, `inconclusive` or `rejected` finding through `enrich`, or a stale decision, returns it to `pending` with a new target row and a new verify job; the earlier decision stays in `verification_runs`. One bounded expansion per hypothesis, counted.
+- T5 — S8, S9, D8 — Writer: the report carries `verification_complete` and the outstanding count while a `verify` job for the candidate is queued or claimed, or while a finding is `pending` with no live job; `candidate close` reports it without waiting and exits non-zero only then. A lease that expired without a result yields incomplete, never clean.
+- T6 — S4, S6, D9 — Writer: re-queue after new evidence, bounded to one further challenge per hypothesis; the earlier decision stays in `verification_runs`.
 - T7 — S10, S11, S13 — Writer: the finding payload contract keeps severity, confidence, reachability and exploitability as independent fields, accepts `unknown` for blast radius without reading it as `low`, refuses `unreachable` with no stated scope and refuses a published exploitable claim from a hypothesis whose status is `rejected`. The verifier prompt derives from the catalog, hands over the hypothesis and its evidence only, and says it must look for guards, alternate paths, unrealistic preconditions and test-only code.
 - T8 — S12, D6 — Writer: `verify --runtime` is a recorded request that returns `inconclusive` with the reason that no isolation backend is configured, and never executes anything.
 
@@ -76,7 +78,11 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 - T4 — delivered `865567d`. Five existing assertions moved, each because a finding that was `pending` is now `unverified`.
 - Round one of the independent verification passed all eighteen listed cases and raised three blockers. Two were accepted: a duplicated target was acknowledged twice while one run was written, and a batch extending an earlier decision reported the decided member as applied again. Both were fixed by making the answer true, `duplicate_hypothesis` and a `replayed` outcome, not by forbidding a verifier to decide its batch in several calls. The third was declined: a refused `job verify` on a store still at schema fourteen migrates it, because `Database::open` migrates for every command that opens a store.
 - Round two passed all nineteen rows on binaries built from `git archive 1db33ae` (candidate `b1a7dd6a`, base `c5fb810e`), with no blockers. The sandbox forbids the verifier from writing to the Cargo cache, so the parent built the binaries and ran the suite (592 passed, clippy 0 errors, fmt clean) from the same archive; the verifier only drove the binaries. The probes also showed that a refused `job reconcile` and a successful `job list` migrate a schema-fourteen store exactly as a refused `job verify` does, which supports declining that blocker. One regression the verifier proposed was added as a test: a conflict on a decided member rolls back a new member listed before it.
-- Delivery shape: single PR for W7a, as asked, with five work-unit commits. The slice is far past 400 lines and most of it is tests; no cohesive split exists because the migration, the hand-over, the decision and the report only mean something together.
+- Delivery shape: W7a shipped as a single PR (#8, nine commits) with about 6.6k changed lines, most of them tests: the migration, the hand-over, the decision and the report only mean something together. W7b follows in its own PR.
+- T5 — delivered `ec0060a`. The count is per hypothesis, because a job's own state says nothing about the work it holds; the exit code is four, which the PRD reserves for an incomplete report; a closed candidate keeps its report incomplete, because a closed candidate refuses a decision.
+- T6 — delivered `5df6cf9`. The bound is two target rows per finding, counted from the table. The exhausted case applies the enrichment and records `rechallenge_exhausted` in the transition, because refusing it would drop evidence a reviewer really gathered. `open_verify_job` now skips a queued job that already holds the finding, so a second hand-over writes its own target row instead of colliding with the first.
+- T7 — delivered `f6ced06`. `security.reachability_scope` is the one addition: no existing field can state the scope of a negative reachability conclusion, and `blast_radius.scope` and `path_status` belong to other dimensions. The verifier prompt has no catalog record of its own — a check record is one lens's rubric, and a verifier challenges hypotheses from any lens — so it derives from the verification contract and carries the catalog version. One exact-key-set assertion in the close-report test gained the five stored dimensions; that was the only existing assertion the rule required.
+- T8 — delivered `c286482`. `job verify --runtime --hypothesis` records the request as an `inconclusive` decision whose rationale is the stable `RUNTIME_UNSUPPORTED_REASON`, so no column and no status was added. `--runtime` with `--file`, `--runtime` with no hypothesis and `--hypothesis` without `--runtime` are refused before the store is opened.
 
 ## Named limits carried in
 
@@ -86,3 +92,7 @@ The work ships in two deliveries. W7a makes the challenge exist and makes the re
 - The resolved section reports a closure whatever the finding's own challenge said. The challenge of a resolution is W7b and FR-27.
 - A rejected finding keeps its deduplication key, so a later `create` of the same key is refused as a duplicate until T6 lets new evidence re-open it.
 - A finding retained across later commits is verified once, at the commit that created it. Re-verification after the code moved is the reconciliation protocol's `needs_revalidation`, not this feature's.
+- A re-challenged finding keeps its first target in the earlier queued job, so a verifier that claims that job decides the older revision and is told `stale`. A target row is the record of one hand-over, and a new row is what makes the count-based bound work.
+- A finding whose two targets were both consumed stays `pending` with no live job, because D9 opens no third challenge. The report then stays incomplete rather than falsely clean.
+- The four dimensions are read from the stored `rg_submit` payload, one indexed query per report entry; they are not columns on the finding.
+- `runtime_confirmed` and `runtime_refuted` remain unreachable: nothing writes them until a tested isolation backend exists.

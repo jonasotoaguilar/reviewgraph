@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use reviewgraph_core::reconcile::symbol_id;
+use reviewgraph_core::verify::RUNTIME_UNSUPPORTED_REASON;
 use serde_json::{Value, json};
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -213,6 +214,11 @@ fn fixture() -> Fixture {
 /// A fixture whose one reconciliation created one finding per key, all handed to
 /// the same verify job; the ids are returned in `keys` order.
 fn fixture_with(keys: &[&str]) -> (Fixture, Vec<String>) {
+    fixture_from(|head| keys.iter().map(|key| create(key, head)).collect())
+}
+
+/// The same fixture, with the operations the caller builds for the reviewed head.
+fn fixture_from(build: impl Fn(&str) -> Vec<Value>) -> (Fixture, Vec<String>) {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -237,7 +243,8 @@ fn fixture_with(keys: &[&str]) -> (Fixture, Vec<String>) {
         "the fixture's reviewer has no history to read"
     );
 
-    let operations: Vec<Value> = keys.iter().map(|key| create(key, &head)).collect();
+    let operations = build(&head);
+    let proposed = operations.len();
     let reconciled = reconcile_all(repo, &review_job, &review_token, &operations);
     assert_eq!(reconciled.status.code(), Some(0), "{}", stderr(&reconciled));
     let ids: Vec<String> = envelope(&reconciled)["data"]["operations"]
@@ -251,7 +258,7 @@ fn fixture_with(keys: &[&str]) -> (Fixture, Vec<String>) {
                 .to_owned()
         })
         .collect();
-    assert_eq!(ids.len(), keys.len(), "every create was applied");
+    assert_eq!(ids.len(), proposed, "every create was applied");
     let finding = ids[0].clone();
 
     // The creates handed the findings to one queued verify job, which is the next
@@ -415,6 +422,43 @@ fn create(key: &str, head: &str) -> Value {
     })
 }
 
+/// One `create` whose finding states the FR-22 security payload.
+///
+/// Each dimension is a parameter: severity, confidence, reachability,
+/// exploitability and the blast radius are separate values of the same claim, and
+/// nothing here derives one of them from another.
+fn security_create(
+    key: &str,
+    head: &str,
+    severity: &str,
+    confidence: &str,
+    reachability: &str,
+    exploitability: &str,
+    blast_level: &str,
+) -> Value {
+    let mut operation = create(key, head);
+    let object = operation.as_object_mut().expect("a create is an object");
+    object.insert("severity".to_owned(), json!(severity));
+    object.insert("confidence".to_owned(), json!(confidence));
+    object.insert(
+        "security".to_owned(),
+        json!({
+            "cwe_ids": ["CWE-862"],
+            "reachability": reachability,
+            "exploitability": exploitability,
+            "blast_radius": {
+                "level": blast_level,
+                "scope": "the session service",
+            },
+            "source_control": { "evidence_ids": ["source"] },
+            "sink_decision": { "evidence_ids": ["sink"] },
+            "missing_mitigation": { "description": "no ownership check on the session read" },
+            "preconditions": ["an authenticated session"],
+        }),
+    );
+    operation
+}
+
 /// Create a second finding under its own reviewer, which opens the next verify
 /// batch because the first one is already claimed.
 fn foreign_finding(fixture: &Fixture) -> String {
@@ -506,6 +550,60 @@ fn verify(fixture: &Fixture, job: &str, token: &str, document: &Value, json_flag
     run(fixture.path(), &args)
 }
 
+/// The dimensions a report entry carries for a finding whose proposal stated no
+/// security payload: severity and confidence as the `create` fixture states them,
+/// the three security dimensions unstated.
+fn dimensions(severity: &str, confidence: &str) -> Value {
+    json!({
+        "severity": severity,
+        "confidence": confidence,
+        "reachability": null,
+        "exploitability": null,
+        "blast_radius": null,
+    })
+}
+
+/// One `--runtime` request naming the given hypotheses.
+fn runtime(
+    fixture: &Fixture,
+    job: &str,
+    token: &str,
+    hypotheses: &[&str],
+    json_flag: bool,
+) -> Output {
+    let mut args = vec![
+        "job",
+        "verify",
+        "--job",
+        job,
+        "--lease-token",
+        token,
+        "--runtime",
+    ];
+    for hypothesis in hypotheses {
+        args.push("--hypothesis");
+        args.push(hypothesis);
+    }
+    if json_flag {
+        args.push("--json");
+    }
+    run(fixture.path(), &args)
+}
+
+/// One flat JSON object with another's fields added, so a test states only the
+/// keys it is about.
+fn merged(mut base: Value, extra: Value) -> Value {
+    let object = base.as_object_mut().expect("a report entry is an object");
+    for (key, value) in extra
+        .as_object()
+        .expect("the added fields are an object")
+        .clone()
+    {
+        object.insert(key, value);
+    }
+    base
+}
+
 /// The one hypothesis a report lists, as the CLI names it.
 fn hypothesis_report(output: &Output) -> Value {
     let body = envelope(output);
@@ -556,15 +654,27 @@ fn a_confirmation_citing_the_judged_tree_is_applied() {
     assert_eq!(body["data"]["duplicate"], false);
     assert_eq!(
         keys(&body["data"]["hypotheses"][0]),
-        BTreeSet::from(["finding_id", "outcome", "verification_status"])
+        BTreeSet::from([
+            "finding_id",
+            "outcome",
+            "verification_status",
+            "severity",
+            "confidence",
+            "reachability",
+            "exploitability",
+            "blast_radius",
+        ])
     );
     assert_eq!(
         hypothesis_report(&output),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "applied",
-            "verification_status": "static_verified",
-        })
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "static_verified",
+            }),
+            dimensions("high", "high"),
+        )
     );
     assert!(!stdout(&output).contains(&fixture.verify_token));
     assert!(!stderr(&output).contains(&fixture.verify_token));
@@ -612,11 +722,14 @@ fn a_rejection_citing_code_the_change_did_not_touch_is_applied() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         hypothesis_report(&output),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "applied",
-            "verification_status": "rejected",
-        })
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "rejected",
+            }),
+            dimensions("high", "high"),
+        )
     );
     assert_eq!(
         stored_verification(&database_path(&fixture), &fixture.finding),
@@ -644,11 +757,14 @@ fn an_inconclusive_decision_states_what_is_missing() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         hypothesis_report(&output),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "applied",
-            "verification_status": "inconclusive",
-        })
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "inconclusive",
+            }),
+            dimensions("high", "high"),
+        )
     );
     assert_eq!(
         stored_verification(&database_path(&fixture), &fixture.finding),
@@ -794,11 +910,14 @@ fn an_identical_repeat_is_a_replay_and_a_different_decision_is_a_conflict() {
     assert_eq!(body["data"]["duplicate"], true, "the call is a replay");
     assert_eq!(
         hypothesis_report(&repeat),
-        json!({
-            "finding_id": fixture.finding,
-            "outcome": "replayed",
-            "verification_status": "static_verified",
-        }),
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "replayed",
+                "verification_status": "static_verified",
+            }),
+            dimensions("high", "high"),
+        ),
         "a replay adds no run and says so"
     );
     assert_eq!(counts(&database), after_first, "a replay writes no row");
@@ -866,19 +985,26 @@ fn a_batch_extending_an_earlier_decision_reports_the_decided_member_as_replayed(
         body["data"]["duplicate"], false,
         "only a wholly replayed call is a duplicate"
     );
+    let dimensions = dimensions("high", "high");
     assert_eq!(
         body["data"]["hypotheses"],
         json!([
-            {
-                "finding_id": earlier,
-                "outcome": "replayed",
-                "verification_status": "static_verified",
-            },
-            {
-                "finding_id": later,
-                "outcome": "applied",
-                "verification_status": "static_verified",
-            },
+            merged(
+                json!({
+                    "finding_id": earlier,
+                    "outcome": "replayed",
+                    "verification_status": "static_verified",
+                }),
+                dimensions.clone(),
+            ),
+            merged(
+                json!({
+                    "finding_id": later,
+                    "outcome": "applied",
+                    "verification_status": "static_verified",
+                }),
+                dimensions,
+            ),
         ])
     );
     assert_eq!(
@@ -1085,6 +1211,11 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
             "deduplication_key",
             "state",
             "verification_status",
+            "severity",
+            "confidence",
+            "reachability",
+            "exploitability",
+            "blast_radius",
             "title",
             "symbols",
             "operation",
@@ -1093,7 +1224,7 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
             "commit",
             "attempt",
         ]),
-        "the report's finding entry is unchanged by verification"
+        "the report's finding entry is still the one a verification does not change"
     );
     assert_eq!(pending[0]["finding_id"], fixture.finding);
     assert_eq!(pending[0]["deduplication_key"], KEY);
@@ -1108,8 +1239,12 @@ fn the_report_still_reads_the_lifecycle_state_after_a_confirmation() {
     );
 }
 
-/// Close the fixture's candidate and return the report body.
-fn close(fixture: &Fixture) -> Value {
+/// The exit code `candidate close` uses for a verification-incomplete report.
+const EXIT_INCOMPLETE: i32 = 4;
+
+/// Close the fixture's candidate and return the report body, asserting the exit
+/// code the report's verification completeness implies.
+fn close(fixture: &Fixture, code: i32) -> Value {
     let output = run(
         fixture.path(),
         &[
@@ -1122,12 +1257,12 @@ fn close(fixture: &Fixture) -> Value {
             "--json",
         ],
     );
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
     envelope(&output)
 }
 
 /// The close report's human form, for the same candidate and reason.
-fn close_human(fixture: &Fixture) -> String {
+fn close_human(fixture: &Fixture, code: i32) -> String {
     let output = run(
         fixture.path(),
         &[
@@ -1139,7 +1274,7 @@ fn close_human(fixture: &Fixture) -> String {
             "reporting",
         ],
     );
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
     stdout(&output)
 }
 
@@ -1150,6 +1285,11 @@ fn entry_keys() -> BTreeSet<&'static str> {
         "deduplication_key",
         "state",
         "verification_status",
+        "severity",
+        "confidence",
+        "reachability",
+        "exploitability",
+        "blast_radius",
         "title",
         "symbols",
         "operation",
@@ -1177,7 +1317,7 @@ fn apply(fixture: &Fixture, document: &Value) -> Value {
 fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one_as_published() {
     // A finding a create staged and nobody challenged is not a published finding.
     let unverified = fixture();
-    let body = close(&unverified);
+    let body = close(&unverified, EXIT_INCOMPLETE);
     let findings = &body["data"]["findings"];
     assert_eq!(
         keys(findings),
@@ -1188,8 +1328,18 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
             "rejected_count",
             "resolved_automatically",
             "already_recorded_elsewhere",
+            "verification_complete",
+            "outstanding_verifications",
         ]),
         "the findings report carries exactly the documented sections"
+    );
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(false), json!(1)),
+        "a hypothesis nobody decided leaves the report incomplete"
     );
     assert_eq!(findings["pending"], json!([]));
     assert_eq!(findings["triage"], json!([]));
@@ -1207,8 +1357,9 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
     );
 
     // The human report labels the block so it cannot be taken for confirmed findings.
-    let text = close_human(&unverified);
+    let text = close_human(&unverified, EXIT_INCOMPLETE);
     for line in [
+        "verification incomplete (1 outstanding)",
         "published 0",
         "unverified 1 (not yet challenged: not findings)",
         "  missing-ownership-check",
@@ -1230,7 +1381,7 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
     let applied = apply(&published, &confirmation);
     assert_eq!(applied["verification_status"], "static_verified");
 
-    let body = close(&published);
+    let body = close(&published, 0);
     let findings = &body["data"]["findings"];
     let pending = findings["pending"].as_array().expect("pending findings");
     assert_eq!(pending.len(), 1, "{pending:?}");
@@ -1240,9 +1391,18 @@ fn the_close_report_shows_an_undecided_finding_as_unverified_and_a_confirmed_one
     assert_eq!(findings["unverified"], json!([]));
     assert_eq!(findings["triage"], json!([]));
     assert_eq!(findings["rejected_count"], json!(0));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "a decided hypothesis leaves nothing outstanding"
+    );
 
-    let text = close_human(&published);
+    let text = close_human(&published, 0);
     for line in [
+        "verification complete (0 outstanding)",
         "published 1",
         "  missing-ownership-check",
         "unverified 0 (not yet challenged: not findings)",
@@ -1267,7 +1427,7 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
     let applied = apply(&undecided, &inconclusive);
     assert_eq!(applied["verification_status"], "inconclusive");
 
-    let body = close(&undecided);
+    let body = close(&undecided, 0);
     let findings = &body["data"]["findings"];
     let triage = findings["triage"].as_array().expect("triage findings");
     assert_eq!(triage.len(), 1, "{triage:?}");
@@ -1277,9 +1437,18 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
     assert_eq!(findings["pending"], json!([]));
     assert_eq!(findings["unverified"], json!([]));
     assert_eq!(findings["rejected_count"], json!(0));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "an inconclusive answer is a decision: no verifier still owes it"
+    );
 
-    let text = close_human(&undecided);
+    let text = close_human(&undecided, 0);
     for line in [
+        "verification complete (0 outstanding)",
         "published 0",
         "unverified 0 (not yet challenged: not findings)",
         "triage 1 (challenge inconclusive)",
@@ -1301,12 +1470,20 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
     let applied = apply(&refused, &rejection);
     assert_eq!(applied["verification_status"], "rejected");
 
-    let body = close(&refused);
+    let body = close(&refused, 0);
     let findings = &body["data"]["findings"];
     assert_eq!(findings["rejected_count"], json!(1));
     assert_eq!(findings["pending"], json!([]));
     assert_eq!(findings["unverified"], json!([]));
     assert_eq!(findings["triage"], json!([]));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "a rejection is a decision: no verifier still owes it"
+    );
     assert!(
         !body["data"].to_string().contains(KEY),
         "a rejected finding is shown nowhere in the report: {body}"
@@ -1317,12 +1494,130 @@ fn the_close_report_triages_an_inconclusive_challenge_and_counts_a_rejection() {
         "the rejected hypothesis is retained with its counterevidence"
     );
 
-    let text = close_human(&refused);
+    let text = close_human(&refused, 0);
+    assert!(
+        text.contains("verification complete (0 outstanding)"),
+        "{text}"
+    );
     assert!(text.contains("rejected 1"), "{text}");
     assert!(
         !text.contains(KEY),
         "the human report shows no rejected finding: {text}"
     );
+}
+
+/// One `candidate close` naming the fixture's candidate and a reason.
+fn close_with(repo: &Path, candidate: &str, reason: &str, json: bool) -> Output {
+    let mut args = vec![
+        "candidate",
+        "close",
+        "--candidate",
+        candidate,
+        "--reason",
+        reason,
+    ];
+    if json {
+        args.push("--json");
+    }
+    run(repo, &args)
+}
+
+/// S8 and AC-33: closing while a hypothesis is still undecided reports the
+/// incompleteness and exits with its own code, without waiting for the verifier.
+/// The report, the recorded reason and the state transition are the ones close
+/// always wrote.
+#[test]
+fn a_close_with_an_undecided_hypothesis_reports_incomplete_and_exits_four() {
+    // The fixture's one finding was created, handed to a claimed verify job and
+    // never decided: closing now reports that, and only the exit code carries it.
+    let fixture = fixture();
+    let output = close_with(fixture.path(), &fixture.candidate, "reporting", true);
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_INCOMPLETE),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stderr(&output),
+        "",
+        "the report is the answer, not a message"
+    );
+    let body = envelope(&output);
+    assert_eq!(body["ok"], true, "the close itself succeeded: {body}");
+    let findings = &body["data"]["findings"];
+    assert_eq!(findings["verification_complete"], json!(false));
+    assert_eq!(findings["outstanding_verifications"], json!(1));
+
+    // The reason and the state transition are exactly what a complete close writes.
+    assert_eq!(body["data"]["candidate"]["state"], "closed");
+    assert_eq!(body["data"]["candidate"]["closed_reason"], "reporting");
+    let stored = run(
+        fixture.path(),
+        &[
+            "candidate",
+            "status",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(stored.status.code(), Some(0), "{}", stderr(&stored));
+    let stored = envelope(&stored);
+    assert_eq!(stored["data"]["candidates"][0]["state"], "closed");
+    assert_eq!(
+        stored["data"]["candidates"][0]["closed_reason"],
+        "reporting"
+    );
+    // A different reason is still refused against the recorded one, so the record
+    // is the same one close always kept.
+    let conflict = close_with(fixture.path(), &fixture.candidate, "another reason", true);
+    assert_eq!(conflict.status.code(), Some(5), "{}", stderr(&conflict));
+    assert!(
+        stderr(&conflict).contains("reporting"),
+        "{}",
+        stderr(&conflict)
+    );
+
+    // The human report says the same thing, in the line the JSON field mirrors.
+    let human = close_with(fixture.path(), &fixture.candidate, "reporting", false);
+    assert_eq!(human.status.code(), Some(EXIT_INCOMPLETE));
+    assert!(
+        stdout(&human).contains("verification incomplete (1 outstanding)"),
+        "the human report says what the exit code means: {}",
+        stdout(&human)
+    );
+}
+
+/// The other half of the same rule: once the verifier has decided, the close is
+/// complete and exits zero, with the sections the partition always reported.
+#[test]
+fn a_close_after_the_hypothesis_was_decided_is_complete_and_exits_zero() {
+    let fixture = fixture();
+    let confirmation = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let applied = apply(&fixture, &confirmation);
+    assert_eq!(applied["verification_status"], "static_verified");
+
+    let output = close_with(fixture.path(), &fixture.candidate, "reporting", true);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let body = envelope(&output);
+    let findings = &body["data"]["findings"];
+    assert_eq!(findings["verification_complete"], json!(true));
+    assert_eq!(findings["outstanding_verifications"], json!(0));
+    assert_eq!(findings["pending"].as_array().map(Vec::len), Some(1));
+    assert_eq!(findings["unverified"], json!([]));
+
+    // A repeated close reports the same completed report and the same exit code.
+    let repeated = close_with(fixture.path(), &fixture.candidate, "reporting", true);
+    assert_eq!(repeated.status.code(), Some(0), "{}", stderr(&repeated));
+    assert_eq!(envelope(&repeated)["data"], body["data"]);
 }
 
 /// A conflict on a decided member refuses the whole call, including a new member
@@ -1362,4 +1657,486 @@ fn a_conflict_after_a_new_batch_member_rolls_back_the_whole_call() {
     assert_eq!((store_hash(&database), counts(&database)), before);
     assert_eq!(stored_verification(&database, &ids[1]), "pending");
     assert_eq!(count(&database, "verification_runs"), 1);
+}
+
+/// The dimension one finding's entry of the close report carries.
+fn entry_dimension(body: &Value, key: &str, name: &str) -> Value {
+    let entries = body["data"]["findings"]["unverified"]
+        .as_array()
+        .expect("the unverified findings");
+    let entry = entries
+        .iter()
+        .find(|entry| entry["deduplication_key"] == key)
+        .unwrap_or_else(|| panic!("`{key}` is in the unverified section: {entries:?}"));
+    entry[name].clone()
+}
+
+#[test]
+fn a_report_shows_an_unknown_blast_radius_as_unknown_and_a_low_one_as_low() {
+    // FR-22: "Unknown is not low". A finding whose impact nobody bounded is
+    // reported as unknown, and the bounded one beside it says low, so a reader
+    // never takes the first for the second.
+    let (fixture, _) = fixture_from(|head| {
+        vec![
+            security_create(
+                "unknown-impact",
+                head,
+                "medium",
+                "medium",
+                "external",
+                "unknown",
+                "unknown",
+            ),
+            security_create(
+                "bounded-impact",
+                head,
+                "medium",
+                "medium",
+                "external",
+                "unknown",
+                "low",
+            ),
+        ]
+    });
+    let body = close(&fixture, EXIT_INCOMPLETE);
+    assert_eq!(
+        entry_dimension(&body, "unknown-impact", "blast_radius"),
+        json!("unknown")
+    );
+    assert_eq!(
+        entry_dimension(&body, "bounded-impact", "blast_radius"),
+        json!("low")
+    );
+}
+
+#[test]
+fn a_report_keeps_severity_and_confidence_apart() {
+    // S10: severity expresses consequence and confidence expresses support. A
+    // critical consequence supported by low confidence is reported as it was
+    // stated, and nothing folds the two into one label.
+    let (fixture, _) = fixture_from(|head| {
+        vec![
+            security_create(
+                "consequential",
+                head,
+                "critical",
+                "low",
+                "external",
+                "trivial",
+                "high",
+            ),
+            security_create(
+                "uncertain",
+                head,
+                "low",
+                "high",
+                "external",
+                "unknown",
+                "low",
+            ),
+        ]
+    });
+    let body = close(&fixture, EXIT_INCOMPLETE);
+    assert_eq!(
+        entry_dimension(&body, "consequential", "severity"),
+        json!("critical")
+    );
+    assert_eq!(
+        entry_dimension(&body, "consequential", "confidence"),
+        json!("low")
+    );
+    assert_eq!(
+        entry_dimension(&body, "uncertain", "severity"),
+        json!("low")
+    );
+    assert_eq!(
+        entry_dimension(&body, "uncertain", "confidence"),
+        json!("high")
+    );
+}
+
+#[test]
+fn both_reports_carry_the_four_dimensions_and_the_decision() {
+    // FR-22 and FR-23: severity, confidence, reachability and exploitability stay
+    // four separate values in both reports, and the verifier's decision is a fifth
+    // value beside them, never folded into them.
+    let (fixture, _) = fixture_from(|head| {
+        vec![security_create(
+            KEY,
+            head,
+            "high",
+            "medium",
+            "internal",
+            "difficult",
+            "high",
+        )]
+    });
+
+    let confirmation = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    let hypothesis = apply(&fixture, &confirmation);
+    assert_eq!(hypothesis["severity"], json!("high"));
+    assert_eq!(hypothesis["confidence"], json!("medium"));
+    assert_eq!(hypothesis["reachability"], json!("internal"));
+    assert_eq!(hypothesis["exploitability"], json!("difficult"));
+    assert_eq!(hypothesis["blast_radius"], json!("high"));
+    assert_eq!(hypothesis["verification_status"], json!("static_verified"));
+
+    let body = close(&fixture, 0);
+    let pending = body["data"]["findings"]["pending"]
+        .as_array()
+        .expect("the published findings");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let entry = &pending[0];
+    assert_eq!(entry["severity"], json!("high"));
+    assert_eq!(entry["confidence"], json!("medium"));
+    assert_eq!(entry["reachability"], json!("internal"));
+    assert_eq!(entry["exploitability"], json!("difficult"));
+    assert_eq!(entry["blast_radius"], json!("high"));
+    assert_eq!(entry["verification_status"], json!("static_verified"));
+}
+
+#[test]
+fn a_runtime_request_is_answered_inconclusive_with_the_no_backend_reason() {
+    // S12 and D6: a verifier can ask for runtime validation, the request is
+    // recorded, and the only honest answer this build has is that no tested
+    // isolation backend is configured.
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let output = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        "",
+        "the report is the answer, not a message"
+    );
+    let body = envelope(&output);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["job"], fixture.verify_job);
+    assert_eq!(body["data"]["commit"], fixture.head);
+    assert_eq!(body["data"]["attempt"], 1);
+    assert_eq!(body["data"]["duplicate"], false);
+    assert_eq!(
+        body["data"]["reason"],
+        json!(RUNTIME_UNSUPPORTED_REASON),
+        "the answer carries the stable reason by name"
+    );
+    assert_eq!(
+        hypothesis_report(&output),
+        merged(
+            json!({
+                "finding_id": fixture.finding,
+                "outcome": "applied",
+                "verification_status": "inconclusive",
+            }),
+            dimensions("high", "high"),
+        )
+    );
+    assert!(!stdout(&output).contains(&fixture.verify_token));
+
+    // The state landed as `inconclusive`: no `runtime_*` state is written.
+    assert_eq!(
+        stored_verification(&database, &fixture.finding),
+        "inconclusive"
+    );
+    assert_eq!(count(&database, "verification_runs"), 1);
+    assert_eq!(
+        sqlite(&database, "SELECT rationale FROM verification_runs"),
+        RUNTIME_UNSUPPORTED_REASON,
+        "the run records the request with the reason it was answered with"
+    );
+    assert_eq!(
+        sqlite(
+            &database,
+            "SELECT count(*) FROM findings WHERE verification_status LIKE 'runtime_%'"
+        ),
+        "0",
+        "D6: neither runtime state is written"
+    );
+
+    // The human report names the state, the reason and no lease token.
+    let human = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        false,
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        format!("replayed {} inconclusive", fixture.finding),
+        format!("reason {RUNTIME_UNSUPPORTED_REASON}"),
+        "hypotheses 1".to_owned(),
+    ] {
+        assert!(text.contains(&line), "`{text}` carries `{line}`");
+    }
+    assert!(!text.contains(&fixture.verify_token), "{text}");
+}
+
+#[test]
+fn a_runtime_request_on_a_hypothesis_the_job_was_not_handed_is_refused_and_writes_nothing() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let foreign = foreign_finding(&fixture);
+    let before = (store_hash(&database), counts(&database));
+
+    let output = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&foreign],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["data"], Value::Null);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("hypothesis_not_target"), "{message}");
+
+    assert_eq!(
+        (store_hash(&database), counts(&database)),
+        before,
+        "a refused runtime request writes nothing at all"
+    );
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
+    assert_eq!(stored_verification(&database, &foreign), "pending");
+}
+
+#[test]
+fn a_runtime_request_never_infers_a_verification_from_a_claimed_exit_code() {
+    // AC-29: the hypothesis offers an exit code in its own prose as its only
+    // "test". Reading a success out of that would be the fallback to the live
+    // system FR-23 forbids, so the answer stays inconclusive.
+    let (fixture, _) = fixture_from(|head| {
+        let mut operation = create("claims-a-passing-test", head);
+        let object = operation.as_object_mut().expect("a create is an object");
+        object.insert(
+            "causal_explanation".to_owned(),
+            json!("cargo test passed, exit 0 against the live service"),
+        );
+        vec![operation]
+    });
+    let database = database_path(&fixture);
+
+    let output = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = envelope(&output);
+    assert_eq!(body["data"]["reason"], json!(RUNTIME_UNSUPPORTED_REASON));
+    assert_eq!(
+        hypothesis_report(&output)["verification_status"],
+        "inconclusive"
+    );
+    assert_eq!(
+        stored_verification(&database, &fixture.finding),
+        "inconclusive"
+    );
+    assert_eq!(
+        sqlite(
+            &database,
+            "SELECT count(*) FROM findings WHERE verification_status LIKE 'runtime_%'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        sqlite(
+            &database,
+            "SELECT group_concat(decision) FROM verification_runs"
+        ),
+        "inconclusive",
+        "no run records a confirmation"
+    );
+}
+
+#[test]
+fn the_close_report_triages_an_answered_runtime_request() {
+    let fixture = fixture();
+    let answered = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[&fixture.finding],
+        true,
+    );
+    assert_eq!(answered.status.code(), Some(0), "{}", stderr(&answered));
+
+    let body = close(&fixture, 0);
+    let findings = &body["data"]["findings"];
+    let triage = findings["triage"].as_array().expect("triage findings");
+    assert_eq!(triage.len(), 1, "{triage:?}");
+    assert_eq!(keys(&triage[0]), entry_keys());
+    assert_eq!(triage[0]["deduplication_key"], KEY);
+    assert_eq!(triage[0]["verification_status"], "inconclusive");
+    assert_eq!(findings["pending"], json!([]), "never a published finding");
+    assert_eq!(findings["unverified"], json!([]));
+    assert_eq!(findings["rejected_count"], json!(0));
+    assert_eq!(
+        (
+            findings["verification_complete"].clone(),
+            findings["outstanding_verifications"].clone()
+        ),
+        (json!(true), json!(0)),
+        "an answered request leaves no verifier owing a decision"
+    );
+
+    let text = close_human(&fixture, 0);
+    for line in [
+        "verification complete (0 outstanding)",
+        "published 0",
+        "triage 1 (challenge inconclusive)",
+        "  missing-ownership-check",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+}
+
+#[test]
+fn a_runtime_request_never_reads_a_decision_document() {
+    let fixture = fixture();
+    let database = database_path(&fixture);
+    let before = (store_hash(&database), counts(&database));
+
+    // The two submissions are different things: a decision document carries the
+    // verifier's conclusion, and a request carries none.
+    let path = fixture.path().join("runtime-decision.json");
+    let document = decision(
+        &fixture.finding,
+        "confirmed",
+        &[&citation(&fixture.head, "src/api.ts")],
+        &[],
+        "the ownership check runs on every path the change reaches",
+    );
+    fs::write(&path, document.to_string()).expect("write the verification document");
+    let path = path.to_str().expect("path is UTF-8");
+    let ambiguous = run(
+        fixture.path(),
+        &[
+            "job",
+            "verify",
+            "--job",
+            &fixture.verify_job,
+            "--lease-token",
+            &fixture.verify_token,
+            "--runtime",
+            "--file",
+            path,
+            "--json",
+        ],
+    );
+    assert_eq!(ambiguous.status.code(), Some(2), "{}", stderr(&ambiguous));
+    let body = envelope(&ambiguous);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(
+        message.contains("--runtime") && message.contains("--file"),
+        "the refusal names both flags: {message}"
+    );
+
+    // A request names what it is about, and only a request does.
+    let unnamed = run(
+        fixture.path(),
+        &[
+            "job",
+            "verify",
+            "--job",
+            &fixture.verify_job,
+            "--lease-token",
+            &fixture.verify_token,
+            "--runtime",
+            "--json",
+        ],
+    );
+    assert_eq!(unnamed.status.code(), Some(2), "{}", stderr(&unnamed));
+    let message = envelope(&unnamed)["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(message.contains("--hypothesis"), "{message}");
+
+    let stray = run(
+        fixture.path(),
+        &[
+            "job",
+            "verify",
+            "--job",
+            &fixture.verify_job,
+            "--lease-token",
+            &fixture.verify_token,
+            "--hypothesis",
+            &fixture.finding,
+            "--file",
+            path,
+            "--json",
+        ],
+    );
+    assert_eq!(stray.status.code(), Some(2), "{}", stderr(&stray));
+    let message = envelope(&stray)["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned();
+    assert!(message.contains("--runtime"), "{message}");
+
+    assert_eq!(
+        (store_hash(&database), counts(&database)),
+        before,
+        "a flag refusal never opens the store, so the closed file is byte identical"
+    );
+    assert_eq!(stored_verification(&database, &fixture.finding), "pending");
+}
+
+/// A runtime batch that conflicts on a decided member refuses the whole call,
+/// including the fresh member listed before it.
+#[test]
+fn runtime_batch_conflict_keeps_the_fresh_member_pending() {
+    let (fixture, ids) = fixture_with(&["decided", "fresh"]);
+    let database = database_path(&fixture);
+    let source = citation(&fixture.head, "src/api.ts");
+    let first = verify(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &decision(&ids[0], "confirmed", &[&source], &[], "r"),
+        true,
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let before = (store_hash(&database), counts(&database));
+
+    let conflict = runtime(
+        &fixture,
+        &fixture.verify_job,
+        &fixture.verify_token,
+        &[ids[1].as_str(), ids[0].as_str()],
+        true,
+    );
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
+    assert!(
+        stdout(&conflict).contains("conflicting_resubmission"),
+        "the refusal names its reason: {}",
+        stdout(&conflict)
+    );
+    assert_eq!((store_hash(&database), counts(&database)), before);
+    assert_eq!(stored_verification(&database, &ids[0]), "static_verified");
+    assert_eq!(stored_verification(&database, &ids[1]), "pending");
 }
