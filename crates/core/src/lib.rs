@@ -25,6 +25,7 @@ pub mod contract;
 pub mod manifest;
 pub mod reconcile;
 pub mod route;
+pub mod verify;
 pub mod worker;
 
 pub use code2graph::SymbolKind;

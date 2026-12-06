@@ -1,0 +1,203 @@
+//! Engine side of FR-23's independent challenge: the one document a verifier
+//! submits and the decision it carries.
+//!
+//! The contract in [`crate::contract`] decides the shape: which fields exist,
+//! what types they have, that a decision names one hypothesis or a batch and
+//! that a batch is not empty. This module reads a document the contract already
+//! accepted into the typed [`Submission`] the store judges against a claimed
+//! `verify` job. It deliberately does not decide whether the decision holds:
+//! whether a citation exists at the judged commit, whether the hypothesis is a
+//! target of this job and whether the decision is stale are the store's gates,
+//! because they need the rows and the pinned tree.
+//!
+//! Named limits recorded here rather than changed:
+//!
+//! - A document may name one hypothesis (`hypothesis_id`) or a batch
+//!   (`hypothesis_ids`), never both. The contract refuses both and an empty
+//!   batch; this module refuses a document that names neither, because an
+//!   omitted target would leave the store to guess what the decision is about.
+//! - The batch limit is the store's configured target (FR-23 S7), not a shape
+//!   the contract can know, so it is enforced where the hand-over rows are.
+//! - A `runtime_confirmed` or `runtime_refuted` value is refused here, before
+//!   the contract's choice, so the refusal can name D6: W7 has no executor with
+//!   a tested isolation backend, and writing either state from a model's claim
+//!   would be the exit-code-only success AC-29 forbids.
+//! - Nothing here reads a repository, opens a store or judges the code a
+//!   citation names: presence and contact are the store's read, and sufficiency
+//!   is the verifier's judgement (D1).
+
+use crate::Error;
+use crate::contract::{self, Document};
+
+/// The tool an independent verifier submits its decision with.
+pub const SUBMIT_TOOL: &str = "rg_verify_submit";
+
+/// The job kind family a verifier works: `verify`, `verify:2` and later batches
+/// all resolve to the verifier role through the part before the first colon.
+pub const JOB_KIND: &str = "verify";
+
+/// The decisions FR-23 allows a static verifier to reach.
+///
+/// A runtime outcome is deliberately absent: [`contract::VERIFICATION_DECISIONS`]
+/// names only these three, which is what makes `runtime_confirmed` and
+/// `runtime_refuted` unreachable from a submitted document until D6 is lifted.
+pub const DECISIONS: &[&str] = contract::VERIFICATION_DECISIONS;
+
+/// What one verifier concluded about a hypothesis or a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// The evidence supports the hypothesis.
+    Confirmed,
+    /// The hypothesis is wrong, and the counterevidence is decisive.
+    Rejected,
+    /// The evidence the verifier was given does not decide the hypothesis.
+    Inconclusive,
+}
+
+impl Decision {
+    /// The stable name the document and the run row spell this decision with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Rejected => "rejected",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// The decision `name` spells, or `None` when it spells none of the three.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "confirmed" => Some(Self::Confirmed),
+            "rejected" => Some(Self::Rejected),
+            "inconclusive" => Some(Self::Inconclusive),
+            _ => None,
+        }
+    }
+}
+
+/// One contract-validated `rg_verify_submit` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
+    /// The hypothesis or batch the decision is about, as finding identifiers.
+    pub hypotheses: Vec<String>,
+    /// What the verifier concluded about every named hypothesis.
+    pub decision: Decision,
+    /// The evidence the decision rests on, as citation identifiers.
+    pub evidence_ids: Vec<String>,
+    /// The conditions the verifier assumed, recorded but never judged by the engine.
+    pub preconditions: Vec<String>,
+    /// The counterevidence a rejection cites.
+    pub counterevidence: Vec<String>,
+    /// The verifier's statement of why the decision holds or what is missing.
+    pub rationale: String,
+}
+
+/// Read one `rg_verify_submit` document the contract has not yet checked.
+///
+/// The runtime refusal comes first so a document carrying `runtime_confirmed` is
+/// answered with D6's reason instead of the contract's generic "not one of"
+/// message. The contract then checks the fields, both-or-neither target rule and
+/// the empty batch; this function adds the "neither" case the contract leaves to
+/// the capability, and turns the accepted document into the store's own type.
+pub fn verification_payload(document: &Document<'_>) -> Result<Submission, Error> {
+    refuse_runtime_decision(document)?;
+    contract::tool_contract(SUBMIT_TOOL)?.validate(document)?;
+    let Document::Object(fields) = document else {
+        // The contract refuses a document that is not an object.
+        unreachable!("the `{SUBMIT_TOOL}` contract accepts only an object document")
+    };
+    let hypotheses = match (
+        text(fields, "hypothesis_id"),
+        field(fields, "hypothesis_ids").is_some(),
+    ) {
+        // The contract refuses two targets for one decision. Keeping the branch
+        // here means a caller that bypasses the contract still cannot make the
+        // store guess which one the decision is about.
+        (Some(_), true) => {
+            return Err(refuse(
+                "`hypothesis_id` and `hypothesis_ids` name two targets; a decision names one hypothesis or a batch, never both",
+            ));
+        }
+        (Some(single), false) => vec![single],
+        (None, true) => texts(fields, "hypothesis_ids"),
+        (None, false) => {
+            return Err(refuse(
+                "the document names no hypothesis: `hypothesis_id` or `hypothesis_ids` is required",
+            ));
+        }
+    };
+    if hypotheses.is_empty() {
+        return Err(refuse(
+            "`hypothesis_ids` is empty, so the batch names no hypothesis",
+        ));
+    }
+    let name = text(fields, "decision").unwrap_or_default();
+    let decision = Decision::from_name(&name).ok_or_else(|| {
+        refuse(format!(
+            "decision `{name}` is not one of: {}",
+            DECISIONS.join(", ")
+        ))
+    })?;
+    Ok(Submission {
+        hypotheses,
+        decision,
+        evidence_ids: texts(fields, "evidence_ids"),
+        preconditions: texts(fields, "preconditions"),
+        counterevidence: texts(fields, "counterevidence"),
+        rationale: text(fields, "rationale").unwrap_or_default(),
+    })
+}
+
+/// Refuse a document that names a runtime outcome, naming D6.
+fn refuse_runtime_decision(document: &Document<'_>) -> Result<(), Error> {
+    let Document::Object(fields) = document else {
+        return Ok(());
+    };
+    let Some(Document::Text(decision)) = field(fields, "decision") else {
+        return Ok(());
+    };
+    if decision.starts_with("runtime_") {
+        return Err(refuse(format!(
+            "decision `{decision}` is a runtime outcome; D6 refuses it: nothing in W7 sets `runtime_confirmed` or `runtime_refuted` until an executor with a tested isolation backend exists"
+        )));
+    }
+    Ok(())
+}
+
+/// One field of an object document, when it is present.
+fn field<'a>(fields: &'a [(&'a str, Document<'a>)], name: &str) -> Option<&'a Document<'a>> {
+    fields
+        .iter()
+        .find(|(field, _)| *field == name)
+        .map(|(_, value)| value)
+}
+
+/// One string field of an object document, when it is present and a string.
+fn text(fields: &[(&str, Document<'_>)], name: &str) -> Option<String> {
+    match field(fields, name) {
+        Some(Document::Text(value)) => Some((*value).to_owned()),
+        _ => None,
+    }
+}
+
+/// One array-of-strings field of an object document, in document order.
+fn texts(fields: &[(&str, Document<'_>)], name: &str) -> Vec<String> {
+    match field(fields, name) {
+        Some(Document::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Document::Text(value) => Some((*value).to_owned()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuse a document with `detail` under this tool's name.
+fn refuse(detail: impl Into<String>) -> Error {
+    Error::InvalidWorkerDocument {
+        tool: SUBMIT_TOOL.to_owned(),
+        detail: detail.into(),
+    }
+}
