@@ -1,0 +1,321 @@
+# Deep Scan and the attack surface map
+
+W9 of the implementation plan: an explicit, separately requested audit of an already committed
+tree, and the attack surface map it builds first. PRD.md FR-24 and FR-25.
+
+## Quick path
+
+Five deliveries.
+
+| Delivery | What a reader can do afterwards | Tasks |
+| --- | --- | --- |
+| T1 | Read a deterministic structural inventory of the tree at one pinned ref — the five FR-24 lanes grouped by subsystem, one of the four provenance words on every entry, four coverage labels projected from stored check state, evaluated and clean-current coverage reported apart | T1 |
+| T2 | Follow the inventory's relations: the FR-24 edge set over the persisted structural graph, with unresolved calls and dynamic dispatch recorded as explicit unknowns | T2 |
+| T3 | Let a mapper propose evidence-backed annotations, and see them kept apart from what the engine established natively | T3 |
+| T4 | Start a scan that pins ref, lens/rule versions, scope and budget, run baseline and delta, and let its results enter a candidate overlay through the same reconciliation a commit review uses | T4 |
+| T5 | Read the scan's report and inspect the surface in CLI and Pi: planned/completed/incomplete counts, evaluated and clean coverage, inventory uncertainty, findings by severity and verification, exclusions, unknowns, cost and checkpoint | T5 |
+
+## Starting point (main `6f579b2`, schema 17)
+
+- No attack surface map and no Deep Scan exist. Nothing reads a whole committed tree; every
+  analysis surface answers about one candidate's `base..head` change. `reviewgraph analyze` is not
+  a command; `analysis run` judges a candidate's change at its pinned head.
+- The store already holds the three graphs FR-24 says the map is a projection of: the structural
+  graph per revision (`graph_revisions`, `definitions`, `resolved_calls`,
+  `unresolved_call_sites`), coverage per (candidate, check) with its recorded dependencies, its
+  history and its derived `current`/`stale`/`unreviewed` state (`coverage_units`,
+  `coverage_dependencies`, `coverage_evidence`, `coverage_history*`), and findings with their
+  lifecycle state, verification state and symbol scopes (`findings`, `finding_symbols`,
+  `verification_runs`).
+- The readers the inventory reuses are shipped: the committed-tree listing and blob readers
+  (`list_committed_files`, `read_committed_files`), the one path classifier (`paths::path_kinds`,
+  `paths::is_source_code`), the rules module's language and rule catalog (`rules::Language`,
+  `rules::RULES`), the code-only line reader the documentation and tests modules share
+  (`documentation::code_lines`, `tests::declarations_of`), and the per-check version digest the
+  catalog already keys coverage by (`CheckRecord::version`).
+
+## Specs
+
+- S1 — FR-24: "Organize the map into five presentation lanes: Entry points, Trust boundaries,
+  Access controls, Sinks, and Security configuration, grouped by subsystem. Assets can be connected
+  supporting nodes."
+- S2 — FR-24: "Record inventory provenance (`reviewed_changes`, `repository_mapping`, `full_scan`,
+  `partial_scan`) so users cannot confuse 100% of a known subset with repository-wide coverage."
+- S3 — FR-24: "The ASM is a security projection of the versioned structural, coverage and finding
+  graphs, not a second independent database. Build a structural inventory deterministically where
+  possible and enrich it with evidence-backed mapper annotations. It tracks the scope that was
+  actually discovered and evaluated."
+- S4 — FR-24: "Security annotations carry provenance (`native`, `mapper`, `reviewer`, `user`),
+  confidence, evidence dependencies and revision; the daemon must never treat an inferred edge as
+  an exact data-flow fact."
+- S5 — FR-24: "Edges include `calls`, `may_flow_to`, `crosses_boundary`, `guarded_by`, `reads`,
+  `writes`, `depends_on`, `exposes`, `checked_by`, `has_finding`. A control edge requires evidence
+  of where and under what conditions it applies. Include route registration, middleware and
+  configuration in incoming reachability. Model both forward entry-to-sink tracing and reverse
+  sink-to-entry analysis."
+- S6 — FR-24: "Record unresolved calls, reflection, generated code, dynamic dispatch and external
+  service contracts as explicit unknowns. Use bounded traversal, cycle detection, and summarized
+  strongly connected components; do not claim exhaustive path enumeration."
+- S7 — FR-24: "Coverage is tracked per applicable `(surface unit, check, evidence fingerprint, lens
+  version)` rather than per file."
+- S8 — FR-24: "The surface UI derives four primary labels: `verified` (all required scoped checks
+  currently completed, with no unresolved finding; a limited evidence assertion), `unverified`
+  (unknown, pending, incomplete, not yet assessed), `stale` (previously reviewed evidence
+  invalidated), and `finding` (currently supported open finding). These are projections, not
+  substitutes for detailed check state."
+- S9 — FR-24: "A node can have both a finding and stale/unverified checks; show badges/counts
+  independently, not hide gaps behind a finding. Display precedence finding > stale > unverified >
+  verified for one-color summaries. Rejected hypotheses and accepted risks do not magically verify a
+  node."
+- S10 — FR-24: "Show excluded scope separately; percentages use discovered in-scope review units as
+  denominator and distinguish unknown inventory completeness. `not_applicable` requires rationale
+  and is excluded from applicable-unit coverage, not counted as passed. Static-verified findings
+  count as evaluated but not clean. Report evaluated coverage and clean-current coverage
+  separately."
+- S11 — FR-24: "When a candidate or base tree changes, recompute affected structural and ASM
+  relations, invalidate checks tied to changed guards/entrypoints/sinks/config/edges, and preserve
+  valid unchanged evidence. A new external entry path invalidates existing reachability checks even
+  if the sink source is unchanged. Finding status stays historical until revalidated. Maps and
+  evidence from scans are revision-bound and enter base/candidate overlays through the same
+  reconciliation algorithm as commit reviews."
+- S12 — FR-25: "Deep Scan is an explicit separate mode to investigate existing committed code,
+  including issues predating adoption."
+- S13 — FR-25: "Security is the default lens."
+- S14 — FR-25: "An AI-disabled installation can build and inspect a native surface inventory and run
+  static analysis; semantic Deep Scan requires AI setup and an explicit budget."
+- S15 — FR-25: "No automatic whole-repository model sweep on installation."
+- S16 — FR-25: "A scan ID is independent of a development candidate and pins an exact committed
+  tree, lens/rule versions, scope and budget. Default ref is configured base; explicit
+  branch/commit is supported. If the base advances while scanning, results are historical until
+  compatible evidence is promoted; no direct overwrite of current coverage."
+- S17 — FR-25: "A full scan initializes the baseline inventory and attempts all selected in-scope
+  checks within budget; a delta scan targets added/changed files plus stale/unverified units and
+  affected paths." and "A baseline is not complete simply because all started jobs finished."
+- S18 — FR-25: "Return counts of planned/completed/incomplete tasks, current evaluated/clean
+  coverage, inventory uncertainty, findings by severity and verification, exclusions, unknowns,
+  cost, elapsed time and checkpoint."
+
+## Decisions
+
+- D1 — Provenance is a statement about the read, never about the product (S2). Every inventory
+  entry records one of the four words, and the report states the same word for the inventory as a
+  whole. This cut can produce exactly two of them:
+  - `repository_mapping` — the pass read every committed source file it selects at the ref and left
+    no selected source file unread: a deterministic structural read of the whole tree with no hunts
+    and no checks. A configuration or data path is inventoried by path and its content is never read,
+    which the reason states in those words.
+  - `partial_scan` — the pass read less than that, because a `--scope` limited it or because a
+    selected source path could not be read (undecodable text, a language this build does not read,
+    or the read budget).
+  It never produces `full_scan` and never `reviewed_changes`: `full_scan` means every selected
+  in-scope check was attempted inside a budget (S17), which is the scan run's claim and not a
+  structural read's, and `reviewed_changes` describes an inventory built from a reviewed delta,
+  which this deliverable does not read. A test asserts a pass that read one subsystem never
+  records `full_scan` and never records `repository_mapping`.
+- D2 — The inventory reuses the shipped classifiers and the shipped rule catalog and invents no
+  second one (S3). Source classification is `paths::is_source_code` plus `rules::Language::of_path`;
+  a sink is a match of `rules::RULES`, so its check is the rule's own check and the catalog is the
+  same eleven rules the rules module ships; code-only reading is the `code_lines` state machine the
+  documentation and tests modules share, so a route in a comment or a string is not an entry point.
+  The one new catalog is the entry-point, boundary and control shape table, because no shipped
+  catalog knows those shapes; each shape is a set of literal fragments on one line, and a match
+  establishes that the line carries those fragments — never that the route is reachable, the
+  boundary is crossed or the control applies.
+- D3 — Applicability is derived from the catalog, not restated (S7). A lane's applicable checks are
+  the security-lens checks whose own `invalidation` declarations name the scope that lane is about:
+  `entrypoints` for entry points and trust boundaries, `policy and guard definitions` for access
+  controls, `sensitive assets`/`configuration and dependency versions`/`tool and agent boundaries`
+  for security configuration and assets. A sink's applicable check is its rule's check. Editing the
+  catalog therefore moves the map's rows with it; nothing here keeps a parallel list of which check
+  applies to what. A check a module owns also carries that module's declared reads, so the row is
+  stale exactly when the store says its unit is.
+- D4 — Entries are read from committed blobs of the resolved ref, never from the worktree (S3,
+  S11). `list_committed_files` establishes what the tree holds; `read_committed_files` reads the
+  source text of the paths this pass selects, and only those: a configuration or data path is a node
+  the listing establishes without reading its content. A selected source path with no readable text
+  is unreadable and recorded as an explicit unknown, never treated as absent: the two are different
+  statements and the report keeps them apart. A source file in a language the rule set does not
+  read is an explicit unsupported unknown with its language, not silence.
+- D5 — A coverage row is a projection and there is no second store (S3, S7). Its key is
+  `(surface unit, check, evidence fingerprint, lens version)`: the check and its version come from
+  the catalog (`CheckRecord::version`, the digest of that check's definition), the surface unit is
+  the inventory entry, and the evidence fingerprint is a digest this build computes from the entry's
+  committed evidence (lane, kind, path, line range, the shape it matched and its symbol). The row's
+  state is read from the existing `coverage_units`/`findings` rows of the candidate that pins the
+  ref: no table, column or schema version is added, and `SCHEMA_VERSION` stays 17.
+  - **Reused, unchanged:** `coverage_units` with `coverage_dependencies` and `coverage_evidence` for
+    the judgement, its outcome and its recorded scope; the store's own `coverage_state` derivation
+    for `current`/`stale`/`unreviewed`; `findings` with `finding_symbols` for the lifecycle state,
+    the verification state and the symbol scopes. `definitions`, `resolved_calls`,
+    `unresolved_call_sites` and `graph_revisions` are read by nothing here: this cut reads committed
+    blobs directly, draws no edge and resolves no call, and the persisted structural graph is what
+    T2's edges will read.
+  - **Added:** in-memory types only — the inventory and its lanes, the provenance word, the
+    evidence fingerprint, the row label, and the totals. No migration, no column, no index and no
+    second file in the store directory. A scan-keyed coverage ledger (a scan ID that is independent
+    of a candidate, S16) is T4's, because it needs a schema version and that decision is the
+    parent's.
+- D6 — A row's label is derived, and the four labels keep the precedence S9 states
+  (`finding > stale > unverified > verified`). The row is `verified` only when a stored judgement
+  covers the unit and is current with outcome `passed`; `failed` when it is current and `failed`
+  (the store refuses a failure with no finding behind it, so a failure is a supported finding);
+  `stale` when the judgement was invalidated; `unverified` when nothing covers the unit, the unit
+  was never judged, or the judgement is `inconclusive`. `not_applicable` is neither: it is excluded
+  from the applicable rows and shown with its rationale, and a unit whose every row is
+  `not_applicable` is excluded scope, not a passed unit (S10). Badges and counts are reported
+  independently of the displayed label, so a node with a finding and stale checks shows both.
+- D7 — "Covers" is a read, not an invalidation scope, and never a file-wide guess (S7, S10). Two
+  statements, and only these:
+  1. A judgement covers the unit whose own symbol identity `{path}#{name}` it recorded. A unit's
+     symbol identity is established only when the unit's own line is a declaration line, read
+     through `tests::declarations_of`; containment is not parsed.
+  2. A judgement of a check a native module owns covers every unit of a file in which it recorded a
+     changed definition — the module read that file's whole text, so its judgement is about all of
+     it. The rules module, for example, matches every line of the changed file it scanned.
+  A recorded path kind — `configuration`, `data`, `source` — is **not** read as coverage. The store
+  records a kind dependency to say what *invalidates* a judgement, not which files it read, and
+  reading it as read-scope would report every configuration file as assessed because one judgement
+  declared the configuration class. That is exactly the "100% of a known subset" error S2 forbids, so
+  this cut under-claims: a configuration or data unit carries no symbol and therefore reads
+  `unverified`, with the row's note naming the recorded scopes and the unit's kinds, until some
+  judgement names its path. A finding is attached to a unit when a native `rules` finding's
+  deduplication key names the unit's exact path and an overlapping line range, or when a finding's
+  recorded symbol scope equals the unit's own declaration identity. A finding that attaches to no
+  discovered unit is reported as unattached, never spread across a file.
+- D8 — Evaluated and clean-current are separate counts over the same denominator (S10). The
+  denominator is the discovered in-scope units: units with at least one applicable row, after
+  `not_applicable` rows are removed. A unit is evaluated when a judgement covers it and is current
+  with any outcome, or when an attached finding's verification is `static_verified` or
+  `runtime_confirmed`; it is clean-current only when every applicable row is current and `passed`
+  and no unresolved finding is attached. A proposed finding is unresolved and blocks clean; a
+  static-verified finding counts as evaluated and is explicitly not clean.
+- D9 — The command is `reviewgraph surface --ref <REV> [--candidate <ID>] [--scope <PATH>]
+  [--json]`. `--ref` defaults to `HEAD`; the inventory is a read of one committed tree, so the ref
+  is the primary input. `--candidate` names the candidate whose stored coverage and findings are
+  projected; without it the inventory is printed with every row `unverified` and the report says so,
+  because an inventory of a bare tree has no judgements behind it. A `--candidate` whose pinned head
+  is not the ref's commit does not refuse: its judgements are reported as not covering the ref, with
+  both commits named, which is the honest statement about evidence of another tree. Exit codes:
+  `0` for a printed report, `2` for a reference that does not resolve or a candidate that does not
+  exist, `5` for a Git or store failure.
+- D10 — Bounded reads are stated, never silent (S6, S10). The pass selects source files of the
+  three languages the rule set reads and reads their committed text up to a documented file budget;
+  the paths it leaves unread, the languages it does not read and the files it cannot decode are
+  explicit unknowns in the report, and any of them turns the inventory's provenance to
+  `partial_scan`. The lanes are always all five: an empty lane keeps its place with a reason that
+  says what the pass looked for and names the unknowns that bound the absence.
+- D11 — Subsystem is the entry's own directory, the parent component of its path (`.` at the root),
+  because no manifest in this project declares subsystems and a mechanical rule that a reader can
+  reproduce beats a guess. Grouping is presentation only: it never changes a unit's identity, its
+  evidence fingerprint or its coverage.
+
+## Tasks
+
+- T1 — S1, S2, S3, S7, S8, S9, S10, S13, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11 — Writer:
+  the deterministic structural inventory of one pinned ref, the five lanes with their empty reasons,
+  the provenance word per entry and per inventory, the applicability derivation from the catalog,
+  the coverage projection with the four labels and their precedence, evaluated and clean-current
+  totals, and `reviewgraph surface` on the existing envelope with human output. No new table, no
+  column, no schema move.
+- T2 — S5, S6, D7 — Writer: the FR-24 edge set over the persisted structural graph
+  (`calls`, `reads`, `writes`, `depends_on`, `exposes`, `has_finding`, and `guarded_by` only where a
+  declared control shape is on the same path), with `may_flow_to` and `crosses_boundary` recorded as
+  inferred and never as exact data flow, and unresolved calls, reflection, generated code and
+  external contracts recorded as explicit unknowns.
+- T3 — S4 — Writer: the mapper submission contract (`rg_map_submit`) and the annotation store:
+  scope, nodes, edges, check candidates, evidence ids, confidence and gaps, with `mapper` provenance
+  kept apart from `native`, and the engine — not the mapper — validating and committing an edge.
+- T4 — S11, S12, S14, S15, S16, S17 — Writer: the scan run. A scan ID independent of a candidate
+  that pins ref, lens and rule versions, scope and budget; a baseline and a delta; persisted,
+  revision-bound scan coverage that enters a candidate's overlay through the reconciliation the
+  commit path uses; no automatic sweep, and an AI-disabled installation stops after the native
+  inventory and static analysis.
+- T5 — S18 — Writer: the scan report and surface inspection in CLI and Pi: planned, completed and
+  incomplete tasks, evaluated and clean coverage, inventory uncertainty, findings by severity and
+  verification, exclusions, unknowns, cost, elapsed time and checkpoint.
+
+## Out of scope
+
+- The mapper and hunter fleet itself (T3, T4). T1 ships the inventory without a model: FR-25's
+  "AI-disabled installation can build and inspect a native surface inventory" (S14) is exactly the
+  surface this cut reads.
+- Any additional database. The map is the projection S3 states, and a scan-keyed coverage ledger
+  would be a new table, so it belongs to T4 with the parent's decision on a schema version.
+- Non-security lenses (S13). The inventory's lanes and applicability are the security lens's; a
+  quality audit over the same shapes needs the lens registry's scope and is later work.
+- Whole-repository reachability or exhaustive path enumeration (S6). The lanes carry nodes; the
+  edges and their inferred status are T2's.
+- Any change to the five analysis modules, the coverage gate, `FailedSupport` or schema 17.
+
+## Progress
+
+- Cut decided; document written.
+- T1 — RED against the pre-change build: all seven rule tests failed with `unrecognized
+  subcommand 'surface'` and exit 2. The tests were authored after the first implementation draft, so
+  the RED came from one run with the implementation stashed and restored byte-identically (the diff
+  hash matched); the order deviation is stated in the handoff rather than hidden. GREEN: 7 CLI tests,
+  the workspace at 825 passing (818 on the base plus seven), clippy exit 0 with no new warning and
+  `cargo fmt --check` clean.
+
+## Verification
+
+- Focused: `cargo test --test surface` — 7 passed, 0 failed (one test per rule (a) to (g)).
+- Workspace: `cargo test --workspace --no-fail-fast` — 825 passed, 0 failed (818 on the base plus
+  the seven); the known daemon flake did not fire.
+- `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
+  none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
+  `Database::findings` and the projection, `reviewgraph surface`). No existing command, option,
+  parser or helper was changed, so no differential re-check was owed.
+- `cargo fmt --check` — exit 0.
+- Manual read of the report against a scratch fixture outside the worktree: a worktree-only route
+  stays out of the inventory, an empty lane keeps its reason in JSON and in the human report, and a
+  scoped pass reports `partial_scan` with its scope named.
+
+## Log
+
+- L1 — the request that opened this unit, verbatim:
+
+```text
+Feature: W9, Deep Scan and the attack surface map (PRD FR-24 and FR-25). First cut, task T1.
+
+Work in /home/jona/dev/projects/reviewgraph-worktrees/deep-scan (branch feat/deep-scan, off main `6f579b2`). Stay inside this worktree, relative paths. Do NOT commit. Baseline: `cargo test --workspace` on main is 818 passing. CARGO_TARGET_DIR=/tmp/rg-w9-target only (one build dir, TMPDIR unset, /tmp is a small tmpfs shared with other jobs).
+
+## First, the feature document — you draft it, the parent will review it
+Create `odd/tasks/deep-scan.md` following the conventions of `odd/tasks/native-analysis-modules.md` and `odd/tasks/base-promotion.md`: a short header, then `## Specs` with numbered S# that quote **verbatim** from `PRD.md` FR-24 and FR-25 (the five lanes, the provenance vocabulary, the four coverage labels and their precedence, the edge names, the unknowns and bounded traversal wording, "explicit separate mode", the security default, the AI-disabled path, no automatic whole-repository sweep), then `## Decisions` D# for the choices you had to make, `## Tasks` T1..T5 with the route and spec links, and `## Log` with L1 = this request verbatim. Quote the PRD's own words; do not paraphrase a requirement into your own sentence.
+
+## Then T1 only — the structural inventory and its provenance
+1. A deterministic inventory of the repository at a pinned ref, read from committed blobs only: entry points (routes/handlers/CLI input/queue or webhook registrations you can establish mechanically, by the same classifier and code-only reading the shipped rules module uses), sinks (the dangerous shapes the rules catalog already knows, so do not invent a second catalog), assets/config (files the classifier calls configuration or data), and trust boundaries/controls only where you can establish them from a declared shape.
+2. The five lanes of FR-24: Entry points, Trust boundaries, Access controls, Sinks, Security configuration, grouped by subsystem. A lane with nothing discovered is shown empty with a reason, never omitted.
+3. **Provenance is the deliverable's heart:** every inventory entry records one of `reviewed_changes`, `repository_mapping`, `full_scan`, `partial_scan`, so nobody can read 100% of a known subset as repository-wide coverage. Name which of the four this first cut produces and why; never claim more than the scan read.
+4. Coverage per applicable `(surface unit, check, evidence fingerprint, lens version)` rather than per file, with the four labels as PROJECTIONS derived from stored check state — `verified` only when all required scoped checks are currently complete with no unresolved finding, `unverified`, `stale`, `finding` — and the documented display precedence `finding > stale > unverified > verified`. A node can carry a finding and stale checks at once; show them independently. `not_applicable` requires a rationale and is excluded from the denominator. Report evaluated coverage and clean-current coverage separately.
+5. Nothing here invents a second database: it is a projection over the existing structural, coverage and finding tables. State in the doc what you reused and what you added.
+6. An explicit `reviewgraph` command to build and print the inventory for a ref, in the project's JSON envelope plus human output, with the provenance visible in both.
+
+TEST FIRST, RED OBSERVED, one test per rule:
+(a) the inventory of a fixture repository lists its entry points and sinks with provenance, grouped by subsystem, from committed content (not the worktree);
+(b) an empty lane appears with its reason, and is never silently dropped;
+(c) the four labels are projections: a unit with an open finding reads `finding` even when it also has stale checks, and the display precedence holds;
+(d) `verified` requires all required scoped checks complete and no open finding — show the case that is one check short;
+(e) `not_applicable` without a rationale is refused and excluded from the denominator when it has one;
+(f) evaluated coverage and clean-current coverage are reported separately and differ in a fixture where they must;
+(g) provenance is never stronger than what was read: a scan that read one subsystem never records `full_scan`.
+Observe each RED for the right reason before the code.
+Run focused files, then `cargo test --workspace --no-fail-fast`, `cargo clippy --workspace --all-targets`, `cargo fmt --check` with the target dir above. Known flake: crates/cli/tests/daemon.rs::the_last_reconciliation_survives_killing_the_process_and_starting_again; rerun alone before calling it a failure.
+
+The four defect families this project keeps finding, as a checklist: (a) wording that claims more than the evidence proves — never "verified" for a subset, never "no findings" for "none found this run"; (b) a check that reads `passed` after contact; (c) absence confused with unreadability; (d) invalidation must declare everything the answer really reads.
+
+Report: the feature document path and its task list, the provenance taxonomy as implemented, what you reused from the existing tables, per-row RED, files changed, GREEN counts, existing tests changed and why, every limit you had to name. No commit.
+
+## Allowed edit surfaces
+- odd/tasks/deep-scan.md
+- crates/core/src/**
+- crates/storage/src/**
+- crates/cli/src/main.rs
+- crates/core/tests/**
+- crates/storage/tests/**
+- crates/cli/tests/**
+- docs/implementation-plan.md
+
+## Limits on those surfaces
+No new dependency, no network, no shelling out to project tooling, no executing project code. Do not change the five analysis modules' behaviour, the coverage gate, `FailedSupport` or schema 17 — a new column or a new schema version needs the parent's decision, so stop and report if you believe you need one. Do not implement FR-25's Deep Scan run itself in this task: T1 is the inventory, the lanes and the projections.
+```

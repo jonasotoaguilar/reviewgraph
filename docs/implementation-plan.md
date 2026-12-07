@@ -40,6 +40,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Candidate finalization report | Implemented and verified | `candidate close` reports published, unverified, triage, rejected count, auto-resolved and elsewhere-recorded findings |
 | Independent challenge and verification (W7) | Implemented, verification pending | `create` stores a finding `pending` and hands it to a `verify` job; `job verify` records `static_verified`, `rejected` or `inconclusive`; schema fifteen; a close report states whether verification is complete and exits four when it is not; new evidence re-challenges once; four dimensions stay apart; `catalog verifier`; `job verify --runtime` answers inconclusive |
 | Base promotion (W10) | Implemented | `candidate promote`; fast-forward and merge advances decided from Git ancestry alone; keeps the coverage that still applies and names every check that went stale; a branch that does not contain the new base stays pinned |
+| Attack surface inventory (W9 T1) | Implemented | `reviewgraph surface`; the five FR-24 lanes from committed blobs at one ref, provenance `repository_mapping`/`partial_scan` on every entry, coverage projected per `(surface unit, check, evidence fingerprint, lens version)` from the existing coverage and finding rows; no new table |
 
 ## Workstreams and dependencies
 
@@ -176,11 +177,17 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 
 ## W9 — Deep Scan
 
-**Requirements.** FR-25. An explicitly authorized, budgeted audit of a pinned tree, resumable after restart, never automatic.
+**Requirements.** FR-24, FR-25. An explicitly authorized, budgeted audit of a pinned tree, resumable after restart, never automatic, over an attack surface map that is a projection of the graphs the store already keeps.
 
-**Tasks.** Attack Surface Map inventory, mapper and hunter fleet, partition planner, checkpoints and budget accounting, baseline promotion.
+**Tasks.** Feature document: `odd/tasks/deep-scan.md`.
 
-**Tests.** A scan stops at its budget with a resumable checkpoint; a path across partitions is linked or reported as a gap; a scan never freezes an active candidate.
+1. T1: the deterministic structural inventory of one pinned ref — the five FR-24 lanes grouped by subsystem, one of the four provenance words on every entry, the applicability of each lane's checks derived from the catalog's own invalidation declarations, and the four coverage labels projected per `(surface unit, check, evidence fingerprint, lens version)` from the shipped coverage and finding rows. `reviewgraph surface --ref`; no table, column or schema move.
+2. T2: the FR-24 edge set over the persisted structural graph, with inferred edges labelled and unresolved calls, reflection, generated code and external contracts recorded as explicit unknowns.
+3. T3: mapper annotations through `rg_map_submit`, with `mapper` provenance kept apart from `native` and only the engine committing an edge.
+4. T4: the scan run — a scan ID independent of a candidate that pins ref, lens and rule versions, scope and budget, with baseline and delta results entering a candidate's overlay through the same reconciliation a commit review uses. A scan-keyed coverage ledger would need a schema version, so it is that task's decision.
+5. T5: the scan report and surface inspection in CLI and Pi.
+
+**Tests.** A route in a committed file and a route only in the worktree: only the committed one is inventoried; an empty lane keeps its place with a reason; a unit with an open finding and a stale check reads `finding` while showing the stale count; a unit one check short of complete reads `unverified`; `not_applicable` without a rationale is refused and with one is excluded from the denominator; evaluated and clean-current coverage differ where a supported finding exists; a pass limited to one subsystem never records `full_scan`; a scan stops at its budget with a resumable checkpoint; a path across partitions is linked or reported as a gap; a scan never freezes an active candidate.
 
 **Acceptance.** AC-23, AC-25 to AC-28, AC-32.
 

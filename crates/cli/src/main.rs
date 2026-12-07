@@ -6,7 +6,7 @@
 //! stdout; every failure message also goes to stderr. Request ids are generated
 //! from the invocation clock and process id, so no UUID dependency is needed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
 use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
-use reviewgraph_core::native::{ModuleId, ModuleResult, ModuleStatus};
+use reviewgraph_core::native::{ModuleId, ModuleResult, ModuleStatus, surface};
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::verify;
@@ -31,7 +31,8 @@ use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
     Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
     Job, OpenCandidate, PromotionReport, RecordedEvent, ResultOutcome, RetentionPreview,
-    RouteObservation, RouteRefusal, Staleness, Transition, VerificationError,
+    RouteObservation, RouteRefusal, Staleness, SurfaceProjection, SurfaceRow, Transition,
+    VerificationError, VerificationStatus,
 };
 use serde::Serialize;
 
@@ -117,6 +118,23 @@ enum Command {
     Coverage(CoverageArgs),
     /// Report and change the native analysis modules this repository runs.
     Analysis(AnalysisArgs),
+    /// Print the security attack surface inventory of one committed tree.
+    ///
+    /// Five lanes, in FR-24's order: entry points, trust boundaries, access controls, sinks
+    /// and security configuration, grouped by the entry's own directory. Every entry states
+    /// one of the four provenance words — this cut produces `repository_mapping` for a whole
+    /// tree it read and `partial_scan` when a scope or an unread path limited the pass, and
+    /// never `full_scan`, which means every selected in-scope check was attempted inside a
+    /// budget.
+    ///
+    /// Coverage is projected per `(surface unit, check, evidence fingerprint, lens version)`
+    /// from the store's existing coverage and finding rows when `--candidate` names one: a
+    /// unit reads `verified` only when every applicable check is current and passed with no
+    /// unresolved finding, and `finding`, `stale` and `unverified` are shown together by the
+    /// documented precedence `finding > stale > unverified > verified`. `not_applicable` is
+    /// excluded scope, never a pass, and evaluated and clean-current coverage are reported
+    /// separately. Nothing here is stored: the map is a projection, not a second database.
+    Surface(SurfaceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -809,6 +827,36 @@ struct CoverageRecordArgs {
 }
 
 #[derive(Debug, Args)]
+struct SurfaceArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Reference whose committed tree is inventoried; defaults to HEAD.
+    ///
+    /// The tree is read from the commit's own objects, so staged, unstaged and untracked
+    /// worktree state never participates. An explicit branch or commit is supported and a
+    /// reference that does not resolve to a commit is refused as invalid usage.
+    #[arg(long = "ref", value_name = "REV", default_value = "HEAD")]
+    reference: String,
+
+    /// Candidate whose stored coverage and findings are projected onto the inventory.
+    ///
+    /// Without it the inventory is printed with every row `unverified` and the report says
+    /// so: an inventory of a bare tree has no judgements behind it. With it, each applicable
+    /// `(surface unit, check, evidence fingerprint, lens version)` row states what the
+    /// store's own coverage says, and the four labels are projections of that state.
+    #[arg(long, value_name = "ID")]
+    candidate: Option<String>,
+
+    /// Repository-relative path the pass is limited to.
+    ///
+    /// A limited pass reads part of the tree, so its provenance is `partial_scan` and never
+    /// `repository_mapping`: the map says what it read and nothing more.
+    #[arg(long, value_name = "PATH")]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Args)]
 struct AnalysisArgs {
     #[command(subcommand)]
     action: AnalysisAction,
@@ -1363,6 +1411,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
             AnalysisAction::Enable(args) => analysis_change(args, true),
             AnalysisAction::Disable(args) => analysis_change(args, false),
         },
+        Command::Surface(args) => {
+            let report = surface_report(args)?;
+            if args.target.json {
+                print_json(&report, &[]);
+            } else {
+                print_surface_human(&report);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -5369,4 +5426,510 @@ struct Warning {
     kind: &'static str,
     reason: &'static str,
     count: usize,
+}
+
+/// One inventory's report: the lanes, what the pass could not establish, and the coverage
+/// projection.
+#[derive(Serialize)]
+struct SurfaceReport {
+    repository: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<String>,
+    reference: String,
+    commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    provenance: &'static str,
+    provenance_reason: String,
+    limits: &'static [&'static str],
+    lanes: Vec<SurfaceLaneReport>,
+    unknowns: Vec<SurfaceUnknownReport>,
+    coverage: SurfaceCoverageReport,
+}
+
+#[derive(Serialize)]
+struct SurfaceLaneReport {
+    lane: &'static str,
+    units: Vec<SurfaceUnitReport>,
+    /// Why the lane is empty, or `None` when it is not: an empty lane is a statement.
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SurfaceUnitReport {
+    lane: &'static str,
+    kind: &'static str,
+    family: Option<&'static str>,
+    subsystem: String,
+    path: String,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+    shape: String,
+    symbol: Option<String>,
+    rule: Option<&'static str>,
+    check: Option<&'static str>,
+    checks: Vec<&'static str>,
+    path_kinds: Vec<&'static str>,
+    provenance: &'static str,
+    evidence: String,
+    coverage: SurfaceUnitCoverageReport,
+}
+
+#[derive(Serialize)]
+struct SurfaceUnitCoverageReport {
+    /// The one-color label, by `finding > stale > unverified > verified`.
+    label: &'static str,
+    /// Every count is reported beside the label: a node can carry a finding and stale checks
+    /// at once, and neither hides the other.
+    open_findings: usize,
+    unresolved_findings: usize,
+    failed_checks: usize,
+    stale_checks: usize,
+    unverified_checks: usize,
+    verified_checks: usize,
+    excluded_checks: usize,
+    rows: Vec<SurfaceRowReport>,
+    findings: Vec<SurfaceFindingReport>,
+}
+
+#[derive(Serialize)]
+struct SurfaceRowReport {
+    check: String,
+    /// The version of the check definition the row is keyed under.
+    lens_version: String,
+    /// The evidence fingerprint of the surface unit the row is about.
+    evidence: String,
+    outcome: Option<&'static str>,
+    state: &'static str,
+    label: &'static str,
+    stale_reason: Option<String>,
+    reason: Option<String>,
+    missing: Option<String>,
+    judged_commit: Option<String>,
+    /// Why the stored judgement does not cover this unit, absent when it does.
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SurfaceFindingReport {
+    key: String,
+    title: String,
+    state: String,
+    verification_status: &'static str,
+    revision: i64,
+}
+
+#[derive(Serialize)]
+struct SurfaceUnknownReport {
+    kind: &'static str,
+    path: String,
+    language: Option<String>,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct SurfaceCoverageReport {
+    candidate_id: Option<String>,
+    candidate_head: Option<String>,
+    candidate_base: Option<String>,
+    /// Whether the candidate's pinned head is the commit the inventory was read at.
+    at_ref: bool,
+    discovered_units: usize,
+    denominator_units: usize,
+    excluded_units: usize,
+    evaluated_units: usize,
+    clean_current_units: usize,
+    applicable_rows: usize,
+    excluded_rows: usize,
+    verified_rows: usize,
+    failed_rows: usize,
+    stale_rows: usize,
+    unverified_rows: usize,
+    attached_findings: usize,
+    unattached_findings: usize,
+    unattached: Vec<SurfaceFindingReport>,
+}
+
+/// Build the attack surface inventory of one ref, with the candidate overlay when named.
+fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
+    let inventory = surface::inventory(&args.target.repo, &args.reference, args.scope.as_deref())
+        .map_err(surface_failure)?;
+    let projection = match &args.candidate {
+        Some(id) => {
+            let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+            if database.candidate(id).map_err(Failure::runtime)?.is_none() {
+                return Err(Failure::invalid_usage(format!(
+                    "no candidate `{id}` in this repository"
+                )));
+            }
+            let path = path_text(database.path());
+            let projection = SurfaceProjection::load(&database, id).map_err(Failure::runtime)?;
+            Some((path, projection))
+        }
+        None => None,
+    };
+    let mut totals = surface::Totals::default();
+    let mut attached: BTreeSet<String> = BTreeSet::new();
+    // The report's attached count is of findings, not of attachments: one finding that
+    // attaches to two units of one line is one finding, and a count that grew with the
+    // attachments would overstate how many the store holds.
+    let mut attached_open = 0;
+    let mut lanes = Vec::with_capacity(inventory.lanes.len());
+    for lane in &inventory.lanes {
+        let mut units = Vec::with_capacity(lane.units.len());
+        for unit in &lane.units {
+            let mut counts = surface::UnitCounts::default();
+            let mut rows = Vec::with_capacity(unit.checks.len());
+            for check in &unit.checks {
+                let row = match &projection {
+                    Some((_, projection)) => projection.row(
+                        &inventory.commit,
+                        check,
+                        &unit.path,
+                        unit.symbol.as_deref(),
+                        &unit.path_kinds,
+                    ),
+                    None => SurfaceRow {
+                        check: (*check).to_owned(),
+                        lens_version: reviewgraph_core::catalog::get(check)
+                            .map(reviewgraph_core::catalog::CheckRecord::version)
+                            .unwrap_or_default(),
+                        outcome: None,
+                        state: reviewgraph_storage::CoverageState::Unreviewed,
+                        staleness: None,
+                        reason: None,
+                        missing: None,
+                        judged_commit: None,
+                        covers: false,
+                        note: Some(
+                            "no candidate was named, so nothing is projected onto this \
+                             inventory and nothing was assessed"
+                                .to_owned(),
+                        ),
+                    },
+                };
+                let label = row.label();
+                match label {
+                    surface::RowLabel::Verified => counts.verified_checks += 1,
+                    surface::RowLabel::Failed => counts.failed_checks += 1,
+                    surface::RowLabel::Stale => counts.stale_checks += 1,
+                    surface::RowLabel::Unverified => counts.unverified_checks += 1,
+                    surface::RowLabel::NotApplicable => counts.excluded_checks += 1,
+                }
+                rows.push(SurfaceRowReport {
+                    check: row.check,
+                    lens_version: row.lens_version,
+                    evidence: unit.evidence.clone(),
+                    outcome: row.outcome.map(|outcome| outcome.as_str()),
+                    state: row.state.name(),
+                    label: label.name(),
+                    stale_reason: row.staleness.as_ref().map(Staleness::message),
+                    reason: row.reason,
+                    missing: row.missing,
+                    judged_commit: row.judged_commit,
+                    note: row.note,
+                });
+            }
+            let mut findings = Vec::new();
+            if let Some((_, projection)) = &projection {
+                for finding in projection.attached(
+                    &unit.path,
+                    unit.line_start.unwrap_or(0),
+                    unit.line_end.unwrap_or(0),
+                    unit.symbol.as_deref(),
+                ) {
+                    let first = attached.insert(finding.id.clone());
+                    if finding.state == "open" {
+                        counts.findings += 1;
+                        if first {
+                            attached_open += 1;
+                        }
+                    }
+                    if finding.state != "resolved" && finding.state != "obsolete" {
+                        counts.unresolved_findings += 1;
+                    }
+                    if matches!(
+                        finding.verification_status,
+                        VerificationStatus::StaticVerified | VerificationStatus::RuntimeConfirmed
+                    ) {
+                        counts.published_findings += 1;
+                    }
+                    findings.push(SurfaceFindingReport::from(finding));
+                }
+            }
+            totals.add(&counts);
+            units.push(SurfaceUnitReport {
+                lane: unit.lane.name(),
+                kind: unit.kind.name(),
+                family: unit.family,
+                subsystem: unit.subsystem.clone(),
+                path: unit.path.clone(),
+                line_start: unit.line_start,
+                line_end: unit.line_end,
+                shape: unit.shape.clone(),
+                symbol: unit.symbol.clone(),
+                rule: unit.rule,
+                check: unit.check,
+                checks: unit.checks.clone(),
+                path_kinds: unit.path_kinds.clone(),
+                provenance: unit.provenance.name(),
+                evidence: unit.evidence.clone(),
+                coverage: SurfaceUnitCoverageReport {
+                    label: counts.label().name(),
+                    open_findings: counts.findings,
+                    unresolved_findings: counts.unresolved_findings,
+                    failed_checks: counts.failed_checks,
+                    stale_checks: counts.stale_checks,
+                    unverified_checks: counts.unverified_checks,
+                    verified_checks: counts.verified_checks,
+                    excluded_checks: counts.excluded_checks,
+                    rows,
+                    findings,
+                },
+            });
+        }
+        lanes.push(SurfaceLaneReport {
+            lane: lane.lane.name(),
+            units,
+            reason: lane.reason.clone(),
+        });
+    }
+    totals.attached_findings = attached_open;
+    let mut unattached = Vec::new();
+    if let Some((_, projection)) = &projection {
+        for finding in projection.findings() {
+            if !attached.contains(&finding.id) {
+                unattached.push(SurfaceFindingReport::from(finding));
+            }
+        }
+    }
+    let (database, coverage) = match &projection {
+        Some((path, projection)) => (
+            Some(path.clone()),
+            SurfaceCoverageReport {
+                candidate_id: Some(projection.candidate_id().to_owned()),
+                candidate_head: Some(projection.head().to_owned()),
+                candidate_base: Some(projection.base().to_owned()),
+                at_ref: projection.head() == inventory.commit,
+                discovered_units: totals.discovered_units,
+                denominator_units: totals.denominator_units,
+                excluded_units: totals.excluded_units,
+                evaluated_units: totals.evaluated_units,
+                clean_current_units: totals.clean_units,
+                applicable_rows: totals.applicable_rows,
+                excluded_rows: totals.excluded_rows,
+                verified_rows: totals.verified_rows,
+                failed_rows: totals.failed_rows,
+                stale_rows: totals.stale_rows,
+                unverified_rows: totals.unverified_rows,
+                attached_findings: totals.attached_findings,
+                unattached_findings: unattached.len(),
+                unattached,
+            },
+        ),
+        None => (
+            None,
+            SurfaceCoverageReport {
+                candidate_id: None,
+                candidate_head: None,
+                candidate_base: None,
+                at_ref: false,
+                discovered_units: totals.discovered_units,
+                denominator_units: totals.denominator_units,
+                excluded_units: totals.excluded_units,
+                evaluated_units: 0,
+                clean_current_units: 0,
+                applicable_rows: totals.applicable_rows,
+                excluded_rows: totals.excluded_rows,
+                verified_rows: 0,
+                failed_rows: 0,
+                stale_rows: 0,
+                unverified_rows: totals.unverified_rows,
+                attached_findings: 0,
+                unattached_findings: 0,
+                unattached,
+            },
+        ),
+    };
+    Ok(SurfaceReport {
+        repository: path_text(&args.target.repo),
+        database,
+        reference: inventory.reference,
+        commit: inventory.commit,
+        scope: inventory.scope,
+        provenance: inventory.provenance.name(),
+        provenance_reason: inventory.provenance_reason,
+        limits: inventory.limits,
+        lanes,
+        unknowns: inventory
+            .unknowns
+            .into_iter()
+            .map(|unknown| SurfaceUnknownReport {
+                kind: unknown.kind,
+                path: unknown.path,
+                language: unknown.language,
+                reason: unknown.reason,
+            })
+            .collect(),
+        coverage,
+    })
+}
+
+impl From<&Finding> for SurfaceFindingReport {
+    fn from(finding: &Finding) -> Self {
+        Self {
+            key: finding.deduplication_key.clone(),
+            title: finding.title.clone(),
+            state: finding.state.clone(),
+            verification_status: finding.verification_status.as_str(),
+            revision: finding.revision,
+        }
+    }
+}
+
+/// Classify an inventory refusal: a reference that does not resolve is a caller mistake, and
+/// a Git failure is this build's runtime failure.
+fn surface_failure(error: reviewgraph_core::Error) -> Failure {
+    match &error {
+        reviewgraph_core::Error::RevisionNotCommit { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
+}
+
+/// The human form of the inventory: the lanes, then what the pass could not establish, then
+/// the coverage projection.
+fn print_surface_human(report: &SurfaceReport) {
+    println!("repository {}", report.repository);
+    println!("reference {}", report.reference);
+    println!("commit {}", report.commit);
+    match &report.scope {
+        Some(scope) => println!("scope {scope}"),
+        None => println!("scope (whole repository)"),
+    }
+    println!("provenance {}", report.provenance);
+    println!("provenance reason {}", report.provenance_reason);
+    for lane in &report.lanes {
+        match lane.reason.as_deref() {
+            Some(reason) => println!("lane {} empty: {reason}", lane.lane),
+            None => println!("lane {}", lane.lane),
+        }
+        let mut subsystem = String::new();
+        for unit in &lane.units {
+            if *unit.subsystem != subsystem {
+                println!("  subsystem {}", unit.subsystem);
+                subsystem = unit.subsystem.clone();
+            }
+            let place = match unit.line_start {
+                Some(line) => format!("{}:{line}", unit.path),
+                None => unit.path.clone(),
+            };
+            println!(
+                "    {} {} {} shape: {} checks {} [verified {} stale {} unverified {} failed {} excluded {}] findings {}",
+                unit.kind,
+                place,
+                unit.coverage.label,
+                unit.shape,
+                unit.coverage.rows.len(),
+                unit.coverage.verified_checks,
+                unit.coverage.stale_checks,
+                unit.coverage.unverified_checks,
+                unit.coverage.failed_checks,
+                unit.coverage.excluded_checks,
+                unit.coverage.open_findings
+            );
+            if let Some(symbol) = &unit.symbol {
+                println!("      symbol {symbol}");
+            }
+            for row in &unit.coverage.rows {
+                println!(
+                    "      check {} {} (row {}) version {} evidence {}",
+                    row.check, row.label, row.state, row.lens_version, row.evidence
+                );
+                if let Some(reason) = &row.stale_reason {
+                    println!("        stale {reason}");
+                }
+                if let Some(reason) = &row.reason {
+                    println!("        reason {reason}");
+                }
+                if let Some(missing) = &row.missing {
+                    println!("        missing {missing}");
+                }
+                if let Some(note) = &row.note {
+                    println!("        not covered {note}");
+                }
+            }
+            for finding in &unit.coverage.findings {
+                println!(
+                    "      finding {} {} {} revision {}",
+                    finding.key, finding.state, finding.verification_status, finding.revision
+                );
+            }
+        }
+    }
+    println!("unknowns {}", report.unknowns.len());
+    for unknown in &report.unknowns {
+        println!("  {} {}: {}", unknown.kind, unknown.path, unknown.reason);
+    }
+    println!("limits {}", report.limits.len());
+    for limit in report.limits {
+        println!("  - {limit}");
+    }
+    let coverage = &report.coverage;
+    match (&coverage.candidate_id, &coverage.candidate_head) {
+        (Some(candidate), Some(head)) => {
+            println!("coverage candidate {candidate} at {head}");
+            if !coverage.at_ref {
+                println!(
+                    "  not at this inventory's commit {}: the judgements describe another tree and cover nothing here",
+                    report.commit
+                );
+            }
+        }
+        _ => println!("coverage no candidate named: nothing is projected and nothing was assessed"),
+    }
+    println!(
+        "  discovered {} units; denominator {}; excluded {}",
+        coverage.discovered_units, coverage.denominator_units, coverage.excluded_units
+    );
+    println!(
+        "  evaluated {} ({}) of {}; clean-current {} ({}) of {}",
+        coverage.evaluated_units,
+        percent(coverage.evaluated_units, coverage.denominator_units),
+        coverage.denominator_units,
+        coverage.clean_current_units,
+        percent(coverage.clean_current_units, coverage.denominator_units),
+        coverage.denominator_units
+    );
+    println!(
+        "  rows applicable {}; verified {}; failed {}; stale {}; unverified {}; excluded {}",
+        coverage.applicable_rows,
+        coverage.verified_rows,
+        coverage.failed_rows,
+        coverage.stale_rows,
+        coverage.unverified_rows,
+        coverage.excluded_rows
+    );
+    println!(
+        "  findings attached {}; unattached {}",
+        coverage.attached_findings, coverage.unattached_findings
+    );
+    for finding in &coverage.unattached {
+        println!(
+            "  unattached {} {} {}",
+            finding.key, finding.state, finding.verification_status
+        );
+    }
+}
+
+/// A share as whole percent, or `n/a` when the denominator is zero.
+fn percent(part: usize, whole: usize) -> String {
+    match part
+        .checked_mul(100)
+        .and_then(|scaled| scaled.checked_div(whole))
+    {
+        Some(share) => format!("{share}%"),
+        None => "n/a".to_owned(),
+    }
 }

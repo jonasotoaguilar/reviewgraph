@@ -3635,6 +3635,23 @@ pub mod rules {
         ],
     };
 
+    /// The place a [`RuleHit::deduplication_key`] names, or `None` when `key` is not one
+    /// this module minted.
+    ///
+    /// It is the inverse of the key format stated beside [`RuleHit::deduplication_key`]
+    /// and lives here so the format is defined once. The surface projection reads it to
+    /// attach a stored finding to the unit on the line the finding was found at; a key
+    /// that does not parse is no evidence of a place and attaches to nothing.
+    pub fn key_place(key: &str) -> Option<(String, usize, usize)> {
+        let rest = key.strip_prefix(&super::native_key_prefix(super::ModuleId::Rules))?;
+        // The path may itself carry a `:`, so the range and then the path are taken from
+        // the right; the rule identifier is whatever remains before them.
+        let (head, range) = rest.rsplit_once(':')?;
+        let (_, path) = head.rsplit_once(':')?;
+        let (start, end) = range.split_once('-')?;
+        Some((path.to_owned(), start.parse().ok()?, end.parse().ok()?))
+    }
+
     /// The rule catalog this module ships.
     ///
     /// The order is the precedence (see the module docs): a rule is listed by the
@@ -6903,5 +6920,1133 @@ pub mod tests {
             gaps,
             deleted,
         })
+    }
+}
+
+/// The attack surface map's structural inventory (FR-24, T1 of W9).
+///
+/// **What this reads.** One committed tree, at one resolved commit, from Git objects only:
+/// [`crate::git::list_committed_files`] says what the tree holds and
+/// [`crate::git::read_committed_files`] reads the text of the source paths this pass
+/// selects. Staged, unstaged and untracked worktree state never participates.
+///
+/// **What it establishes.** Five lanes, in FR-24's order, grouped by the entry's own
+/// directory ([`Mapping::subsystem`] states why):
+///
+/// - **Entry points** — a line carrying one of the declared registration shapes in
+///   [`SHAPES`]: an HTTP route call, an exported `GET`/`POST`/… handler, an argument
+///   reader, a queue subscription.
+/// - **Trust boundaries** — a line carrying a declared middleware registration. Which
+///   requests cross it is not established here; the map records the declaration point and
+///   the limit list says the corridor is the edges task's.
+/// - **Access controls** — a line carrying a declared control shape, in one of six stated
+///   families (authentication, authorization, validation, sanitization, resource limit,
+///   encryption).
+/// - **Sinks** — a line matching one rule of [`super::rules::RULES`]. This module mints no
+///   second rule catalog: the sink's check is the rule's own check, its severity and
+///   confidence are the catalog's, and a match is a shape and not a proven defect.
+/// - **Security configuration** — a committed path the repository's one classifier calls
+///   configuration or data, as a supporting node of the lane. A test, fixture or
+///   documentation path is not an asset here.
+///
+/// Each lane is always present. A lane with nothing discovered states why, and the reason
+/// names the unknowns that bound the absence: an empty lane in a partially read tree is not
+/// the same statement as an empty lane in a tree that was read whole.
+///
+/// **Declared shapes are one line of literal fragments.** A shape matches when every
+/// fragment appears on one line that begins in code, read through the same state machine the
+/// documentation and tests modules use, so a route inside a comment or a string is text and
+/// not an entry point. The shapes are literal and documented; a registration whose route,
+/// handler or middleware is computed, generated or registered from a table is not
+/// discovered, and [`LIMITS`] states that as a limit rather than leaving it implicit. Shapes
+/// are matched in table order and a line matching two shapes of the same kind and family
+/// yields one entry, so the map never doubles a node because two of its shapes overlap.
+///
+/// **Provenance is the read, not the product** (FR-24's second paragraph). This cut produces
+/// exactly two of the four words:
+///
+/// - [`Provenance::RepositoryMapping`] — the pass read every committed source file of a
+///   language this build reads and left nothing it selects unread. It is a structural map:
+///   no check was run, no model was asked, and it says nothing about whether anything is
+///   safe.
+/// - [`Provenance::PartialScan`] — the pass was limited by `--scope` or left committed paths
+///   unread (unreadable text, a language this build does not read, or the read budget). The
+///   unread paths are explicit [`Unknown`]s.
+///
+/// It never produces [`Provenance::FullScan`] — that word means every selected in-scope
+/// check was attempted inside a budget (FR-25), which is the scan run's claim — and never
+/// [`Provenance::ReviewedChanges`], which describes an inventory built from a reviewed
+/// delta. Every entry carries the inventory's own word, so 100% of a known subset can never
+/// read as repository-wide coverage.
+///
+/// **Applicability comes from the catalog** ([`applicable_checks`]): a lane's checks are the
+/// security-lens checks whose own `invalidation` declarations name the scope that lane is
+/// about, so editing the catalog moves the map with it and nothing here keeps a parallel
+/// list. A sink's applicable check is its rule's check.
+///
+/// **The read is bounded and the bound is stated** ([`MAX_SOURCE_FILES`]). A path left
+/// unread is an unknown, never silence, and any unknown turns the inventory's provenance to
+/// [`Provenance::PartialScan`].
+pub mod surface {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use super::rules::Language;
+    use crate::Error;
+    use crate::git::{list_committed_files, read_committed_files, resolve_commit};
+    use crate::paths::{PathKind, is_source_code, path_kinds};
+
+    /// The most committed source files one pass reads.
+    ///
+    /// The bound exists so an explicit inventory of a very large tree finishes: every path
+    /// costs one Git object read. Paths left over are [`Unknown`]s of kind
+    /// [`UNREAD_BUDGET`] and make the inventory a [`Provenance::PartialScan`], so the bound
+    /// costs a stated gap and never a silent truncation.
+    pub const MAX_SOURCE_FILES: usize = 2_000;
+
+    /// The unknown kind of a committed path this pass did not read because of the budget.
+    pub const UNREAD_BUDGET: &str = "unread_budget";
+    /// The unknown kind of a committed path that is source code in a language this build
+    /// does not read.
+    pub const UNSUPPORTED_LANGUAGE: &str = "unsupported_language";
+    /// The unknown kind of a committed path the reader got no UTF-8 text for.
+    pub const UNREADABLE_PATH: &str = "unreadable_path";
+
+    /// The five presentation lanes of FR-24, in the order the PRD states them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Lane {
+        /// Routes, handlers, argument readers and queue subscriptions.
+        EntryPoints,
+        /// Declared middleware registration points.
+        TrustBoundaries,
+        /// Declared authentication, authorization, validation, sanitization, limit and
+        /// encryption shapes.
+        AccessControls,
+        /// A match of one catalog rule.
+        Sinks,
+        /// A committed configuration or data path, as a supporting node.
+        SecurityConfiguration,
+    }
+
+    impl Lane {
+        /// Every lane, in FR-24's order.
+        pub const ALL: [Lane; 5] = [
+            Lane::EntryPoints,
+            Lane::TrustBoundaries,
+            Lane::AccessControls,
+            Lane::Sinks,
+            Lane::SecurityConfiguration,
+        ];
+
+        /// The stable name the report and the envelope spell this lane with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Lane::EntryPoints => "entry_points",
+                Lane::TrustBoundaries => "trust_boundaries",
+                Lane::AccessControls => "access_controls",
+                Lane::Sinks => "sinks",
+                Lane::SecurityConfiguration => "security_configuration",
+            }
+        }
+
+        /// What an empty lane reports it looked for, so absence reads as a statement.
+        pub const fn searched(self) -> &'static str {
+            match self {
+                Lane::EntryPoints => "entry-point declaration",
+                Lane::TrustBoundaries => "trust-boundary declaration",
+                Lane::AccessControls => "access-control declaration",
+                Lane::Sinks => "sink shape of the rule catalog",
+                Lane::SecurityConfiguration => "configuration or data path",
+            }
+        }
+    }
+
+    /// How much of the repository the read that produced an entry saw (FR-24).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Provenance {
+        /// The inventory was built from a reviewed change and its files.
+        ReviewedChanges,
+        /// The whole tree this build reads was mapped deterministically, with no checks run.
+        RepositoryMapping,
+        /// Every selected in-scope check was attempted inside a budget.
+        FullScan,
+        /// The read covered part of the tree, and the unknowns say what it left out.
+        PartialScan,
+    }
+
+    impl Provenance {
+        /// Every provenance word, in FR-24's order.
+        pub const ALL: [Provenance; 4] = [
+            Provenance::ReviewedChanges,
+            Provenance::RepositoryMapping,
+            Provenance::FullScan,
+            Provenance::PartialScan,
+        ];
+
+        /// The stable name the report and every entry spell it with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Provenance::ReviewedChanges => "reviewed_changes",
+                Provenance::RepositoryMapping => "repository_mapping",
+                Provenance::FullScan => "full_scan",
+                Provenance::PartialScan => "partial_scan",
+            }
+        }
+    }
+
+    /// The node types this cut can establish, named after FR-24's node table.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum NodeKind {
+        /// An HTTP route registration call.
+        Route,
+        /// An exported handler the repository's framework dispatches to.
+        HandlerExport,
+        /// A process argument reader.
+        CliInput,
+        /// A queue subscription.
+        QueueRegistration,
+        /// A declared middleware registration point.
+        Middleware,
+        /// A declared control shape; [`Unit::family`] names which family.
+        Control,
+        /// A matched catalog rule.
+        Sink,
+        /// A committed path the classifier calls configuration.
+        ConfigurationFile,
+        /// A committed path the classifier calls data.
+        DataAsset,
+    }
+
+    impl NodeKind {
+        /// The stable name the report and the envelope spell this kind with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                NodeKind::Route => "route",
+                NodeKind::HandlerExport => "handler_export",
+                NodeKind::CliInput => "cli_input",
+                NodeKind::QueueRegistration => "queue_registration",
+                NodeKind::Middleware => "middleware",
+                NodeKind::Control => "control",
+                NodeKind::Sink => "sink",
+                NodeKind::ConfigurationFile => "configuration_file",
+                NodeKind::DataAsset => "data_asset",
+            }
+        }
+    }
+
+    /// The fields one entry of the attack surface map carries.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Unit {
+        /// The lane the entry is presented in.
+        pub lane: Lane,
+        /// The node type the entry is.
+        pub kind: NodeKind,
+        /// The control family or sink language class, when the kind has one.
+        pub family: Option<&'static str>,
+        /// The directory the entry's path sits in, `.` at the root.
+        pub subsystem: String,
+        /// Repository-relative path of the file the entry is in.
+        pub path: String,
+        /// First line of the entry, 1-based, or absent when the entry is a path rather
+        /// than a line (a configuration or data asset).
+        pub line_start: Option<usize>,
+        /// Last line of the entry, or absent for a path. A declared shape is matched within
+        /// one line, so this is that line.
+        pub line_end: Option<usize>,
+        /// What the entry is: the literal fragments that matched, in the catalog's wording.
+        pub shape: String,
+        /// The entry's own symbol identity `{path}#{name}`, when its line declares a name.
+        ///
+        /// Containment is not parsed: a shape inside a declaration's body carries no
+        /// identity, and the projection therefore under-claims rather than widening a
+        /// judgement over a file.
+        pub symbol: Option<String>,
+        /// The catalog rule a sink matched.
+        pub rule: Option<&'static str>,
+        /// The catalog check a sink's rule maps to.
+        pub check: Option<&'static str>,
+        /// The catalog checks this entry is a review unit for.
+        pub checks: Vec<&'static str>,
+        /// The repository classifier's kinds for the entry's path.
+        pub path_kinds: Vec<&'static str>,
+        /// How much of the repository the read that produced this entry saw.
+        pub provenance: Provenance,
+        /// The evidence fingerprint: a digest of the committed facts above.
+        pub evidence: String,
+    }
+
+    /// One lane and the entries discovered in it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LaneView {
+        /// The lane.
+        pub lane: Lane,
+        /// The entries, sorted by subsystem, path, line and kind.
+        pub units: Vec<Unit>,
+        /// Why the lane is empty, or `None` when it is not.
+        pub reason: Option<String>,
+    }
+
+    /// Something this pass knows it did not establish.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Unknown {
+        /// One of [`UNREAD_BUDGET`], [`UNSUPPORTED_LANGUAGE`] or [`UNREADABLE_PATH`].
+        pub kind: &'static str,
+        /// Repository-relative path the unknown is about.
+        pub path: String,
+        /// The language the path is written in, when the unknown is about one.
+        pub language: Option<String>,
+        /// What is unknown and why, in one sentence a reader can act on.
+        pub reason: String,
+    }
+
+    /// One committed tree's structural inventory.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Inventory {
+        /// The reference exactly as the caller spelled it.
+        pub reference: String,
+        /// The commit the reference resolved to.
+        pub commit: String,
+        /// The repository-relative scope the pass was limited to, or `None`.
+        pub scope: Option<String>,
+        /// How much of the repository the pass read.
+        pub provenance: Provenance,
+        /// Why the provenance is what it is, naming the bound that decided it.
+        pub provenance_reason: String,
+        /// The five lanes, in FR-24's order, each present whether or not it holds entries.
+        pub lanes: Vec<LaneView>,
+        /// Every path the pass knows it did not establish, in path order.
+        pub unknowns: Vec<Unknown>,
+        /// What this cut cannot establish, stated once for every report.
+        pub limits: &'static [&'static str],
+    }
+
+    impl Inventory {
+        /// Every entry of every lane, in report order.
+        pub fn units(&self) -> impl Iterator<Item = &Unit> {
+            self.lanes.iter().flat_map(|lane| lane.units.iter())
+        }
+    }
+
+    /// What this cut cannot establish, stated once for every report.
+    ///
+    /// Each line is a limit of the read, not a disclaimer: it names the shape that is not
+    /// discovered or the question the map does not answer, so a reader knows what the
+    /// absence of an entry means.
+    pub const LIMITS: &[&str] = &[
+        "a sink is a matched shape of the rules catalog, not a proven defect, and the catalog \
+         reads TypeScript, JavaScript and Rust only: a sink in another language is an unknown, \
+         never silence",
+        "an entry point, trust boundary or control is a declared literal shape on one line that \
+         begins in code; a registration whose route, handler or middleware is computed, \
+         generated or registered from a table is not discovered",
+        "an entry carries a symbol identity only when its own line declares a name; containment \
+         is not parsed, so a symbol-scoped judgement covers an entry only when it recorded \
+         exactly that identity, and a shape inside a declaration's body is under-claimed",
+        "a configuration or data entry is discovered by path: this pass reads no configuration \
+         content, so a secret reference, policy flag or dependency version inside one is not \
+         established, and the secrets and dependencies modules keep owning what a change shows",
+        "no edge is drawn: calls, may_flow_to, crosses_boundary, guarded_by and the rest of \
+         FR-24's edge set belong to the edges task, so no entry-to-sink corridor is established \
+         here",
+        "the inventory reads committed blobs of the resolved commit only; a dirty worktree never \
+         participates, and a path the commit does not carry is absent rather than unreadable",
+    ];
+
+    /// One declared shape: the fragments that must all appear on one code line.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Shape {
+        /// The lane the shape's entries are presented in.
+        pub lane: Lane,
+        /// The node type of the entry the shape establishes.
+        pub kind: NodeKind,
+        /// The control family, for a control shape.
+        pub family: Option<&'static str>,
+        /// The languages the shape is read in.
+        pub languages: &'static [Language],
+        /// The literal fragments that must all appear on one line.
+        pub fragments: &'static [&'static str],
+    }
+
+    const TS_JS: &[Language] = &[Language::TypeScript, Language::JavaScript];
+    const RUST: &[Language] = &[Language::Rust];
+
+    const fn shape(
+        lane: Lane,
+        kind: NodeKind,
+        family: Option<&'static str>,
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        Shape {
+            lane,
+            kind,
+            family,
+            languages,
+            fragments,
+        }
+    }
+
+    const fn route(fragments: &'static [&'static str]) -> Shape {
+        shape(Lane::EntryPoints, NodeKind::Route, None, TS_JS, fragments)
+    }
+
+    const fn rest_route(fragments: &'static [&'static str]) -> Shape {
+        shape(Lane::EntryPoints, NodeKind::Route, None, RUST, fragments)
+    }
+
+    const fn handler(fragments: &'static [&'static str]) -> Shape {
+        shape(
+            Lane::EntryPoints,
+            NodeKind::HandlerExport,
+            None,
+            TS_JS,
+            fragments,
+        )
+    }
+
+    const fn argument_reader(
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        shape(
+            Lane::EntryPoints,
+            NodeKind::CliInput,
+            None,
+            languages,
+            fragments,
+        )
+    }
+
+    const fn subscription(fragments: &'static [&'static str]) -> Shape {
+        shape(
+            Lane::EntryPoints,
+            NodeKind::QueueRegistration,
+            None,
+            TS_JS,
+            fragments,
+        )
+    }
+
+    const fn middleware(
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        shape(
+            Lane::TrustBoundaries,
+            NodeKind::Middleware,
+            None,
+            languages,
+            fragments,
+        )
+    }
+
+    const fn control(
+        family: &'static str,
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        shape(
+            Lane::AccessControls,
+            NodeKind::Control,
+            Some(family),
+            languages,
+            fragments,
+        )
+    }
+
+    /// The declared shapes this cut reads, in match order.
+    ///
+    /// It is the one catalog this deliverable adds, because no shipped catalog knows a route
+    /// from a middleware registration. Every entry is literal fragments on one line: a match
+    /// establishes that the line carries them and nothing about reachability, and
+    /// [`LIMITS`] says which registrations are therefore not discovered. Shapes are matched
+    /// in this order, and a line matching two shapes of one kind and family yields one entry
+    /// with the first shape's wording, so overlapping fragments never double a node.
+    pub const SHAPES: &[Shape] = &[
+        // Entry points: route registration.
+        route(&["app.get("]),
+        route(&["app.post("]),
+        route(&["app.put("]),
+        route(&["app.delete("]),
+        route(&["app.patch("]),
+        route(&["router.get("]),
+        route(&["router.post("]),
+        route(&["router.put("]),
+        route(&["router.delete("]),
+        route(&["router.patch("]),
+        route(&["server.get("]),
+        route(&["server.post("]),
+        rest_route(&["#[get("]),
+        rest_route(&["#[post("]),
+        rest_route(&["#[put("]),
+        rest_route(&["#[delete("]),
+        rest_route(&["#[patch("]),
+        // Entry points: an exported handler the framework dispatches to.
+        handler(&["export ", "function GET("]),
+        handler(&["export ", "function POST("]),
+        handler(&["export ", "function PUT("]),
+        handler(&["export ", "function DELETE("]),
+        handler(&["export ", "function PATCH("]),
+        // Entry points: argument readers.
+        argument_reader(TS_JS, &["process.argv"]),
+        argument_reader(RUST, &["env::args("]),
+        argument_reader(RUST, &["env::args_os("]),
+        argument_reader(RUST, &["#[arg("]),
+        // Entry points: queue subscriptions.
+        subscription(&["consumer.subscribe("]),
+        subscription(&["channel.consume("]),
+        subscription(&["queue.process("]),
+        // Trust boundaries: a declared middleware registration point.
+        middleware(TS_JS, &["app.use("]),
+        middleware(TS_JS, &["router.use("]),
+        middleware(TS_JS, &["server.use("]),
+        middleware(RUST, &[".layer("]),
+        // Access controls, by family.
+        control("authentication", TS_JS, &["passport.authenticate("]),
+        control("authentication", TS_JS, &["requireAuth("]),
+        control("authentication", TS_JS, &["verifyToken("]),
+        control("authentication", TS_JS, &["authenticate("]),
+        control("authentication", RUST, &["login_required"]),
+        control("authorization", TS_JS, &["checkPermission("]),
+        control("authorization", TS_JS, &["hasPermission("]),
+        control("authorization", TS_JS, &["requireRole("]),
+        control("authorization", TS_JS, &["authorize("]),
+        control("validation", TS_JS, &["schema.validate("]),
+        control("validation", TS_JS, &["safeParse("]),
+        control("validation", TS_JS, &["validate("]),
+        control("sanitization", TS_JS, &["DOMPurify."]),
+        control("sanitization", TS_JS, &["escapeHtml("]),
+        control("sanitization", TS_JS, &["sanitize("]),
+        control("resource_limit", TS_JS, &["rateLimit("]),
+        control("resource_limit", TS_JS, &["RateLimiter("]),
+        control("resource_limit", TS_JS, &["max_connections"]),
+        control("encryption", TS_JS, &["createCipheriv("]),
+        control("encryption", TS_JS, &["encrypt("]),
+        control("encryption", TS_JS, &["decrypt("]),
+    ];
+
+    /// The text a shape reports: its literal fragments, in the catalog's wording.
+    fn shape_text(shape: &Shape) -> String {
+        format!(
+            "a line carrying {}",
+            shape
+                .fragments
+                .iter()
+                .map(|fragment| format!("`{fragment}`"))
+                .collect::<Vec<_>>()
+                .join(" beside ")
+        )
+    }
+
+    /// The security-lens checks whose own declarations name `scope`, in catalog order.
+    ///
+    /// This is the applicability rule: a lane states the scope it is about as the
+    /// declaration names the catalog uses, and the checks that declare that scope are the
+    /// review units of every entry in the lane. Editing a check's `invalidation` field
+    /// therefore moves the map, and nothing here restates the catalog.
+    pub fn checks_declaring(scope: &[&str]) -> Vec<&'static str> {
+        crate::catalog::CHECKS
+            .iter()
+            .filter(|record| record.lens == "security")
+            .filter(|record| {
+                record
+                    .invalidation
+                    .iter()
+                    .any(|dependency| scope.contains(dependency))
+            })
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// The catalog checks one entry is a review unit for.
+    fn applicable_checks(lane: Lane, check: Option<&'static str>) -> Vec<&'static str> {
+        match lane {
+            Lane::Sinks => check.into_iter().collect(),
+            // A boundary and a control are about the identity and guard scopes their records
+            // declare; an entry point is the scope its identity checks name outright.
+            Lane::EntryPoints | Lane::TrustBoundaries => checks_declaring(&["entrypoints"]),
+            Lane::AccessControls => checks_declaring(&["policy and guard definitions"]),
+            Lane::SecurityConfiguration => checks_declaring(&[
+                "sensitive assets",
+                "configuration and dependency versions",
+                "tool and agent boundaries",
+            ]),
+        }
+    }
+
+    /// The subsystem an entry belongs to: its own directory, `.` at the root.
+    ///
+    /// No manifest in this project declares subsystems, so the mechanical rule a reader can
+    /// reproduce is the parent directory of the entry's path. Grouping is presentation only:
+    /// it never changes an entry's identity, its fingerprint or its coverage.
+    pub fn subsystem(path: &str) -> String {
+        match path.rsplit_once('/') {
+            Some((directory, _)) => {
+                if directory.is_empty() {
+                    ".".to_owned()
+                } else {
+                    directory.to_owned()
+                }
+            }
+            None => ".".to_owned(),
+        }
+    }
+
+    /// The attack surface map's structural inventory of `reference`, limited to `scope`.
+    ///
+    /// It resolves `reference` to a commit, lists the commit's regular files, selects the
+    /// source paths of the languages the rule catalog reads and the configuration and data
+    /// paths the classifier names, and reads the selected source text from the commit's
+    /// blobs. Nothing else is read: no check is run, no judgement is made and no store is
+    /// written.
+    ///
+    /// A `scope` limits the pass to one repository-relative path and everything below it.
+    /// A source file the read leaves unread or cannot decode, a source file in a language
+    /// this build does not read, and a file left over by [`MAX_SOURCE_FILES`] are explicit
+    /// [`Unknown`]s and make the inventory a [`Provenance::PartialScan`].
+    pub fn inventory(
+        repo: &Path,
+        reference: &str,
+        scope: Option<&str>,
+    ) -> Result<Inventory, Error> {
+        let commit = resolve_commit(repo, reference)?;
+        let listing = list_committed_files(repo, &commit)?;
+        let scope = scope
+            .map(|path| path.trim_end_matches('/').to_owned())
+            .filter(|path| !path.is_empty());
+        let in_scope = |path: &str| match scope.as_deref() {
+            None => true,
+            Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
+        };
+        let mut wanted: Vec<(String, Language)> = Vec::new();
+        let mut assets: Vec<(String, Vec<&'static str>)> = Vec::new();
+        let mut unknowns: Vec<Unknown> = Vec::new();
+        for entry in &listing {
+            let path = entry.path.as_str();
+            if !in_scope(path) {
+                continue;
+            }
+            if is_source_code(path) {
+                match Language::of_path(path) {
+                    Some(language) => wanted.push((path.to_owned(), language)),
+                    None => unknowns.push(Unknown {
+                        kind: UNSUPPORTED_LANGUAGE,
+                        path: path.to_owned(),
+                        language: Some(super::rules::language_name(path).to_owned()),
+                        reason: format!(
+                            "the commit carries this source file in {}, and the rule set reads \
+                             TypeScript, JavaScript and Rust only: no sink or entry point in it \
+                             is established",
+                            super::rules::language_name(path)
+                        ),
+                    }),
+                }
+            } else {
+                let kinds = path_kinds(path);
+                if kinds.contains(&PathKind::Test) {
+                    // A test, a fixture a test reads and a test's data are not production
+                    // assets; the map is about what a running system exposes.
+                    continue;
+                }
+                let named: Vec<&'static str> = kinds
+                    .iter()
+                    .filter(|kind| matches!(kind, PathKind::Configuration | PathKind::Data))
+                    .map(|kind| kind.name())
+                    .collect();
+                if !named.is_empty() {
+                    assets.push((path.to_owned(), named));
+                }
+            }
+        }
+        // The listing is path-ordered, so the budget keeps a stable prefix and names the
+        // rest; `split_off` needs the boundary to be at a real element.
+        if wanted.len() > MAX_SOURCE_FILES {
+            for (path, _) in wanted.split_off(MAX_SOURCE_FILES) {
+                unknowns.push(Unknown {
+                    kind: UNREAD_BUDGET,
+                    path,
+                    language: None,
+                    reason: format!(
+                        "the pass reads at most {MAX_SOURCE_FILES} committed source files and \
+                         left this one unread: nothing about it is established"
+                    ),
+                });
+            }
+        }
+        let paths: Vec<String> = wanted.iter().map(|(path, _)| path.clone()).collect();
+        let committed = read_committed_files(repo, &commit, &paths)?;
+        let mut units: Vec<Unit> = Vec::new();
+        for (path, language) in &wanted {
+            let Some(text) = committed.files().get(path) else {
+                unknowns.push(Unknown {
+                    kind: UNREADABLE_PATH,
+                    path: path.clone(),
+                    language: None,
+                    reason: "the commit carries this path and the reader got no UTF-8 text for \
+                             it: it is unreadable, which is not the same statement as absent"
+                        .to_owned(),
+                });
+                continue;
+            };
+            units.extend(read_source(path, *language, text));
+        }
+        for (path, kinds) in assets {
+            let lane = Lane::SecurityConfiguration;
+            let kind = if kinds.contains(&"configuration") {
+                NodeKind::ConfigurationFile
+            } else {
+                NodeKind::DataAsset
+            };
+            units.push(Unit {
+                lane,
+                kind,
+                family: None,
+                subsystem: subsystem(&path),
+                path: path.clone(),
+                line_start: None,
+                line_end: None,
+                shape: format!(
+                    "a committed path the classifier calls {}",
+                    kinds.join(" and ")
+                ),
+                symbol: None,
+                rule: None,
+                check: None,
+                checks: applicable_checks(lane, None),
+                path_kinds: kinds,
+                provenance: Provenance::PartialScan,
+                evidence: String::new(),
+            });
+        }
+        // The provenance is the read: a scope or any unknown means the pass saw part of the
+        // tree, and nothing else does.
+        let (provenance, provenance_reason) = match (&scope, unknowns.len()) {
+            (None, 0) => (
+                Provenance::RepositoryMapping,
+                "the pass read every committed source file of a language this build reads \
+                 and left no committed source file it selects unread; configuration and data \
+                 paths are inventoried by path and their content is never read; no check was \
+                 run, so this is a structural map of the tree and not a scan"
+                    .to_owned(),
+            ),
+            (None, count) => (
+                Provenance::PartialScan,
+                format!(
+                    "the pass left {count} committed path(s) it selects unread or \
+                     unestablished; the unknowns name each one, and nothing here says a path \
+                     it did not read is empty"
+                ),
+            ),
+            (Some(prefix), count) => (
+                Provenance::PartialScan,
+                format!(
+                    "the pass was limited to `{prefix}`, so it read part of the commit's tree, \
+                     with {count} unknown(s) bounding what it could not read"
+                ),
+            ),
+        };
+        for unit in &mut units {
+            unit.provenance = provenance;
+            unit.evidence = evidence(unit);
+        }
+        unknowns.sort_by(|left, right| left.path.cmp(&right.path).then(left.kind.cmp(right.kind)));
+        let lanes = Lane::ALL
+            .iter()
+            .map(|lane| {
+                let mut selected: Vec<Unit> = units
+                    .iter()
+                    .filter(|unit| unit.lane == *lane)
+                    .cloned()
+                    .collect();
+                selected.sort_by(|left, right| {
+                    left.subsystem
+                        .cmp(&right.subsystem)
+                        .then(left.path.cmp(&right.path))
+                        .then(left.line_start.cmp(&right.line_start))
+                        .then(left.kind.cmp(&right.kind))
+                        .then(left.rule.cmp(&right.rule))
+                });
+                let reason = selected.is_empty().then(|| empty_reason(*lane, &unknowns));
+                LaneView {
+                    lane: *lane,
+                    units: selected,
+                    reason,
+                }
+            })
+            .collect();
+        Ok(Inventory {
+            reference: reference.to_owned(),
+            commit,
+            scope,
+            provenance,
+            provenance_reason,
+            lanes,
+            unknowns,
+            limits: LIMITS,
+        })
+    }
+
+    /// Why a lane holds nothing, in a sentence that names the bound on the absence.
+    fn empty_reason(lane: Lane, unknowns: &[Unknown]) -> String {
+        let searched = lane.searched();
+        if unknowns.is_empty() {
+            format!(
+                "no {searched} this build reads appears in the content this pass read, and the \
+                 pass read every committed source file of a language it reads at this commit: \
+                 the lane is empty, not unreported"
+            )
+        } else {
+            format!(
+                "no {searched} this build reads appears in the content this pass read; \
+                 {} committed path(s) are unknown to it, so their absence from this lane states \
+                 nothing about them",
+                unknowns.len()
+            )
+        }
+    }
+
+    /// The evidence fingerprint of one entry: a digest of the committed facts it rests on.
+    fn evidence(unit: &Unit) -> String {
+        // A path-level entry states no line, so its fingerprint states none either: `-` is a
+        // value no line number can be, which keeps a path unit's fingerprint from ever
+        // colliding with a line unit's.
+        let line = |line: Option<usize>| match line {
+            Some(number) => number.to_string(),
+            None => "-".to_owned(),
+        };
+        let mut parts: Vec<String> = vec![
+            unit.lane.name().to_owned(),
+            unit.kind.name().to_owned(),
+            unit.path.clone(),
+            line(unit.line_start),
+            line(unit.line_end),
+            unit.shape.clone(),
+        ];
+        if let Some(family) = unit.family {
+            parts.push("family".to_owned());
+            parts.push(family.to_owned());
+        }
+        if let Some(symbol) = unit.symbol.as_deref() {
+            parts.push("symbol".to_owned());
+            parts.push(symbol.to_owned());
+        }
+        if let Some(rule) = unit.rule {
+            parts.push("rule".to_owned());
+            parts.push(rule.to_owned());
+        }
+        let fields: Vec<&str> = parts.iter().map(String::as_str).collect();
+        crate::catalog::digest(&fields)
+    }
+
+    /// The entries one committed source file establishes, in line order.
+    fn read_source(path: &str, language: Language, text: &str) -> Vec<Unit> {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let code = super::documentation::code_lines(&lines, language);
+        let declarations: BTreeMap<usize, String> =
+            super::tests::declarations_of(path, language, text)
+                .into_iter()
+                .map(|declaration| (declaration.line_start, declaration.name))
+                .collect();
+        let kinds: Vec<&'static str> = path_kinds(path).iter().map(|kind| kind.name()).collect();
+        let subsystem = subsystem(path);
+        let mut units = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if !code[index] {
+                continue;
+            }
+            let number = index + 1;
+            let symbol = declarations
+                .get(&number)
+                .map(|name| format!("{path}#{name}"));
+            // A line yields one entry per kind and family: two shapes of one kind and
+            // family that both match describe one node, and the first in table order names
+            // it.
+            let mut matched: Vec<(NodeKind, Option<&'static str>, String)> = Vec::new();
+            for shape in SHAPES {
+                if !shape.languages.contains(&language) || !line_has(line, shape.fragments) {
+                    continue;
+                }
+                if matched
+                    .iter()
+                    .any(|(kind, family, _)| *kind == shape.kind && *family == shape.family)
+                {
+                    continue;
+                }
+                matched.push((shape.kind, shape.family, shape_text(shape)));
+            }
+            for (kind, family, shape) in matched {
+                let lane = match kind {
+                    NodeKind::Route
+                    | NodeKind::HandlerExport
+                    | NodeKind::CliInput
+                    | NodeKind::QueueRegistration => Lane::EntryPoints,
+                    NodeKind::Middleware => Lane::TrustBoundaries,
+                    NodeKind::Control => Lane::AccessControls,
+                    NodeKind::Sink | NodeKind::ConfigurationFile | NodeKind::DataAsset => {
+                        continue;
+                    }
+                };
+                units.push(Unit {
+                    lane,
+                    kind,
+                    family,
+                    subsystem: subsystem.clone(),
+                    path: path.to_owned(),
+                    line_start: Some(number),
+                    line_end: Some(number),
+                    shape,
+                    symbol: symbol.clone(),
+                    rule: None,
+                    check: None,
+                    checks: applicable_checks(lane, None),
+                    path_kinds: kinds.clone(),
+                    provenance: Provenance::PartialScan,
+                    evidence: String::new(),
+                });
+            }
+            // A sink is one entry per rule that matched: two rules name two checks, and the
+            // row that decides each one's coverage is its own.
+            for rule in super::rules::RULES
+                .iter()
+                .filter(|rule| rule.reads(language))
+            {
+                if rule.matches(line).is_none() {
+                    continue;
+                }
+                units.push(Unit {
+                    lane: Lane::Sinks,
+                    kind: NodeKind::Sink,
+                    family: None,
+                    subsystem: subsystem.clone(),
+                    path: path.to_owned(),
+                    line_start: Some(number),
+                    line_end: Some(number),
+                    shape: rule.description.to_owned(),
+                    symbol: symbol.clone(),
+                    rule: Some(rule.id),
+                    check: Some(rule.check),
+                    checks: applicable_checks(Lane::Sinks, Some(rule.check)),
+                    path_kinds: kinds.clone(),
+                    provenance: Provenance::PartialScan,
+                    evidence: String::new(),
+                });
+            }
+        }
+        units
+    }
+
+    /// What one coverage row's stored state says, as the four FR-24 labels and the
+    /// excluded case.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RowLabel {
+        /// The check's judgement covers this unit, is current and passed.
+        Verified,
+        /// The check's judgement covers this unit, is current and failed. The store refuses a
+        /// failure with no finding behind it, so this is a supported failure and never a pass.
+        Failed,
+        /// The judgement covering this unit was invalidated.
+        Stale,
+        /// Nothing covers the unit, nothing was judged, or the judgement is `inconclusive`.
+        Unverified,
+        /// The check does not apply here: excluded from the applicable rows, never a pass.
+        NotApplicable,
+    }
+
+    impl RowLabel {
+        /// The stable name the report and the envelope spell this row with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                RowLabel::Verified => "verified",
+                RowLabel::Failed => "failed",
+                RowLabel::Stale => "stale",
+                RowLabel::Unverified => "unverified",
+                RowLabel::NotApplicable => "not_applicable",
+            }
+        }
+    }
+
+    /// The four labels one unit's summary shows, plus the excluded case.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Label {
+        /// A currently supported open finding, or a current failed judgement.
+        Finding,
+        /// Evidence that covered something here was invalidated.
+        Stale,
+        /// Unknown, pending, incomplete or not yet assessed.
+        Unverified,
+        /// Every required scoped check is current and passed, with no unresolved finding.
+        Verified,
+        /// Every applicable check does not apply, so the unit is outside the denominator.
+        Excluded,
+    }
+
+    impl Label {
+        /// The stable name the report and the envelope spell this label with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Label::Finding => "finding",
+                Label::Stale => "stale",
+                Label::Unverified => "unverified",
+                Label::Verified => "verified",
+                Label::Excluded => "excluded",
+            }
+        }
+
+        /// The one-color precedence FR-24 states: `finding > stale > unverified > verified`.
+        ///
+        /// A larger number wins. [`Label::Excluded`] is not on the ladder: a unit with no
+        /// applicable check is excluded scope, shown apart rather than ranked.
+        pub const fn precedence(self) -> u8 {
+            match self {
+                Label::Finding => 4,
+                Label::Stale => 3,
+                Label::Unverified => 2,
+                Label::Verified => 1,
+                Label::Excluded => 0,
+            }
+        }
+    }
+
+    /// What one unit's rows and attached findings add up to.
+    ///
+    /// The counts are reported independently of the label: a unit can carry a finding and
+    /// stale checks at once, and hiding either behind the other is what FR-24 forbids.
+    /// `findings` counts the open attached findings, `unresolved_findings` every attached
+    /// finding that is not resolved or obsolete, and `published_findings` the attached ones
+    /// whose verification is `static_verified` or `runtime_confirmed`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct UnitCounts {
+        /// Open findings attached to the unit.
+        pub findings: usize,
+        /// Attached findings whose state is neither `resolved` nor `obsolete`.
+        pub unresolved_findings: usize,
+        /// Attached findings published as `static_verified` or `runtime_confirmed`.
+        pub published_findings: usize,
+        /// Rows whose judgement is current and failed.
+        pub failed_checks: usize,
+        /// Rows whose judgement was invalidated.
+        pub stale_checks: usize,
+        /// Rows with nothing covering them, nothing judged, or an inconclusive judgement.
+        pub unverified_checks: usize,
+        /// Rows whose judgement is current and passed.
+        pub verified_checks: usize,
+        /// Rows the check does not apply to.
+        pub excluded_checks: usize,
+    }
+
+    impl UnitCounts {
+        /// The applicable rows: every row except the ones the check does not apply to.
+        pub const fn applicable(&self) -> usize {
+            self.failed_checks + self.stale_checks + self.unverified_checks + self.verified_checks
+        }
+
+        /// The displayed label, by FR-24's precedence.
+        ///
+        /// A unit whose every row is `not_applicable` has no applicable row and is excluded
+        /// scope; a unit with no row at all is `unverified`, because nothing was assessed.
+        pub fn label(&self) -> Label {
+            if self.findings > 0 || self.failed_checks > 0 {
+                return Label::Finding;
+            }
+            if self.stale_checks > 0 {
+                return Label::Stale;
+            }
+            if self.unverified_checks > 0 {
+                return Label::Unverified;
+            }
+            if self.verified_checks > 0 {
+                return Label::Verified;
+            }
+            if self.excluded_checks > 0 {
+                return Label::Excluded;
+            }
+            Label::Unverified
+        }
+
+        /// Whether the unit counts as evaluated: a current judgement of any outcome covers it,
+        /// or a published finding is attached to it.
+        ///
+        /// A static-verified finding counts as evaluated and is explicitly not clean; a merely
+        /// proposed one is unresolved and counts as neither.
+        pub fn is_evaluated(&self) -> bool {
+            self.verified_checks + self.failed_checks > 0 || self.published_findings > 0
+        }
+
+        /// Whether the unit is clean-current: every applicable row is current and passed, and
+        /// no unresolved finding is attached.
+        pub fn is_clean(&self) -> bool {
+            self.verified_checks > 0
+                && self.failed_checks == 0
+                && self.stale_checks == 0
+                && self.unverified_checks == 0
+                && self.unresolved_findings == 0
+        }
+    }
+
+    /// The denominators one inventory's coverage is reported against.
+    ///
+    /// `discovered_units` is every entry; `denominator_units` is the discovered in-scope
+    /// units — those with at least one applicable row — and `excluded_units` is what
+    /// `not_applicable` removed from it. Evaluated and clean-current are counted over the
+    /// denominator and reported apart, because a unit can be evaluated without being clean.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Totals {
+        /// Every discovered entry.
+        pub discovered_units: usize,
+        /// Discovered entries with at least one applicable row.
+        pub denominator_units: usize,
+        /// Discovered entries whose every row is `not_applicable`.
+        pub excluded_units: usize,
+        /// Units with a current judgement or a published attached finding.
+        pub evaluated_units: usize,
+        /// Units whose every applicable row is current and passed, with no unresolved finding.
+        pub clean_units: usize,
+        /// Rows that count towards the denominator.
+        pub applicable_rows: usize,
+        /// Rows a check does not apply to.
+        pub excluded_rows: usize,
+        /// Rows whose judgement is current and passed.
+        pub verified_rows: usize,
+        /// Rows whose judgement is current and failed.
+        pub failed_rows: usize,
+        /// Rows whose judgement was invalidated.
+        pub stale_rows: usize,
+        /// Rows with nothing covering them, nothing judged, or an inconclusive judgement.
+        pub unverified_rows: usize,
+        /// Open findings attached to some unit.
+        pub attached_findings: usize,
+    }
+
+    impl Totals {
+        /// Count one unit into the totals.
+        pub fn add(&mut self, counts: &UnitCounts) {
+            self.discovered_units += 1;
+            if counts.applicable() == 0 {
+                self.excluded_units += 1;
+            } else {
+                self.denominator_units += 1;
+                if counts.is_evaluated() {
+                    self.evaluated_units += 1;
+                }
+                if counts.is_clean() {
+                    self.clean_units += 1;
+                }
+            }
+            self.applicable_rows += counts.applicable();
+            self.excluded_rows += counts.excluded_checks;
+            self.verified_rows += counts.verified_checks;
+            self.failed_rows += counts.failed_checks;
+            self.stale_rows += counts.stale_checks;
+            self.unverified_rows += counts.unverified_checks;
+            self.attached_findings += counts.findings;
+        }
+    }
+
+    /// Whether `line` carries every fragment of a shape.
+    fn line_has(line: &str, fragments: &[&str]) -> bool {
+        fragments.iter().all(|fragment| line.contains(fragment))
     }
 }

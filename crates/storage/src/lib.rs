@@ -98,8 +98,9 @@ use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::native::{
     self, ModuleId, ModuleJudgement, ModuleRead, ModuleResult, ModuleState, ModuleStatus,
+    surface::RowLabel,
 };
-use reviewgraph_core::paths::{PathKind, path_kinds};
+use reviewgraph_core::paths::{PathKind, is_source_code, path_kinds};
 use reviewgraph_core::reconcile::{
     ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
     CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
@@ -1834,6 +1835,300 @@ pub struct CoverageUnit {
     pub state: CoverageState,
     /// Why the judgement is stale, absent when it is current or unreviewed.
     pub staleness: Option<Staleness>,
+}
+
+/// One stored judgement projected onto one attack surface unit's coverage row.
+///
+/// The row is not a stored thing: it is what the store's own coverage row says about one
+/// `(surface unit, check, evidence fingerprint, lens version)` of the surface inventory
+/// (FR-24). `covers` is the question the store alone can answer — whether the judgement's
+/// recorded dependency scope includes this unit — and `note` states why it does not when it
+/// does not, so an uncovered unit reads `unverified` with a reason instead of a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceRow {
+    /// The catalog check the row is about.
+    pub check: String,
+    /// The version of the installed check definition, which is the row's lens version.
+    pub lens_version: String,
+    /// The stored outcome, absent when nothing was judged or the unit is unreviewed.
+    pub outcome: Option<Outcome>,
+    /// The state the store derives for the judgement.
+    pub state: CoverageState,
+    /// Why the judgement is stale, absent when it is current or unreviewed.
+    pub staleness: Option<Staleness>,
+    /// The statement a `not_applicable` judgement carries; the row is excluded scope.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement is missing.
+    pub missing: Option<String>,
+    /// The commit the judgement was made at, absent when nothing was judged.
+    pub judged_commit: Option<String>,
+    /// Whether the judgement's recorded scope includes this unit.
+    pub covers: bool,
+    /// Why the judgement does not cover this unit, absent when it does not cover it.
+    pub note: Option<String>,
+}
+
+/// The stored coverage and findings of one candidate, projected onto a surface inventory.
+///
+/// It is a read model over the tables that already exist — `coverage_units` with its
+/// dependencies and its derived state, and `findings` with its scopes — so the attack
+/// surface map is the projection FR-24 describes and not a second store. Loading it once per
+/// report keeps the derivation in one place: [`Database::coverage_state`] decides what a
+/// judgement's state is now, and this decides what a judgement says about one inventory
+/// unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceProjection {
+    candidate_id: String,
+    head: String,
+    base: String,
+    judged: BTreeMap<String, CoverageUnit>,
+    findings: Vec<Finding>,
+}
+
+impl SurfaceProjection {
+    /// Load the candidate's stored coverage and findings.
+    pub fn load(database: &Database, candidate: &str) -> Result<Self, Error> {
+        let stored = database
+            .candidate(candidate)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate.to_owned(),
+            })?;
+        let head = database.pinned_head(&stored)?;
+        let mut judged = BTreeMap::new();
+        for unit in database.coverage_state(candidate)? {
+            judged.insert(unit.judgement.check.clone(), unit);
+        }
+        Ok(Self {
+            candidate_id: candidate.to_owned(),
+            head,
+            base: stored.base_commit.clone(),
+            judged,
+            findings: database.findings(candidate)?,
+        })
+    }
+
+    /// The candidate the projection was loaded for.
+    pub fn candidate_id(&self) -> &str {
+        &self.candidate_id
+    }
+
+    /// The candidate's pinned head, which is the commit its judgements describe.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
+    /// The candidate's pinned base.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Every finding of the candidate, whether or not it attaches to a unit.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    /// The row the store's own coverage says about one unit and one check.
+    ///
+    /// `ref_commit` is the commit the inventory was read at. A judgement made about another
+    /// commit covers nothing here: the report says so with both commits named, because
+    /// evidence of a different tree is not evidence of this one.
+    pub fn row(
+        &self,
+        ref_commit: &str,
+        check: &str,
+        path: &str,
+        symbol: Option<&str>,
+        path_kinds: &[&str],
+    ) -> SurfaceRow {
+        let installed = catalog::get(check).map(catalog::CheckRecord::version);
+        let Some(unit) = self.judged.get(check) else {
+            return SurfaceRow {
+                check: check.to_owned(),
+                lens_version: installed.unwrap_or_default(),
+                outcome: None,
+                state: CoverageState::Unreviewed,
+                staleness: None,
+                reason: None,
+                missing: None,
+                judged_commit: None,
+                covers: false,
+                note: Some(
+                    "no judgement of this check is recorded for the candidate, so nothing was \
+                     assessed"
+                        .to_owned(),
+                ),
+            };
+        };
+        let judgement = &unit.judgement;
+        let covers = self.head == ref_commit && covers(judgement, path, symbol);
+        let note = if self.head != ref_commit {
+            Some(format!(
+                "the candidate's pinned head is {}, not this inventory's commit {ref_commit}: \
+                 the judgement describes another tree and covers nothing here",
+                self.head
+            ))
+        } else if !covers {
+            // The recorded scopes are named, and the kinds are stated as what they are: the
+            // class whose change invalidates the judgement, never evidence that the unit was
+            // read. A reader has to be able to see why nothing covers this unit.
+            let kinds = if path_kinds.is_empty() {
+                "none".to_owned()
+            } else {
+                path_kinds.join(", ")
+            };
+            Some(format!(
+                "the judgement's recorded scope does not include this unit (recorded symbols: \
+                 {}; recorded invalidation scopes: {}; this unit's kinds: {})",
+                list(&judgement.symbols),
+                list(&judgement.path_kinds),
+                kinds
+            ))
+        } else {
+            None
+        };
+        let lens_version = installed.unwrap_or_else(|| judgement.check_version.clone());
+        if !covers {
+            // The judgement is not about this unit, so none of its facts may be reported as
+            // this unit's: the row states that nothing covers it and the note says why.
+            return SurfaceRow {
+                check: check.to_owned(),
+                lens_version,
+                outcome: None,
+                state: CoverageState::Unreviewed,
+                staleness: None,
+                reason: None,
+                missing: None,
+                judged_commit: None,
+                covers: false,
+                note,
+            };
+        }
+        SurfaceRow {
+            check: check.to_owned(),
+            lens_version,
+            outcome: judgement.outcome,
+            state: unit.state,
+            staleness: unit.staleness.clone(),
+            reason: judgement.reason.clone(),
+            missing: judgement.missing.clone(),
+            judged_commit: Some(judgement.judged_commit.clone()),
+            covers: true,
+            note: None,
+        }
+    }
+
+    /// The findings that attach to one unit, by the two rules the projection documents.
+    ///
+    /// A native `rules` finding attaches when its deduplication key names this unit's exact
+    /// path and a line range that overlaps the unit's line. Any finding attaches when one of
+    /// its recorded symbol scopes equals the unit's own declaration identity. Nothing
+    /// attaches by file: a finding about one symbol is not evidence about a neighbour, and a
+    /// finding that attaches to no unit is reported as unattached instead of spread.
+    pub fn attached(
+        &self,
+        path: &str,
+        line_start: usize,
+        line_end: usize,
+        symbol: Option<&str>,
+    ) -> Vec<&Finding> {
+        self.findings
+            .iter()
+            .filter(|finding| {
+                if let Some(symbol) = symbol
+                    && finding.symbols.iter().any(|scope| scope == symbol)
+                {
+                    return true;
+                }
+                match native::rules::key_place(&finding.deduplication_key) {
+                    Some((finding_path, start, end)) => {
+                        finding_path == path && start <= line_end && line_start <= end
+                    }
+                    None => false,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The scope a coverage judgement's recorded dependencies cover.
+///
+/// Two statements, and only these:
+///
+/// 1. A symbol dependency is the identity a judgement was made on, so it covers the unit that
+///    carries that identity and nothing else.
+/// 2. A native module that scanned a changed file read that file's whole text — the rules
+///    module matches every line of it — so a module's judgement covers every unit of a file
+///    whose changed definition it recorded, because the module says so by recording a symbol
+///    in that file.
+///
+/// A recorded path kind does **not** cover a unit. The store records a kind dependency to say
+/// what *invalidates* a judgement — any file of that kind that changes — and not which files
+/// the judgement read, because what a program reads needs program analysis the design deleted
+/// (see the store's own coverage documentation). Reading it as read-scope would claim every
+/// configuration file was assessed because one judgement declared the configuration class, and
+/// that is exactly the "100% of a known subset" error FR-24 forbids. A source-class dependency
+/// is the same statement in the other direction: it says a source change invalidates the
+/// judgement, not that the scan read every source file.
+///
+/// The cost is stated rather than hidden: a configuration or data unit carries no symbol, so
+/// this cut reads it `unverified` until some judgement names its path, and the report says so
+/// in the row's note.
+fn covers(judgement: &CoverageJudgement, path: &str, symbol: Option<&str>) -> bool {
+    if let Some(symbol) = symbol
+        && judgement.symbols.iter().any(|recorded| recorded == symbol)
+    {
+        return true;
+    }
+    if let Some(definition) = native::module_of_check(&judgement.check) {
+        let reads_this_file = definition.reads().iter().any(|read| match read {
+            ModuleRead::Source => is_source_code(path),
+            ModuleRead::Kind(kind) => path_kinds(path).contains(kind),
+        });
+        let recorded_file = judgement
+            .symbols
+            .iter()
+            .any(|recorded| recorded.rsplit_once('#').map(|(file, _)| file) == Some(path));
+        if reads_this_file && recorded_file {
+            return true;
+        }
+    }
+    false
+}
+
+impl SurfaceRow {
+    /// What this row's stored state says, in FR-24's four labels plus the excluded case.
+    ///
+    /// A judgement whose recorded scope does not include the unit says nothing about it, so
+    /// the row is `unverified` whatever the judgement itself concluded — that is the whole
+    /// point of projecting coverage per surface unit instead of per file. A stale
+    /// judgement that does cover the unit is `stale`, an unjudged unit is `unverified`, and a
+    /// current judgement is `verified` only when it passed: `failed` is a supported failure
+    /// (the store refuses one with no finding behind it), `not_applicable` is excluded scope,
+    /// and `inconclusive` is a gap, never a pass.
+    pub fn label(&self) -> RowLabel {
+        if !self.covers {
+            return RowLabel::Unverified;
+        }
+        match self.state {
+            CoverageState::Stale => RowLabel::Stale,
+            CoverageState::Unreviewed => RowLabel::Unverified,
+            CoverageState::Current => match self.outcome {
+                Some(Outcome::Passed) => RowLabel::Verified,
+                Some(Outcome::Failed) => RowLabel::Failed,
+                Some(Outcome::NotApplicable) => RowLabel::NotApplicable,
+                Some(Outcome::Inconclusive) | None => RowLabel::Unverified,
+            },
+        }
+    }
+}
+
+/// One list of names as a sentence, or a statement that the list is empty.
+fn list(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// The result of recording one judgement.
@@ -4705,6 +5000,32 @@ impl Database {
             });
         }
         Ok(units)
+    }
+
+    /// Every finding this candidate holds, in recorded order, with its symbol scopes.
+    ///
+    /// It is a read of the rows the store already keeps, so the attack surface map can say
+    /// which findings attach to which discovered unit without a second index. Nothing is
+    /// derived here: the lifecycle state, the verification state and the scopes are the
+    /// stored ones.
+    pub fn findings(&self, candidate: &str) -> Result<Vec<Finding>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM findings
+              WHERE repository_id = ?1 AND candidate_id = ?2
+              ORDER BY id",
+        )?;
+        let ids = statement
+            .query_map(params![self.repository.id, candidate], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut findings = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(finding) = select_finding(&self.connection, &id)? {
+                findings.push(finding);
+            }
+        }
+        Ok(findings)
     }
 
     /// Record one reviewer submission's judgement of `check` for `candidate`, or

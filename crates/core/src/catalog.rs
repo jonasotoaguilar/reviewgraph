@@ -718,6 +718,22 @@ fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The 64-bit FNV-1a digest of `parts`, as hex text, each part separated.
+///
+/// A separator keeps `ab` + `c` from hashing like `a` + `bc`, so two different
+/// lists of fields never share a digest by concatenation. The surface inventory's
+/// evidence fingerprint is this digest over the committed facts a unit rests on; it
+/// is deliberately not a cryptographic digest, because the value only has to say
+/// whether two identifications describe the same evidence.
+pub(crate) fn digest(parts: &[&str]) -> String {
+    let mut hash = DIGEST_OFFSET;
+    for part in parts {
+        hash = fnv1a(hash, part.as_bytes());
+        hash = fnv1a(hash, &[0xff]);
+    }
+    format!("{hash:016x}")
+}
+
 impl CheckRecord {
     /// This check's version: the digest of the definition that decides its behaviour.
     ///
