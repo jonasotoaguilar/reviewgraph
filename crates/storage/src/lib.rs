@@ -880,20 +880,25 @@ ALTER TABLE coverage_units ADD COLUMN module_invalidated_reason TEXT;
 /// one column to it, so a store at sixteen upgrades by the ordinary ladder.
 ///
 /// The column is a boolean the schema holds a boolean in, so a row cannot record a third
-/// answer. It defaults to zero, which is the documented default for every module and the
-/// only state a store arriving from sixteen could mean: nothing in that store asked for a
-/// network retrieval. Nothing else about a sixteen row is rewritten — not `enabled`, not
-/// `last_status`, not `last_reason` — and the one value this migration moves is the
-/// documentation module's `version`, whose bump to three is the maintenance step a module
+/// answer, and it carries the module's own lifecycle in its CHECK: an opt-in exists only
+/// for a module that runs, so no row can hold `network = 1` while `enabled = 0`. The store
+/// enforces that rather than trusting every writer to remember it, and disabling a module
+/// clears the opt-in in the same statement that disables it. It defaults to zero, which is
+/// the documented default for every module and the only state a store arriving from
+/// sixteen could mean: nothing in that store asked for a network retrieval. Nothing else
+/// about a sixteen row is rewritten — not `enabled`, not `last_status`, not `last_reason`
+/// — and the one value this migration moves is the
+/// documentation module's `version`, whose bump to four is the maintenance step a module
 /// version move carries. A row that never recorded a result moves with it, because it
 /// holds no judgement of the earlier build; a row that did keeps the version it judged
 /// under and therefore reports `stale` with the move and the remedy (D7), instead of
 /// passing an earlier build's judgement off as this build's.
 const MIGRATION_17: &str = "
 ALTER TABLE analysis_modules
-    ADD COLUMN network INTEGER NOT NULL DEFAULT 0 CHECK (network IN (0, 1));
+    ADD COLUMN network INTEGER NOT NULL DEFAULT 0
+        CHECK (network IN (0, 1) AND (network = 0 OR enabled = 1));
 
-UPDATE analysis_modules SET version = 3
+UPDATE analysis_modules SET version = 4
  WHERE module_id = 'documentation' AND last_status IS NULL;
 ";
 
@@ -1349,6 +1354,24 @@ pub const COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX: &str = "evidence_not_in_change
 /// instead of inheriting its old verdict.
 pub const DISABLED_RESULT_REASON: &str =
     "the module was disabled after this result, so it no longer stands; the next run judges again";
+
+/// The reason the documentation module's result carries once its network opt-in is turned
+/// on.
+///
+/// The opt-in is part of the module's input state (D7): a judgement recorded with the local
+/// sources only describes a different question than a run that may read the network, so
+/// turning the decision on invalidates the result it judged under and the coverage units
+/// that judgement produced, exactly as a module version move does.
+pub const NETWORK_OPT_IN_ON_RESULT_REASON: &str = "the documentation module's network opt-in \
+     is on now, and the earlier result was recorded with it off, so that result no longer \
+     stands; the next run answers the decision and judges again";
+
+/// The reason the documentation module's result carries once its network opt-in is turned
+/// off. It states the decision that stands now, so a reader is never shown the reason a
+/// run recorded under the opposite decision.
+pub const NETWORK_OPT_IN_OFF_RESULT_REASON: &str = "the documentation module's network opt-in \
+     is off now, and the earlier result was recorded with it on, so that result no longer \
+     stands; the next run judges the change against the local sources again";
 
 /// What a coverage unit's recorded judgement currently means for the candidate.
 ///
@@ -4853,6 +4876,14 @@ impl Database {
     /// so a run with the opt-in on reports `failed` with
     /// [`native::documentation::NETWORK_ABSENT_REASON`] and reads nothing over the network.
     /// Repeating a decision writes nothing and reports the row the store already holds.
+    ///
+    /// The opt-in is part of the module's input state (D7), so a change to it invalidates
+    /// the result the module last recorded and the coverage units that judgement produced,
+    /// exactly as a version move does: a judgement made with the decision one way does not
+    /// stand for a run made with it the other. The invalidated result states the decision
+    /// that stands now ([`NETWORK_OPT_IN_ON_RESULT_REASON`],
+    /// [`NETWORK_OPT_IN_OFF_RESULT_REASON`]) in the same call, so a reader is never shown a
+    /// reason a run recorded under the opposite one.
     pub fn set_documentation_network(&mut self, network: bool) -> Result<ModuleChange, Error> {
         let definition = module_definition(ModuleId::Documentation.as_str())?;
         ensure_modules(&self.connection, self.repository.id)?;
@@ -4866,6 +4897,29 @@ impl Database {
                 AND (enabled = 1 OR ?1 = 0)",
             params![network, self.repository.id, definition.id().as_str()],
         )? > 0;
+        if changed {
+            let reason = if network {
+                NETWORK_OPT_IN_ON_RESULT_REASON
+            } else {
+                NETWORK_OPT_IN_OFF_RESULT_REASON
+            };
+            // The decision moved, so the result it was made under no longer stands. The
+            // invalidation is written on the unit as well, because that is where one
+            // candidate's judgement lives (D1, D7).
+            transaction.execute(
+                "UPDATE analysis_modules
+                    SET last_status = ?1, last_reason = ?2, updated_at = datetime('now')
+                  WHERE repository_id = ?3 AND module_id = ?4
+                    AND last_status IS NOT NULL AND last_status <> ?1",
+                params![
+                    ModuleStatus::Stale.as_str(),
+                    reason,
+                    self.repository.id,
+                    definition.id().as_str()
+                ],
+            )?;
+            invalidate_module_units(&transaction, self.repository.id, definition, reason)?;
+        }
         transaction.commit()?;
         Ok(ModuleChange {
             module: self.module_result(definition.id())?,
@@ -5641,6 +5695,11 @@ impl Database {
     /// still holds open ([`FailedSupport::re_found_scan`]), and `passed` otherwise. A
     /// check whose every finding is already closed is not judged, and the reason says so;
     /// with no external item at all it stays unreviewed, never passing by silence (D1).
+    ///
+    /// A run the [`native::documentation::MAX_DOC_FILES`] budget left documents unread
+    /// mints no undocumented-item finding and records no judgement at all
+    /// ([`native::documentation::DocumentationScan::documentation_left_unread`]): an item
+    /// may be documented in a document the run did not read.
     fn run_documentation(
         &mut self,
         candidate: &Candidate,
@@ -5719,6 +5778,25 @@ impl Database {
             let module = self.record_analysis_result(
                 ModuleId::Documentation.as_str(),
                 ModuleStatus::Unsupported.as_str(),
+                Some(&reason),
+            )?;
+            return Ok(NativeAnalysisRun {
+                module,
+                commit: scan.commit().to_owned(),
+                scan: Some(scan_report(0, 0)),
+                findings: Vec::new(),
+            });
+        }
+        if scan.documentation_left_unread() {
+            // The file budget left documentation the commit carries unread, so an item no
+            // read document names may still be documented in one of them: the run
+            // establishes nothing about missing documentation, mints no undocumented-item
+            // finding, and records no judgement. The check stays unreviewed, and the
+            // reason states the cap and what it left out.
+            let reason = scan.summary(0);
+            let module = self.record_analysis_result(
+                ModuleId::Documentation.as_str(),
+                ModuleStatus::Completed.as_str(),
                 Some(&reason),
             )?;
             return Ok(NativeAnalysisRun {

@@ -1938,9 +1938,10 @@ fn the_documentation_module_declares_source_and_documentation_and_its_rule_set_i
     assert_eq!(documentation.version(), DOCUMENTATION_VERSION);
     assert_eq!(
         documentation.version(),
-        3,
-        "the version moved when the analyzer shipped and again when the network opt-in \
-         became part of the module, so an earlier store is stale"
+        4,
+        "the version moved when the analyzer shipped, when the network opt-in became part \
+         of the module, and again when the subject rule, the unread-budget rule and the \
+         code-only externality rule changed"
     );
     assert_eq!(
         documentation.checks(),
@@ -1953,9 +1954,20 @@ fn the_documentation_module_declares_source_and_documentation_and_its_rule_set_i
             .iter()
             .map(|read| read.name())
             .collect::<Vec<_>>(),
-        ["source", "documentation"],
-        "the item is declared in source and the mention is documentation"
+        ["source", "documentation", "configuration"],
+        "the item is declared in source, the mention is documentation, and the version \
+         the association records is read from a manifest"
     );
+    // The manifest a version comes from is a declared read, so a version bump stales the
+    // judgement that recorded the old one.
+    for manifest in ["package.json", "Cargo.toml"] {
+        assert!(
+            DOCUMENTATION_READS
+                .iter()
+                .any(|read| read.matches(manifest)),
+            "`{manifest}` is a declared read, so a change to it stales the judgement"
+        );
+    }
     assert_eq!(
         (MAX_DOC_FILES, MAX_SNIPPETS, MAX_SNIPPET_CHARS),
         (16, 32, 240),
@@ -2071,6 +2083,69 @@ fn private() {}
 }
 
 #[test]
+fn a_declaration_inside_a_comment_or_a_template_literal_is_not_external() {
+    let described = |path: &str, language: DocumentedLanguage, text: &str| {
+        external_items(path, language, text)
+            .into_iter()
+            .map(|item| (item.name, item.line_start))
+            .collect::<Vec<_>>()
+    };
+
+    // A block comment: the declaration is text inside a comment, not code.
+    let typescript = "\
+/*
+export function inBlockComment() {}
+*/
+export function afterBlockComment() { return 1; }
+";
+    assert_eq!(
+        described("src/api.ts", DocumentedLanguage::TypeScript, typescript),
+        [("afterBlockComment".to_owned(), 4)],
+        "a line opening inside a block comment is not code, and one after it closes is"
+    );
+
+    // A template literal spans lines, so a column-one `export` inside it is text.
+    let template = "\
+const sql = `
+export function inTemplate() {}
+`;
+export function afterTemplate() { return 1; }
+";
+    assert_eq!(
+        described("src/query.ts", DocumentedLanguage::TypeScript, template),
+        [("afterTemplate".to_owned(), 4)],
+        "a line opening inside a template literal is not code"
+    );
+
+    // A Rust block comment, nested: only the outermost `*/` returns to code.
+    let rust = "\
+/*
+pub fn inBlockComment() {}
+/* nested */
+pub fn stillCommented() {}
+*/
+pub fn afterBlockComment() -> u32 { 1 }
+";
+    assert_eq!(
+        described("src/lib.rs", DocumentedLanguage::Rust, rust),
+        [("afterBlockComment".to_owned(), 6)],
+        "a nested Rust comment is one comment, and the declaration after it is code"
+    );
+
+    // A Rust string spans lines too, and its contents are not code.
+    let string = r#"const NOTE: &str = "
+pub fn inString() {}
+";
+pub fn afterString() -> u32 { 1 }
+"#;
+    assert_eq!(
+        described("src/lib.rs", DocumentedLanguage::Rust, string),
+        [("afterString".to_owned(), 4)],
+        "a line opening inside a Rust string is not code"
+    );
+}
+
+#[test]
 fn a_doc_comment_attached_above_a_declaration_is_read_and_a_detached_one_is_not() {
     let text = "\
 /**
@@ -2167,6 +2242,7 @@ fn the_version_a_repository_declares_is_read_and_never_inferred() {
         ),
         Version::Declared {
             manifest: "package.json".to_owned(),
+            section: None,
             version: "1.4.2".to_owned(),
         },
         "the version a package manifest declares is recorded exactly as written"
@@ -2178,6 +2254,7 @@ fn the_version_a_repository_declares_is_read_and_never_inferred() {
         ),
         Version::Declared {
             manifest: "Cargo.toml".to_owned(),
+            section: Some("[package] version"),
             version: "0.3.0".to_owned(),
         }
     );
@@ -2188,6 +2265,7 @@ fn the_version_a_repository_declares_is_read_and_never_inferred() {
         ),
         Version::Declared {
             manifest: "Cargo.toml".to_owned(),
+            section: Some("[workspace.package] version"),
             version: "2.0.0".to_owned(),
         },
         "a workspace's declared package version is the repository's version"
@@ -2204,7 +2282,7 @@ fn the_version_a_repository_declares_is_read_and_never_inferred() {
         (
             "Cargo.toml",
             "[package]\nname = \"demo\"\nversion.workspace = true\n",
-            "declares no version",
+            "delegates its version to a workspace that declares none",
         ),
         ("package.json", "not json\n", "could not be read"),
         (
@@ -2236,6 +2314,52 @@ fn the_version_a_repository_declares_is_read_and_never_inferred() {
 }
 
 #[test]
+fn the_section_a_cargo_version_is_read_from_is_the_one_the_package_declares() {
+    // `[package] version` wins when the package declares one: the workspace's own version
+    // is another package's version, not this one's.
+    let text = "[workspace.package]\nversion = \"6.4.2\"\n\n[package]\nname = \"demo\"\nversion = \"1.7.3\"\n";
+    match version_in("Cargo.toml", text) {
+        Version::Declared { version, .. } => {
+            assert_eq!(version, "1.7.3", "the package's own version wins")
+        }
+        other => panic!("the package declares a version: {other:?}"),
+    }
+    assert_eq!(
+        version_in("Cargo.toml", text).statement(),
+        "1.7.3 (declared by Cargo.toml [package] version)",
+        "the statement names the section it read"
+    );
+
+    // The workspace version is used only when the package delegates to it, and then the
+    // statement names the delegation that made it valid.
+    let delegated = "[workspace.package]\nversion = \"6.4.2\"\n\n[package]\nname = \"demo\"\nversion.workspace = true\n";
+    assert_eq!(
+        version_in("Cargo.toml", delegated).statement(),
+        "6.4.2 (declared by Cargo.toml [package] version.workspace = true)",
+        "a delegating package reads the workspace's version and states the delegation"
+    );
+
+    // A package that declares no version at all delegates the whole field.
+    let absent = "[workspace.package]\nversion = \"6.4.2\"\n\n[package]\nname = \"demo\"\n";
+    assert_eq!(
+        version_in("Cargo.toml", absent).statement(),
+        "6.4.2 (declared by Cargo.toml [workspace.package] version)",
+        "a package with no version of its own reads the workspace's"
+    );
+
+    // A manifest with no sections states the field it read instead.
+    assert_eq!(
+        version_in(
+            "package.json",
+            "{\n  \"name\": \"demo\",\n  \"version\": \"1.4.2\"\n}\n"
+        )
+        .statement(),
+        "1.4.2 (declared by package.json)",
+        "a manifest with no section states the file it read"
+    );
+}
+
+#[test]
 fn a_module_result_states_the_recorded_network_opt_in() {
     let documentation = module(ModuleId::Documentation);
     let opted_in = ModuleState {
@@ -2251,7 +2375,7 @@ fn a_module_result_states_the_recorded_network_opt_in() {
         "the result states the decision the repository recorded"
     );
     assert!(computed.enabled);
-    assert_eq!(computed.version, 3);
+    assert_eq!(computed.version, 4);
 
     // A repository nobody configured holds no opt-in, and the result states the absence
     // rather than leaving a reader to assume either way.

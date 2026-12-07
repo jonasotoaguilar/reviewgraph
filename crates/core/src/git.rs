@@ -267,11 +267,7 @@ pub fn read_commit_delta(repo: &Path, base: &str, head: &str) -> Result<CommitDe
         head_commit.clone(),
         "--".to_owned(),
     ];
-    let supports_attr_source = git_output_owned(
-        repo,
-        &["--attr-source=HEAD".to_owned(), "version".to_owned()],
-    )
-    .is_ok();
+    let supports_attr_source = supports_attr_source(repo);
     if !supports_attr_source {
         common.remove(0);
     }
@@ -339,6 +335,103 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
         rev: rev.to_owned(),
     })?;
     Ok(commit.trim().to_owned())
+}
+
+/// Whether this Git reads `--attr-source`, which pins attribute lookup to a committed
+/// tree instead of the worktree.
+///
+/// It is probed rather than assumed because Git older than 2.40 has no such option: the
+/// system attributes file is still suppressed there, and the worktree file is the only
+/// remaining influence on a committed diff.
+fn supports_attr_source(repo: &Path) -> bool {
+    git_output_owned(
+        repo,
+        &["--attr-source=HEAD".to_owned(), "version".to_owned()],
+    )
+    .is_ok()
+}
+
+/// The head-side line ranges one committed change adds or modifies in one path.
+///
+/// The ranges are Git's own notion of an added or modified line, read out of a
+/// `--unified=0` patch over the two committed trees: a line that only moved because
+/// other lines were inserted above it is context, not a change, and a range is
+/// therefore what a caller means by "the change touched this line". `previous` names the
+/// base path of a rename, so a renamed file is compared with its own earlier version
+/// instead of being read as an entirely new file.
+///
+/// A pure deletion contributes no range, because the head holds no line it produced. A
+/// path the change does not touch at all has none either. A revision Git cannot read is
+/// an error rather than an empty answer.
+pub fn changed_line_ranges(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    path: &str,
+    previous: Option<&str>,
+) -> Result<Vec<(usize, usize)>, Error> {
+    let base_commit = resolve_commit(repo, base)?;
+    let head_commit = resolve_commit(repo, head)?;
+    let mut args: Vec<String> = Vec::new();
+    if supports_attr_source(repo) {
+        args.push(format!("--attr-source={head_commit}"));
+    }
+    for flag in [
+        "diff",
+        "--unified=0",
+        "--no-color",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+    ] {
+        args.push(flag.to_owned());
+    }
+    args.push(base_commit);
+    args.push(head_commit);
+    args.push("--".to_owned());
+    args.push(path.to_owned());
+    if let Some(previous) = previous.filter(|previous| *previous != path) {
+        args.push(previous.to_owned());
+    }
+    let patch = git_output_owned(repo, &args)?;
+    // The patch's own text may hold anything; only the hunk headers are read, and those
+    // are ASCII, so a file whose content is not UTF-8 still yields its ranges.
+    hunk_head_ranges(&String::from_utf8_lossy(&patch))
+}
+
+/// The head-side ranges of every hunk in one patch.
+///
+/// A hunk header is `@@ -a,b +c,d @@`, with `,b` and `,d` omitted when the count is one
+/// and `d` zero for a hunk that only deletes lines.
+fn hunk_head_ranges(patch: &str) -> Result<Vec<(usize, usize)>, Error> {
+    let mut ranges = Vec::new();
+    for line in patch.lines() {
+        let Some(rest) = line.strip_prefix("@@ ") else {
+            continue;
+        };
+        let Some(token) = rest.split_whitespace().find(|token| token.starts_with('+')) else {
+            return Err(invalid_diff(format!(
+                "hunk header without a head range: `{line}`"
+            )));
+        };
+        let range = &token[1..];
+        let (start, count) = match range.split_once(',') {
+            Some((start, count)) => (start, count),
+            None => (range, "1"),
+        };
+        let start: usize = start
+            .parse()
+            .map_err(|_| invalid_diff(format!("hunk head start `{start}` is not a number")))?;
+        let count: usize = count
+            .parse()
+            .map_err(|_| invalid_diff(format!("hunk head count `{count}` is not a number")))?;
+        if count == 0 {
+            // A hunk that only deletes lines adds nothing to the head version.
+            continue;
+        }
+        ranges.push((start, start + count - 1));
+    }
+    Ok(ranges)
 }
 
 /// One entry of a commit's tree, exactly as `git ls-tree` reports it.

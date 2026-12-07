@@ -4207,10 +4207,19 @@ pub mod rules {
 /// The documentation module of FR-15 (S8): the change's external API read against the
 /// repository's own documentation at the pinned commit.
 ///
-/// **The subject is the change's external API.** A changed source file of a language this
-/// module reads is scanned for the declarations it makes public *to code outside the
-/// module*, and nothing else is a subject: an internal helper is not reported however
-/// little it is documented, because it is not the API this module answers about.
+/// **The subject is a declaration the change adds or modifies.** A changed source file of
+/// a language this module reads is scanned for the declarations it makes public *to code
+/// outside the module*, and nothing else is a subject: an internal helper is not reported
+/// however little it is documented, because it is not the API this module answers about.
+///
+/// **An item this change did not touch is not its subject.** A declaration is the subject
+/// of a run only when the change adds or modifies the line it sits on, or when the change
+/// adds the file it sits in (nothing in an added file pre-existed). The line is read from
+/// Git's own diff of the two committed trees ([`changed_line_ranges`]), so a declaration
+/// that only moved because lines were inserted above it is context and not a change. An
+/// item that already existed and was already undocumented is therefore not reported,
+/// documented or not, and is not counted as judged evidence: this module answers what the
+/// change published, never the repository's whole undocumented surface.
 ///
 /// - TypeScript and JavaScript: a line at column one that begins `export ` and then,
 ///   after at most the modifiers `default`, `async`, `abstract` and `declare`, states one
@@ -4229,6 +4238,14 @@ pub mod rules {
 /// range is the declaration's own line: the name is stated there, and the body is not
 /// part of the API a reader documents. A declaration that carries no name — a nameless
 /// default export — is not an item, because nothing can be searched for it.
+///
+/// **Only code is read.** The declaration rule runs over code, never over text. A per-file
+/// state machine ([`code_lines`]) tracks block comments (`/* … */`, nested for Rust), line
+/// comments, and strings and template literals across lines, and a line whose beginning
+/// sits inside one of them is not code, so a declaration-shaped line there is never an
+/// item. The machine is not a full grammar: regular-expression literals, `${ … }` inside a
+/// template literal, and a Rust character literal holding a quote are the shapes it can
+/// misread, and they are named where it is defined.
 ///
 /// **Local sources first, and only.** The documentation this build reads is the
 /// repository at the pinned commit: a documentation file the repository's own path
@@ -4252,16 +4269,38 @@ pub mod rules {
 /// and nothing in the record claims a retrieval, a remote origin, an instant or a snippet
 /// that did not happen.
 ///
+/// **The recorded opt-in is part of the module's input state.** A judgement made with the
+/// decision one way does not answer the question the other way asks, so turning it on or
+/// off stales the module and invalidates the coverage units that judgement produced, in the
+/// same call and exactly as a module version move does (D7). The result states the decision
+/// that stands now, so a reader is never shown the reason a run recorded under the opposite
+/// one, and the next run is what judges again.
+///
 /// **The version is never inferred.** Each association records the version the repository
-/// declares at that commit for the item's language — the root `package.json`'s `version`
-/// for JavaScript and TypeScript, and the root `Cargo.toml`'s `[workspace.package]`
-/// version or, failing that, its `[package]` version for Rust — or states
-/// [`UNVERIFIABLE`] when the commit carries no such manifest or declares no version in it.
+/// declares at that commit for the item's language, and states the section it read it
+/// from: the root `package.json`'s `version` for JavaScript and TypeScript, and for Rust
+/// the root `Cargo.toml`'s `[package] version` — which wins whenever the package declares
+/// one — or, only when the package delegates with `version.workspace = true` or declares
+/// no version at all, its `[workspace.package] version`. A commit that carries no such
+/// manifest, or one this build cannot read as text, states [`UNVERIFIABLE`] with the
+/// reason instead.
+///
+/// **The recorded version is why a manifest is an input.** The version an association
+/// states is read from the commit's manifest, so a manifest that changes after the judged
+/// commit can change what the judgement should say; the module therefore declares the
+/// configuration class it reads ([`READS`]) beside source and documentation.
 ///
 /// **The budget is bounded** and each limit states what it left unread:
-/// [`MAX_DOC_FILES`], [`MAX_SNIPPETS`] and [`MAX_SNIPPET_CHARS`] say why. A budget
-/// bounds what a run stores, never what counts as documented: an item whose mention the
-/// snippet budget left unrecorded is reported in the reason and never as a finding.
+/// [`MAX_DOC_FILES`], [`MAX_SNIPPETS`] and [`MAX_SNIPPET_CHARS`] say why.
+///
+/// A budget bounds what a run stores, never what counts as documented: an item whose
+/// mention the snippet budget left unrecorded is reported in the reason and never as a
+/// finding. The file budget is the one limit that bounds what a run *read*, and it
+/// therefore bounds what it may claim: when it leaves a single document the commit carries
+/// unread, the run mints no undocumented-item finding at all and judges nothing about
+/// missing documentation, because an item no read document names may be documented in the
+/// one left out. Its reason states the cap, the count of unread documents, their paths, and
+/// that the run judged nothing about missing documentation.
 ///
 /// **An undocumented item is a proposal, never a proof.** It becomes one `proposed`
 /// finding ([`ExternalItem::deduplication_key`]) whose detail states the item, its
@@ -4273,7 +4312,10 @@ pub mod documentation {
     use std::path::Path;
 
     use crate::Error;
-    use crate::git::{DeltaChange, list_committed_files, read_commit_delta, read_committed_files};
+    use crate::git::{
+        DeltaChange, changed_line_ranges, commit_entry, list_committed_files, read_commit_delta,
+        read_committed_files,
+    };
     use crate::native::ModuleRead;
     use crate::native::rules::{Language, UncoveredSource, language_name};
     use crate::paths::{PathKind, is_source_code, path_kinds};
@@ -4282,23 +4324,34 @@ pub mod documentation {
     ///
     /// It is the module's own version ([`super::ModuleDefinition::version`]) and covers
     /// everything that decides a judgement: the externality rule, the documentation
-    /// sources searched, the association rule, the budget, the version lookup and the
-    /// finding's wording, and the network opt-in's path. It moved to two when the
-    /// analyzer shipped — a store recorded under one was written by a build that read
-    /// nothing at all — and to three when the network opt-in became part of what the
-    /// module is, so a judgement recorded under two was made by a build that could not
-    /// answer an opt-in.
-    pub const RULE_SET_VERSION: u32 = 3;
+    /// sources searched, which declarations are subjects, the association rule, the budget
+    /// and what it permits a run to claim, the version lookup and the finding's wording, and
+    /// the network opt-in's path. It moved to two when the analyzer shipped — a store
+    /// recorded under one was written by a build that read nothing at all — to three when
+    /// the network opt-in became part of what the module is, so a judgement recorded under
+    /// two was made by a build that could not answer an opt-in, and to four when the subject
+    /// became the declaration the change adds or modifies, a run that left documents unread
+    /// stopped judging missing documentation at all, and the externality rule began reading
+    /// code only: each of those makes an earlier judgement describe something this build
+    /// would not conclude.
+    pub const RULE_SET_VERSION: u32 = 4;
 
     /// The classes of file this module reads, declared once for the registry.
     ///
     /// The item comes from source code and the mention from the repository's
-    /// documentation, so those are the two classes a judgement depends on: a change to
-    /// either after the judged commit stales the unit and the module ([`ModuleRead`]
-    /// states the mechanism).
+    /// documentation, so those are two classes a judgement depends on: a change to either
+    /// after the judged commit stales the unit and the module ([`ModuleRead`] states the
+    /// mechanism).
+    ///
+    /// The third is configuration, and the manifest is why: every association records the
+    /// version the repository declares at the judged commit, read from `package.json` or
+    /// `Cargo.toml`, so a manifest that changed afterwards can change what the judgement
+    /// should have said. A version bump therefore stales the judgement that recorded the
+    /// old one, instead of leaving a stored version that describes no commit of this head.
     pub const READS: &[ModuleRead] = &[
         ModuleRead::Source,
         ModuleRead::Kind(PathKind::Documentation),
+        ModuleRead::Kind(PathKind::Configuration),
     ];
 
     /// How many documentation files one run reads.
@@ -4440,10 +4493,14 @@ pub mod documentation {
     /// declares none.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Version {
-        /// The version a manifest at the commit declares, with the manifest that states it.
+        /// The version a manifest at the commit declares, with the manifest that states it
+        /// and the section it was read from.
         Declared {
             /// The manifest's repository-relative path.
             manifest: String,
+            /// The section and field the version was read from, or `None` for a manifest
+            /// that has no sections (`package.json`).
+            section: Option<&'static str>,
             /// The version it declares, exactly as written.
             version: String,
         },
@@ -4458,9 +4515,16 @@ pub mod documentation {
         /// The statement an association or a finding makes about the version.
         pub fn statement(&self) -> String {
             match self {
-                Version::Declared { manifest, version } => {
-                    format!("{version} (declared by {manifest})")
-                }
+                Version::Declared {
+                    manifest,
+                    section: Some(section),
+                    version,
+                } => format!("{version} (declared by {manifest} {section})"),
+                Version::Declared {
+                    manifest,
+                    section: None,
+                    version,
+                } => format!("{version} (declared by {manifest})"),
                 Version::Unverifiable { reason } => format!("{UNVERIFIABLE} ({reason})"),
             }
         }
@@ -4587,6 +4651,17 @@ pub mod documentation {
             &self.doc_files_left
         }
 
+        /// Whether [`MAX_DOC_FILES`] left documentation the commit carries unread.
+        ///
+        /// It decides what a run may claim: an item no *read* document names may still be
+        /// documented in a file the budget left out, so a run that left one unread
+        /// establishes nothing about missing documentation and mints no undocumented-item
+        /// finding. Only this file budget has that consequence; [`MAX_SNIPPETS`] and
+        /// [`MAX_SNIPPET_CHARS`] bound what a run stores, never what counts as documented.
+        pub fn documentation_left_unread(&self) -> bool {
+            !self.doc_files_left.is_empty()
+        }
+
         /// The associations left unrecorded by [`MAX_SNIPPETS`], as the item's name and
         /// the document it was found in.
         pub fn snippets_left(&self) -> &[(String, String)] {
@@ -4624,6 +4699,11 @@ pub mod documentation {
         /// [`MAX_SNIPPETS`] is documented: the budget bounds what the run stores, never
         /// what counts as missing, so it is not listed here and the reason states it
         /// instead.
+        ///
+        /// A caller mints no finding from this list while
+        /// [`Self::documentation_left_unread`] holds: the item may be documented in a
+        /// document the file budget left unread, so the list is not a statement about
+        /// documentation at all then.
         pub fn undocumented(&self) -> Vec<&ExternalItem> {
             self.items
                 .iter()
@@ -4647,18 +4727,28 @@ pub mod documentation {
 
         /// The reason a completed run states: what it read, each association with its
         /// origin, retrieval time and version, and each shape of gap it left.
+        ///
+        /// It states a count of undocumented items only when the file budget read every
+        /// document the commit carries; when it left one unread it says so, names the
+        /// documents and the cap, and states that the run therefore judged nothing about
+        /// missing documentation.
         pub fn summary(&self, new_findings: usize) -> String {
             let mut summary = format!(
                 "read {} documentation file(s) of {} the commit carries and {} changed \
-                 source file(s) declaring {} external item(s): {} association(s), {} item(s) \
-                 with no local documentation, {new_findings} new finding(s)",
+                 source file(s) declaring {} external item(s): {} association(s)",
                 self.doc_files.len(),
                 self.doc_files_available,
                 self.source_files,
                 self.items.len(),
                 self.associations.len(),
-                self.undocumented().len(),
             );
+            if !self.documentation_left_unread() {
+                summary.push_str(&format!(
+                    ", {} item(s) with no local documentation",
+                    self.undocumented().len()
+                ));
+            }
+            summary.push_str(&format!(", {new_findings} new finding(s)"));
             for association in &self.associations {
                 summary.push_str("; ");
                 summary.push_str(&association.statement());
@@ -4670,6 +4760,11 @@ pub mod documentation {
                     self.doc_files_left.len(),
                     self.doc_files_left.join(", "),
                 ));
+                summary.push_str(
+                    "; the run therefore judged nothing about missing documentation, because \
+                     an item may be documented in a file the budget left unread, so no item \
+                     is reported as undocumented",
+                );
             }
             if !self.snippets_left.is_empty() {
                 summary.push_str(&format!(
@@ -4751,8 +4846,9 @@ pub mod documentation {
             }
             if gaps.is_empty() {
                 return format!(
-                    "the change adds or changes no source file that declares an external \
-                     item, so there is no API for this module to document; {classes}"
+                    "the change adds or modifies no external declaration, so there is no API \
+                     for this module to document: a declaration is the subject only when the \
+                     change adds or modifies its line, or adds the file it sits in; {classes}"
                 );
             }
             format!(
@@ -4828,22 +4924,18 @@ pub mod documentation {
     /// The version the committed text of `manifest` declares, or why it declares none.
     ///
     /// Only the two manifests the FR-15 row names are read, and only for a literal
-    /// version: `package.json`'s top-level `version` string, and `Cargo.toml`'s
-    /// `[workspace.package]` version or, failing that, its `[package]` version. Anything
-    /// else — an absent field, a delegating `version.workspace = true`, a shape this
-    /// build does not decode — is [`Version::Unverifiable`] with the reason, because a
-    /// version read from a tag or an installed package is a guess.
+    /// version: `package.json`'s top-level `version` string and `Cargo.toml`'s own.
+    ///
+    /// A Cargo manifest states a version in one of three shapes, and which one it used is
+    /// part of the answer ([`Version::Declared::section`]): `[package] version` wins
+    /// whenever the package declares it, because the workspace's version is another
+    /// package's; a package that writes `version.workspace = true` delegates the field and
+    /// reads `[workspace.package] version`; and a package that declares no version at all
+    /// is read the same way. Anything else — an absent field, a shape this build does not
+    /// decode — is [`Version::Unverifiable`] with the reason, because a version read from
+    /// a tag or an installed package is a guess.
     pub fn version_in(manifest: &str, text: &str) -> Version {
         let name = manifest.rsplit('/').next().unwrap_or(manifest);
-        let declare = |version: Option<&str>| match version {
-            Some(version) => Version::Declared {
-                manifest: manifest.to_owned(),
-                version: version.to_owned(),
-            },
-            None => Version::Unverifiable {
-                reason: format!("`{manifest}` declares no version"),
-            },
-        };
         if name.eq_ignore_ascii_case("package.json") {
             let document = match super::dependencies::json::parse(text) {
                 Ok(document) => document,
@@ -4853,12 +4945,22 @@ pub mod documentation {
                     };
                 }
             };
-            return declare(document.member("version").and_then(|node| node.as_str()));
+            return match document.member("version").and_then(|node| node.as_str()) {
+                Some(version) => Version::Declared {
+                    manifest: manifest.to_owned(),
+                    section: None,
+                    version: version.to_owned(),
+                },
+                None => Version::Unverifiable {
+                    reason: format!("`{manifest}` declares no version"),
+                },
+            };
         }
         if name.eq_ignore_ascii_case("Cargo.toml") {
             let mut section = "";
             let mut package: Option<String> = None;
             let mut workspace: Option<String> = None;
+            let mut delegates: Option<bool> = None;
             for (index, line) in text.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -4882,7 +4984,15 @@ pub mod documentation {
                             *slot = Some(value);
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // `version.workspace = true` is a `[package]` line, and it is what
+                        // makes the workspace's version this package's own.
+                        if section == "[package]"
+                            && let Some(delegated) = workspace_delegation(trimmed)
+                        {
+                            delegates = Some(delegated);
+                        }
+                    }
                     Err(detail) => {
                         return Version::Unverifiable {
                             reason: format!("`{manifest}` could not be read: {detail}"),
@@ -4890,24 +5000,63 @@ pub mod documentation {
                     }
                 }
             }
-            return declare(workspace.or(package).as_deref());
+            let declared = |section: &'static str, version: String| Version::Declared {
+                manifest: manifest.to_owned(),
+                section: Some(section),
+                version,
+            };
+            if let Some(version) = package {
+                return declared("[package] version", version);
+            }
+            return match (workspace, delegates) {
+                (Some(version), Some(true)) => {
+                    declared("[package] version.workspace = true", version)
+                }
+                (Some(version), _) => declared("[workspace.package] version", version),
+                (None, Some(true)) => Version::Unverifiable {
+                    reason: format!(
+                        "`{manifest}` delegates its version to a workspace that declares none"
+                    ),
+                },
+                (None, _) => Version::Unverifiable {
+                    reason: format!("`{manifest}` declares no version"),
+                },
+            };
         }
         Version::Unverifiable {
             reason: format!("`{manifest}` is no manifest this build reads a version from"),
         }
     }
 
+    /// Whether one `[package]` line delegates the version to the workspace, and whether it
+    /// delegates at all: `version.workspace = true` is what makes
+    /// `[workspace.package] version` this package's, while any other literal there states
+    /// that the package does not.
+    fn workspace_delegation(line: &str) -> Option<bool> {
+        let rest = line.strip_prefix("version.workspace")?;
+        let rest = rest.trim_start().strip_prefix('=')?;
+        // A trailing comment is not part of the literal.
+        let literal = rest.split('#').next().unwrap_or_default().trim();
+        Some(literal == "true")
+    }
+
     /// The external items `text` declares, in line order.
     ///
     /// The rule is the module's own and is stated in full there: a line at column one
     /// that makes a module-level declaration public, with the name the declaration states.
+    /// Only a line that begins in code is read ([`code_lines`] states what that means), so a
+    /// declaration-shaped line inside a comment, a string or a template literal is text.
     pub fn external_items(path: &str, language: Language, text: &str) -> Vec<ExternalItem> {
         let lines: Vec<&str> = text
             .lines()
             .map(|line| line.strip_suffix('\r').unwrap_or(line))
             .collect();
+        let code = code_lines(&lines, language);
         let mut items = Vec::new();
         for (index, line) in lines.iter().enumerate() {
+            if !code[index] {
+                continue;
+            }
             let Some(name) = declaration(line, language) else {
                 continue;
             };
@@ -4922,6 +5071,178 @@ pub mod documentation {
             });
         }
         items
+    }
+
+    /// The lexical state one source line carries into the next.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lex {
+        /// Ordinary code.
+        Code,
+        /// Inside a block comment; the depth is what a Rust comment nests with, and one
+        /// everywhere else.
+        Comment(u32),
+        /// Inside a string or a template literal that spans lines.
+        Quoted {
+            /// What closes it.
+            close: Close,
+            /// Whether the previous character was a backslash escaping this one.
+            escaped: bool,
+        },
+    }
+
+    /// What closes a string or a template literal.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Close {
+        /// A quote character with backslash escapes: a Rust string, a JavaScript string or
+        /// a JavaScript template literal.
+        Escaped(char),
+        /// A Rust raw string: a `"` followed by this many `#`s, with no escapes.
+        Raw(usize),
+    }
+
+    /// Whether each line of `lines` begins in code, rather than inside a comment, a string
+    /// or a template literal.
+    ///
+    /// The machine reads the whole file in order, so a construct that opens on one line and
+    /// closes on another is tracked across the lines between them: block comments (`/* … */`,
+    /// nesting for Rust), line comments (which end with their line), Rust strings — including
+    /// raw strings, which carry no escapes — and JavaScript template literals. A line that
+    /// opens with `/*` is code by this rule and still cannot satisfy the column-one
+    /// declaration rule, so the two together decide what is a declaration.
+    ///
+    /// **What it does not understand**, and may therefore misread in either direction:
+    /// regular-expression literals in JavaScript and TypeScript (a `/` that opens a pattern,
+    /// or an unmatched `/*` inside one, loses the tracking), an unescaped backtick inside a
+    /// `${ … }` expression of a template literal, a Rust character literal that holds a quote
+    /// (`'"'` reads as a string opener), and a JavaScript `'` or `"` string written across a
+    /// line. Each is a shape the module accepts as unread rather than parsing a whole
+    /// grammar.
+    fn code_lines(lines: &[&str], language: Language) -> Vec<bool> {
+        let mut state = Lex::Code;
+        let mut code = Vec::with_capacity(lines.len());
+        for line in lines {
+            code.push(matches!(state, Lex::Code));
+            state = scan_line(line, language, state);
+        }
+        code
+    }
+
+    /// The state one line leaves behind, given the state it opened in.
+    fn scan_line(line: &str, language: Language, mut state: Lex) -> Lex {
+        let template = matches!(language, Language::TypeScript | Language::JavaScript);
+        let raw = matches!(language, Language::Rust);
+        let characters: Vec<char> = line.chars().collect();
+        let mut index = 0;
+        while index < characters.len() {
+            let character = characters[index];
+            let next = characters.get(index + 1).copied();
+            match state {
+                Lex::Comment(depth) => {
+                    if character == '*' && next == Some('/') {
+                        state = if depth <= 1 {
+                            Lex::Code
+                        } else {
+                            Lex::Comment(depth - 1)
+                        };
+                        index += 2;
+                    } else if raw && character == '/' && next == Some('*') {
+                        state = Lex::Comment(depth + 1);
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                Lex::Quoted { close, escaped } => {
+                    if escaped {
+                        state = Lex::Quoted {
+                            close,
+                            escaped: false,
+                        };
+                        index += 1;
+                        continue;
+                    }
+                    match close {
+                        Close::Escaped(_) if character == '\\' => {
+                            state = Lex::Quoted {
+                                close,
+                                escaped: true,
+                            };
+                            index += 1;
+                        }
+                        Close::Escaped(quote) if character == quote => {
+                            state = Lex::Code;
+                            index += 1;
+                        }
+                        Close::Raw(hashes)
+                            if character == '"'
+                                && characters.get(index + 1..index + 1 + hashes).is_some_and(
+                                    |window| window.iter().all(|character| *character == '#'),
+                                ) =>
+                        {
+                            state = Lex::Code;
+                            index += 1 + hashes;
+                        }
+                        _ => index += 1,
+                    }
+                }
+                Lex::Code => {
+                    if character == '/' && next == Some('/') {
+                        // A line comment ends with its line, so nothing after it is read.
+                        return Lex::Code;
+                    }
+                    if character == '/' && next == Some('*') {
+                        state = Lex::Comment(1);
+                        index += 2;
+                        continue;
+                    }
+                    let close = if template && character == '`' {
+                        Some(Close::Escaped('`'))
+                    } else if template && character == '\'' {
+                        Some(Close::Escaped('\''))
+                    } else if character == '"' {
+                        match raw.then(|| raw_string_hashes(&characters, index)) {
+                            Some(Some(hashes)) => Some(Close::Raw(hashes)),
+                            _ => Some(Close::Escaped('"')),
+                        }
+                    } else {
+                        None
+                    };
+                    match close {
+                        Some(close) => {
+                            state = Lex::Quoted {
+                                close,
+                                escaped: false,
+                            };
+                            index += 1;
+                        }
+                        None => index += 1,
+                    }
+                }
+            }
+        }
+        // A JavaScript `'` or `"` string ends with its line: carrying the state would read
+        // the next line as prose, which it is not.
+        match state {
+            Lex::Quoted {
+                close: Close::Escaped('\'' | '"'),
+                ..
+            } if template => Lex::Code,
+            other => other,
+        }
+    }
+
+    /// How many `#`s precede the `"` at `index` when it opens a Rust raw string, or `None`
+    /// when the quote belongs to an ordinary string.
+    fn raw_string_hashes(characters: &[char], index: usize) -> Option<usize> {
+        let mut hashes = 0;
+        while index > hashes && characters[index - 1 - hashes] == '#' {
+            hashes += 1;
+        }
+        let prefix = index.checked_sub(hashes + 1)?;
+        let before = prefix.checked_sub(1).and_then(|at| characters.get(at));
+        (characters[prefix] == 'r'
+            && before.is_none_or(|character| !character.is_alphanumeric() && *character != '_'))
+        .then_some(hashes)
     }
 
     /// The name one line declares as external to its module, or `None`.
@@ -5171,7 +5492,7 @@ pub mod documentation {
         retrieved_at: &str,
     ) -> Result<DocumentationScan, Error> {
         let delta = read_commit_delta(repo, base, head)?;
-        let mut wanted: Vec<(String, Language)> = Vec::new();
+        let mut wanted: Vec<(String, Language, DeltaChange, Option<String>)> = Vec::new();
         let mut uncovered = Vec::new();
         for file in delta.files() {
             if matches!(file.change(), DeltaChange::Deleted) {
@@ -5182,26 +5503,53 @@ pub mod documentation {
             }
             let path = file.path().to_owned();
             match Language::of_path(&path) {
-                Some(language) => wanted.push((path, language)),
+                Some(language) => wanted.push((
+                    path,
+                    language,
+                    file.change(),
+                    file.previous_path().map(str::to_owned),
+                )),
                 None => uncovered.push(UncoveredSource {
                     language: language_name(&path).to_owned(),
                     path,
                 }),
             }
         }
-        let head_paths: Vec<String> = wanted.iter().map(|(path, _)| path.clone()).collect();
+        let head_paths: Vec<String> = wanted.iter().map(|wanted| wanted.0.clone()).collect();
         let committed = read_committed_files(repo, delta.head(), &head_paths)?;
         let mut items = Vec::new();
         let mut unreadable = Vec::new();
         let mut source_files = 0;
         let mut languages: BTreeSet<Language> = BTreeSet::new();
-        for (path, language) in wanted {
+        for (path, language, change, previous) in wanted {
             let Some(text) = committed.files().get(&path) else {
                 unreadable.push(path);
                 continue;
             };
             source_files += 1;
-            let found = external_items(&path, language, text);
+            // The subject is the declaration this change adds or modifies, or any
+            // declaration of a file it adds. An item on a line the change left alone is
+            // not what this run answers about, so it is not read as one.
+            let ranges = if matches!(change, DeltaChange::Added) {
+                None
+            } else {
+                Some(changed_line_ranges(
+                    repo,
+                    delta.base(),
+                    delta.head(),
+                    &path,
+                    previous.as_deref(),
+                )?)
+            };
+            let found: Vec<ExternalItem> = external_items(&path, language, text)
+                .into_iter()
+                .filter(|item| match &ranges {
+                    None => true,
+                    Some(ranges) => ranges
+                        .iter()
+                        .any(|(start, end)| item.line_start >= *start && item.line_start <= *end),
+                })
+                .collect();
             if !found.is_empty() {
                 languages.insert(language);
             }
@@ -5223,8 +5571,18 @@ pub mod documentation {
             let manifest = manifest_of(*language);
             let version = match manifest_texts.files().get(manifest) {
                 Some(text) => version_in(manifest, text),
-                None => Version::Unverifiable {
-                    reason: format!("the commit carries no `{manifest}` at the repository root"),
+                // A manifest the commit carries but this build cannot read as text is not
+                // an absent manifest: the file is there, and calling it absent would
+                // misdescribe the commit.
+                None => match commit_entry(repo, delta.head(), manifest)? {
+                    Some(entry) if entry.is_regular_file() => Version::Unverifiable {
+                        reason: format!("the manifest at {manifest} is not readable text"),
+                    },
+                    _ => Version::Unverifiable {
+                        reason: format!(
+                            "the commit carries no `{manifest}` at the repository root"
+                        ),
+                    },
                 },
             };
             versions.insert(language.name(), version);

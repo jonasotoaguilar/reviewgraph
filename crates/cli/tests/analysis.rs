@@ -156,7 +156,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
             "secrets" => 4,
             "dependencies" => 3,
             "rules" => 4,
-            "documentation" => 3,
+            "documentation" => 4,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{id}");
@@ -185,7 +185,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
         "modules 5",
         "  secrets enabled (default) version 4 status unsupported",
         "    reason module `secrets` has not run for this repository yet",
-        "  documentation disabled (default) version 3 status skipped",
+        "  documentation disabled (default) version 4 status skipped",
         "    reason module `documentation` is disabled",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
@@ -344,7 +344,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
             "secrets" => 4,
             "dependencies" => 3,
             "rules" => 4,
-            "documentation" => 3,
+            "documentation" => 4,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{module}");
@@ -2306,7 +2306,7 @@ fn the_documentation_module_stays_off_until_enabled_and_then_judges_the_change()
     assert_eq!(documentation["enabled"], false);
     assert_eq!(documentation["enabled_by_default"], false);
     assert_eq!(documentation["network"], false);
-    assert_eq!(documentation["version"], json!(3));
+    assert_eq!(documentation["version"], json!(4));
     assert_eq!(documentation["status"], "skipped");
 
     let executed = run(
@@ -2385,7 +2385,7 @@ fn the_documentation_module_stays_off_until_enabled_and_then_judges_the_change()
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "  documentation enabled (not the default) version 3 status completed",
+        "  documentation enabled (not the default) version 4 status completed",
         "    finding documentation/undocumented_external_api src/render.ts:1-1",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
@@ -2490,7 +2490,7 @@ fn the_network_opt_in_is_recorded_reported_and_never_pretends_to_fetch() {
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
     let text = stdout(&human);
     for line in [
-        "  documentation enabled (not the default) version 3 status unsupported",
+        "  documentation enabled (not the default) version 4 status unsupported",
         "    network opt-in on (this build ships no network client, so no request is made)",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
@@ -2601,11 +2601,28 @@ fn the_network_opt_in_is_recorded_reported_and_never_pretends_to_fetch() {
     let cleared = envelope(&cleared);
     assert_eq!(cleared["data"]["changed"], true);
     assert_eq!(cleared["data"]["module"]["network"], false);
+    // The decision is part of the module's input, so the result the failed run recorded
+    // under the opposite decision no longer stands, and the reason the same call reports
+    // states the decision that is recorded now.
+    assert_eq!(cleared["data"]["module"]["status"], "stale", "{cleared}");
+    let reason = cleared["data"]["module"]["reason"]
+        .as_str()
+        .expect("a stale module states why")
+        .to_owned();
+    assert!(
+        reason.contains("network opt-in is off"),
+        "the reason states the opt-in is off: {reason}"
+    );
     let status = run(fixture.repo(), &["analysis", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     assert!(
         !stdout(&status).contains("network opt-in on"),
         "the cleared decision is stated nowhere: {}",
+        stdout(&status)
+    );
+    assert!(
+        stdout(&status).contains(&format!("    reason {reason}")),
+        "the readable report states the same reason: {}",
         stdout(&status)
     );
 }
