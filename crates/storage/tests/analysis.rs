@@ -6593,6 +6593,210 @@ fn the_recorded_network_opt_in_is_part_of_the_modules_input_state() {
     );
 }
 
+/// The documentation module's result as [`Database::analysis`] reports it.
+fn documentation_result(database: &Database) -> reviewgraph_core::native::ModuleResult {
+    database
+        .analysis()
+        .expect("read the module results")
+        .into_iter()
+        .find(|result| result.module == ModuleId::Documentation)
+        .expect("the documentation module is reported")
+}
+
+#[test]
+fn two_network_decisions_with_no_run_between_report_the_decision_that_stands() {
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    assert_eq!(
+        recorded_result(&path, "documentation").0.as_deref(),
+        Some("completed"),
+        "the local run recorded the result the decisions supersede"
+    );
+
+    // Two decisions with no run between them: the first invalidates the result it was made
+    // after, and the second supersedes the first. The store must state the decision that
+    // stands now, not the one it replaced.
+    database
+        .set_documentation_network(true)
+        .expect("record the network opt-in");
+    let opted_out = database
+        .set_documentation_network(false)
+        .expect("clear the network opt-in");
+    assert!(opted_out.changed);
+    assert!(!opted_out.module.network);
+    assert_eq!(recorded_network(&path, "documentation"), 0);
+
+    let (status, reason) = recorded_result(&path, "documentation");
+    assert_eq!(
+        status.as_deref(),
+        Some("stale"),
+        "the second decision still leaves the earlier result invalidated: {reason:?}"
+    );
+    let reason = reason.expect("a stale result states why");
+    assert!(
+        reason.contains("network opt-in is off now"),
+        "the reason states the decision that stands now: {reason}"
+    );
+    assert!(
+        !reason.contains("network opt-in is on"),
+        "the superseded decision is no longer stated: {reason}"
+    );
+    assert!(
+        reason.contains("no longer stands"),
+        "the reason says why the earlier result does not stand: {reason}"
+    );
+    assert!(
+        !reason.contains("; ") && !reason.contains(". "),
+        "the reason is one sentence a person can read: {reason}"
+    );
+
+    // `analysis status` reports the same decision, never the one the store superseded.
+    let module = documentation_result(&database);
+    assert_eq!(module.status, ModuleStatus::Stale);
+    assert_eq!(module.reason.as_deref(), Some(reason.as_str()));
+
+    // So does the coverage the earlier decision invalidated.
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == DOCUMENTATION_CONTRACT)
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    match unit.staleness.as_ref().expect("a stale unit states why") {
+        Staleness::ModuleInvalidated {
+            reason: invalidated,
+            status,
+            ..
+        } => {
+            assert_eq!(*status, ModuleStatus::Stale);
+            assert!(
+                invalidated.contains("network opt-in is off now"),
+                "the judgement states the decision that stands: {invalidated}"
+            );
+            assert!(
+                !invalidated.contains("network opt-in is on"),
+                "the judgement states no superseded decision: {invalidated}"
+            );
+        }
+        other => panic!("the judgement is invalidated by the decision: {other:?}"),
+    }
+
+    // The positive case is unchanged: the opt-in on, then a run, states the opt-in on.
+    database
+        .set_documentation_network(true)
+        .expect("record the network opt-in again");
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis with the opt-in on");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.module.status, ModuleStatus::Failed);
+    let reason = documentation
+        .module
+        .reason
+        .as_deref()
+        .expect("a failed module states why");
+    assert!(
+        reason.contains("network opt-in is on"),
+        "the run states the decision it was made under: {reason}"
+    );
+    assert_eq!(
+        recorded_result(&path, "documentation"),
+        (
+            Some(ModuleStatus::Failed.as_str().to_owned()),
+            Some(reason.to_owned())
+        )
+    );
+}
+
+#[test]
+fn a_flip_while_the_module_is_already_stale_still_states_the_decision_that_stands() {
+    // A version-moved store is already `stale` for a reason of its own, so a decision that
+    // moves on top of it must still be stated: the stale-ness it keeps must not swallow the
+    // decision the module holds now.
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let path = {
+        let mut database = Database::open(fixture.repo()).expect("open store");
+        enable_documentation(&mut database);
+        database
+            .run_analysis(&fixture.candidate.id)
+            .expect("run the analysis");
+        database.path().to_path_buf()
+    };
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute_batch("UPDATE analysis_modules SET version = 2 WHERE module_id = 'documentation';")
+        .expect("record the version the earlier build judged under");
+    drop(connection);
+
+    let mut database = Database::open(fixture.repo()).expect("reopen the store");
+    let module = documentation_result(&database);
+    assert_eq!(
+        module.status,
+        ModuleStatus::Stale,
+        "the version move already reports stale"
+    );
+    let moved = module.reason.expect("a stale module states why");
+    assert!(
+        moved.contains("moved from 2 to 4"),
+        "the stores states the move: {moved}"
+    );
+
+    database
+        .set_documentation_network(true)
+        .expect("record the network opt-in");
+    let opted_out = database
+        .set_documentation_network(false)
+        .expect("clear the network opt-in");
+    assert!(opted_out.changed);
+    assert_eq!(
+        opted_out.module.status,
+        ModuleStatus::Stale,
+        "the flip keeps the stale-ness it found"
+    );
+
+    let (status, reason) = recorded_result(&path, "documentation");
+    assert_eq!(status.as_deref(), Some("stale"));
+    let reason = reason.expect("a stale result states why");
+    assert!(
+        reason.contains("network opt-in is off now"),
+        "the flip's wording is not swallowed by the stale-ness it found: {reason}"
+    );
+    assert!(
+        !reason.contains("network opt-in is on"),
+        "the superseded decision is no longer stated: {reason}"
+    );
+
+    // The stale-ness survives the flip: the module still reports `stale`, and the version
+    // move is still what a reader is told to act on.
+    let module = documentation_result(&database);
+    assert_eq!(module.status, ModuleStatus::Stale);
+    assert!(!module.network);
+    assert!(
+        module
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("moved from 2 to 4")),
+        "the move is still stated: {:?}",
+        module.reason
+    );
+}
+
 #[test]
 fn the_registry_refuses_a_network_opt_in_for_a_disabled_module() {
     // The opt-in is a decision about a module that runs, and schema seventeen's CHECK holds

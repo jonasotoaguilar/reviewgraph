@@ -2630,6 +2630,133 @@ fn the_network_opt_in_is_recorded_reported_and_never_pretends_to_fetch() {
 }
 
 #[test]
+fn two_network_decisions_with_no_run_between_state_the_decision_that_stands() {
+    let fixture = documented_api_fixture();
+    let module_row = |value: &Value, id: &str| {
+        modules(value)
+            .into_iter()
+            .find(|(row, _)| row == id)
+            .expect("the module is reported")
+            .1
+    };
+
+    // A run under the local decision records the result the two decisions supersede.
+    let enabled = run(
+        fixture.repo(),
+        &["analysis", "enable", "documentation", "--json"],
+    );
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(
+        module_row(&envelope(&executed), "documentation")["status"],
+        "completed"
+    );
+
+    // Two decisions with no run between them: the second supersedes the first, so every
+    // report of the module states the decision that stands now.
+    let opted_in = run(
+        fixture.repo(),
+        &["analysis", "enable", "documentation", "--network", "--json"],
+    );
+    assert_eq!(opted_in.status.code(), Some(0), "{}", stderr(&opted_in));
+    let opted_in = envelope(&opted_in);
+    assert_eq!(opted_in["data"]["module"]["network"], true);
+    assert_eq!(opted_in["data"]["module"]["status"], "stale");
+
+    let opted_out = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "enable",
+            "documentation",
+            "--no-network",
+            "--json",
+        ],
+    );
+    assert_eq!(opted_out.status.code(), Some(0), "{}", stderr(&opted_out));
+    let opted_out = envelope(&opted_out);
+    assert_eq!(opted_out["data"]["changed"], true);
+    assert_eq!(opted_out["data"]["module"]["network"], false);
+    assert_eq!(
+        opted_out["data"]["module"]["status"], "stale",
+        "the second decision leaves the earlier result invalidated: {opted_out}"
+    );
+    let reason = opted_out["data"]["module"]["reason"]
+        .as_str()
+        .expect("a stale module states why")
+        .to_owned();
+    assert!(
+        reason.contains("network opt-in is off now"),
+        "the reason states the decision that stands now: {reason}"
+    );
+    assert!(
+        !reason.contains("network opt-in is on"),
+        "the superseded decision is no longer stated: {reason}"
+    );
+
+    // `analysis status` reports the decision the module holds now, in both shapes.
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let documentation = module_row(&envelope(&status), "documentation");
+    assert_eq!(documentation["network"], false);
+    assert_eq!(documentation["status"], "stale");
+    assert_eq!(documentation["reason"].as_str(), Some(reason.as_str()));
+
+    let human = run(fixture.repo(), &["analysis", "status"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        !text.contains("network opt-in on"),
+        "the superseded decision is stated nowhere: {text}"
+    );
+    assert!(
+        text.contains(&format!("    reason {reason}")),
+        "the readable report states the same reason: {text}"
+    );
+
+    // The store itself states the decision that stands, so no reader of the row is shown
+    // the decision the second one replaced.
+    let db = database(&fixture);
+    assert_eq!(
+        store_count(
+            &db,
+            "SELECT network FROM analysis_modules WHERE module_id = 'documentation';"
+        ),
+        "0"
+    );
+    assert_eq!(
+        store_count(
+            &db,
+            "SELECT last_status FROM analysis_modules WHERE module_id = 'documentation';"
+        ),
+        "stale",
+        "the flip keeps the stale-ness it found"
+    );
+    let stored = store_count(
+        &db,
+        "SELECT last_reason FROM analysis_modules WHERE module_id = 'documentation';",
+    );
+    assert!(
+        stored.contains("network opt-in is off now"),
+        "the stored reason states the decision that stands now: {stored}"
+    );
+    assert!(
+        !stored.contains("network opt-in is on"),
+        "the store holds no superseded decision: {stored}"
+    );
+}
+
+#[test]
 fn the_tests_module_is_off_until_a_person_enables_it_and_then_judges_the_change() {
     let fixture = fixture();
     let check = "correctness/regression_tests";

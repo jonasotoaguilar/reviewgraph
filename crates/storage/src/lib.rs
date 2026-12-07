@@ -1361,17 +1361,21 @@ pub const DISABLED_RESULT_REASON: &str =
 /// The opt-in is part of the module's input state (D7): a judgement recorded with the local
 /// sources only describes a different question than a run that may read the network, so
 /// turning the decision on invalidates the result it judged under and the coverage units
-/// that judgement produced, exactly as a module version move does.
+/// that judgement produced, exactly as a module version move does. The sentence names both
+/// facts a reader needs — the decision that stands now, and that the result recorded before
+/// it no longer stands — and the remedy, which is the next run. It states no decision the
+/// earlier result was recorded under, because two decisions with no run between them would
+/// make that claim false.
 pub const NETWORK_OPT_IN_ON_RESULT_REASON: &str = "the documentation module's network opt-in \
-     is on now, and the earlier result was recorded with it off, so that result no longer \
-     stands; the next run answers the decision and judges again";
+     is on now, so the result recorded before this decision no longer stands and the next run \
+     judges the change with the opt-in on";
 
 /// The reason the documentation module's result carries once its network opt-in is turned
-/// off. It states the decision that stands now, so a reader is never shown the reason a
-/// run recorded under the opposite decision.
+/// off. It states the decision that stands now, so a reader is never shown the one a later
+/// decision superseded — two decisions with no run between them leave the second one here.
 pub const NETWORK_OPT_IN_OFF_RESULT_REASON: &str = "the documentation module's network opt-in \
-     is off now, and the earlier result was recorded with it on, so that result no longer \
-     stands; the next run judges the change against the local sources again";
+     is off now, so the result recorded before this decision no longer stands and the next run \
+     judges the change against the local sources again";
 
 /// What a coverage unit's recorded judgement currently means for the candidate.
 ///
@@ -4884,7 +4888,12 @@ impl Database {
     /// stand for a run made with it the other. The invalidated result states the decision
     /// that stands now ([`NETWORK_OPT_IN_ON_RESULT_REASON`],
     /// [`NETWORK_OPT_IN_OFF_RESULT_REASON`]) in the same call, so a reader is never shown a
-    /// reason a run recorded under the opposite one.
+    /// reason a later decision superseded. A result that is already `stale` is restated too,
+    /// because its stale-ness is not a reason to keep the decision it no longer holds: two
+    /// decisions with no run between them leave the second one in the store, and a decision
+    /// made after a version move leaves the flip's wording beside the stale-ness it keeps.
+    /// A module that never recorded a result holds no reason to restate, and a decision is
+    /// no reason to claim its stale-ness, so that row stays as it is.
     pub fn set_documentation_network(&mut self, network: bool) -> Result<ModuleChange, Error> {
         let definition = module_definition(ModuleId::Documentation.as_str())?;
         ensure_modules(&self.connection, self.repository.id)?;
@@ -4906,12 +4915,16 @@ impl Database {
             };
             // The decision moved, so the result it was made under no longer stands. The
             // invalidation is written on the unit as well, because that is where one
-            // candidate's judgement lives (D1, D7).
+            // candidate's judgement lives (D1, D7). A result that is already `stale` is
+            // restated rather than skipped: the status is the same either way, and the
+            // reason has to state the decision that stands now instead of one it
+            // superseded — two decisions with no run between them, or a decision made on
+            // top of a version move. Only a module that recorded no result is left alone,
+            // because it holds no reason to restate and a decision makes it no more stale.
             transaction.execute(
                 "UPDATE analysis_modules
                     SET last_status = ?1, last_reason = ?2, updated_at = datetime('now')
-                  WHERE repository_id = ?3 AND module_id = ?4
-                    AND last_status IS NOT NULL AND last_status <> ?1",
+                  WHERE repository_id = ?3 AND module_id = ?4 AND last_status IS NOT NULL",
                 params![
                     ModuleStatus::Stale.as_str(),
                     reason,
