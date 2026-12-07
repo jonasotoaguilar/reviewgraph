@@ -5558,12 +5558,18 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
         .map_err(surface_failure)?;
     let projection = match &args.candidate {
         Some(id) => {
-            // A read must not create the store. `Database::open` creates and migrates it, so a
-            // candidate that cannot exist is refused first, from the path the store would
-            // occupy: a repository that never had a store does not gain one from a failure.
-            let path =
-                reviewgraph_storage::database_path(&args.target.repo).map_err(Failure::runtime)?;
-            if !path.exists() {
+            // A refusal must not touch the store, and `Database::open` is not a neutral read: it
+            // creates and migrates the store and sets `journal_mode = WAL`, which rewrites the
+            // header of a store left in another mode. So the candidate is looked up through a
+            // read-only connection first (D9), which cannot write the file and cannot create a
+            // store at all. `Some(false)` is a definite absence and refuses here; `None` means
+            // that read could not answer — a busy write-ahead log, an unreadable file, a store
+            // from another build — so the ordinary path below opens the store and refuses there
+            // rather than risk refusing a candidate the store really holds.
+            if reviewgraph_storage::candidate_exists(&args.target.repo, id)
+                .map_err(Failure::runtime)?
+                == Some(false)
+            {
                 return Err(Failure::invalid_usage(format!(
                     "no candidate `{id}` in this repository"
                 )));

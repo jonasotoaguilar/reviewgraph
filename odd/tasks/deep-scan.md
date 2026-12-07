@@ -220,9 +220,16 @@ Five deliveries.
   reference that does not resolve inside a repository this build could open, for a scope that is
   not a usable scope or selects no committed file (D12), and for a candidate that does not exist;
   `5` for a Git or store failure, a directory that is not a repository included. A candidate that
-  cannot exist is refused **before** the store is opened, from the path the store would occupy, so
-  a failing read never creates a database: `Database::open` creates and migrates, and a read must
-  not leave a new file behind.
+  cannot exist is refused **before** the store is opened for writing: `Database::open` creates,
+  migrates and sets `journal_mode = WAL`, which rewrites the header of a store left in another
+  mode, so the lookup goes through a connection opened read-only (`candidate_exists`), which cannot
+  change the journal mode and never writes the database file. A repository with no store answers
+  from that same read without creating one. When the read-only handle cannot establish either
+  answer — an unreadable file, a store from another build, a busy write-ahead log — the ordinary
+  path opens the store and refuses there, because failing to answer must never refuse a candidate
+  the store really holds; a read-only handle to a write-ahead-log store can create its `-shm`
+  index beside it, and the database file is untouched either way. A successful read is work: it
+  opens the store read-write and leaves it in the documented mode.
 - D10 — Bounded reads are stated, never silent (S6, S10). The pass selects source files of the
   three languages the rule set reads and reads their committed text up to a documented file budget;
   the paths it leaves unread, the languages it does not read and the files it cannot decode are
@@ -337,13 +344,27 @@ Five deliveries.
   9. Findings attached on a mismatched ref: with `--ref` other than the candidate's pinned head the
      rows were blocked but a finding still attached. Attachment is now gated on the same ref, so one
      rule decides both (D7).
+- T1 round 2 — one blocker left, in defect 8's place: the refusal stopped *creating* a store but
+  still opened an existing one read-write before looking the candidate up, and `Database::open` sets
+  `journal_mode = WAL`, so a schema-17 store in DELETE mode had its bytes rewritten by a command
+  that exited 2. The lookup is now `candidate_exists`, a read-only connection that cannot change the
+  journal mode and never writes the database file; the read-write open happens only once the command
+  is going to work. Three answers, because a read-only handle can be refused where a read-write one
+  is not: `Some(true)`, `Some(false)`, and `None` for "could not establish", which keeps the
+  ordinary path and refuses there rather than risk refusing a candidate the store holds. Pinned by
+  two tests — the CLI's byte-identity repro in both journal modes (with the successful read still
+  leaving the store in WAL) and a storage test that the lookup answers from a WAL store and changes
+  neither the file nor the mode. Known and documented: SQLite creates the `-shm` index (and an empty
+  `-wal`) beside a write-ahead-log store even for a read-only handle; the database file is what a
+  refusal owes, and it is byte-identical.
 
 ## Verification
 
-- Focused: `cargo test --test surface` — 16 passed, 0 failed: one test per rule (a) to (g) and one
-  per defect of round 1, each with its RED observed against the build before its fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 834 passed, 0 failed (818 on the base, seven
-  for T1 and nine for round 1); the known daemon flake did not fire.
+- Focused: `cargo test --test surface` — 17 passed, 0 failed: one test per rule (a) to (g), one per
+  defect of round 1, and round 2's byte-identity repro, each with its RED observed against the build
+  before its fix.
+- Workspace: `cargo test --workspace --no-fail-fast` — 836 passed, 0 failed (818 on the base, seven
+  for T1, nine for round 1 and two for round 2); the known daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
   `Database::findings` and the projection, `reviewgraph surface`). No existing command, option,

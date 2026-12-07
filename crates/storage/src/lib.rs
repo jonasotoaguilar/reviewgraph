@@ -11818,6 +11818,69 @@ pub fn database_path(repo: &Path) -> Result<PathBuf, Error> {
         .join(DATABASE_FILE))
 }
 
+/// Whether this repository's store holds `candidate`, read without opening it for writing.
+///
+/// A command that is going to refuse must not change the store it refuses against, and
+/// [`Database::open`] is not a neutral read: it sets `journal_mode = WAL`, which rewrites the
+/// file header of a store that was left in another journal mode, and it migrates the schema.
+/// So this check reads the existing file through a connection opened read-only, which cannot
+/// change the journal mode and cannot write the file at all, and it never creates a store: a
+/// repository with no database answers `Some(false)` before any file is touched.
+///
+/// The answers are three, because a read-only open can be refused in ways the read-write path
+/// is not — a store another build made, a busy write-ahead log with no shared-memory file, an
+/// unreadable file. `Some(true)` and `Some(false)` are definite; `None` means this check could
+/// not establish either, and the caller keeps its ordinary path and refuses there, because
+/// failing to answer must never refuse a candidate the store really holds.
+///
+/// The guarantee is about the **database file**: its bytes and its journal mode are never
+/// changed, which is what a command that refuses owes the store it refuses against. A
+/// write-ahead-log store is read through its `-shm` index, and SQLite creates that file (and an
+/// empty `-wal`) beside a writable directory even for a read-only handle; a store in another
+/// journal mode needs neither and gains nothing. A store nothing holds open has no pending
+/// write-ahead log to read, so the database file is the whole answer.
+pub fn candidate_exists(repo: &Path, candidate: &str) -> Result<Option<bool>, Error> {
+    let path = database_path(repo)?;
+    if !path.exists() {
+        return Ok(Some(false));
+    }
+    let read = (|| -> Result<Option<bool>, Error> {
+        let connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // A store this build does not read at its version is one the ordinary path has to
+        // refuse or migrate, so nothing is established here.
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(None);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let Some(key) = common_dir.to_str() else {
+            return Ok(None);
+        };
+        let repository_id: Option<i64> = connection
+            .query_row(
+                "SELECT id FROM repositories WHERE common_dir = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repository_id) = repository_id else {
+            // The file exists but knows no repository row: it holds no candidate of this one.
+            return Ok(Some(false));
+        };
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM candidates WHERE repository_id = ?1 AND id = ?2)",
+            params![repository_id, candidate],
+            |row| row.get(0),
+        )?;
+        Ok(Some(exists))
+    })();
+    match read {
+        Ok(answer) => Ok(answer),
+        Err(_) => Ok(None),
+    }
+}
+
 /// A cutoff rendered the way the store records timestamps.
 pub fn cutoff_text_for(cutoff: SystemTime) -> String {
     let seconds: i64 = match cutoff.duration_since(UNIX_EPOCH) {

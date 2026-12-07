@@ -1186,3 +1186,80 @@ fn nothing_attaches_when_the_ref_is_not_the_candidates_head() {
         "the unattached finding is the open one: {data}"
     );
 }
+
+/// Defect 8, round 2: a refusal leaves an existing store exactly as it found it, in either
+/// journal mode, and a successful read still opens it for writing.
+#[test]
+fn a_refused_candidate_leaves_an_existing_store_byte_identical() {
+    let fixture = handler_fixture();
+    let store = reviewgraph_storage::database_path(fixture.dir.path()).expect("resolve the store");
+    assert!(
+        store.exists(),
+        "the fixture opened a candidate, so a store exists"
+    );
+
+    // A store left in WAL mode, as every successful run leaves it: a refusal changes no byte of
+    // the database file. A read-only handle may create the shared-memory index beside a
+    // write-ahead-log store; the file itself is what a refusal owes.
+    let before = fs::read(&store).expect("read the store");
+    let (code, body, err) = refused(fixture.dir.path(), &["--candidate", "no-such-candidate"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    assert!(
+        fs::read(&store).expect("read the store") == before,
+        "a refused command changed a WAL store's bytes"
+    );
+
+    // The verifier's repro: a schema-17 store forced into DELETE journal mode. Opening it
+    // read-write would switch it back to WAL and rewrite the file; a refusal must not.
+    {
+        let connection = rusqlite::Connection::open(&store).expect("open the store");
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .expect("force DELETE journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+    }
+    let before = fs::read(&store).expect("read the store");
+    let (code, body, err) = refused(fixture.dir.path(), &["--candidate", "no-such-candidate"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    assert!(
+        fs::read(&store).expect("read the store") == before,
+        "a refused command changed a DELETE-mode store's bytes"
+    );
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = std::path::PathBuf::from(format!("{}{suffix}", store.display()));
+        assert!(
+            !sidecar.exists(),
+            "a refused command left a sidecar behind: {}",
+            sidecar.display()
+        );
+    }
+    let connection = rusqlite::Connection::open(&store).expect("open the store");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(
+        mode.to_ascii_lowercase(),
+        "delete",
+        "the refusal left the store in the mode it found it in"
+    );
+    drop(connection);
+
+    // A successful read is work: it opens the store read-write, which is what puts a store back
+    // in the mode the store documents, so the command is not read-only.
+    let data = surface(
+        fixture.dir.path(),
+        &["--ref", "HEAD", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(data["coverage"]["candidate_id"], json!(fixture.candidate));
+    let connection = rusqlite::Connection::open(&store).expect("open the store");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(
+        mode.to_ascii_lowercase(),
+        "wal",
+        "a successful read still opens the store for writing"
+    );
+}

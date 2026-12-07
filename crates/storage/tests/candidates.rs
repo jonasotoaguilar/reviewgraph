@@ -474,3 +474,69 @@ fn schema_reaches_the_current_version_and_reapplies_nothing() {
     drop(connection);
     Database::open(repo).unwrap();
 }
+
+/// A candidate lookup that is only deciding whether to refuse reads the store read-only: it
+/// answers from a store in the mode the store is in and never writes the database file.
+///
+/// SQLite creates the `-shm` index (and an empty `-wal`) beside a write-ahead-log store even for
+/// a read-only handle when the directory is writable, which is why this asserts the database
+/// file and its journal mode rather than the directory: the file is what a refusal owes.
+#[test]
+fn a_candidate_lookup_reads_the_store_without_changing_it() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &fixture.base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+            .id
+    };
+    let path = reviewgraph_storage::database_path(repo).expect("resolve the store");
+    let before = fs::read(&path).expect("read the store");
+
+    assert_eq!(
+        reviewgraph_storage::candidate_exists(repo, &candidate).expect("read-only lookup"),
+        Some(true),
+        "a store in write-ahead-log mode answers from a read-only handle"
+    );
+    assert_eq!(
+        reviewgraph_storage::candidate_exists(repo, "no-such-candidate").expect("read-only lookup"),
+        Some(false)
+    );
+    assert!(
+        fs::read(&path).expect("read the store") == before,
+        "the read-only lookup changed the store's bytes"
+    );
+    let connection =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("reopen the store read-only");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(
+        mode.to_ascii_lowercase(),
+        "wal",
+        "the lookup left the journal mode as it found it"
+    );
+
+    // A repository with no store answers before any file is touched.
+    let empty = tempfile::tempdir().expect("create fixture directory");
+    init(empty.path());
+    commit(empty.path(), "base");
+    assert_eq!(
+        reviewgraph_storage::candidate_exists(empty.path(), "anything").expect("read-only lookup"),
+        Some(false)
+    );
+    assert!(
+        !empty.path().join(".git/reviewgraph").exists(),
+        "the lookup created a store"
+    );
+}
