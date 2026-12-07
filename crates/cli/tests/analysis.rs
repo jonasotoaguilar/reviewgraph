@@ -157,6 +157,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
             "dependencies" => 3,
             "rules" => 4,
             "documentation" => 4,
+            "tests" => 2,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{id}");
@@ -345,6 +346,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
             "dependencies" => 3,
             "rules" => 4,
             "documentation" => 4,
+            "tests" => 2,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{module}");
@@ -2625,4 +2627,104 @@ fn the_network_opt_in_is_recorded_reported_and_never_pretends_to_fetch() {
         "the readable report states the same reason: {}",
         stdout(&status)
     );
+}
+
+#[test]
+fn the_tests_module_is_off_until_a_person_enables_it_and_then_judges_the_change() {
+    let fixture = fixture();
+    let check = "correctness/regression_tests";
+
+    // D5: a project-code question is opted out, so the module is `skipped` and records
+    // nothing; its check carries no judgement at all.
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let report = envelope(&status);
+    let tests = modules(&report)
+        .into_iter()
+        .find(|(id, _)| id == "tests")
+        .expect("the tests module is reported")
+        .1;
+    assert_eq!(tests["enabled"], json!(false));
+    assert_eq!(tests["enabled_by_default"], json!(false));
+    assert_eq!(tests["version"], json!(2));
+    assert_eq!(tests["status"], "skipped");
+    assert!(
+        tests["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("disabled"),
+        "{tests}"
+    );
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    assert!(
+        coverage["data"]["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .all(|unit| unit["check"] != check),
+        "a disabled module judges nothing: {coverage}"
+    );
+
+    // A person asks for it, and only then does it run.
+    let enabled = run(fixture.repo(), &["analysis", "enable", "tests", "--json"]);
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    let enabled = envelope(&enabled);
+    assert_eq!(enabled["data"]["changed"], json!(true));
+    assert_eq!(enabled["data"]["module"]["status"], "unsupported");
+    assert!(
+        enabled["data"]["module"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("has not run"),
+        "{enabled}"
+    );
+
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let executed = envelope(&executed);
+    let tests = modules(&executed)
+        .into_iter()
+        .find(|(id, _)| id == "tests")
+        .expect("the tests module is reported")
+        .1;
+    assert_eq!(tests["status"], "completed");
+    assert_eq!(
+        tests["scan"]["files_read"],
+        json!(1),
+        "the one changed production file is what the module reads"
+    );
+    assert_eq!(
+        tests["findings"].as_array().map(Vec::len),
+        Some(1),
+        "the change has no associated test, so one static gap is reported: {tests}"
+    );
+    assert_eq!(
+        tests["findings"][0]["rule"],
+        "tests/unassociated_production_change"
+    );
+
+    let coverage = run(
+        fixture.repo(),
+        &["coverage", "--candidate", &fixture.candidate, "--json"],
+    );
+    assert_eq!(coverage.status.code(), Some(0), "{}", stderr(&coverage));
+    let coverage = envelope(&coverage);
+    let unit = unit_of(&coverage, check);
+    assert_eq!(unit["outcome"], "failed");
+    assert_eq!(unit["state"], "current");
 }

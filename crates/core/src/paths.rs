@@ -146,10 +146,16 @@ impl PathKind {
 }
 
 /// The directories whose files are tests.
-const TEST_DIRECTORIES: &[&str] = &["test", "tests", "__tests__", "spec", "specs"];
+///
+/// Public because the tests module's co-location rule strips exactly the directory
+/// component this classifier uses, so the two cannot drift apart.
+pub const TEST_DIRECTORIES: &[&str] = &["test", "tests", "__tests__", "spec", "specs"];
 
 /// The file-name shapes that make a file a test.
-const TEST_NAMES: &[&str] = &[".test.", ".spec.", "_test.", "_spec."];
+///
+/// Public for the same reason as [`TEST_DIRECTORIES`]: the tests module's co-location
+/// rule removes exactly the marker this classifier recognizes.
+pub const TEST_NAMES: &[&str] = &[".test.", ".spec.", "_test.", "_spec."];
 
 /// The words a migration path is named with, case-insensitively.
 const MIGRATION_WORDS: &[&str] = &["migration", "migrate"];

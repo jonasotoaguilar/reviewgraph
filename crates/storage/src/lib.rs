@@ -1744,8 +1744,9 @@ pub struct NativeScan {
     /// Of those, data artifacts.
     pub artifact_files: usize,
     /// The hits the scan found: a credential shape for the secrets module, a matched
-    /// advisory for the dependencies module, and a rule match the base commit did not
-    /// already hold for the rules module.
+    /// advisory for the dependencies module, a rule match the base commit did not already
+    /// hold for the rules module, an undocumented item for the documentation module, and a
+    /// gap or a deleted-production association for the tests module.
     pub findings: usize,
     /// Hits the store did not already hold.
     pub new_findings: usize,
@@ -5014,6 +5015,9 @@ impl Database {
     /// reports only the occurrences the base commit's version of the same file did not
     /// already hold, judging the check each rule maps to ([`Self::run_rules`]).
     ///
+    /// The tests module associates the change's changed tests with its changed production
+    /// files statically and executes nothing ([`Self::run_tests`]).
+    ///
     /// The order is findings, then the result, then the judgement. A store failure
     /// part-way therefore never leaves a `completed` module with no finding behind it:
     /// the run reports the error and the module keeps the result it had.
@@ -5040,14 +5044,7 @@ impl Database {
                     ModuleId::Documentation => {
                         self.run_documentation(&stored, &head, result.network)?
                     }
-                    // Every module whose analyzer this build ships is handled above;
-                    // a module without one never reaches this arm.
-                    _ => NativeAnalysisRun {
-                        module: result,
-                        commit: head.clone(),
-                        scan: None,
-                        findings: Vec::new(),
-                    },
+                    ModuleId::Tests => self.run_tests(&stored, &head)?,
                 }
             } else {
                 NativeAnalysisRun {
@@ -5879,6 +5876,240 @@ impl Database {
         }
         let mut module = self.record_analysis_result(
             ModuleId::Documentation.as_str(),
+            ModuleStatus::Completed.as_str(),
+            Some(&reason),
+        )?;
+        for judgement in &judgements {
+            let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
+            self.record_native_coverage(
+                &candidate.id,
+                &judgement.check,
+                scan.commit(),
+                CoverageSubmission {
+                    outcome: judgement.outcome.as_str(),
+                    evidence: &evidence,
+                    reason: None,
+                    missing: None,
+                    historical: false,
+                },
+                &keys,
+            )?;
+        }
+        module.judgements = judgements;
+        Ok(NativeAnalysisRun {
+            module,
+            commit: scan.commit().to_owned(),
+            scan: Some(scan_report(findings.len(), new_findings)),
+            findings,
+        })
+    }
+
+    /// Read one candidate's changed tests and changed production files at `head` and record
+    /// the static associations between them (S9, D6).
+    ///
+    /// The statuses are the module's own:
+    ///
+    /// - `unsupported` when the change holds no test file and no production source file
+    ///   this module can read, with the classes it read and the files it could not read
+    ///   named in the reason (D4), and nothing judged;
+    /// - `failed` only for a real read error -- the committed tree -- quoted in the reason;
+    /// - `completed` otherwise, with the counts it read and each association it
+    ///   established.
+    ///
+    /// Nothing is executed and no test result is read: a static association says nothing
+    /// about whether a test ran or passed, and the module's reason and every finding state
+    /// that in the module's own words (S9).
+    ///
+    /// A gap becomes one `proposed` finding through the same record path the other modules
+    /// use (D2): a changed production file whose declarations no changed test names and
+    /// which no changed test sits beside, and a changed test associated with a production
+    /// file the change deletes. The check the module owns is judged `failed` when such a
+    /// finding is one this run's scan re-found and this candidate still holds open
+    /// ([`FailedSupport::re_found_scan`]), and `passed` only when the run read every
+    /// changed production file it covers and found no gap. A run that could not read one of
+    /// them, and a change with no production file at all, records no judgement and states
+    /// why: a pass there would claim an association it did not establish (D1).
+    fn run_tests(&mut self, candidate: &Candidate, head: &str) -> Result<NativeAnalysisRun, Error> {
+        let definition = native::module(ModuleId::Tests);
+        let check = definition
+            .checks()
+            .first()
+            .copied()
+            .expect("the tests module owns one check");
+        let scan = match native::tests::scan_change(
+            self.repository.common_dir(),
+            &candidate.base_commit,
+            head,
+        ) {
+            Ok(scan) => scan,
+            Err(error) => {
+                // A Git failure is the one real error this module can hit: the pinned
+                // commit cannot be resolved, the delta cannot be attributed, or the
+                // committed blobs cannot be read. Nothing about the change is claimed.
+                let module = self.record_analysis_result(
+                    ModuleId::Tests.as_str(),
+                    ModuleStatus::Failed.as_str(),
+                    Some(&format!("the committed-tree reader failed: {error}")),
+                )?;
+                return Ok(NativeAnalysisRun {
+                    module,
+                    commit: head.to_owned(),
+                    scan: None,
+                    findings: Vec::new(),
+                });
+            }
+        };
+        // Every file this module reads is source, so the shared scan shape reports the same
+        // number twice and a zero in the other two.
+        let files_read = scan.test_files().len() + scan.production_readable().len();
+        let scan_report = |findings: usize, new_findings: usize| NativeScan {
+            files_read,
+            source_files: files_read,
+            config_files: 0,
+            artifact_files: 0,
+            findings,
+            new_findings,
+        };
+        if scan.reads_nothing() {
+            // D4: no test file and no production source file this build can read. That is
+            // a statement, not a failure, and no judgement is recorded.
+            let reason = scan.unsupported_reason();
+            let module = self.record_analysis_result(
+                ModuleId::Tests.as_str(),
+                ModuleStatus::Unsupported.as_str(),
+                Some(&reason),
+            )?;
+            return Ok(NativeAnalysisRun {
+                module,
+                commit: scan.commit().to_owned(),
+                scan: Some(scan_report(0, 0)),
+                findings: Vec::new(),
+            });
+        }
+        let mut findings = Vec::new();
+        let mut new_findings = 0;
+        let mut keys: Vec<String> = Vec::with_capacity(scan.gaps().len() + scan.deleted().len());
+        for gap in scan.gaps() {
+            let key = gap.deduplication_key();
+            keys.push(key.clone());
+            let existing =
+                finding_by_key(&self.connection, self.repository.id, &candidate.id, &key)?;
+            let created = existing.is_none();
+            if created {
+                let title = gap.title();
+                let detail = gap.detail(definition.version(), &scan.searched_statement(&gap.path));
+                let recorded = self.record_finding(&NewFinding {
+                    candidate: &candidate.id,
+                    deduplication_key: &key,
+                    state: "open",
+                    first_seen_commit: scan.commit(),
+                    evidence_fingerprint: "",
+                    title: &title,
+                    detail: &detail,
+                    symbols: &[],
+                })?;
+                // The fingerprint is the store's own, bound to the identifier it minted.
+                let fingerprint = finding_fingerprint(&recorded.id, recorded.revision, "open", &[]);
+                self.connection.execute(
+                    "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
+                    params![fingerprint, recorded.id],
+                )?;
+                new_findings += 1;
+            }
+            let (line_start, line_end) = gap.line_range();
+            findings.push(NativeFinding {
+                rule: native::tests::GAP_RULE.to_owned(),
+                path: gap.path.clone(),
+                line_start,
+                line_end,
+                identifier: gap.identifier(),
+                // A gap is a statement about what the change holds, not a proven defect:
+                // the detail says so and the finding stays proposed.
+                severity: "medium".to_owned(),
+                confidence: "low".to_owned(),
+                deduplication_key: key,
+                new: created,
+            });
+        }
+        for deleted in scan.deleted() {
+            let key = deleted.deduplication_key();
+            keys.push(key.clone());
+            let existing =
+                finding_by_key(&self.connection, self.repository.id, &candidate.id, &key)?;
+            let created = existing.is_none();
+            if created {
+                let title = deleted.title();
+                let detail = deleted.detail(definition.version());
+                let recorded = self.record_finding(&NewFinding {
+                    candidate: &candidate.id,
+                    deduplication_key: &key,
+                    state: "open",
+                    first_seen_commit: scan.commit(),
+                    evidence_fingerprint: "",
+                    title: &title,
+                    detail: &detail,
+                    symbols: &[],
+                })?;
+                let fingerprint = finding_fingerprint(&recorded.id, recorded.revision, "open", &[]);
+                self.connection.execute(
+                    "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
+                    params![fingerprint, recorded.id],
+                )?;
+                new_findings += 1;
+            }
+            findings.push(NativeFinding {
+                rule: native::tests::DELETED_RULE.to_owned(),
+                path: deleted.path.clone(),
+                line_start: deleted.line_start,
+                line_end: deleted.line_end,
+                identifier: if deleted.names.is_empty() {
+                    deleted.test.clone()
+                } else {
+                    deleted.names.join(", ")
+                },
+                severity: "medium".to_owned(),
+                confidence: "low".to_owned(),
+                deduplication_key: key,
+                new: created,
+            });
+        }
+        let outcome = if keys.is_empty() {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        };
+        let support = FailedSupport::re_found_scan(check, &keys);
+        let rests_on_finding = outcome != Outcome::Failed
+            || self.failure_rests_on_finding(&candidate.id, scan.commit(), support)?;
+        let mut judgements = Vec::new();
+        let mut reason = scan.summary(new_findings);
+        if !rests_on_finding {
+            reason.push_str(
+                "; every association this run reported is already recorded as a finding the \
+                 candidate no longer holds open, so this run judges nothing",
+            );
+        } else if outcome == Outcome::Passed && !scan.pass_establishable() {
+            // A pass states that no gap exists, so it needs a complete read of the change's
+            // production code. A run that could not read one of them judges nothing and
+            // says what stopped it (D1).
+            reason.push_str(&format!(
+                "; this run judges nothing, because {}",
+                scan.pass_blocker()
+            ));
+        } else {
+            reason.push_str(&format!("; judged the `{check}` check"));
+            judgements.push(ModuleJudgement {
+                check: check.to_owned(),
+                outcome,
+                // The evidence the check's own row names: the intended versus observed
+                // behaviour the association is read against.
+                evidence: vec!["intended-vs-observed".to_owned()],
+                reason: None,
+                missing: None,
+            });
+        }
+        let mut module = self.record_analysis_result(
+            ModuleId::Tests.as_str(),
             ModuleStatus::Completed.as_str(),
             Some(&reason),
         )?;

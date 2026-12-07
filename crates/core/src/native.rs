@@ -5,9 +5,9 @@
 //! module owns the lifecycle half of that — which modules exist, which one a person has
 //! to ask for, which version each one is, and what status a module reports — and the
 //! analysis the engine ships: the secrets module ([`secrets`]), the dependencies
-//! module ([`dependencies`]), the rules module ([`rules`]) and the documentation module
-//! ([`documentation`]). The tests module has no analyzer yet; nothing here writes the
-//! store.
+//! module ([`dependencies`]), the rules module ([`rules`]), the documentation module
+//! ([`documentation`]) and the tests module ([`tests`]), which associates the change's
+//! tests with its production code and executes nothing. Nothing here writes the store.
 //!
 //! Three rules are structural rather than conventional:
 //!
@@ -308,11 +308,11 @@ const DOCUMENTATION: ModuleDefinition = ModuleDefinition {
 
 const TESTS: ModuleDefinition = ModuleDefinition {
     id: ModuleId::Tests,
-    version: 1,
+    version: tests::RULE_SET_VERSION,
     enabled_by_default: false,
-    has_analyzer: false,
+    has_analyzer: true,
     checks: &["correctness/regression_tests"],
-    reads: &[],
+    reads: tests::READS,
 };
 
 /// Every native analysis module this build knows, in [`ModuleId::ALL`] order.
@@ -5117,7 +5117,7 @@ pub mod documentation {
     /// (`'"'` reads as a string opener), and a JavaScript `'` or `"` string written across a
     /// line. Each is a shape the module accepts as unread rather than parsing a whole
     /// grammar.
-    fn code_lines(lines: &[&str], language: Language) -> Vec<bool> {
+    pub(super) fn code_lines(lines: &[&str], language: Language) -> Vec<bool> {
         let mut state = Lex::Code;
         let mut code = Vec::with_capacity(lines.len());
         for line in lines {
@@ -5409,7 +5409,7 @@ pub mod documentation {
 
     /// Whether `text` names `name` where the name starts and ends at a character an
     /// identifier does not carry, so `item1` is not named by `item10`.
-    fn names(text: &str, name: &str) -> bool {
+    pub(super) fn names(text: &str, name: &str) -> bool {
         let identifier_character =
             |character: char| character.is_alphanumeric() || matches!(character, '_' | '$');
         let mut from = 0;
@@ -5705,5 +5705,1167 @@ pub mod documentation {
             snippet,
             cut,
         ))
+    }
+}
+
+/// The tests module of FR-15 (S9): the static associations between a change's tests and
+/// its production code.
+///
+/// **It executes nothing and infers nothing.** No project code, no test runner, no build
+/// tool and no shell command is started, and no test result is read from anywhere: the
+/// one entry point ([`tests::scan_change`]) reads the committed delta and committed
+/// blobs and returns. A static association says nothing about whether a test ran or
+/// passed, and neither does the absence of one; the module states that in every reason
+/// and in every finding it writes ([`tests::ASSOCIATION_NOTE`]).
+///
+/// **What a test file is** ([`tests::is_test_file`]): the repository's own path
+/// classifier calls it a test *and* the source classifier reads its extension. The
+/// classifier's rule is `tests/`, `test/`, `__tests__/`, `spec/` or `specs/` as a
+/// directory component, or a file name carrying `.test.`, `.spec.`, `_test.` or
+/// `_spec.`, so a Rust integration test under `tests/` and a TypeScript `*.test.ts` are
+/// both test files and `tests/fixtures/sample.json` is a fixture. A Rust source file
+/// that carries a `#[cfg(test)]` module is read as a test file too, because its tests
+/// live in it.
+///
+/// **What a declaration is** ([`tests::declarations_of`]): a line of code whose first
+/// token is a declaration keyword whose next identifier is the declared name. TypeScript
+/// and JavaScript read `function`, `class`, `const`, `let`, `var`, `interface`, `type`,
+/// `enum`, `namespace` and `module` (with `export`, `default`, `declare`, `abstract` and
+/// `async` as modifiers), and Rust reads `fn`, `struct`, `enum`, `trait`, `static`,
+/// `type`, `mod` and `union` (with `pub`, `unsafe`, `async`, `default`, `extern` and
+/// `const fn` as modifiers). A line that opens inside a comment, a string or a template
+/// literal is text, never a declaration ([`documentation::code_lines`]).
+///
+/// **What an association is** ([`tests::Association`]): a changed test file of the
+/// change and a changed production file of the change are associated when the test's
+/// committed text names a whole identifier the production file declares, or when the two
+/// sit beside each other by the naming convention `tests::beside` states. Names are
+/// matched as text, so an import, a call, a type reference and a mention in a comment
+/// all count the same; the module never claims which one it saw, and never claims the
+/// test covers the declaration.
+///
+/// **What it deliberately does not associate.** A dynamic import or a module path built
+/// at runtime associates only when some declared name appears literally in the test's
+/// text. Re-exports, generated tests and snapshot data are read as text like anything
+/// else. A test file the head commit carries but this build cannot read as UTF-8 text
+/// may name any declaration, so no gap is established while one exists and a pass is not
+/// established either. A production file whose declarations this build does not read (a
+/// language outside [`rules::Language`], a declaration shape the reader misses, a file
+/// of only statements) produces no gap, and the reason names it. A `#[cfg(all(test, …))]`
+/// attribute and a `#[test]` function in a file without `#[cfg(test)]` are not read as an
+/// inline test module.
+///
+/// **What it reports.** Two gaps can be established mechanically, and only these: a
+/// changed production file whose declarations no changed test file names and which no
+/// changed test sits beside ([`tests::GAP_RULE`]), and a changed test associated with a
+/// production file the change deletes ([`tests::DELETED_RULE`]). Each becomes one
+/// `proposed` finding and is what its check's failure rests on; the check is judged
+/// `passed` only when the module read every changed production file it covers and found
+/// no gap, and never otherwise (D1).
+pub mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use crate::Error;
+    use crate::git::{DeltaChange, read_commit_delta, read_committed_files};
+    use crate::native::ModuleRead;
+    use crate::native::documentation::{code_lines, names};
+    use crate::native::rules::{Language, UncoveredSource, language_name};
+    use crate::paths::{PathKind, TEST_DIRECTORIES, TEST_NAMES, is_source_code, path_kinds};
+
+    /// The version of this module's rule set.
+    ///
+    /// It is the module's own version ([`super::ModuleDefinition::version`]) and covers
+    /// everything that decides a judgement: the test-file rule, the languages and shapes
+    /// its declaration reader accepts, the named and co-located association rules, the
+    /// inline `#[cfg(test)]` rule, what a gap is, and the finding's wording. It moved to
+    /// two when the analyzer shipped: version one is the build that shipped no analyzer
+    /// at all, so a result or a unit recorded under it describes nothing this build
+    /// reads, and D7 makes that `stale` rather than current.
+    pub const RULE_SET_VERSION: u32 = 2;
+
+    /// The classes of file this module reads, declared once for the registry.
+    ///
+    /// A test file is source and a production file is source, so source is the one class
+    /// a judgement depends on: a source file the change moves after the judged commit
+    /// stales the unit and the module ([`ModuleRead`] states the mechanism).
+    pub const READS: &[ModuleRead] = &[ModuleRead::Source];
+
+    /// The statement every reason and every finding makes about what an association is
+    /// worth.
+    ///
+    /// S9 forbids inferring from test source that a test passed; this is the module's own
+    /// words for that boundary, and it is stated beside every association it claims and
+    /// every gap it reports.
+    pub const ASSOCIATION_NOTE: &str = "a static association says nothing about whether a \
+        test ran or passed: this module executes no project code and reads no test result";
+
+    /// The stable identifier the finding a changed production file with no associated
+    /// changed test names.
+    pub const GAP_RULE: &str = "tests/unassociated_production_change";
+
+    /// The stable identifier the finding a changed test associated with a deleted
+    /// production file names.
+    pub const DELETED_RULE: &str = "tests/associated_production_deleted";
+
+    /// How many associations one reason lists.
+    ///
+    /// A change names a few tests and a few production files; thirty-two is what a reader
+    /// follows without losing the thread of the judgement. An association past it is
+    /// counted in the reason instead of named, because the budget bounds what the reason
+    /// states, never what the run established.
+    pub const MAX_ASSOCIATIONS_LISTED: usize = 32;
+
+    /// The declaration keywords a JavaScript or TypeScript line may open with.
+    const SCRIPT_DECLARATIONS: &[&str] = &[
+        "function",
+        "class",
+        "const",
+        "let",
+        "var",
+        "interface",
+        "type",
+        "enum",
+        "namespace",
+        "module",
+    ];
+
+    /// The words that may stand between `export` and a script declaration keyword.
+    const SCRIPT_MODIFIERS: &[&str] = &["default", "declare", "abstract", "async"];
+
+    /// The declaration keywords a Rust line may carry after its modifiers.
+    const RUST_DECLARATIONS: &[&str] = &[
+        "fn", "struct", "enum", "trait", "static", "type", "mod", "union",
+    ];
+
+    /// One name one production file declares, and the line it declares it on.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Declaration {
+        /// The declared name, with a Rust raw-identifier prefix removed.
+        pub name: String,
+        /// Repository-relative path of the declaring file.
+        pub path: String,
+        /// The declaration line, 1-based.
+        pub line_start: usize,
+        /// The declaration's last line. The name is stated on its first line, so this is
+        /// that line.
+        pub line_end: usize,
+    }
+
+    /// How one tested production file and one changed test are associated.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum AssociationRule {
+        /// The test's text names a whole identifier the production file declares.
+        Named,
+        /// The test sits beside the production file by the naming convention
+        /// [`beside`] states, which includes a file that carries its own test module.
+        Beside,
+    }
+
+    impl AssociationRule {
+        /// The stable name a reason and a finding use.
+        pub const fn name(self) -> &'static str {
+            match self {
+                AssociationRule::Named => "named",
+                AssociationRule::Beside => "beside",
+            }
+        }
+    }
+
+    /// One static association between a changed production file and a changed test file.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Association {
+        /// Repository-relative path of the changed production file.
+        pub production: String,
+        /// Repository-relative path of the changed test file.
+        pub test: String,
+        /// Which rule associated the two.
+        pub rule: AssociationRule,
+        /// The declarations the test names, empty for a co-located association.
+        pub names: Vec<String>,
+    }
+
+    impl Association {
+        /// The statement this association makes, in the words the reason uses.
+        pub fn statement(&self) -> String {
+            if self.production == self.test {
+                return format!(
+                    "`{}` carries its own test module, so the changed test is the file itself",
+                    self.production
+                );
+            }
+            match self.rule {
+                AssociationRule::Named => format!(
+                    "`{}` is named by `{}` ({})",
+                    self.production,
+                    self.test,
+                    self.names
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                AssociationRule::Beside => format!(
+                    "`{}` has the changed test file `{}` beside it by the naming convention",
+                    self.production, self.test
+                ),
+            }
+        }
+    }
+
+    /// One changed production file whose declarations no changed test is associated with.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Gap {
+        /// Repository-relative path of the changed production file.
+        pub path: String,
+        /// The declarations the module read in it, in line order.
+        pub declarations: Vec<Declaration>,
+    }
+
+    impl Gap {
+        /// The key the store deduplicates this gap's finding by within one candidate.
+        ///
+        /// It binds the module and the production path, so a rescan at the same commit
+        /// names the same finding and a rescan at a later commit that holds the same gap
+        /// names it too instead of writing a second row. It opens with
+        /// [`super::native_key_prefix`], which is what attributes the finding to this
+        /// module.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}unassociated:{}",
+                super::native_key_prefix(super::ModuleId::Tests),
+                self.path
+            )
+        }
+
+        /// The short title a report shows: the rule and the production path.
+        pub fn title(&self) -> String {
+            format!("{GAP_RULE}: {}", self.path)
+        }
+
+        /// The declaration names the module read, as the finding identifies the gap.
+        pub fn identifier(&self) -> String {
+            self.declarations
+                .iter()
+                .map(|declaration| declaration.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+
+        /// The range of the declarations this gap reports, first to last.
+        pub fn line_range(&self) -> (usize, usize) {
+            match (self.declarations.first(), self.declarations.last()) {
+                (Some(first), Some(last)) => (first.line_start, last.line_end),
+                _ => (1, 1),
+            }
+        }
+
+        /// The stored detail for one gap.
+        ///
+        /// It states what the scan established and nothing more: the production file, the
+        /// declarations it read there, what it searched, and a standing note that an
+        /// absence of an association is not proof the change is wrong (D2, S9).
+        pub fn detail(&self, module_version: u32, searched: &str) -> String {
+            format!(
+                "origin: native\n\
+                 module: tests version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 rule: {GAP_RULE}\n\
+                 path: {}\n\
+                 declarations: {}\n\
+                 searched: {searched}\n\
+                 associated test: none\n\
+                 note: a static association says nothing about whether a test ran or passed; \
+                 no changed test naming any of these declarations is not proof that the \
+                 change is wrong",
+                self.path,
+                self.declarations
+                    .iter()
+                    .map(|declaration| format!(
+                        "{} at {}-{}",
+                        declaration.name, declaration.line_start, declaration.line_end
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+    }
+
+    /// One changed test associated with a production file the change deletes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DeletedAssociation {
+        /// Repository-relative path of the changed test file.
+        pub test: String,
+        /// Repository-relative path of the production file the change deletes.
+        pub path: String,
+        /// Which rule associated the two.
+        pub rule: AssociationRule,
+        /// The base-commit declarations the test names, empty for a co-located
+        /// association.
+        pub names: Vec<String>,
+        /// First line of the association in the base version of the deleted file.
+        pub line_start: usize,
+        /// Last line of the association in the base version of the deleted file.
+        pub line_end: usize,
+    }
+
+    impl DeletedAssociation {
+        /// The key the store deduplicates this association's finding by.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}deleted:{}:{}",
+                super::native_key_prefix(super::ModuleId::Tests),
+                self.path,
+                self.test
+            )
+        }
+
+        /// The short title a report shows.
+        pub fn title(&self) -> String {
+            format!("{DELETED_RULE}: {} ({})", self.path, self.test)
+        }
+
+        /// The statement this association makes, in the words the reason uses.
+        pub fn statement(&self) -> String {
+            match self.rule {
+                AssociationRule::Named => format!(
+                    "`{}` names {} declared at `{}`, which the change deletes",
+                    self.test,
+                    self.names.join(", "),
+                    self.path
+                ),
+                AssociationRule::Beside => format!(
+                    "`{}` sits beside `{}`, which the change deletes",
+                    self.test, self.path
+                ),
+            }
+        }
+
+        /// The stored detail for one deleted-production association.
+        pub fn detail(&self, module_version: u32) -> String {
+            let declarations = if self.names.is_empty() {
+                "declarations: none named; the association is the naming convention".to_owned()
+            } else {
+                format!("declarations: {}", self.names.join(", "))
+            };
+            format!(
+                "origin: native\n\
+                 module: tests version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 rule: {DELETED_RULE}\n\
+                 path: {}\n\
+                 test: {}\n\
+                 association: {}\n\
+                 {declarations}\n\
+                 lines: {}-{} at the base commit, which the head commit no longer carries\n\
+                 note: a static association says nothing about whether a test ran or passed; \
+                 the deletion and the test were read as committed text, and nothing was \
+                 executed",
+                self.path,
+                self.test,
+                self.rule.name(),
+                self.line_start,
+                self.line_end,
+            )
+        }
+    }
+
+    /// What one committed change holds for the tests module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TestsScan {
+        commit: String,
+        base: String,
+        files: usize,
+        test_files: Vec<String>,
+        test_unreadable: Vec<String>,
+        production_files: Vec<String>,
+        production_readable: Vec<String>,
+        production_unreadable: Vec<String>,
+        uncovered: Vec<UncoveredSource>,
+        undeclared: Vec<String>,
+        deleted_files: Vec<String>,
+        deleted_unreadable: Vec<String>,
+        deleted_uncovered: Vec<UncoveredSource>,
+        other: BTreeMap<String, usize>,
+        associations: Vec<Association>,
+        gaps: Vec<Gap>,
+        deleted: Vec<DeletedAssociation>,
+    }
+
+    impl TestsScan {
+        /// The full object id of the head commit the scan read.
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        /// The full object id of the base commit the change was read against.
+        pub fn base(&self) -> &str {
+            &self.base
+        }
+
+        /// How many files the committed change holds.
+        pub fn files(&self) -> usize {
+            self.files
+        }
+
+        /// The changed test files the scan read, in path order.
+        pub fn test_files(&self) -> &[String] {
+            &self.test_files
+        }
+
+        /// The changed test files the head commit carries no readable text for.
+        pub fn test_unreadable(&self) -> &[String] {
+            &self.test_unreadable
+        }
+
+        /// Every changed production source path the change holds, in path order.
+        pub fn production_files(&self) -> &[String] {
+            &self.production_files
+        }
+
+        /// The changed production files the scan read, in path order.
+        pub fn production_readable(&self) -> &[String] {
+            &self.production_readable
+        }
+
+        /// The changed production files the head commit carries no readable text for.
+        pub fn production_unreadable(&self) -> &[String] {
+            &self.production_unreadable
+        }
+
+        /// The changed production files in a language this build reads no declarations
+        /// in.
+        pub fn uncovered(&self) -> &[UncoveredSource] {
+            &self.uncovered
+        }
+
+        /// The changed production files the scan read but found no declaration in.
+        pub fn undeclared(&self) -> &[String] {
+            &self.undeclared
+        }
+
+        /// The production source files the change deletes, in path order.
+        pub fn deleted_files(&self) -> &[String] {
+            &self.deleted_files
+        }
+
+        /// The associations the scan established, in production and test path order.
+        pub fn associations(&self) -> &[Association] {
+            &self.associations
+        }
+
+        /// The gaps the scan established, in path order.
+        pub fn gaps(&self) -> &[Gap] {
+            &self.gaps
+        }
+
+        /// The deleted-production associations the scan established.
+        pub fn deleted(&self) -> &[DeletedAssociation] {
+            &self.deleted
+        }
+
+        /// Whether the change holds no test file and no production file this build can
+        /// read, so there is nothing to associate.
+        pub fn reads_nothing(&self) -> bool {
+            self.test_files.is_empty() && self.production_readable.is_empty()
+        }
+
+        /// Whether a `passed` judgement rests on a complete read of the change's
+        /// production code.
+        ///
+        /// A pass is a claim that no gap exists, so it needs every changed production file
+        /// the classifier calls source to be read: a file this build cannot read, a
+        /// language it reads no declarations in, a file whose declarations it did not find
+        /// and a changed test it could not read (which may name any declaration) each mean
+        /// the run establishes nothing about gaps. When this is false the run records no
+        /// judgement at all, and [`Self::pass_blocker`] says what stopped it (D1).
+        pub fn pass_establishable(&self) -> bool {
+            !self.production_readable.is_empty()
+                && self.production_unreadable.is_empty()
+                && self.uncovered.is_empty()
+                && self.undeclared.is_empty()
+                && self.test_unreadable.is_empty()
+        }
+
+        /// Why a `passed` judgement is not established by this run.
+        pub fn pass_blocker(&self) -> String {
+            let mut blocked = Vec::new();
+            if self.production_files.is_empty() {
+                blocked.push("the change holds no changed production source file".to_owned());
+            }
+            if !self.test_unreadable.is_empty() {
+                blocked.push(format!(
+                    "{} changed test file(s) carry no readable text at the head commit and may \
+                     name any declaration: {}",
+                    self.test_unreadable.len(),
+                    self.test_unreadable.join(", "),
+                ));
+            }
+            if !self.production_unreadable.is_empty() {
+                blocked.push(format!(
+                    "{} changed production file(s) carry no readable text at the head commit: {}",
+                    self.production_unreadable.len(),
+                    self.production_unreadable.join(", "),
+                ));
+            }
+            if !self.uncovered.is_empty() {
+                blocked.push(format!(
+                    "{} changed production file(s) are in a language this build reads no \
+                     declarations in: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !self.undeclared.is_empty() {
+                blocked.push(format!(
+                    "{} changed production file(s) declare nothing this build reads: {}",
+                    self.undeclared.len(),
+                    self.undeclared.join(", "),
+                ));
+            }
+            blocked.join("; ")
+        }
+
+        /// The statement one gap's finding makes about what the scan searched.
+        pub fn searched_statement(&self, production: &str) -> String {
+            let tests = if self.test_files.is_empty() {
+                "no changed test file".to_owned()
+            } else {
+                format!(
+                    "{} changed test file(s) ({})",
+                    self.test_files.len(),
+                    self.test_files.join(", "),
+                )
+            };
+            format!(
+                "{tests} of the change at the head commit for each declaration name, and a \
+                 test file beside `{production}` by the naming convention this module reads: \
+                 a marker name (`*.test.*`, `*.spec.*`, `*_test.*`, `*_spec.*`) in the same \
+                 directory, a test directory removed, or `src/` in place of a `tests/` \
+                 directory"
+            )
+        }
+
+        /// The reason a completed run states: what it read, each association, each gap and
+        /// each shape it could not read.
+        pub fn summary(&self, new_findings: usize) -> String {
+            let mut summary = format!(
+                "read {} changed test file(s) and {} changed production source file(s) of a \
+                 change holding {} file(s): {} association(s), {} gap finding(s) ({new_findings} \
+                 new), {} deleted-production association(s); {ASSOCIATION_NOTE}",
+                self.test_files.len(),
+                self.production_readable.len(),
+                self.files,
+                self.associations.len(),
+                self.gaps.len(),
+                self.deleted.len(),
+            );
+            for association in self.associations.iter().take(MAX_ASSOCIATIONS_LISTED) {
+                summary.push_str("; ");
+                summary.push_str(&association.statement());
+            }
+            if self.associations.len() > MAX_ASSOCIATIONS_LISTED {
+                summary.push_str(&format!(
+                    "; {} further association(s) left unlisted after the \
+                     {MAX_ASSOCIATIONS_LISTED}-association budget",
+                    self.associations.len() - MAX_ASSOCIATIONS_LISTED,
+                ));
+            }
+            for gap in &self.gaps {
+                summary.push_str("; ");
+                summary.push_str(&format!(
+                    "`{}` has no changed test that names any declaration it declares ({})",
+                    gap.path,
+                    gap.identifier(),
+                ));
+            }
+            for deleted in &self.deleted {
+                summary.push_str("; ");
+                summary.push_str(&deleted.statement());
+            }
+            if !self.test_unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed test file(s) carry no readable text at the head commit: {}",
+                    self.test_unreadable.len(),
+                    self.test_unreadable.join(", "),
+                ));
+            }
+            if !self.production_unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed production file(s) carry no readable text at the head \
+                     commit: {}",
+                    self.production_unreadable.len(),
+                    self.production_unreadable.join(", "),
+                ));
+            }
+            if !self.uncovered.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed production file(s) are in a language this build reads no \
+                     declarations in: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !self.undeclared.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed production file(s) declare nothing this build reads: {}",
+                    self.undeclared.len(),
+                    self.undeclared.join(", "),
+                ));
+            }
+            if !self.deleted_files.is_empty() {
+                summary.push_str(&format!(
+                    "; the change deletes {} production source file(s): {}",
+                    self.deleted_files.len(),
+                    self.deleted_files.join(", "),
+                ));
+            }
+            if !self.deleted_unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} production file(s) the change deletes carry no readable text at the \
+                     base commit: {}",
+                    self.deleted_unreadable.len(),
+                    self.deleted_unreadable.join(", "),
+                ));
+            }
+            if !self.deleted_uncovered.is_empty() {
+                summary.push_str(&format!(
+                    "; {} production file(s) the change deletes are in a language this build \
+                     reads no declarations in: {}",
+                    self.deleted_uncovered.len(),
+                    self.deleted_uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            summary
+        }
+
+        /// The reason an `unsupported` run states: why the change holds nothing this
+        /// module can associate, the classes it reads, and what the change did hold.
+        pub fn unsupported_reason(&self) -> String {
+            let classes = "the classes it reads are source: a changed test file by the path \
+                 convention (`tests/`, `test/`, `__tests__/`, `spec/` or `specs/` as a \
+                 directory component, or a `*.test.*`, `*.spec.*`, `*_test.*` or `*_spec.*` \
+                 name over a source file) and every other source file as production code";
+            let mut gaps = Vec::new();
+            if !self.test_unreadable.is_empty() {
+                gaps.push(format!(
+                    "{} changed test file(s) carry no readable text at the head commit: {}",
+                    self.test_unreadable.len(),
+                    self.test_unreadable.join(", "),
+                ));
+            }
+            if !self.production_unreadable.is_empty() {
+                gaps.push(format!(
+                    "{} changed production file(s) carry no readable text at the head commit: {}",
+                    self.production_unreadable.len(),
+                    self.production_unreadable.join(", "),
+                ));
+            }
+            if !self.uncovered.is_empty() {
+                gaps.push(format!(
+                    "{} changed production file(s) are in a language this build reads no \
+                     declarations in: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !self.deleted_files.is_empty() {
+                gaps.push(format!(
+                    "the change deletes {} production source file(s) at the head commit ({}), \
+                     and a deleted production file is associated only with a changed test",
+                    self.deleted_files.len(),
+                    self.deleted_files.join(", "),
+                ));
+            }
+            let other = if self.other.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; the change's other changed files are {}",
+                    self.other
+                        .iter()
+                        .map(|(kind, count)| format!("{kind} {count}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            };
+            if gaps.is_empty() {
+                format!(
+                    "the change holds no changed test file and no changed production source \
+                     file: {classes}{other}; {ASSOCIATION_NOTE}"
+                )
+            } else {
+                format!(
+                    "the change holds nothing this module can associate: {}; {classes}{other}; \
+                     {ASSOCIATION_NOTE}",
+                    gaps.join("; "),
+                )
+            }
+        }
+    }
+
+    /// Whether `path` is a test file by the repository's own conventions.
+    ///
+    /// The rule is two classifiers agreeing: [`path_kinds`] calls the path a test (a
+    /// `tests/`, `test/`, `__tests__/`, `spec/` or `specs/` directory component, or a name
+    /// carrying `.test.`, `.spec.`, `_test.` or `_spec.`) and [`is_source_code`] reads its
+    /// extension as source. A fixture under `tests/fixtures/` and a document named
+    /// `guide.test.md` are therefore not tests, and a Rust integration test file under
+    /// `tests/` is.
+    pub fn is_test_file(path: &str) -> bool {
+        is_source_code(path) && path_kinds(path).contains(&PathKind::Test)
+    }
+
+    /// The declarations `text` makes in `path`, in line order.
+    ///
+    /// Only a line that begins in code is read ([`code_lines`] states what that means), so
+    /// a declaration shape inside a comment, a string or a template literal is text. What
+    /// counts as a declaration is the module's own rule, stated in [`super::tests`].
+    pub fn declarations_of(path: &str, language: Language, text: &str) -> Vec<Declaration> {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let code = code_lines(&lines, language);
+        let mut declarations = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if !code[index] {
+                continue;
+            }
+            let Some(name) = declared_name(line, language) else {
+                continue;
+            };
+            let number = index + 1;
+            declarations.push(Declaration {
+                name,
+                path: path.to_owned(),
+                line_start: number,
+                line_end: number,
+            });
+        }
+        declarations
+    }
+
+    /// Whether `test` sits beside `production` by the naming convention the module reads.
+    ///
+    /// The convention is four shapes, all stated in the module's documentation:
+    ///
+    /// - the same file, which is how a file that carries its own test module is beside
+    ///   itself;
+    /// - a marker name in the same directory: `render.test.ts`, `render.spec.ts`,
+    ///   `render_test.rs` and `render_spec.ts` are beside `render.ts` and `render.rs`;
+    /// - a test directory removed: `src/__tests__/render.ts` is beside `src/render.ts`;
+    /// - `src/` in place of a test directory: `crates/x/tests/render.rs` is beside
+    ///   `crates/x/src/render.rs`.
+    ///
+    /// Nothing else associates two paths, so a test with no convention relating it to the
+    /// file is associated only when it names a declaration.
+    pub fn beside(production: &str, test: &str) -> bool {
+        if production == test {
+            return true;
+        }
+        beside_candidates(test)
+            .iter()
+            .any(|candidate| candidate == production)
+    }
+
+    /// The production paths one test path can sit beside, by [`beside`]'s convention.
+    fn beside_candidates(test: &str) -> Vec<String> {
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        push_candidate(&mut candidates, test);
+        let segments: Vec<&str> = test.split('/').collect();
+        let lowered: Vec<String> = segments
+            .iter()
+            .map(|segment| segment.to_ascii_lowercase())
+            .collect();
+        if let Some(index) = lowered
+            .iter()
+            .position(|segment| TEST_DIRECTORIES.contains(&segment.as_str()))
+        {
+            let mut rest: Vec<&str> = segments.clone();
+            rest.remove(index);
+            push_candidate(&mut candidates, &rest.join("/"));
+            // A test directory mirrors a source root, so the file is also beside its
+            // `src/` counterpart at the directory the test directory was removed from.
+            let mut mirrored = rest;
+            mirrored.insert(index.min(mirrored.len()), "src");
+            push_candidate(&mut candidates, &mirrored.join("/"));
+        }
+        candidates.remove(test);
+        candidates.into_iter().collect()
+    }
+
+    /// Add one path to `candidates`, with the test marker removed when it carries one.
+    fn push_candidate(candidates: &mut BTreeSet<String>, path: &str) {
+        candidates.insert(path.to_owned());
+        if let Some(stripped) = strip_test_marker(path) {
+            candidates.insert(stripped);
+        }
+    }
+
+    /// The path with one test marker removed from its file name, or `None` when it carries
+    /// none.
+    fn strip_test_marker(path: &str) -> Option<String> {
+        let (directory, name) = match path.rsplit_once('/') {
+            Some((directory, name)) => (Some(directory), name),
+            None => (None, path),
+        };
+        for marker in TEST_NAMES {
+            let Some((stem, rest)) = name.split_once(marker) else {
+                continue;
+            };
+            if stem.is_empty() || rest.is_empty() {
+                continue;
+            }
+            let replaced = format!("{stem}.{rest}");
+            return Some(match directory {
+                Some(directory) => format!("{directory}/{replaced}"),
+                None => replaced,
+            });
+        }
+        None
+    }
+
+    /// Whether a Rust file carries a `#[cfg(test)]` module.
+    ///
+    /// Only the attribute exactly spelled `#[cfg(test)]` is read, on a line that begins in
+    /// code: `#[cfg(all(test, feature = "x"))]`, `#[cfg(test)]` inside a comment and a file
+    /// whose tests carry only `#[test]` are not read as one.
+    fn carries_inline_tests(text: &str) -> bool {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let code = code_lines(&lines, Language::Rust);
+        lines
+            .iter()
+            .enumerate()
+            .any(|(index, line)| code[index] && line.trim_start().starts_with("#[cfg(test)]"))
+    }
+
+    /// The name one line declares, or `None` when it declares none.
+    fn declared_name(line: &str, language: Language) -> Option<String> {
+        match language {
+            Language::TypeScript | Language::JavaScript => script_name(line),
+            Language::Rust => rust_name(line),
+        }
+    }
+
+    /// The name a JavaScript or TypeScript declaration line states.
+    fn script_name(line: &str) -> Option<String> {
+        let mut tokens = line.split_whitespace();
+        let mut token = tokens.next()?;
+        if token == "export" {
+            token = tokens.next()?;
+        }
+        while SCRIPT_MODIFIERS.contains(&token) {
+            token = tokens.next()?;
+        }
+        // `function*` declares a generator, and the star is not part of the keyword.
+        if !SCRIPT_DECLARATIONS.contains(&token.trim_end_matches('*')) {
+            return None;
+        }
+        let name = identifier(tokens.next()?);
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The name a Rust declaration line states.
+    ///
+    /// `pub` is a modifier, so `pub fn add` and `fn add` both declare `add`; `pub(crate)`,
+    /// `pub(super)` and `pub(in ...)` do not begin `pub ` and are therefore not read, and
+    /// `impl`, `use` and `macro_rules!` declare no name this rule reads.
+    fn rust_name(line: &str) -> Option<String> {
+        let mut tokens = line.split_whitespace();
+        let mut token = tokens.next()?;
+        loop {
+            match token {
+                "pub" | "unsafe" | "async" | "default" => token = tokens.next()?,
+                "extern" => {
+                    token = tokens.next()?;
+                    // An ABI string sits between `extern` and `fn`.
+                    if token.starts_with('"') {
+                        token = tokens.next()?;
+                    }
+                }
+                "const" => {
+                    let next = tokens.next()?;
+                    let name = if next == "fn" {
+                        identifier(tokens.next()?)
+                    } else {
+                        identifier(next)
+                    };
+                    return (!name.is_empty()).then_some(name);
+                }
+                _ if RUST_DECLARATIONS.contains(&token) => {
+                    let name = identifier(tokens.next()?);
+                    return (!name.is_empty()).then_some(name);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The identifier one token begins, with a Rust raw-identifier prefix removed.
+    fn identifier(token: &str) -> String {
+        let token = token.strip_prefix("r#").unwrap_or(token);
+        token
+            .chars()
+            .take_while(|character| character.is_alphanumeric() || matches!(character, '_' | '$'))
+            .collect()
+    }
+
+    /// The path kinds one changed file the module does not read shows, for the reason an
+    /// `unsupported` run states.
+    fn kind_names(path: &str) -> String {
+        let kinds: Vec<&str> = path_kinds(path).iter().map(|kind| kind.name()).collect();
+        if kinds.is_empty() {
+            "unclassified".to_owned()
+        } else {
+            kinds.join("+")
+        }
+    }
+
+    /// Read the changed tests and changed production files of one committed change, and
+    /// associate them statically, at the pinned commit.
+    ///
+    /// The change is the committed delta of `base..head` -- never worktree state -- and
+    /// the text comes from [`read_committed_files`], the committed-tree reader. Nothing is
+    /// executed and no test result is read (S9, D6): a file the head commit does not carry
+    /// as UTF-8 text is named rather than failed on (D4), and a Git failure is the one real
+    /// error.
+    pub fn scan_change(repo: &Path, base: &str, head: &str) -> Result<TestsScan, Error> {
+        let delta = read_commit_delta(repo, base, head)?;
+        let mut test_paths: Vec<String> = Vec::new();
+        let mut production_paths: Vec<String> = Vec::new();
+        let mut deleted_production: Vec<String> = Vec::new();
+        let mut other: BTreeMap<String, usize> = BTreeMap::new();
+        for file in delta.files() {
+            let path = file.path();
+            if matches!(file.change(), DeltaChange::Deleted) {
+                if is_source_code(path) && !is_test_file(path) {
+                    deleted_production.push(path.to_owned());
+                }
+                continue;
+            }
+            if is_test_file(path) {
+                test_paths.push(path.to_owned());
+            } else if is_source_code(path) {
+                production_paths.push(path.to_owned());
+            } else {
+                *other.entry(kind_names(path)).or_insert(0) += 1;
+            }
+        }
+        let mut reading: Vec<String> = test_paths
+            .iter()
+            .chain(production_paths.iter())
+            .cloned()
+            .collect();
+        reading.sort();
+        reading.dedup();
+        let committed = read_committed_files(repo, delta.head(), &reading)?;
+        let deleted_base = if deleted_production.is_empty() {
+            None
+        } else {
+            Some(read_committed_files(
+                repo,
+                delta.base(),
+                &deleted_production,
+            )?)
+        };
+
+        let mut test_files = Vec::new();
+        let mut test_unreadable = Vec::new();
+        for path in test_paths {
+            if committed.files().contains_key(&path) {
+                test_files.push(path);
+            } else {
+                test_unreadable.push(path);
+            }
+        }
+        let mut production_readable = Vec::new();
+        let mut production_unreadable = Vec::new();
+        let mut uncovered = Vec::new();
+        let mut undeclared = Vec::new();
+        let mut declarations: BTreeMap<String, Vec<Declaration>> = BTreeMap::new();
+        for path in &production_paths {
+            let Some(text) = committed.files().get(path) else {
+                production_unreadable.push(path.clone());
+                continue;
+            };
+            let Some(language) = Language::of_path(path) else {
+                uncovered.push(UncoveredSource {
+                    path: path.clone(),
+                    language: language_name(path).to_owned(),
+                });
+                continue;
+            };
+            production_readable.push(path.clone());
+            let found = declarations_of(path, language, text);
+            if found.is_empty() {
+                undeclared.push(path.clone());
+            } else {
+                declarations.insert(path.clone(), found);
+            }
+            // A Rust file that carries its own test module holds its tests in itself, so
+            // it is read as a test file too.
+            if language == Language::Rust && carries_inline_tests(text) {
+                test_files.push(path.clone());
+            }
+        }
+        test_files.sort();
+        test_files.dedup();
+
+        let mut associations = Vec::new();
+        for production in &production_readable {
+            let Some(found) = declarations.get(production) else {
+                continue;
+            };
+            for test in &test_files {
+                let named: Vec<String> = if production == test {
+                    Vec::new()
+                } else {
+                    match committed.files().get(test) {
+                        Some(text) => found
+                            .iter()
+                            .filter(|declaration| names(text, &declaration.name))
+                            .map(|declaration| declaration.name.clone())
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                };
+                let beside = beside(production, test);
+                if named.is_empty() && !beside {
+                    continue;
+                }
+                associations.push(Association {
+                    production: production.clone(),
+                    test: test.clone(),
+                    rule: if named.is_empty() {
+                        AssociationRule::Beside
+                    } else {
+                        AssociationRule::Named
+                    },
+                    names: named,
+                });
+            }
+        }
+        associations.sort_by(|left, right| {
+            left.production
+                .cmp(&right.production)
+                .then(left.test.cmp(&right.test))
+        });
+
+        let mut gaps = Vec::new();
+        if test_unreadable.is_empty() {
+            for production in &production_readable {
+                let Some(found) = declarations.get(production) else {
+                    continue;
+                };
+                if associations
+                    .iter()
+                    .any(|association| association.production == *production)
+                {
+                    continue;
+                }
+                gaps.push(Gap {
+                    path: production.clone(),
+                    declarations: found.clone(),
+                });
+            }
+        }
+        gaps.sort_by(|left, right| left.path.cmp(&right.path));
+
+        let mut deleted = Vec::new();
+        let mut deleted_unreadable = Vec::new();
+        let mut deleted_uncovered = Vec::new();
+        if let Some(base_texts) = &deleted_base {
+            for path in &deleted_production {
+                let Some(text) = base_texts.files().get(path) else {
+                    deleted_unreadable.push(path.clone());
+                    continue;
+                };
+                let Some(language) = Language::of_path(path) else {
+                    deleted_uncovered.push(UncoveredSource {
+                        path: path.clone(),
+                        language: language_name(path).to_owned(),
+                    });
+                    continue;
+                };
+                let found = declarations_of(path, language, text);
+                for test in &test_files {
+                    let Some(test_text) = committed.files().get(test) else {
+                        continue;
+                    };
+                    let named: Vec<String> = found
+                        .iter()
+                        .filter(|declaration| names(test_text, &declaration.name))
+                        .map(|declaration| declaration.name.clone())
+                        .collect();
+                    let beside = beside(path, test);
+                    if named.is_empty() && !beside {
+                        continue;
+                    }
+                    let named_declarations: Vec<&Declaration> = found
+                        .iter()
+                        .filter(|declaration| named.contains(&declaration.name))
+                        .collect();
+                    let (line_start, line_end) =
+                        match (named_declarations.first(), named_declarations.last()) {
+                            (Some(first), Some(last)) => (first.line_start, last.line_end),
+                            _ => (1, text.lines().count().max(1)),
+                        };
+                    deleted.push(DeletedAssociation {
+                        test: test.clone(),
+                        path: path.clone(),
+                        rule: if named.is_empty() {
+                            AssociationRule::Beside
+                        } else {
+                            AssociationRule::Named
+                        },
+                        names: named,
+                        line_start,
+                        line_end,
+                    });
+                }
+            }
+        }
+        deleted.sort_by(|left, right| left.path.cmp(&right.path).then(left.test.cmp(&right.test)));
+        production_paths.sort();
+
+        Ok(TestsScan {
+            commit: delta.head().to_owned(),
+            base: delta.base().to_owned(),
+            files: delta.files().len(),
+            test_files,
+            test_unreadable,
+            production_files: production_paths,
+            production_readable,
+            production_unreadable,
+            uncovered,
+            undeclared,
+            deleted_files: deleted_production.clone(),
+            deleted_unreadable,
+            deleted_uncovered,
+            other,
+            associations,
+            gaps,
+            deleted,
+        })
     }
 }

@@ -330,17 +330,27 @@ fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
         "every row the schema-fifteen store held survives the upgrade"
     );
 
-    let defaults: Vec<(String, i64, i64)> = MODULES
+    // The migration registers every module at the D5 defaults and seeds the version each
+    // module declared when schema sixteen was written. The tests module's analyzer shipped
+    // after that, so its row carries version one while this build declares two: the move
+    // is what the store reports (D7), and because the module is opted out by default the
+    // status it reports first is `skipped`. Every other module's seeded version is the one
+    // this build declares, or was moved by the migration that added the network column.
+    let mut expected: Vec<(String, i64, i64)> = MODULES
         .iter()
         .map(|definition| {
+            let seeded = if definition.id() == ModuleId::Tests {
+                1
+            } else {
+                i64::from(definition.version())
+            };
             (
                 definition.id().as_str().to_owned(),
                 i64::from(definition.enabled_by_default()),
-                i64::from(definition.version()),
+                seeded,
             )
         })
         .collect();
-    let mut expected = defaults;
     expected.sort();
     assert_eq!(
         registry_rows(&path),
@@ -6700,4 +6710,625 @@ fn the_network_opt_in_is_recorded_only_for_the_documentation_module() {
         .set_documentation_network(true)
         .expect("repeat the opt-in");
     assert!(!repeating.changed, "repeating a decision writes nothing");
+}
+
+// ---------------------------------------------------------------------------
+// The tests module: S9 and D6 — the static association, the gap it establishes,
+// and the run that executes nothing.
+// ---------------------------------------------------------------------------
+
+use reviewgraph_core::native::tests::{ASSOCIATION_NOTE, DELETED_RULE, GAP_RULE};
+
+/// The one check the tests module judges.
+const REGRESSION_TESTS: &str = "correctness/regression_tests";
+
+/// Enable the tests module, which D5 leaves opted out.
+fn enable_tests(database: &mut Database) {
+    database
+        .set_module_enabled("tests", true)
+        .expect("enable the tests module");
+}
+
+/// The wording a finding and a reason may never use: each states more than an
+/// association proves.
+const TESTS_FORBIDDEN: &[&str] = &["untested", "not covered", "will break", "unsafe"];
+
+fn assert_no_test_claim(stated: &str, what: &str) {
+    for forbidden in TESTS_FORBIDDEN {
+        assert!(
+            !stated.contains(forbidden),
+            "{what} states `{forbidden}`, which an association cannot prove: {stated}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_test_naming_a_changed_declaration_is_one_association_and_no_finding() {
+    let fixture = repository(
+        &[(
+            "src/render.ts",
+            "export function render(node) { return node; }\n",
+        )],
+        &[
+            (
+                "src/render.ts",
+                "export function render(node, label) { return node ?? label; }\n",
+            ),
+            (
+                "tests/smoke.test.ts",
+                "import { render } from '../src/render';\nrender(null, 'label');\n",
+            ),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        tests.module.version, 2,
+        "the analyzer shipped, so the module version moved"
+    );
+    assert_eq!(tests.commit, fixture.head);
+    assert!(
+        tests.findings.is_empty(),
+        "an associated production change is not a finding: {:?}",
+        tests.findings
+    );
+    let scan = tests.scan.expect("a completed run states what it read");
+    assert_eq!(
+        (
+            scan.files_read,
+            scan.source_files,
+            scan.config_files,
+            scan.artifact_files
+        ),
+        (2, 2, 0, 0),
+        "the changed test file and the changed production file are what the module reads"
+    );
+    assert_eq!((scan.findings, scan.new_findings), (0, 0));
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "read 1 changed test file(s) and 1 changed production source file(s)",
+        "1 association(s)",
+        "0 gap finding(s)",
+        "`src/render.ts` is named by `tests/smoke.test.ts` (`render`)",
+        ASSOCIATION_NOTE,
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    assert_no_test_claim(reason, "the module's reason");
+    assert!(
+        finding_rows(&path).is_empty(),
+        "an associated production change stores no finding"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        Some(("passed".to_owned(), CoverageState::Current)),
+        "the association the run established is what its check's pass rests on"
+    );
+}
+
+#[test]
+fn a_changed_production_file_no_changed_test_names_is_one_proposed_finding() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[(
+            "src/parser.ts",
+            "export function parse(input) {\n  return input;\n}\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        tests.findings.len(),
+        1,
+        "one changed production file with no associated changed test is one finding: {:?}",
+        tests.findings
+    );
+    let finding = &tests.findings[0];
+    assert_eq!(finding.rule, GAP_RULE);
+    assert_eq!(finding.path, "src/parser.ts");
+    assert_eq!(
+        (finding.line_start, finding.line_end),
+        (1, 1),
+        "the finding carries the range of the declaration it read"
+    );
+    assert_eq!(finding.identifier, "parse");
+    assert_eq!(
+        finding.deduplication_key, "native:tests:unassociated:src/parser.ts",
+        "the key names the module and the production path, so a rescan names the same row"
+    );
+    assert!(finding.new);
+
+    let rows = finding_rows(&path);
+    assert_eq!(rows.len(), 1, "one gap is one stored finding: {rows:?}");
+    let (key, title, detail, status, first_seen) = &rows[0];
+    assert_eq!(key, &finding.deduplication_key);
+    assert!(
+        title.contains("src/parser.ts"),
+        "the title names the production path: {title}"
+    );
+    assert_eq!(status, "proposed", "D2: a native finding is proposed");
+    assert_eq!(first_seen, &fixture.head);
+    for expected in [
+        "origin: native",
+        "module: tests version 2",
+        "rule_set: 2",
+        "rule: tests/unassociated_production_change",
+        "path: src/parser.ts",
+        "declarations: parse at 1-1",
+        "searched:",
+        "no changed test file",
+        "note: a static association says nothing about whether a test ran or passed",
+    ] {
+        assert!(detail.contains(expected), "`{detail}` carries `{expected}`");
+    }
+    assert_no_test_claim(detail, "the stored detail");
+
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(reason.contains("1 gap finding(s) (1 new)"), "{reason}");
+    assert!(
+        reason.contains("`src/parser.ts` has no changed test that names any declaration"),
+        "{reason}"
+    );
+    assert_no_test_claim(reason, "the module's reason");
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        Some(("failed".to_owned(), CoverageState::Current)),
+        "the proposed finding is what its check's failure rests on"
+    );
+}
+
+#[test]
+fn a_changed_test_naming_nothing_from_the_change_yields_nothing() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[(
+            "tests/unrelated.test.ts",
+            "import { elsewhere } from '../lib';\ntest('x', () => elsewhere());\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert!(
+        tests.findings.is_empty(),
+        "a changed test that names nothing from the change is no finding: {:?}",
+        tests.findings
+    );
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(reason.contains("0 association(s)"), "{reason}");
+    assert!(
+        reason.contains("0 changed production source file(s)"),
+        "the change holds no production file to associate: {reason}"
+    );
+    assert!(
+        finding_rows(&path).is_empty(),
+        "nothing is stored for a test that names nothing"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        None,
+        "with no changed production file there is nothing to judge, so the check stays unreviewed"
+    );
+}
+
+#[test]
+fn a_change_of_only_documentation_or_configuration_is_unsupported_and_names_the_classes() {
+    let fixture = repository(
+        &[
+            ("README.md", "# Demo\n"),
+            (
+                "package.json",
+                "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\"\n}\n",
+            ),
+        ],
+        &[
+            ("README.md", "# Demo\n\nMore prose about the demo.\n"),
+            (
+                "package.json",
+                "{\n  \"name\": \"demo\",\n  \"version\": \"1.1.0\"\n}\n",
+            ),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Unsupported);
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("an unsupported module states why");
+    for expected in [
+        "no changed test file and no changed production source file",
+        "source",
+        "documentation",
+        "configuration",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` names `{expected}`");
+    }
+    assert!(
+        tests.module.judgements.is_empty(),
+        "nothing is judged off a change the module does not read"
+    );
+    assert!(finding_rows(&path).is_empty());
+    assert_eq!(judged_outcome(&database, &fixture, REGRESSION_TESTS), None);
+}
+
+#[test]
+fn a_changed_test_this_build_cannot_read_is_unreadable_and_never_absent() {
+    let fixture = repository_of(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            Change::Text(
+                "src/render.ts",
+                "export function render(node) { return node; }\n",
+            ),
+            // The extension decides what the committed-tree readers try: the surface
+            // reader only reads `*.ts`, so a binary JavaScript test file is what lets this
+            // fixture exercise an unreadable test without a pre-existing reader failing
+            // first.
+            Change::Bytes("tests/render.test.js", NOT_TEXT),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("an unreadable test file is reported, not a runtime failure");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("tests/render.test.js"),
+        "the unreadable test file is named: {reason}"
+    );
+    assert!(
+        reason.contains("carry no readable text"),
+        "it is reported as unreadable, never as absent: {reason}"
+    );
+    assert!(
+        !reason.contains("0 changed test file(s)") || reason.contains("1 changed test file(s)"),
+        "an unreadable test never turns into 'no tests changed': {reason}"
+    );
+    assert!(
+        tests.findings.is_empty(),
+        "an unreadable test may name any declaration, so no gap is established: {:?}",
+        tests.findings
+    );
+    assert!(
+        finding_rows(&path).is_empty(),
+        "nothing is claimed off a test the module could not read"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        None,
+        "an unreadable test is not a clean pass"
+    );
+    assert!(
+        reason.contains("judges nothing"),
+        "the run states why it judged nothing: {reason}"
+    );
+}
+
+#[test]
+fn a_production_change_stales_the_tests_judgement_and_a_rescan_adds_no_duplicate() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[(
+            "src/parser.ts",
+            "export function parse(input) { return input; }\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    assert_eq!(finding_rows(&path).len(), 1);
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+
+    // A rescan at the same head names the same finding instead of writing another.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.findings.len(), 1);
+    assert!(
+        !tests.findings[0].new,
+        "the store already held this finding"
+    );
+    assert_eq!(finding_rows(&path).len(), 1, "no duplicate row was written");
+
+    // The production file the judgement read moves: it no longer describes the pinned
+    // head, because source is a class the module declares.
+    let moved_to = commit_changes(
+        fixture.repo(),
+        &[Change::Text(
+            "src/parser.ts",
+            "export function parse(input, label) { return input ?? label; }\n",
+        )],
+    );
+    assert_ne!(moved_to, fixture.head);
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == REGRESSION_TESTS)
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let moved = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit states why")
+        .message();
+    assert!(
+        moved.contains("source") && moved.contains("src/parser.ts"),
+        "the unit states the class and the file that moved: {moved}"
+    );
+
+    // A rescan at the new head re-finds its own gap and writes no second row.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis at the new head");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.findings.len(), 1);
+    assert!(!tests.findings[0].new, "the same gap at the same path");
+    assert_eq!(finding_rows(&path).len(), 1);
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        Some(("failed".to_owned(), CoverageState::Current)),
+        "the rescan re-judges the gap its own scan re-found"
+    );
+}
+
+#[test]
+fn the_tests_module_executes_nothing_even_when_the_test_would_fail_if_run() {
+    // The fixture's test would leave a file behind and abort if anything ran it: a test
+    // runner, the package's own `test` script, or the test file itself.
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[
+            (
+                "src/render.ts",
+                "export function render(node) { return node; }\n",
+            ),
+            (
+                "tests/explosive.test.ts",
+                "import fs from 'fs';\nfs.writeFileSync('side-effect.txt', 'the test ran');\nprocess.exit(1);\nthrow new Error('the test ran');\n",
+            ),
+            (
+                "package.json",
+                "{\n  \"name\": \"demo\",\n  \"scripts\": { \"test\": \"exit 1\" }\n}\n",
+            ),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("the module reads the test's text and runs no project code");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        tests.scan.as_ref().map(|scan| scan.files_read),
+        Some(2),
+        "the module read the changed production file and the changed test file"
+    );
+    assert!(
+        !fixture.repo().join("side-effect.txt").exists(),
+        "the test file and the package script were never executed"
+    );
+    // The test's own text is never stored and no row claims what it would do.
+    let stored = every_stored_text(&path);
+    for forbidden in ["the test ran", "side-effect.txt", "exit 1"] {
+        assert!(
+            !stored.contains(forbidden),
+            "the store carries `{forbidden}`, which only executing the test could produce"
+        );
+    }
+    assert!(
+        tests
+            .findings
+            .iter()
+            .all(|finding| finding.rule == GAP_RULE || finding.rule == DELETED_RULE),
+        "the only findings are static associations, never a test outcome: {:?}",
+        tests.findings
+    );
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(reason.contains(ASSOCIATION_NOTE), "{reason}");
+}
+
+#[test]
+fn a_tests_judgement_recorded_under_the_no_analyzer_version_reports_stale_with_the_remedy() {
+    let fixture = repository(
+        &[("lib.ts", "export function value() { return 1; }\n")],
+        &[(
+            "src/parser.ts",
+            "export function parse(input) { return input; }\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+
+    // A store that outlived its build recorded the version it judged under, in the
+    // registry and on the unit that holds the judgement.
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute_batch(&format!(
+            "UPDATE analysis_modules SET version = 1 WHERE module_id = 'tests';
+             UPDATE coverage_units SET module_version = 1
+              WHERE check_id = '{REGRESSION_TESTS}';"
+        ))
+        .expect("move the recorded rule set version");
+    drop(connection);
+
+    let results = database.analysis().expect("read the module results");
+    let tests = results
+        .iter()
+        .find(|result| result.module == ModuleId::Tests)
+        .expect("the tests module is reported");
+    assert_eq!(tests.status, ModuleStatus::Stale);
+    assert_eq!(tests.version, 2);
+    let reason = tests.reason.as_deref().expect("a stale module states why");
+    assert!(
+        reason.contains("moved from 1 to 2"),
+        "the reason states the move: {reason}"
+    );
+    assert!(
+        reason.contains("run analysis again"),
+        "the reason states the remedy: {reason}"
+    );
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == REGRESSION_TESTS)
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let moved = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit states why")
+        .message();
+    assert!(
+        moved.contains("tests") && moved.contains("version 2"),
+        "the unit states the module version move: {moved}"
+    );
+}
+
+#[test]
+fn a_changed_test_whose_production_file_the_change_deletes_is_one_proposed_finding() {
+    let fixture = repository_of(
+        &[
+            ("src/thing.ts", "export function thing() { return 1; }\n"),
+            (
+                "src/thing.test.ts",
+                "import { thing } from './thing';\nthing();\n",
+            ),
+            ("lib.ts", "export function value() { return 1; }\n"),
+        ],
+        &[
+            Change::Deleted("src/thing.ts"),
+            Change::Text(
+                "src/thing.test.ts",
+                "import { thing } from './thing';\nthing();\n// the test still names it\n",
+            ),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert_eq!(
+        tests.findings.len(),
+        1,
+        "the deleted production file its changed test names is one finding: {:?}",
+        tests.findings
+    );
+    let finding = &tests.findings[0];
+    assert_eq!(finding.rule, DELETED_RULE);
+    assert_eq!(finding.path, "src/thing.ts");
+    assert_eq!((finding.line_start, finding.line_end), (1, 1));
+    assert_eq!(finding.identifier, "thing");
+    assert_eq!(
+        finding.deduplication_key,
+        "native:tests:deleted:src/thing.ts:src/thing.test.ts"
+    );
+
+    let rows = finding_rows(&path);
+    assert_eq!(
+        rows.len(),
+        1,
+        "one deleted association is one row: {rows:?}"
+    );
+    let (_, title, detail, status, first_seen) = &rows[0];
+    assert!(
+        title.contains("src/thing.ts") && title.contains("src/thing.test.ts"),
+        "{title}"
+    );
+    assert_eq!(status, "proposed");
+    assert_eq!(first_seen, &fixture.head);
+    for expected in [
+        "rule: tests/associated_production_deleted",
+        "path: src/thing.ts",
+        "test: src/thing.test.ts",
+        "at the base commit, which the head commit no longer carries",
+        "note: a static association says nothing about whether a test ran or passed",
+    ] {
+        assert!(detail.contains(expected), "`{detail}` carries `{expected}`");
+    }
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains(
+            "`src/thing.test.ts` names thing declared at `src/thing.ts`, which the change deletes"
+        ),
+        "{reason}"
+    );
+    assert_no_test_claim(reason, "the module's reason");
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
 }

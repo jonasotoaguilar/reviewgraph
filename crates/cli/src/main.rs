@@ -812,7 +812,15 @@ enum AnalysisAction {
     /// UTC instant and the version the repository declares or `unverifiable`, an exported
     /// item nothing documents becomes one `proposed` finding that is not proof the change
     /// is wrong, and the module is `skipped` until `analysis enable documentation` because
-    /// it is opted out by default. No module reads the network or starts a process.
+    /// it is opted out by default. The tests module associates the change's changed tests
+    /// with its changed production files statically — a changed test that names a
+    /// declaration a changed production file declares, or one that sits beside it by the
+    /// naming convention — and reports two gaps only: a changed production file no changed
+    /// test names, and a changed test whose production file the change deletes. It executes
+    /// no project code and reads no test result, so an association says nothing about
+    /// whether a test ran or passed, and the module is `skipped` until `analysis enable
+    /// tests` because it is opted out by default. No module reads the network or starts a
+    /// process.
     Run(AnalysisRunArgs),
     /// Enable one module, recording the change for this repository.
     Enable(AnalysisModuleArgs),

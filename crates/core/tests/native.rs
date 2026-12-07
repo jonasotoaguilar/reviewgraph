@@ -136,10 +136,26 @@ fn the_status_set_is_exactly_the_five_the_field_states() {
 }
 
 #[test]
-fn a_module_with_no_analyzer_reports_unsupported_and_names_itself() {
-    // The tests module is the one whose analyzer this build does not ship yet.
+fn every_module_this_build_ships_declares_its_analyzer_and_what_it_reads() {
+    // W8b ships the last analyzer, so the closed set no longer holds a module this build
+    // cannot answer for. `result` keeps the `no analyzer` branch for a module a later build
+    // adds without one, and no module this build ships reaches it.
+    for definition in MODULES {
+        assert!(
+            definition.has_analyzer(),
+            "`{}` ships an analyzer",
+            definition.id().as_str()
+        );
+        assert!(
+            !definition.reads().is_empty(),
+            "`{}` declares what it reads, so a change to it can stale the judgement",
+            definition.id().as_str()
+        );
+    }
+
+    // A module this build ships that has not run for this repository says so, instead of
+    // claiming the build has no analyzer for it.
     let tests = module(ModuleId::Tests);
-    // A person enabled a module this build ships no analyzer for, so it cannot answer.
     let enabled = ModuleState {
         enabled: true,
         network: false,
@@ -150,13 +166,15 @@ fn a_module_with_no_analyzer_reports_unsupported_and_names_itself() {
     let computed = result(tests, &enabled);
     assert_eq!(computed.status, ModuleStatus::Unsupported);
     assert!(computed.enabled);
-    assert_eq!(computed.version, tests.version());
     let reason = computed.reason.expect("an unsupported module states why");
-    assert!(reason.contains("no analyzer"), "{reason}");
-    assert!(reason.contains("tests"), "{reason}");
+    assert!(reason.contains("has not run"), "{reason}");
+    assert!(
+        !reason.contains("no analyzer"),
+        "the build ships the analyzer, so the reason does not deny it: {reason}"
+    );
     assert!(
         computed.judgements.is_empty(),
-        "a module with no analyzer produces no judgement"
+        "a module that has not run produces no judgement"
     );
 }
 
@@ -750,13 +768,16 @@ fn the_secrets_module_declares_the_three_classes_it_reads_and_no_other_module_do
             kind.name()
         );
     }
+    // W8b ships the last analyzer, so every module now declares what it reads and the
+    // empty-read rule has no module to apply to: a future module without an analyzer must
+    // still declare none, which `ModuleRead` states.
     for definition in MODULES
         .iter()
-        .filter(|definition| !definition.has_analyzer())
+        .filter(|definition| definition.has_analyzer())
     {
         assert!(
-            definition.reads().is_empty(),
-            "`{}` declares no read until its analyzer ships (W8b)",
+            !definition.reads().is_empty(),
+            "`{}` ships an analyzer, so it declares the classes it reads",
             definition.id().as_str()
         );
     }
@@ -2382,4 +2403,150 @@ fn a_module_result_states_the_recorded_network_opt_in() {
     assert!(!unrecorded(documentation).network);
     let tests = module(ModuleId::Tests);
     assert!(!result(tests, &unrecorded(tests)).network);
+}
+
+// ---------------------------------------------------------------------------
+// The tests module: S9 and D6 — the test-file rule, the declaration rule and the
+// association rule, read from text and never from an execution.
+// ---------------------------------------------------------------------------
+
+use reviewgraph_core::native::tests::{
+    ASSOCIATION_NOTE, DELETED_RULE, GAP_RULE, READS as TESTS_READS,
+    RULE_SET_VERSION as TESTS_VERSION, beside, declarations_of, is_test_file,
+};
+
+#[test]
+fn the_tests_module_declares_source_and_its_rule_set_moved_when_the_analyzer_shipped() {
+    let tests = module(ModuleId::Tests);
+    assert!(tests.has_analyzer(), "this build ships the tests analyzer");
+    assert!(
+        !tests.enabled_by_default(),
+        "D5: a project-code question stays opted out until a person asks"
+    );
+    assert_eq!(tests.version(), TESTS_VERSION);
+    assert_eq!(
+        tests.version(),
+        2,
+        "one was the build with no analyzer at all, so a judgement made under it describes \
+         nothing this build reads"
+    );
+    assert_eq!(tests.checks(), ["correctness/regression_tests"]);
+    assert_eq!(tests.reads(), TESTS_READS);
+    assert_eq!(
+        TESTS_READS
+            .iter()
+            .map(|read| read.name())
+            .collect::<Vec<_>>(),
+        ["source"],
+        "a test file is source and production code is source, so source is what the \
+         judgement depends on"
+    );
+    // Every file the module reads is source by the repository's own classifier, so a
+    // change to it is exactly a change its declared read covers.
+    for path in [
+        "src/render.ts",
+        "tests/render.test.ts",
+        "crates/x/tests/render.rs",
+        "crates/x/src/render.rs",
+    ] {
+        assert!(
+            TESTS_READS.iter().any(|read| read.matches(path)),
+            "`{path}` is a declared read, so a change to it stales the judgement"
+        );
+    }
+    assert_eq!(GAP_RULE, "tests/unassociated_production_change");
+    assert_eq!(DELETED_RULE, "tests/associated_production_deleted");
+    assert!(
+        ASSOCIATION_NOTE.contains("says nothing about whether a test ran or passed"),
+        "the module's own words say what an association does not prove: {ASSOCIATION_NOTE}"
+    );
+}
+
+#[test]
+fn the_test_file_rule_is_the_path_convention_over_source_files() {
+    for path in [
+        "tests/render.rs",
+        "crates/x/tests/analysis.rs",
+        "src/__tests__/render.ts",
+        "src/render.test.ts",
+        "src/render.spec.ts",
+        "spec/render.rb",
+        "src/render_test.rs",
+        "src/render_spec.ts",
+    ] {
+        assert!(is_test_file(path), "`{path}` is a test file");
+    }
+    for path in [
+        "src/render.ts",
+        "lib.ts",
+        "tests/fixtures/sample.json",
+        "docs/render.test.md",
+        "testdata/render.ts",
+    ] {
+        assert!(
+            !is_test_file(path),
+            "`{path}` is not a test file this module reads: a fixture, a document and a \
+             file outside the convention name no test"
+        );
+    }
+}
+
+#[test]
+fn a_declaration_is_read_from_a_code_line_and_a_comment_declares_nothing() {
+    let typescript = "\
+export function add(a: number) { return a; }
+const limit = 4;
+// function hidden() {}
+/*
+class AlsoHidden {}
+*/
+class Store {}
+export default async function connect(url: string) { return url; }
+export { reexported };
+";
+    assert_eq!(
+        declarations_of("src/add.ts", DocumentedLanguage::TypeScript, typescript)
+            .iter()
+            .map(|declaration| (declaration.name.as_str(), declaration.line_start))
+            .collect::<Vec<_>>(),
+        [("add", 1), ("limit", 2), ("Store", 7), ("connect", 8)],
+        "a declaration is the line's first keyword and a comment declares nothing"
+    );
+    let rust = "\
+pub fn add(a: u32) -> u32 { a }
+fn private() -> u32 { 0 }
+struct Service;
+// fn hidden() {}
+impl Service { fn method(&self) {} }
+pub(crate) fn internal() {}
+";
+    assert_eq!(
+        declarations_of("src/add.rs", DocumentedLanguage::Rust, rust)
+            .iter()
+            .map(|declaration| (declaration.name.as_str(), declaration.line_start))
+            .collect::<Vec<_>>(),
+        [("add", 1), ("private", 2), ("Service", 3)],
+        "`pub` is a modifier, `pub(crate)` is not the module-level form, and an `impl` \
+         declares no name"
+    );
+}
+
+#[test]
+fn a_test_is_beside_a_production_file_only_by_the_naming_convention_it_states() {
+    // The marker forms, in the same directory.
+    assert!(beside("src/render.ts", "src/render.test.ts"));
+    assert!(beside("src/render.ts", "src/render.spec.ts"));
+    assert!(beside("src/render.rs", "src/render_test.rs"));
+    // A test directory removed, and `src/` in place of it.
+    assert!(beside("src/unit/render.ts", "src/__tests__/unit/render.ts"));
+    assert!(beside("crates/x/src/render.rs", "crates/x/tests/render.rs"));
+    assert!(beside(
+        "crates/x/src/render.rs",
+        "crates/x/tests/render_test.rs"
+    ));
+    // A file that carries its own test module is beside itself.
+    assert!(beside("src/render.rs", "src/render.rs"));
+    // A test with no convention relating it to the file is not associated by name.
+    assert!(!beside("src/render.ts", "tests/smoke.test.ts"));
+    assert!(!beside("src/render.ts", "src/other.test.ts"));
 }
