@@ -1355,6 +1355,18 @@ pub const COVERAGE_EVIDENCE_NOT_IN_CHANGE_PREFIX: &str = "evidence_not_in_change
 pub const DISABLED_RESULT_REASON: &str =
     "the module was disabled after this result, so it no longer stands; the next run judges again";
 
+/// The reason a module's last result carries when the call that disabled it also cleared the
+/// network decision that result was judged under.
+///
+/// Disabling clears the documentation module's recorded opt-in in the same statement that
+/// disables it ([`Database::set_module_enabled`]), so a result already stating the opt-in as
+/// on would keep stating a decision the store no longer holds. The sentence names the
+/// disablement, the decision the call cleared, and the remedy, and the result stays `stale`,
+/// so the invalidation a disablement records is not lost.
+pub const DISABLED_NETWORK_CLEARED_RESULT_REASON: &str = "the module was disabled after this \
+     result and the network opt-in it held was cleared with it, so the result no longer stands \
+     and the next run judges again without it";
+
 /// The reason the documentation module's result carries once its network opt-in is turned
 /// on.
 ///
@@ -4812,7 +4824,11 @@ impl Database {
     ///
     /// Disabling clears the documentation module's network opt-in as well
     /// ([`Self::set_documentation_network`]): the opt-in is a decision about a module that
-    /// runs, and a disabled module holds no standing decision.
+    /// runs, and a disabled module holds no standing decision. A call that clears one restates
+    /// the invalidated result with [`DISABLED_NETWORK_CLEARED_RESULT_REASON`], because the
+    /// reason it held stated the decision the store no longer holds; a module that carried no
+    /// such decision keeps the reason it recorded, so only the module with a network path is
+    /// affected.
     ///
     /// The invalidation of a unit is written on the unit itself, because it is a fact
     /// about one candidate's judgement: a run in another candidate of the same
@@ -4830,6 +4846,18 @@ impl Database {
         // A disabled module holds no standing decision, so the update that disables one
         // clears its network opt-in in the same statement. Enabling leaves the recorded
         // opt-in exactly as it is: `set_documentation_network` is the only writer of it.
+        //
+        // Whether this call clears a decision is read from the row before it is written,
+        // because that is the fact the invalidated result has to state, and it needs no
+        // module id: schema seventeen's CHECK lets only a module that runs hold a non-zero
+        // value, and only the documentation module has a network path.
+        let cleared_decision = !enabled
+            && transaction.query_row(
+                "SELECT network FROM analysis_modules
+                  WHERE repository_id = ?1 AND module_id = ?2",
+                params![self.repository.id, definition.id().as_str()],
+                |row| row.get::<_, i64>(0),
+            )? != 0;
         let changed = transaction.execute(
             "UPDATE analysis_modules
                 SET enabled = ?1, network = CASE WHEN ?1 THEN network ELSE 0 END,
@@ -4842,24 +4870,31 @@ impl Database {
             // The result a module recorded no longer stands once a person disabled it,
             // so it is invalidated in the same transaction: a module that never runs
             // again must not keep passing by inheritance (D1).
+            //
+            // A result that is already `stale` keeps the reason it went stale, because the
+            // disablement is not that reason — except when this call cleared the network
+            // decision the module held: then the stored reason would keep stating a
+            // decision the store no longer holds, so it is restated with the one that says
+            // the decision was cleared.
+            let reason = if cleared_decision {
+                DISABLED_NETWORK_CLEARED_RESULT_REASON
+            } else {
+                DISABLED_RESULT_REASON
+            };
             transaction.execute(
                 "UPDATE analysis_modules
                     SET last_status = ?1, last_reason = ?2, updated_at = datetime('now')
                   WHERE repository_id = ?3 AND module_id = ?4
-                    AND last_status IS NOT NULL AND last_status <> ?1",
+                    AND last_status IS NOT NULL AND (last_status <> ?1 OR ?5)",
                 params![
                     ModuleStatus::Stale.as_str(),
-                    DISABLED_RESULT_REASON,
+                    reason,
                     self.repository.id,
-                    definition.id().as_str()
+                    definition.id().as_str(),
+                    cleared_decision
                 ],
             )?;
-            invalidate_module_units(
-                &transaction,
-                self.repository.id,
-                definition,
-                DISABLED_RESULT_REASON,
-            )?;
+            invalidate_module_units(&transaction, self.repository.id, definition, reason)?;
         }
         transaction.commit()?;
         Ok(ModuleChange {

@@ -2757,6 +2757,150 @@ fn two_network_decisions_with_no_run_between_state_the_decision_that_stands() {
 }
 
 #[test]
+fn a_disable_that_clears_the_network_decision_states_that_it_was_cleared() {
+    let fixture = documented_api_fixture();
+    let module_row = |value: &Value, id: &str| {
+        modules(value)
+            .into_iter()
+            .find(|(row, _)| row == id)
+            .expect("the module is reported")
+            .1
+    };
+
+    // A run under the local decision, then the opt-in: the result the disablement
+    // invalidates is the one the opt-in already staled.
+    let enabled = run(
+        fixture.repo(),
+        &["analysis", "enable", "documentation", "--json"],
+    );
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    assert_eq!(
+        module_row(&envelope(&executed), "documentation")["status"],
+        "completed"
+    );
+    let opted_in = run(
+        fixture.repo(),
+        &["analysis", "enable", "documentation", "--network", "--json"],
+    );
+    assert_eq!(opted_in.status.code(), Some(0), "{}", stderr(&opted_in));
+    let opted_in = envelope(&opted_in);
+    assert_eq!(opted_in["data"]["module"]["network"], true);
+    assert_eq!(opted_in["data"]["module"]["status"], "stale");
+
+    // The call that disables the module clears the decision it holds, so the result it
+    // invalidates states that decision as cleared instead of stating it as on.
+    let disabled = run(
+        fixture.repo(),
+        &["analysis", "disable", "documentation", "--json"],
+    );
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    let disabled = envelope(&disabled);
+    assert_eq!(disabled["data"]["changed"], true);
+    assert_eq!(disabled["data"]["module"]["enabled"], false);
+    assert_eq!(disabled["data"]["module"]["network"], false);
+    assert_eq!(disabled["data"]["module"]["status"], "skipped");
+
+    let db = database(&fixture);
+    assert_eq!(
+        store_count(
+            &db,
+            "SELECT network FROM analysis_modules WHERE module_id = 'documentation';"
+        ),
+        "0",
+        "the disablement clears the recorded decision"
+    );
+    assert_eq!(
+        store_count(
+            &db,
+            "SELECT last_status FROM analysis_modules WHERE module_id = 'documentation';"
+        ),
+        "stale"
+    );
+    let stored = store_count(
+        &db,
+        "SELECT last_reason FROM analysis_modules WHERE module_id = 'documentation';",
+    );
+    assert!(
+        stored.contains("disabled"),
+        "the stored reason states the disablement: {stored}"
+    );
+    assert!(
+        stored.contains("network opt-in") && stored.contains("was cleared"),
+        "the stored reason states the decision that was cleared: {stored}"
+    );
+    assert!(
+        !stored.contains("network opt-in is on"),
+        "the store holds no decision the disablement cleared: {stored}"
+    );
+
+    // `analysis status` states the module is disabled and the decision it held is off.
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let documentation = module_row(&envelope(&status), "documentation");
+    assert_eq!(documentation["enabled"], false);
+    assert_eq!(documentation["network"], false);
+    assert_eq!(documentation["status"], "skipped");
+    assert!(
+        documentation["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("disabled"),
+        "{documentation}"
+    );
+    let human = run(fixture.repo(), &["analysis", "status"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("status skipped"),
+        "the module reports itself disabled: {text}"
+    );
+    assert!(
+        !text.contains("network opt-in on"),
+        "the cleared decision is stated nowhere: {text}"
+    );
+
+    // Re-enabling restores the module, not the decision: the module is enabled, the opt-in
+    // is off, and no reason claims it is on.
+    let reenabled = run(
+        fixture.repo(),
+        &["analysis", "enable", "documentation", "--json"],
+    );
+    assert_eq!(reenabled.status.code(), Some(0), "{}", stderr(&reenabled));
+    let reenabled = envelope(&reenabled);
+    assert_eq!(reenabled["data"]["module"]["enabled"], true);
+    assert_eq!(reenabled["data"]["module"]["network"], false);
+    assert_eq!(reenabled["data"]["module"]["status"], "stale");
+    let reason = reenabled["data"]["module"]["reason"]
+        .as_str()
+        .expect("a stale module states why")
+        .to_owned();
+    assert!(
+        !reason.contains("network opt-in is on"),
+        "no reason claims the cleared decision is back on: {reason}"
+    );
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let documentation = module_row(&envelope(&status), "documentation");
+    assert_eq!(documentation["network"], false);
+    assert_eq!(
+        documentation["reason"].as_str(),
+        Some(reason.as_str()),
+        "the report states the reason the store holds"
+    );
+}
+
+#[test]
 fn the_tests_module_is_off_until_a_person_enables_it_and_then_judges_the_change() {
     let fixture = fixture();
     let check = "correctness/regression_tests";

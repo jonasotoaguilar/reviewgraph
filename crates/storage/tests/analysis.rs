@@ -6798,6 +6798,130 @@ fn a_flip_while_the_module_is_already_stale_still_states_the_decision_that_stand
 }
 
 #[test]
+fn a_disable_that_clears_the_network_decision_states_that_it_was_cleared() {
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    database
+        .set_documentation_network(true)
+        .expect("record the network opt-in");
+    let (status, reason) = recorded_result(&path, "documentation");
+    assert_eq!(status.as_deref(), Some("stale"));
+    assert!(
+        reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("network opt-in is on now"),
+        "the opt-in staled the result: {reason:?}"
+    );
+
+    // The call that disables the module also clears the decision it holds, so the result it
+    // invalidates states that decision as cleared instead of stating it as on.
+    let disabled = database
+        .set_module_enabled("documentation", false)
+        .expect("disable the module");
+    assert!(disabled.changed);
+    assert_eq!(disabled.module.status, ModuleStatus::Skipped);
+    assert_eq!(recorded_network(&path, "documentation"), 0);
+
+    let (status, reason) = recorded_result(&path, "documentation");
+    assert_eq!(
+        status.as_deref(),
+        Some("stale"),
+        "the result stays invalidated: {reason:?}"
+    );
+    let reason = reason.expect("a stale result states why");
+    assert!(
+        reason.contains("disabled"),
+        "the reason states the disablement: {reason}"
+    );
+    assert!(
+        reason.contains("network opt-in") && reason.contains("was cleared"),
+        "the reason states the decision that was cleared: {reason}"
+    );
+    assert!(
+        !reason.contains("network opt-in is on"),
+        "the cleared decision is no longer stated as on: {reason}"
+    );
+
+    // Re-enabling restores the module, not the decision: the module is enabled, the opt-in
+    // is off, and no reason claims it is on. The judgement the module produced states the
+    // same cleared decision.
+    let enabled = database
+        .set_module_enabled("documentation", true)
+        .expect("enable the module again");
+    assert!(enabled.changed);
+    assert!(enabled.module.enabled);
+    assert!(!enabled.module.network);
+    assert_eq!(enabled.module.status, ModuleStatus::Stale);
+    let reason = enabled
+        .module
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(
+        !reason.contains("network opt-in is on"),
+        "the cleared decision is not reported as on: {reason}"
+    );
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == DOCUMENTATION_CONTRACT)
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    match unit.staleness.as_ref().expect("a stale unit states why") {
+        Staleness::ModuleInvalidated {
+            reason: invalidated,
+            status,
+            ..
+        } => {
+            assert_eq!(*status, ModuleStatus::Stale);
+            assert!(
+                invalidated.contains("was cleared")
+                    && !invalidated.contains("network opt-in is on"),
+                "the judgement states the decision that was cleared: {invalidated}"
+            );
+        }
+        other => panic!("the judgement is invalidated by the disablement: {other:?}"),
+    }
+}
+
+#[test]
+fn disabling_a_module_with_no_network_decision_leaves_its_own_reason_as_it_was() {
+    // Only a module that carried a network decision is restated by the call that clears it;
+    // a module with none keeps the reason it recorded, exactly as before.
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    let recorded = "the advisory cache is too old to judge the change";
+    database
+        .record_analysis_result("rules", "stale", Some(recorded))
+        .expect("record a stale result");
+    let before = recorded_result(&path, "rules");
+    assert_eq!(before.1.as_deref(), Some(recorded));
+
+    let disabled = database
+        .set_module_enabled("rules", false)
+        .expect("disable the rules module");
+    assert!(disabled.changed);
+    assert_eq!(disabled.module.status, ModuleStatus::Skipped);
+    assert_eq!(
+        recorded_result(&path, "rules"),
+        before,
+        "a module with no network decision keeps the reason it recorded"
+    );
+}
+
+#[test]
 fn the_registry_refuses_a_network_opt_in_for_a_disabled_module() {
     // The opt-in is a decision about a module that runs, and schema seventeen's CHECK holds
     // that in the table itself instead of trusting every writer: no row can record the
