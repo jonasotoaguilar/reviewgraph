@@ -205,7 +205,7 @@ fn table_exists(path: &Path, table: &str) -> bool {
 }
 
 #[test]
-fn a_fresh_store_reaches_schema_sixteen_and_stores_the_three_additions() {
+fn a_fresh_store_reaches_schema_seventeen_and_stores_the_three_additions() {
     let fixture = fixture();
     let mut database = Database::open(fixture.dir.path()).expect("open store");
     finding(&mut database, &fixture, "fresh");
@@ -217,7 +217,7 @@ fn a_fresh_store_reaches_schema_sixteen_and_stores_the_three_additions() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('findings')")
         .expect("prepare the column query")

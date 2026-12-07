@@ -1,4 +1,4 @@
-//! The native analysis module registry: schema sixteen, the D5 defaults per
+//! The native analysis module registry: schema seventeen, the D5 defaults per
 //! repository, the enable/disable lifecycle and the staleness a module version move
 //! puts on the checks that module owns.
 //!
@@ -181,7 +181,11 @@ fn a_fresh_store_reaches_schema_sixteen_and_registers_the_modules_at_their_defau
         "the registry lives in this repository's own store"
     );
     assert!(table_exists(&path, "analysis_modules"));
-    assert_eq!(schema_version(&path), 16, "a fresh store is schema sixteen");
+    assert_eq!(
+        schema_version(&path),
+        17,
+        "a fresh store is schema seventeen"
+    );
 
     let expected: Vec<(String, i64, i64)> = MODULES
         .iter()
@@ -222,22 +226,9 @@ fn a_fresh_store_reaches_schema_sixteen_and_registers_the_modules_at_their_defau
             result.judgements.is_empty(),
             "no analyzer exists yet, so no module produced a judgement"
         );
-        if definition.has_analyzer() {
-            // A module whose analyzer this build ships has not run for this repository
-            // yet, so it states that instead of claiming the build has none.
-            assert_eq!(result.status, ModuleStatus::Unsupported);
-            let reason = result.reason.as_deref().unwrap_or_default();
-            assert!(reason.contains("has not run"), "{reason}");
-        } else if definition.enabled_by_default() {
-            assert_eq!(
-                result.status,
-                ModuleStatus::Unsupported,
-                "`{}` has no analyzer yet",
-                definition.id().as_str()
-            );
-            let reason = result.reason.as_deref().unwrap_or_default();
-            assert!(reason.contains("no analyzer"), "{reason}");
-        } else {
+        if !definition.enabled_by_default() {
+            // D5 comes first: a module nobody enabled is skipped, with or without an
+            // analyzer, and no row claims a result.
             assert_eq!(
                 result.status,
                 ModuleStatus::Skipped,
@@ -246,6 +237,21 @@ fn a_fresh_store_reaches_schema_sixteen_and_registers_the_modules_at_their_defau
             );
             let reason = result.reason.as_deref().unwrap_or_default();
             assert!(reason.contains("disabled"), "{reason}");
+        } else if definition.has_analyzer() {
+            // A module whose analyzer this build ships has not run for this repository
+            // yet, so it states that instead of claiming the build has none.
+            assert_eq!(result.status, ModuleStatus::Unsupported);
+            let reason = result.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("has not run"), "{reason}");
+        } else {
+            assert_eq!(
+                result.status,
+                ModuleStatus::Unsupported,
+                "`{}` has no analyzer yet",
+                definition.id().as_str()
+            );
+            let reason = result.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("no analyzer"), "{reason}");
         }
     }
 }
@@ -310,7 +316,11 @@ fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
         path,
         "the store is upgraded where it lives"
     );
-    assert_eq!(schema_version(&path), 16);
+    assert_eq!(
+        schema_version(&path),
+        17,
+        "the ladder reaches seventeen, so the opt-in column arrives with the rest"
+    );
     assert_eq!(
         before
             .iter()
@@ -2202,13 +2212,38 @@ fn a_unit_that_predates_the_module_facts_is_stale_until_it_is_judged_again() {
 ///
 /// Schema sixteen was written in place while it was unmerged, so a store created by an
 /// earlier build advertises sixteen and lacks the module columns this build adds to
-/// `coverage_units`. That build is not in this tree, so the rewind is the store this
-/// build just wrote with exactly those two columns removed.
+/// `coverage_units`, and — since seventeen is a later version — it lacks
+/// `analysis_modules.network` too. That build is not in this tree, so the rewind is the
+/// store this build just wrote with exactly those parts taken back out. The column cannot
+/// be dropped from the table the CHECK constraint names, so the table is rebuilt in its
+/// sixteen shape and the rows are moved across.
 fn rewind_to_an_earlier_build_of_sixteen(path: &Path) {
     let connection = rusqlite::Connection::open(path).expect("open the store directly");
     connection
         .execute_batch(
-            "ALTER TABLE coverage_units DROP COLUMN module_version;
+            "ALTER TABLE analysis_modules RENAME TO analysis_modules_seventeen;
+             CREATE TABLE analysis_modules (
+                 repository_id INTEGER NOT NULL REFERENCES repositories (id),
+                 module_id TEXT NOT NULL CHECK (module_id IN (
+                     'secrets', 'dependencies', 'rules', 'documentation', 'tests'
+                 )),
+                 enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                 version INTEGER NOT NULL,
+                 last_status TEXT CHECK (last_status IS NULL OR last_status IN (
+                     'completed', 'skipped', 'unsupported', 'failed', 'stale'
+                 )),
+                 last_reason TEXT,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (repository_id, module_id)
+             );
+             INSERT INTO analysis_modules
+                 (repository_id, module_id, enabled, version, last_status, last_reason,
+                  updated_at)
+                 SELECT repository_id, module_id, enabled, version, last_status,
+                        last_reason, updated_at
+                   FROM analysis_modules_seventeen;
+             DROP TABLE analysis_modules_seventeen;
+             ALTER TABLE coverage_units DROP COLUMN module_version;
              ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
              PRAGMA user_version = 16;",
         )
@@ -2290,7 +2325,11 @@ fn a_store_from_an_earlier_build_of_sixteen_is_refused_at_open_with_the_remedy()
 
     // The refusal wrote nothing: the store still claims sixteen and still lacks the
     // column, so a second attempt reports the same thing instead of a half-upgrade.
-    assert_eq!(schema_version(&path), 16);
+    assert_eq!(
+        schema_version(&path),
+        16,
+        "the refusal rolled the ladder back, so the store still records sixteen"
+    );
     assert!(
         matches!(
             Database::open(fixture.repo()),
@@ -2304,7 +2343,7 @@ fn a_store_from_an_earlier_build_of_sixteen_is_refused_at_open_with_the_remedy()
 fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
     let fresh = fixture();
     let database = Database::open(fresh.repo()).expect("a fresh store opens");
-    assert_eq!(schema_version(database.path()), 16);
+    assert_eq!(schema_version(database.path()), 17);
     assert!(
         database
             .coverage_state(&fresh.candidate.id)
@@ -2338,7 +2377,11 @@ fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
     assert_eq!(schema_version(&path), 15, "the fixture is schema fifteen");
 
     let database = Database::open(fixture.repo()).expect("a schema fifteen store opens");
-    assert_eq!(schema_version(&path), 16, "the store is upgraded in place");
+    assert_eq!(
+        schema_version(&path),
+        17,
+        "the store is upgraded in place through seventeen"
+    );
     let units = database
         .coverage_state(&fixture.candidate.id)
         .expect("read the upgraded store's coverage");
@@ -4999,4 +5042,1135 @@ fn every_rule_summary_states_the_shape_and_never_the_value() {
         );
         assert_no_overreach(rule.description, &format!("`{}`'s summary", rule.id));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The documentation module: S8, D4 and D6.
+// ---------------------------------------------------------------------------
+
+use reviewgraph_core::native::documentation::{
+    MAX_DOC_FILES, MAX_SNIPPET_CHARS, MAX_SNIPPETS, UNVERIFIABLE,
+};
+
+/// The one check the documentation module judges.
+const DOCUMENTATION_CONTRACT: &str = "maintainability/documentation_contract";
+
+/// An exported function, and the same one with a second parameter: a change that keeps
+/// the item external.
+const EXPORTED_ADD: &str = "export function add(a: number) { return a; }\n";
+const EXPORTED_ADD_CHANGED: &str = "export function add(a: number, b: number) { return a + b; }\n";
+
+/// A documentation file naming `add`.
+const DOCS_NAMING_ADD: &str = "# API\n\nThe `add` function adds two numbers.\n";
+
+/// Enable the documentation module, which D5 leaves opted out.
+fn enable_documentation(database: &mut Database) {
+    database
+        .set_module_enabled("documentation", true)
+        .expect("enable the documentation module");
+}
+
+/// The UTC instant one association states, read out of the module's reason.
+fn retrieved_instant(reason: &str) -> String {
+    let start = reason
+        .find("retrieved ")
+        .unwrap_or_else(|| panic!("`{reason}` states no retrieval time"))
+        + "retrieved ".len();
+    reason[start..]
+        .chars()
+        .take_while(|character| !matches!(character, ' ' | ',' | ')'))
+        .collect()
+}
+
+#[test]
+fn a_documented_external_item_yields_no_finding_and_states_the_association() {
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+            (
+                "package.json",
+                "{\n  \"name\": \"demo\",\n  \"version\": \"1.2.0\"\n}\n",
+            ),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.module.status, ModuleStatus::Completed);
+    assert_eq!(documentation.module.version, 3);
+    assert_eq!(documentation.commit, fixture.head);
+    assert!(
+        documentation.findings.is_empty(),
+        "a documented item is not a finding: {:?}",
+        documentation.findings
+    );
+    let scan = documentation
+        .scan
+        .expect("a completed run states what it read");
+    assert_eq!(
+        (
+            scan.files_read,
+            scan.source_files,
+            scan.config_files,
+            scan.artifact_files
+        ),
+        (1, 1, 0, 0),
+        "the one changed source file is what the module reads for items"
+    );
+    assert_eq!((scan.findings, scan.new_findings), (0, 0));
+
+    let reason = documentation
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    for expected in [
+        "read 1 documentation file(s) of 1 the commit carries",
+        "1 external item(s)",
+        "1 association(s)",
+        "`add` declared at src/add.ts:1-1 is documented at docs/api.md:3-3",
+        "origin local",
+        "version 1.2.0 (declared by package.json)",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    let instant = retrieved_instant(reason);
+    assert_eq!(instant.len(), 20, "a UTC instant: {instant}");
+    assert!(
+        instant.ends_with('Z') && instant.as_bytes()[10] == b'T',
+        "the retrieval time is one UTC instant: {instant}"
+    );
+    assert!(
+        reason.contains(&format!("retrieved {instant}")),
+        "the association states the run's instant: {reason}"
+    );
+
+    assert!(
+        finding_rows(&path).is_empty(),
+        "a documented item stores no finding"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+        Some(("passed".to_owned(), CoverageState::Current)),
+        "a change whose external items are documented passes its check"
+    );
+}
+
+#[test]
+fn an_undocumented_external_item_is_one_proposed_finding_that_states_what_was_searched() {
+    let fixture = repository(
+        &[
+            ("lib.ts", EXPORTED_ADD),
+            ("docs/guide.md", "# Guide\n\nNothing about the renderer.\n"),
+        ],
+        &[(
+            "src/render.ts",
+            "export function render(node, label) { node.textContent = label; }\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.module.status, ModuleStatus::Completed);
+    assert_eq!(documentation.findings.len(), 1);
+    let finding = &documentation.findings[0];
+    assert_eq!(finding.rule, "documentation/undocumented_external_api");
+    assert_eq!(finding.path, "src/render.ts");
+    assert_eq!((finding.line_start, finding.line_end), (1, 1));
+    assert_eq!(finding.identifier, "render");
+    assert_eq!(
+        finding.deduplication_key, "native:documentation:render:src/render.ts:1-1",
+        "the key names the module, the item, the path and the declaration's range"
+    );
+    assert!(finding.new);
+
+    let rows = finding_rows(&path);
+    assert_eq!(
+        rows.len(),
+        1,
+        "one undocumented item is one finding: {rows:?}"
+    );
+    let (key, title, detail, status, first_seen) = &rows[0];
+    assert_eq!(key, &finding.deduplication_key);
+    assert!(
+        title.contains("render") && title.contains("src/render.ts:1"),
+        "{title}"
+    );
+    assert_eq!(status, "proposed", "D2: a native finding is proposed");
+    assert_eq!(first_seen, &fixture.head);
+    for expected in [
+        "origin: native",
+        "module: documentation version 3",
+        "rule_set: 3",
+        "rule: documentation/undocumented_external_api",
+        "item: render",
+        "path: src/render.ts",
+        "lines: 1-1",
+        "language: typescript",
+        "searched:",
+        "docs/guide.md",
+        "version: unverifiable",
+        "retrieved:",
+        "note: a name appearing nowhere in the repository's documentation is not proof \
+         that the change is wrong",
+    ] {
+        assert!(detail.contains(expected), "`{detail}` carries `{expected}`");
+    }
+    assert_eq!(
+        judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+        Some(("failed".to_owned(), CoverageState::Current)),
+        "the proposed finding is what its check's failure rests on"
+    );
+}
+
+#[test]
+fn a_documented_internal_helper_is_not_the_subject_and_is_never_reported() {
+    let fixture = repository(
+        &[
+            ("lib.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+            (
+                "README.md",
+                "# Demo\n\nThe `helper` function is internal.\n",
+            ),
+        ],
+        &[(
+            "lib.ts",
+            "function helper() { return 2; }\nexport function add(a: number) { return a; }\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.module.status, ModuleStatus::Completed);
+    assert!(
+        documentation.findings.is_empty(),
+        "an internal helper is not the external API: {:?}",
+        documentation.findings
+    );
+    assert_eq!(
+        documentation
+            .module
+            .judgements
+            .iter()
+            .map(|judgement| (judgement.check.as_str(), judgement.outcome.as_str()))
+            .collect::<Vec<_>>(),
+        [(DOCUMENTATION_CONTRACT, "passed")],
+        "the check is judged from the external API alone"
+    );
+    let reason = documentation
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(reason.contains("`add`"), "{reason}");
+    assert!(
+        !reason.contains("helper"),
+        "the internal helper is never a subject, so no association names it: {reason}"
+    );
+    assert!(
+        finding_rows(&path).is_empty(),
+        "an internal helper never becomes a finding, however little it is documented"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+        Some(("passed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn a_change_with_no_external_item_is_unsupported_and_names_the_classes_it_read() {
+    // A change that touches documentation only, and a change that touches source whose
+    // declarations are not external: neither gives the module a subject.
+    for changed in [
+        Change::Text("docs/guide.md", "# Guide\n\nA note.\n"),
+        Change::Text(
+            "src/helper.ts",
+            "function helper() { return 2; }\nconst cache = 1;\n",
+        ),
+    ] {
+        let fixture = repository_of(&[("lib.ts", EXPORTED_ADD)], &[changed]);
+        let mut database = Database::open(fixture.repo()).expect("open store");
+        enable_documentation(&mut database);
+
+        let runs = database
+            .run_analysis(&fixture.candidate.id)
+            .expect("run the analysis");
+        let documentation = run_of(&runs, ModuleId::Documentation);
+        assert_eq!(documentation.module.status, ModuleStatus::Unsupported);
+        let reason = documentation
+            .module
+            .reason
+            .as_deref()
+            .expect("an unsupported module states why");
+        for expected in [
+            "no source file that declares an external item",
+            "source",
+            "documentation",
+        ] {
+            assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+        }
+        assert!(
+            documentation.module.judgements.is_empty(),
+            "no judgement rests on a change with no external item"
+        );
+        assert_eq!(
+            judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+            None,
+            "the check stays unreviewed instead of passing by silence"
+        );
+    }
+}
+
+#[test]
+fn a_disabled_documentation_module_is_skipped_until_a_person_enables_it() {
+    let fixture = repository(
+        &[("lib.ts", EXPORTED_ADD)],
+        &[(
+            "src/render.ts",
+            "export function render(node) { return node; }\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    // D5: nobody asked, so the module is off and its checks stay unreviewed.
+    let results = database.analysis().expect("read the module results");
+    let documentation = results
+        .iter()
+        .find(|result| result.module == ModuleId::Documentation)
+        .expect("the documentation module is reported");
+    assert!(!documentation.enabled);
+    assert!(!documentation.enabled_by_default);
+    assert_eq!(documentation.status, ModuleStatus::Skipped);
+    assert!(
+        documentation
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("disabled"),
+        "{:?}",
+        documentation.reason
+    );
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.module.status, ModuleStatus::Skipped);
+    assert!(documentation.findings.is_empty());
+    assert!(
+        documentation.scan.is_none(),
+        "a skipped module reads nothing"
+    );
+    assert!(
+        finding_rows(&path).is_empty(),
+        "a disabled module records no judgement to rest on"
+    );
+    assert_eq!(
+        recorded_result(&path, "documentation"),
+        (None, None),
+        "a skipped module is not a module that ran"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+        None,
+        "its check stays unreviewed"
+    );
+
+    // After `analysis enable documentation` the same run judges.
+    enable_documentation(&mut database);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert!(documentation.module.enabled);
+    assert_eq!(documentation.module.status, ModuleStatus::Completed);
+    assert_eq!(documentation.findings.len(), 1);
+    assert_eq!(
+        judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn every_documentation_budget_is_visible_in_the_reason_with_what_it_left_unread() {
+    // The file budget: one item, twenty documentation files, sixteen of them read.
+    let mut base: Vec<(String, String)> = vec![("src/add.ts".to_owned(), EXPORTED_ADD.to_owned())];
+    for index in 1..=20 {
+        base.push((
+            format!("docs/note-{index:02}.md"),
+            format!("# Note {index}\n\nNothing about the API.\n"),
+        ));
+    }
+    let base: Vec<(&str, &str)> = base
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let fixture = repository(&base, &[("src/add.ts", EXPORTED_ADD_CHANGED)]);
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_documentation(&mut database);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let reason = run_of(&runs, ModuleId::Documentation)
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains(&format!(
+            "4 documentation file(s) left unread after the {MAX_DOC_FILES}-file budget"
+        )),
+        "the file budget is stated: {reason}"
+    );
+    for left in [
+        "docs/note-17.md",
+        "docs/note-18.md",
+        "docs/note-19.md",
+        "docs/note-20.md",
+    ] {
+        assert!(reason.contains(left), "`{reason}` names `{left}` as unread");
+    }
+
+    // The snippet budget: thirty-three documented items, thirty-two associations.
+    let mut source = String::new();
+    let mut documentation = String::from("# API\n");
+    for index in 1..=33 {
+        source.push_str(&format!("export const item{index} = {index};\n"));
+        documentation.push_str(&format!("`item{index}` is number {index}.\n"));
+    }
+    let fixture = repository(
+        &[("lib.ts", EXPORTED_ADD)],
+        &[("src/items.ts", source.as_str())],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_documentation(&mut database);
+    // The documentation has to be carried by the commit, so the fixture commits it as
+    // part of the change.
+    write(fixture.repo(), "docs/api.md", &documentation);
+    git(fixture.repo(), &["add", "-f", "--", "docs/api.md"]);
+    let head = commit(fixture.repo(), "document the items");
+    assert_ne!(head, fixture.head);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let reason = run_of(&runs, ModuleId::Documentation)
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains(&format!(
+            "1 association(s) left unrecorded after the {MAX_SNIPPETS}-snippet budget"
+        )),
+        "the snippet budget is stated: {reason}"
+    );
+    assert!(
+        reason.contains("`item33` in docs/api.md"),
+        "`{reason}` names the association it left out"
+    );
+    assert!(
+        run_of(&runs, ModuleId::Documentation).findings.is_empty(),
+        "an item the budget left unrecorded is documented, never reported as undocumented"
+    );
+
+    // The character budget: one documentation line longer than a snippet may carry.
+    let long_line = format!(
+        "{}. `add` is documented here at length.\n",
+        "word ".repeat(80)
+    );
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", long_line.as_str()),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_documentation(&mut database);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let reason = run_of(&runs, ModuleId::Documentation)
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains(&format!(
+            "1 snippet(s) cut at the {MAX_SNIPPET_CHARS}-character budget"
+        )),
+        "the character budget is stated: {reason}"
+    );
+    assert!(
+        reason.contains("docs/api.md:1-1"),
+        "`{reason}` names the document and line to read the rest from"
+    );
+}
+
+#[test]
+fn the_recorded_version_is_the_one_the_repository_declares_or_unverifiable() {
+    // A package manifest declares one.
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+            (
+                "package.json",
+                "{\n  \"name\": \"demo\",\n  \"version\": \"1.2.0\"\n}\n",
+            ),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_documentation(&mut database);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let reason = run_of(&runs, ModuleId::Documentation)
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("version 1.2.0 (declared by package.json)"),
+        "the declared version is recorded: {reason}"
+    );
+
+    // A Cargo manifest declares one for a Rust item.
+    let fixture = repository(
+        &[
+            (
+                "src/lib.rs",
+                "/// Adds one.\n///\npub fn add(a: u32) -> u32 {\n    a + 1\n}\n",
+            ),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.3.0\"\n",
+            ),
+        ],
+        &[(
+            "src/lib.rs",
+            "/// Adds one.\n///\n/// # Examples\npub fn add(a: u32) -> u32 {\n    a + 1\n}\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_documentation(&mut database);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    let reason = documentation
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("version 0.3.0 (declared by Cargo.toml)"),
+        "a Rust item reads the version its manifest declares: {reason}"
+    );
+    assert!(
+        reason.contains("`add` declared at src/lib.rs:4-4 is documented at src/lib.rs:1-3"),
+        "the item's own doc comment is the documentation: {reason}"
+    );
+
+    // A repository that declares none states that, and never a guessed number.
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_documentation(&mut database);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    let reason = documentation
+        .module
+        .reason
+        .clone()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains(&format!("version {UNVERIFIABLE}")),
+        "the association states the version is unverifiable: {reason}"
+    );
+    assert!(
+        !reason.contains("declared by"),
+        "nothing is guessed when the repository declares none: {reason}"
+    );
+}
+
+#[test]
+fn a_source_or_documentation_change_stales_the_judgement_and_a_rescan_adds_no_duplicate() {
+    let fixture = repository(
+        &[("lib.ts", EXPORTED_ADD)],
+        &[(
+            "src/render.ts",
+            "export function render(node) { return node; }\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    assert_eq!(finding_rows(&path).len(), 1);
+    assert_eq!(
+        judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+        Some(("failed".to_owned(), CoverageState::Current))
+    );
+
+    // A rescan at the same head names the same finding instead of writing another.
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.findings.len(), 1);
+    assert!(
+        !documentation.findings[0].new,
+        "the store already held this finding"
+    );
+    assert_eq!(finding_rows(&path).len(), 1, "no duplicate row was written");
+
+    // The documentation the module read moves: the judgement no longer describes the
+    // pinned head, because documentation is a class it declares.
+    let moved_to = commit_changes(
+        fixture.repo(),
+        &[Change::Text("docs/api.md", DOCS_NAMING_ADD)],
+    );
+    assert_ne!(moved_to, fixture.head);
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == DOCUMENTATION_CONTRACT)
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let moved = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit states why")
+        .message();
+    assert!(
+        moved.contains("documentation") && moved.contains("docs/api.md"),
+        "the unit states the class and the file that moved: {moved}"
+    );
+
+    // A source change stales it too: the item itself is read from source.
+    let source_moved = repository(
+        &[
+            ("docs/api.md", DOCS_NAMING_ADD),
+            ("src/add.ts", EXPORTED_ADD),
+        ],
+        &[(
+            "src/render.ts",
+            "export function render(node) { return node; }\n",
+        )],
+    );
+    let mut database = Database::open(source_moved.repo()).expect("open store");
+    enable_documentation(&mut database);
+    database
+        .run_analysis(&source_moved.candidate.id)
+        .expect("run the analysis");
+    let moved_to = commit_changes(
+        source_moved.repo(),
+        &[Change::Text(
+            "src/render.ts",
+            "export function render(node, label) { return node ?? label; }\n",
+        )],
+    );
+    assert_ne!(moved_to, source_moved.head);
+    let unit = units_of(&database, &source_moved)
+        .into_iter()
+        .find(|unit| unit.judgement.check == DOCUMENTATION_CONTRACT)
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let moved = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit states why")
+        .message();
+    assert!(
+        moved.contains("src/render.ts"),
+        "the unit names the source file that moved: {moved}"
+    );
+}
+
+#[test]
+fn a_documentation_judgement_recorded_under_an_earlier_rule_set_reports_stale_with_the_remedy() {
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+    database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+
+    // A store that outlived its build recorded the version it judged under, in the
+    // registry and on the unit that holds the judgement.
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute_batch(&format!(
+            "UPDATE analysis_modules SET version = 1 WHERE module_id = 'documentation';
+             UPDATE coverage_units SET module_version = 1
+              WHERE check_id = '{DOCUMENTATION_CONTRACT}';"
+        ))
+        .expect("move the recorded rule set version");
+    drop(connection);
+
+    let results = database.analysis().expect("read the module results");
+    let documentation = results
+        .iter()
+        .find(|result| result.module == ModuleId::Documentation)
+        .expect("the documentation module is reported");
+    assert_eq!(documentation.status, ModuleStatus::Stale);
+    assert_eq!(documentation.version, 3);
+    let reason = documentation
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(
+        reason.contains("moved from 1 to 3"),
+        "the reason states the move: {reason}"
+    );
+    assert!(
+        reason.contains("run analysis again"),
+        "the reason states the remedy: {reason}"
+    );
+    let unit = units_of(&database, &fixture)
+        .into_iter()
+        .find(|unit| unit.judgement.check == DOCUMENTATION_CONTRACT)
+        .expect("the module judged its check");
+    assert_eq!(unit.state, CoverageState::Stale);
+    let moved = unit
+        .staleness
+        .as_ref()
+        .expect("a stale unit states why")
+        .message();
+    assert!(
+        moved.contains("documentation") && moved.contains("version 3"),
+        "the unit states the module version move: {moved}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Schema seventeen: the documentation module's network opt-in (S8, D5) and the
+// option-E migration that adds it without touching schema sixteen.
+// ---------------------------------------------------------------------------
+
+/// The `network` value the registry records for one module.
+fn recorded_network(path: &Path, module: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .query_row(
+            "SELECT network FROM analysis_modules WHERE module_id = ?1",
+            [module],
+            |row| row.get(0),
+        )
+        .expect("read the recorded network opt-in")
+}
+
+/// Every `network` value the registry records, in module order.
+fn network_rows(path: &Path) -> Vec<(String, i64)> {
+    let connection = rusqlite::Connection::open(path).expect("open the store directly");
+    connection
+        .prepare("SELECT module_id, network FROM analysis_modules ORDER BY module_id")
+        .expect("prepare the registry query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query the registry")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect the registry")
+}
+
+/// Rebuild `analysis_modules` in the shape schema sixteen left it in, rows and all.
+///
+/// The column cannot be dropped from a table whose CHECK constraint names it, so the
+/// table is recreated without it and the rows are moved across: exactly what an earlier
+/// build of the store wrote.
+fn rewind_analysis_modules_to_sixteen(connection: &rusqlite::Connection) {
+    connection
+        .execute_batch(
+            "ALTER TABLE analysis_modules RENAME TO analysis_modules_seventeen;
+             CREATE TABLE analysis_modules (
+                 repository_id INTEGER NOT NULL REFERENCES repositories (id),
+                 module_id TEXT NOT NULL CHECK (module_id IN (
+                     'secrets', 'dependencies', 'rules', 'documentation', 'tests'
+                 )),
+                 enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                 version INTEGER NOT NULL,
+                 last_status TEXT CHECK (last_status IS NULL OR last_status IN (
+                     'completed', 'skipped', 'unsupported', 'failed', 'stale'
+                 )),
+                 last_reason TEXT,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (repository_id, module_id)
+             );
+             INSERT INTO analysis_modules
+                 (repository_id, module_id, enabled, version, last_status, last_reason,
+                  updated_at)
+                 SELECT repository_id, module_id, enabled, version, last_status,
+                        last_reason, updated_at
+                   FROM analysis_modules_seventeen;
+             DROP TABLE analysis_modules_seventeen;",
+        )
+        .expect("rebuild the registry in its sixteen shape");
+}
+
+#[test]
+fn a_schema_sixteen_store_upgrades_to_seventeen_and_records_no_network_opt_in() {
+    // A store from sixteen upgrades by the ordinary ladder: the columns it holds are
+    // untouched, the new one arrives at zero, and a module that never recorded a result
+    // is seeded at the version this build declares.
+    let fixture = fixture();
+    let path = {
+        let database = Database::open(fixture.repo()).expect("open store");
+        database.path().to_path_buf()
+    };
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    rewind_analysis_modules_to_sixteen(&connection);
+    connection
+        .execute_batch("PRAGMA user_version = 16;")
+        .expect("record the earlier version");
+    drop(connection);
+    assert_eq!(
+        schema_version(&path),
+        16,
+        "the fixture is a schema-sixteen store"
+    );
+
+    let database = Database::open(fixture.repo()).expect("a schema sixteen store opens");
+    assert_eq!(
+        schema_version(&path),
+        17,
+        "the store is upgraded in place to seventeen"
+    );
+    let mut expected: Vec<(String, i64)> = MODULES
+        .iter()
+        .map(|definition| (definition.id().as_str().to_owned(), 0))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        network_rows(&path),
+        expected,
+        "no row records a network opt-in, because sixteen could not ask for one"
+    );
+    assert_eq!(
+        registry_version(&path, "documentation"),
+        3,
+        "a module that held no result is seeded at the version this build declares"
+    );
+    for module in ["secrets", "dependencies", "rules", "tests"] {
+        assert_eq!(
+            registry_version(&path, module),
+            i64::from(
+                MODULES
+                    .iter()
+                    .find(|definition| definition.id().as_str() == module)
+                    .expect("the module is declared")
+                    .version()
+            ),
+            "the upgrade rewrites no other module's version"
+        );
+    }
+    drop(database);
+
+    // A store whose documentation module did record a result keeps the version it judged
+    // under, so the move is visible instead of passing an earlier build's judgement off
+    // as this build's (D7).
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let path = {
+        let mut database = Database::open(fixture.repo()).expect("open store");
+        enable_documentation(&mut database);
+        database
+            .run_analysis(&fixture.candidate.id)
+            .expect("run the analysis");
+        database.path().to_path_buf()
+    };
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    connection
+        .execute_batch("UPDATE analysis_modules SET version = 2 WHERE module_id = 'documentation';")
+        .expect("record the version the earlier build judged under");
+    rewind_analysis_modules_to_sixteen(&connection);
+    connection
+        .execute_batch("PRAGMA user_version = 16;")
+        .expect("record the earlier version");
+    drop(connection);
+
+    let database = Database::open(fixture.repo()).expect("the store with a result opens");
+    assert_eq!(
+        registry_version(&path, "documentation"),
+        2,
+        "a row that held a judgement keeps the version it judged under"
+    );
+    let results = database.analysis().expect("read the module results");
+    let documentation = results
+        .iter()
+        .find(|result| result.module == ModuleId::Documentation)
+        .expect("the documentation module is reported");
+    assert_eq!(documentation.status, ModuleStatus::Stale);
+    assert_eq!(documentation.version, 3);
+    let reason = documentation
+        .reason
+        .as_deref()
+        .expect("a stale module states why");
+    assert!(
+        reason.contains("moved from 2 to 3") && reason.contains("run analysis again"),
+        "the move and the remedy are stated: {reason}"
+    );
+    assert!(
+        documentation.network.eq(&false),
+        "an upgraded store records no opt-in"
+    );
+}
+
+#[test]
+fn a_store_claiming_seventeen_without_the_network_column_is_refused_at_open() {
+    let fixture = fixture();
+    let path = {
+        let database = Database::open(fixture.repo()).expect("open store");
+        database.path().to_path_buf()
+    };
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    rewind_analysis_modules_to_sixteen(&connection);
+    connection
+        .execute_batch("PRAGMA user_version = 17;")
+        .expect("claim seventeen without the column");
+    drop(connection);
+    let before = fs::read(&path).expect("read the store");
+
+    let error = match Database::open(fixture.repo()) {
+        Ok(_) => panic!("a store missing a column this build reads opened"),
+        Err(error) => error,
+    };
+    let (missing, version) = match &error {
+        Error::SchemaShape {
+            missing, version, ..
+        } => (missing.clone(), *version),
+        other => panic!("the refusal is the store's shape, not {other:?}"),
+    };
+    assert_eq!(missing, "analysis_modules.network");
+    assert_eq!(
+        version, 17,
+        "the version the store claims is named, not another"
+    );
+    let message = error.to_string();
+    for expected in [
+        "analysis_modules.network",
+        "schema version 17",
+        "recreated",
+        "deleting",
+    ] {
+        assert!(
+            message.contains(expected),
+            "`{message}` states `{expected}`"
+        );
+    }
+    // The refusal runs inside the migration's transaction, so the store is left as it was
+    // found instead of half-written.
+    assert_eq!(
+        schema_version(&path),
+        17,
+        "the refusal changes nothing about the version the store claims"
+    );
+    assert_eq!(
+        before,
+        fs::read(&path).expect("read the store"),
+        "the refusal wrote nothing"
+    );
+}
+
+#[test]
+fn the_network_opt_in_fails_the_module_and_claims_no_retrieval() {
+    let fixture = repository(
+        &[
+            ("src/add.ts", EXPORTED_ADD),
+            ("docs/api.md", DOCS_NAMING_ADD),
+        ],
+        &[("src/add.ts", EXPORTED_ADD_CHANGED)],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_documentation(&mut database);
+    let opted_in = database
+        .set_documentation_network(true)
+        .expect("record the network opt-in");
+    assert!(opted_in.changed);
+    assert!(opted_in.module.network, "the opt-in is reported back");
+    assert_eq!(recorded_network(&path, "documentation"), 1);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.module.status, ModuleStatus::Failed);
+    assert!(documentation.module.network);
+    assert_eq!(
+        documentation.module.reason.as_deref(),
+        Some(reviewgraph_core::native::documentation::NETWORK_ABSENT_REASON),
+        "the reason says no client ships and no request was made"
+    );
+    let reason = documentation
+        .module
+        .reason
+        .as_deref()
+        .expect("a failed module states why");
+    for expected in [
+        "no documentation network client",
+        "no request was made",
+        "nothing was retrieved from the network",
+        "the local sources this run reads",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    assert!(
+        documentation.scan.is_none(),
+        "nothing was scanned, so no count stands for a scan that did not happen"
+    );
+    assert!(documentation.findings.is_empty());
+    assert!(
+        documentation.module.judgements.is_empty(),
+        "no judgement rests on a retrieval that did not happen"
+    );
+
+    // Nothing anywhere claims a retrieval, a remote origin, an instant or a snippet.
+    assert!(finding_rows(&path).is_empty(), "no finding was written");
+    let stored = every_stored_text(&path);
+    for claim in [
+        "origin local",
+        "retrieved 20",
+        "docs/api.md",
+        "The `add` function adds two numbers",
+        "http://",
+        "https://",
+    ] {
+        assert!(
+            !stored.contains(claim),
+            "no stored row claims `{claim}`: {stored}"
+        );
+    }
+    assert_eq!(
+        recorded_result(&path, "documentation"),
+        (
+            Some(ModuleStatus::Failed.as_str().to_owned()),
+            Some(reviewgraph_core::native::documentation::NETWORK_ABSENT_REASON.to_owned())
+        )
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, DOCUMENTATION_CONTRACT),
+        None,
+        "the check stays unreviewed instead of passing on nothing"
+    );
+
+    // Turning it off lets the next run read the local sources again, and disabling the
+    // module clears the decision: a disabled module holds no standing opt-in.
+    let opted_out = database
+        .set_documentation_network(false)
+        .expect("clear the network opt-in");
+    assert!(opted_out.changed);
+    assert!(!opted_out.module.network);
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis again");
+    let documentation = run_of(&runs, ModuleId::Documentation);
+    assert_eq!(documentation.module.status, ModuleStatus::Completed);
+    assert!(!documentation.module.network);
+
+    database
+        .set_documentation_network(true)
+        .expect("record the opt-in again");
+    assert_eq!(recorded_network(&path, "documentation"), 1);
+    database
+        .set_module_enabled("documentation", false)
+        .expect("disable the module");
+    assert_eq!(
+        recorded_network(&path, "documentation"),
+        0,
+        "disabling clears the opt-in"
+    );
+    let disabled = database
+        .set_module_enabled("documentation", true)
+        .expect("enable the module again");
+    assert!(
+        !disabled.module.network,
+        "re-enabling restores the module, not the decision it had been given"
+    );
+}
+
+#[test]
+fn the_network_opt_in_is_recorded_only_for_the_documentation_module() {
+    let fixture = fixture();
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+
+    // The decision is a module's own, and the store writes it for the one module that has
+    // a network path: no other row can record one.
+    let change = database
+        .set_documentation_network(true)
+        .expect("record the opt-in");
+    assert!(
+        !change.module.enabled,
+        "the module was not enabled by the opt-in"
+    );
+    assert_eq!(
+        recorded_network(&path, "documentation"),
+        0,
+        "a disabled module holds no standing decision, so nothing was recorded"
+    );
+    let results = database.analysis().expect("read the module results");
+    for result in results
+        .iter()
+        .filter(|result| result.module != ModuleId::Documentation)
+    {
+        assert!(
+            !result.network,
+            "`{}` has no network opt-in to record",
+            result.module.as_str()
+        );
+    }
+
+    // Enabling it first is what lets the decision be recorded.
+    database
+        .set_module_enabled("documentation", true)
+        .expect("enable the module");
+    let change = database
+        .set_documentation_network(true)
+        .expect("record the opt-in");
+    assert!(change.module.network);
+    assert_eq!(recorded_network(&path, "documentation"), 1);
+    let repeating = database
+        .set_documentation_network(true)
+        .expect("repeat the opt-in");
+    assert!(!repeating.changed, "repeating a decision writes nothing");
 }

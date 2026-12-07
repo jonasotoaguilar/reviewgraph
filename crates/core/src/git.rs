@@ -110,6 +110,44 @@ pub fn read_committed_sources(
     Ok(CommittedSources { commit, files })
 }
 
+/// Every regular file one commit's tree carries, in path order.
+///
+/// The listing comes from `git ls-tree --full-tree -r -z` of the commit, so staged,
+/// unstaged and untracked worktree state never participates. A directory is a tree, a
+/// submodule is a commit and a symlink is a blob whose content is a link target: none of
+/// them is a file with text, so none of them is listed. An entry whose shape this build
+/// does not recognize is an error rather than a file silently left out.
+///
+/// Nothing is read from a blob here, so a caller that needs the text of a few of these
+/// paths asks [`read_committed_files`] for exactly those.
+pub fn list_committed_files(repo: &Path, rev: &str) -> Result<Vec<TreeEntry>, Error> {
+    let commit = resolve_commit(repo, rev)?;
+    let listing = git_output(repo, &["ls-tree", "--full-tree", "-r", "-z", &commit])?;
+    let mut files = Vec::new();
+    for entry in listing.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let (metadata, path) = parse_entry(entry)?;
+        let mut fields = metadata.split(' ');
+        let (mode, kind, oid) = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(mode), Some(kind), Some(oid), None) => (mode, kind, oid),
+            _ => return Err(invalid_entry(entry)),
+        };
+        match (mode, kind) {
+            ("100644" | "100755", "blob") => files.push(TreeEntry {
+                mode: mode.to_owned(),
+                kind: kind.to_owned(),
+                oid: oid.to_owned(),
+                path: path.to_owned(),
+            }),
+            ("120000", "blob") | ("160000", "commit") => {}
+            _ => return Err(invalid_entry(entry)),
+        }
+    }
+    Ok(files)
+}
+
 /// How one path changed between two commits, as Git reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaChange {

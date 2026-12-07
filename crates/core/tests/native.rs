@@ -24,6 +24,7 @@ const DOCUMENTED_DEFAULTS: &[(&str, bool)] = &[
 fn unrecorded(definition: &reviewgraph_core::native::ModuleDefinition) -> ModuleState {
     ModuleState {
         enabled: definition.enabled_by_default(),
+        network: false,
         version: definition.version(),
         last_status: None,
         last_reason: None,
@@ -136,21 +137,23 @@ fn the_status_set_is_exactly_the_five_the_field_states() {
 
 #[test]
 fn a_module_with_no_analyzer_reports_unsupported_and_names_itself() {
-    let documentation = module(ModuleId::Documentation);
+    // The tests module is the one whose analyzer this build does not ship yet.
+    let tests = module(ModuleId::Tests);
     // A person enabled a module this build ships no analyzer for, so it cannot answer.
     let enabled = ModuleState {
         enabled: true,
-        version: documentation.version(),
+        network: false,
+        version: tests.version(),
         last_status: None,
         last_reason: None,
     };
-    let computed = result(documentation, &enabled);
+    let computed = result(tests, &enabled);
     assert_eq!(computed.status, ModuleStatus::Unsupported);
     assert!(computed.enabled);
-    assert_eq!(computed.version, documentation.version());
+    assert_eq!(computed.version, tests.version());
     let reason = computed.reason.expect("an unsupported module states why");
     assert!(reason.contains("no analyzer"), "{reason}");
-    assert!(reason.contains("documentation"), "{reason}");
+    assert!(reason.contains("tests"), "{reason}");
     assert!(
         computed.judgements.is_empty(),
         "a module with no analyzer produces no judgement"
@@ -176,6 +179,7 @@ fn a_disabled_module_reports_skipped_even_when_it_has_a_result() {
     let rules = module(ModuleId::Rules);
     let disabled = ModuleState {
         enabled: false,
+        network: false,
         version: rules.version(),
         last_status: Some(ModuleStatus::Completed),
         last_reason: None,
@@ -193,6 +197,7 @@ fn a_module_version_moved_since_the_result_reports_stale() {
     let dependencies = module(ModuleId::Dependencies);
     let moved = ModuleState {
         enabled: true,
+        network: false,
         version: dependencies.version() + 1,
         last_status: None,
         last_reason: None,
@@ -215,6 +220,7 @@ fn a_result_recorded_at_the_declared_version_reports_itself() {
     let tests = module(ModuleId::Tests);
     let recorded = ModuleState {
         enabled: true,
+        network: false,
         version: tests.version(),
         last_status: Some(ModuleStatus::Failed),
         last_reason: Some("the pinned tree carries no readable test root".to_owned()),
@@ -1905,4 +1911,351 @@ fn a_rule_hit_states_the_baseline_that_made_it_a_finding_and_what_a_match_is() {
         ),
         "`{stated}` states the occurrences the base held"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The documentation module: S8, D4 and D6.
+// ---------------------------------------------------------------------------
+
+use reviewgraph_core::native::documentation::{
+    DocComment, MAX_DOC_FILES, MAX_SNIPPET_CHARS, MAX_SNIPPETS, ORIGIN_LOCAL,
+    READS as DOCUMENTATION_READS, RULE_SET_VERSION as DOCUMENTATION_VERSION, UNVERIFIABLE, Version,
+    external_items, is_documentation, version_in,
+};
+use reviewgraph_core::native::rules::Language as DocumentedLanguage;
+
+#[test]
+fn the_documentation_module_declares_source_and_documentation_and_its_rule_set_is_versioned() {
+    let documentation = module(ModuleId::Documentation);
+    assert!(
+        documentation.has_analyzer(),
+        "this build ships the documentation analyzer"
+    );
+    assert!(
+        !documentation.enabled_by_default(),
+        "D5: the network question keeps the module opted out until a person asks"
+    );
+    assert_eq!(documentation.version(), DOCUMENTATION_VERSION);
+    assert_eq!(
+        documentation.version(),
+        3,
+        "the version moved when the analyzer shipped and again when the network opt-in \
+         became part of the module, so an earlier store is stale"
+    );
+    assert_eq!(
+        documentation.checks(),
+        ["maintainability/documentation_contract"],
+        "the module judges the one check it owns"
+    );
+    assert_eq!(documentation.reads(), DOCUMENTATION_READS);
+    assert_eq!(
+        DOCUMENTATION_READS
+            .iter()
+            .map(|read| read.name())
+            .collect::<Vec<_>>(),
+        ["source", "documentation"],
+        "the item is declared in source and the mention is documentation"
+    );
+    assert_eq!(
+        (MAX_DOC_FILES, MAX_SNIPPETS, MAX_SNIPPET_CHARS),
+        (16, 32, 240),
+        "the documented budget is the one the reason states"
+    );
+    assert_eq!(ORIGIN_LOCAL, "local");
+    assert_eq!(UNVERIFIABLE, "unverifiable");
+
+    // What the module reads as documentation is what the repository's own classifier
+    // calls documentation, so a documentation change is exactly the class it declares.
+    for path in [
+        "README.md",
+        "README",
+        "readme.rst",
+        "docs/api.md",
+        "docs/guide.txt",
+        "notes/documentation.md",
+    ] {
+        assert!(is_documentation(path), "`{path}` is documentation");
+        assert!(
+            DOCUMENTATION_READS.iter().any(|read| read.matches(path)),
+            "`{path}` is a declared read, so a change to it stales the judgement"
+        );
+    }
+    for path in ["lib.ts", "src/lib.rs", "package.json", "readme.txt.bak"] {
+        assert!(!is_documentation(path), "`{path}` is not documentation");
+    }
+}
+
+#[test]
+fn an_external_item_is_a_module_level_export_or_pub_declaration_and_nothing_else() {
+    let typescript = "\
+export function add(a: number) { return a; }
+export default class Service {}
+export const LIMIT = 4;
+export interface Contract {}
+export type Alias = string;
+export enum Mode { A }
+export async function POST(req: Request) {}
+export { reexported };
+export * from './other';
+export default () => 1;
+function internalHelper() {}
+const notExported = () => 1;
+    export function indented() {}
+";
+    let items = external_items("src/api.ts", DocumentedLanguage::TypeScript, typescript);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.name.as_str(), item.line_start, item.line_end))
+            .collect::<Vec<_>>(),
+        [
+            ("add", 1, 1),
+            ("Service", 2, 2),
+            ("LIMIT", 3, 3),
+            ("Contract", 4, 4),
+            ("Alias", 5, 5),
+            ("Mode", 6, 6),
+            ("POST", 7, 7),
+        ],
+        "a module-level export declares an item; a re-export, a nameless default and an \
+         unexported declaration declare none: {items:?}"
+    );
+    assert!(
+        items.iter().all(
+            |item| item.path == "src/api.ts" && item.language == DocumentedLanguage::TypeScript
+        ),
+        "every item states the file and language it was read in"
+    );
+
+    let javascript = "export class Store {}\nexport default function connect(url) {}\n";
+    assert_eq!(
+        external_items("web/store.js", DocumentedLanguage::JavaScript, javascript)
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Store", "connect"],
+        "JavaScript exports are read the same way"
+    );
+
+    let rust = "\
+pub fn add(a: u32) -> u32 { a }
+pub struct Service;
+pub(crate) fn internal() {}
+pub use crate::thing::Thing;
+pub const LIMIT: u32 = 4;
+pub const fn bounded() -> u32 { 1 }
+pub unsafe fn danger() {}
+pub extern \"C\" fn ffi() {}
+pub mod inner;
+fn private() {}
+    pub fn indented() {}
+";
+    let items = external_items("src/api.rs", DocumentedLanguage::Rust, rust);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.name.as_str(), item.line_start))
+            .collect::<Vec<_>>(),
+        [
+            ("add", 1),
+            ("Service", 2),
+            ("LIMIT", 5),
+            ("bounded", 6),
+            ("danger", 7),
+            ("ffi", 8),
+            ("inner", 9),
+        ],
+        "a module-level `pub` declaration declares an item; `pub(crate)`, `pub use` and a \
+         private declaration declare none: {items:?}"
+    );
+}
+
+#[test]
+fn a_doc_comment_attached_above_a_declaration_is_read_and_a_detached_one_is_not() {
+    let text = "\
+/**
+ * Adds one to the value.
+ */
+export function add(a: number) { return a + 1; }
+
+// A plain comment with no name.
+export function sub(a: number) { return a - 1; }
+
+/// Multiplies.
+/// Twice.
+export function mul(a: number) { return a * 2; }
+
+/// Detached by a blank line.
+
+export function detached(a: number) { return a; }
+";
+    let items = external_items("src/math.ts", DocumentedLanguage::TypeScript, text);
+    let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["add", "sub", "mul", "detached"],
+        "every module-level export is an item, documented or not"
+    );
+    assert_eq!(
+        items[0].doc_comment,
+        Some(DocComment {
+            line_start: 1,
+            line_end: 3,
+            text: "Adds one to the value.".to_owned(),
+            doc_form: true,
+        }),
+        "a doc-comment block above the declaration is attached, markers removed"
+    );
+    assert_eq!(
+        items[1].doc_comment,
+        Some(DocComment {
+            line_start: 6,
+            line_end: 6,
+            text: "A plain comment with no name.".to_owned(),
+            doc_form: false,
+        }),
+        "a plain comment is read and marked as no doc-comment form"
+    );
+    assert_eq!(
+        items[2].doc_comment,
+        Some(DocComment {
+            line_start: 9,
+            line_end: 10,
+            text: "Multiplies. Twice.".to_owned(),
+            doc_form: true,
+        }),
+        "a line-comment run is one attached block"
+    );
+    assert_eq!(
+        items[3].doc_comment, None,
+        "a blank line between the comment and the declaration detaches it"
+    );
+
+    let attributed = external_items(
+        "src/add.rs",
+        DocumentedLanguage::Rust,
+        "/// Adds one.\n#[inline]\npub fn add(a: u32) -> u32 { a }\n",
+    );
+    assert_eq!(
+        attributed[0].doc_comment,
+        Some(DocComment {
+            line_start: 1,
+            line_end: 1,
+            text: "Adds one.".to_owned(),
+            doc_form: true,
+        }),
+        "an attribute between the doc comment and the declaration does not detach it"
+    );
+
+    let code_above = external_items(
+        "src/add.rs",
+        DocumentedLanguage::Rust,
+        "pub fn first() -> u32 { 0 }\n*count += 1;\npub fn second() -> u32 { 0 }\n",
+    );
+    assert_eq!(
+        code_above[1].doc_comment, None,
+        "a line of code is never read as a comment block"
+    );
+}
+
+#[test]
+fn the_version_a_repository_declares_is_read_and_never_inferred() {
+    assert_eq!(
+        version_in(
+            "package.json",
+            "{\n  \"name\": \"demo\",\n  \"version\": \"1.4.2\"\n}\n"
+        ),
+        Version::Declared {
+            manifest: "package.json".to_owned(),
+            version: "1.4.2".to_owned(),
+        },
+        "the version a package manifest declares is recorded exactly as written"
+    );
+    assert_eq!(
+        version_in(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.3.0\"\n"
+        ),
+        Version::Declared {
+            manifest: "Cargo.toml".to_owned(),
+            version: "0.3.0".to_owned(),
+        }
+    );
+    assert_eq!(
+        version_in(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n\n[workspace.package]\nversion = \"2.0.0\"\n"
+        ),
+        Version::Declared {
+            manifest: "Cargo.toml".to_owned(),
+            version: "2.0.0".to_owned(),
+        },
+        "a workspace's declared package version is the repository's version"
+    );
+
+    // Everything the repository does not state is `unverifiable`, and the reason says
+    // what was looked at instead of guessing from a tag or an installed package.
+    for (manifest, text, expected) in [
+        (
+            "package.json",
+            "{\n  \"name\": \"demo\"\n}\n",
+            "declares no version",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion.workspace = true\n",
+            "declares no version",
+        ),
+        ("package.json", "not json\n", "could not be read"),
+        (
+            "Cargo.toml",
+            "[package]\nversion = { workspace = true }\n",
+            "could not be read",
+        ),
+    ] {
+        match version_in(manifest, text) {
+            Version::Declared { version, .. } => {
+                panic!("`{manifest}` declares no readable version, found `{version}`")
+            }
+            Version::Unverifiable { reason } => {
+                assert!(reason.contains(expected), "`{reason}` states `{expected}`")
+            }
+        }
+    }
+    let statement = version_in("package.json", "{\n  \"name\": \"demo\"\n}\n").statement();
+    assert!(
+        statement.starts_with(UNVERIFIABLE),
+        "the statement opens with `unverifiable`: {statement}"
+    );
+    for digit in ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] {
+        assert!(
+            !statement.contains(digit),
+            "no version is guessed: {statement}"
+        );
+    }
+}
+
+#[test]
+fn a_module_result_states_the_recorded_network_opt_in() {
+    let documentation = module(ModuleId::Documentation);
+    let opted_in = ModuleState {
+        enabled: true,
+        network: true,
+        version: documentation.version(),
+        last_status: None,
+        last_reason: None,
+    };
+    let computed = result(documentation, &opted_in);
+    assert!(
+        computed.network,
+        "the result states the decision the repository recorded"
+    );
+    assert!(computed.enabled);
+    assert_eq!(computed.version, 3);
+
+    // A repository nobody configured holds no opt-in, and the result states the absence
+    // rather than leaving a reader to assume either way.
+    assert!(!unrecorded(documentation).network);
+    let tests = module(ModuleId::Tests);
+    assert!(!result(tests, &unrecorded(tests)).network);
 }

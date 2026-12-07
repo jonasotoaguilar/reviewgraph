@@ -123,7 +123,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 16;
+pub const SCHEMA_VERSION: u32 = 17;
 
 /// The default number of findings one verify job is handed (FR-23 S7).
 ///
@@ -853,7 +853,7 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
     SELECT id, 'rules', 1, 4, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
-    SELECT id, 'documentation', 0, 1, datetime('now') FROM repositories;
+    SELECT id, 'documentation', 0, 2, datetime('now') FROM repositories;
 
 INSERT INTO analysis_modules (repository_id, module_id, enabled, version, updated_at)
     SELECT id, 'tests', 0, 1, datetime('now') FROM repositories;
@@ -861,6 +861,40 @@ INSERT INTO analysis_modules (repository_id, module_id, enabled, version, update
 ALTER TABLE coverage_units ADD COLUMN module_version INTEGER;
 
 ALTER TABLE coverage_units ADD COLUMN module_invalidated_reason TEXT;
+";
+
+/// Schema version seventeen: the documentation module's network opt-in.
+///
+/// The documentation module of FR-15 (S8) is the one module with a network path, and D5
+/// keeps it opted out until a person asks for it. Asking is two decisions, not one: the
+/// module runs here, and a network retrieval is permitted here. The first lives in
+/// `enabled` and the second in this column, so a person can enable the module and keep it
+/// local, which is the only state this build's analyzer can actually serve — it ships no
+/// network client and states that in
+/// [`native::documentation::NETWORK_ABSENT_REASON`].
+///
+/// This is its own version rather than an edit of sixteen because sixteen is released:
+/// stores created by the build in `main` advertise it, and rewriting its shape in place
+/// would refuse them at open with a remedy pointing at a migration that never shipped
+/// without the column. Sixteen stays exactly as it was written, and this migration adds
+/// one column to it, so a store at sixteen upgrades by the ordinary ladder.
+///
+/// The column is a boolean the schema holds a boolean in, so a row cannot record a third
+/// answer. It defaults to zero, which is the documented default for every module and the
+/// only state a store arriving from sixteen could mean: nothing in that store asked for a
+/// network retrieval. Nothing else about a sixteen row is rewritten — not `enabled`, not
+/// `last_status`, not `last_reason` — and the one value this migration moves is the
+/// documentation module's `version`, whose bump to three is the maintenance step a module
+/// version move carries. A row that never recorded a result moves with it, because it
+/// holds no judgement of the earlier build; a row that did keeps the version it judged
+/// under and therefore reports `stale` with the move and the remedy (D7), instead of
+/// passing an earlier build's judgement off as this build's.
+const MIGRATION_17: &str = "
+ALTER TABLE analysis_modules
+    ADD COLUMN network INTEGER NOT NULL DEFAULT 0 CHECK (network IN (0, 1));
+
+UPDATE analysis_modules SET version = 3
+ WHERE module_id = 'documentation' AND last_status IS NULL;
 ";
 
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
@@ -881,6 +915,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_14,
     MIGRATION_15,
     MIGRATION_16,
+    MIGRATION_17,
 ];
 
 /// The columns this build reads and writes at [`SCHEMA_VERSION`].
@@ -890,9 +925,10 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
 /// without the column, so the version alone does not say what the store holds.
 /// [`check_shape`] reads this at open, and a missing part is reported there instead of
 /// by the first query that reads it.
-const REQUIRED_COLUMNS: [(&str, &str); 2] = [
+const REQUIRED_COLUMNS: [(&str, &str); 3] = [
     ("coverage_units", "module_version"),
     ("coverage_units", "module_invalidated_reason"),
+    ("analysis_modules", "network"),
 ];
 
 /// A repository as keyed by its canonical common Git directory.
@@ -4746,6 +4782,10 @@ impl Database {
     /// judgement: the invalidated result stays `stale` until the next run records a
     /// completed one.
     ///
+    /// Disabling clears the documentation module's network opt-in as well
+    /// ([`Self::set_documentation_network`]): the opt-in is a decision about a module that
+    /// runs, and a disabled module holds no standing decision.
+    ///
     /// The invalidation of a unit is written on the unit itself, because it is a fact
     /// about one candidate's judgement: a run in another candidate of the same
     /// repository must not revive a judgement this candidate never made again.
@@ -4759,10 +4799,15 @@ impl Database {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A disabled module holds no standing decision, so the update that disables one
+        // clears its network opt-in in the same statement. Enabling leaves the recorded
+        // opt-in exactly as it is: `set_documentation_network` is the only writer of it.
         let changed = transaction.execute(
             "UPDATE analysis_modules
-                SET enabled = ?1, updated_at = datetime('now')
-              WHERE repository_id = ?2 AND module_id = ?3 AND enabled <> ?1",
+                SET enabled = ?1, network = CASE WHEN ?1 THEN network ELSE 0 END,
+                    updated_at = datetime('now')
+              WHERE repository_id = ?2 AND module_id = ?3
+                AND (enabled <> ?1 OR (NOT ?1 AND network <> 0))",
             params![enabled, self.repository.id, definition.id().as_str()],
         )? > 0;
         if changed && !enabled {
@@ -4788,6 +4833,39 @@ impl Database {
                 DISABLED_RESULT_REASON,
             )?;
         }
+        transaction.commit()?;
+        Ok(ModuleChange {
+            module: self.module_result(definition.id())?,
+            changed,
+        })
+    }
+
+    /// Record the documentation module's network opt-in for this repository.
+    ///
+    /// The documentation module is the one module with a network path (S8, D5), so this is
+    /// the only writer of the column schema seventeen adds, and it names no other module:
+    /// a caller cannot record an opt-in for an analyzer that has nowhere to send it. The
+    /// opt-in is a decision about a module that runs, so it is written only while the
+    /// module is enabled; a module that is disabled records none, which
+    /// [`Self::set_module_enabled`] also enforces when a person disables it.
+    ///
+    /// Recording it does not make a retrieval happen: this build ships no network client,
+    /// so a run with the opt-in on reports `failed` with
+    /// [`native::documentation::NETWORK_ABSENT_REASON`] and reads nothing over the network.
+    /// Repeating a decision writes nothing and reports the row the store already holds.
+    pub fn set_documentation_network(&mut self, network: bool) -> Result<ModuleChange, Error> {
+        let definition = module_definition(ModuleId::Documentation.as_str())?;
+        ensure_modules(&self.connection, self.repository.id)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE analysis_modules
+                SET network = ?1, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND module_id = ?3 AND network <> ?1
+                AND (enabled = 1 OR ?1 = 0)",
+            params![network, self.repository.id, definition.id().as_str()],
+        )? > 0;
         transaction.commit()?;
         Ok(ModuleChange {
             module: self.module_result(definition.id())?,
@@ -4905,6 +4983,9 @@ impl Database {
                     ModuleId::Secrets => self.run_secrets(&stored, &head)?,
                     ModuleId::Dependencies => self.run_dependencies(&stored, &head)?,
                     ModuleId::Rules => self.run_rules(&stored, &head)?,
+                    ModuleId::Documentation => {
+                        self.run_documentation(&stored, &head, result.network)?
+                    }
                     // Every module whose analyzer this build ships is handled above;
                     // a module without one never reaches this arm.
                     _ => NativeAnalysisRun {
@@ -5533,6 +5614,217 @@ impl Database {
             module,
             commit: scan.commit().to_owned(),
             scan: Some(scan_report(scan.hits().len(), new_findings)),
+            findings,
+        })
+    }
+
+    /// Read the change's external API against the repository's own documentation at
+    /// `head` and record what the documentation module found (S8, D4, D6).
+    ///
+    /// The statuses are the module's own:
+    ///
+    /// - `unsupported` when the change declares no external item this module reads — no
+    ///   source in a language it reads, or source whose declarations are not external —
+    ///   with the classes it read named in the reason (D4), and nothing judged;
+    /// - `failed` for a real read error — the committed tree — quoted in the reason, and
+    ///   for a run whose network opt-in is on, which this build cannot serve: nothing is
+    ///   read over the network and no retrieval is recorded, and the reason says so (S8);
+    /// - `completed` otherwise, with the counts it read and, per association, the origin,
+    ///   the run's UTC instant and the version the repository declares at that commit or
+    ///   the statement that no version is verifiable.
+    ///
+    /// An external item no local source documents becomes one `proposed` finding through
+    /// the same record path the other modules use (D2), stating the item, its
+    /// declaration, what was searched, the version, the instant, and that a name nothing
+    /// names is not proof that the change is wrong. The check the module owns is judged
+    /// `failed` when such a finding is one this run's scan re-found and this candidate
+    /// still holds open ([`FailedSupport::re_found_scan`]), and `passed` otherwise. A
+    /// check whose every finding is already closed is not judged, and the reason says so;
+    /// with no external item at all it stays unreviewed, never passing by silence (D1).
+    fn run_documentation(
+        &mut self,
+        candidate: &Candidate,
+        head: &str,
+        network: bool,
+    ) -> Result<NativeAnalysisRun, Error> {
+        let definition = native::module(ModuleId::Documentation);
+        if network {
+            // S8's network opt-in is honoured as a decision and answered honestly: this
+            // build ships no client, so nothing is requested and nothing is claimed. The
+            // run reads no committed tree, records no finding and judges no check, so no
+            // association, instant or snippet of a retrieval exists anywhere in the store.
+            let module = self.record_analysis_result(
+                ModuleId::Documentation.as_str(),
+                ModuleStatus::Failed.as_str(),
+                Some(native::documentation::NETWORK_ABSENT_REASON),
+            )?;
+            return Ok(NativeAnalysisRun {
+                module,
+                commit: head.to_owned(),
+                scan: None,
+                findings: Vec::new(),
+            });
+        }
+        let check = definition
+            .checks()
+            .first()
+            .copied()
+            .expect("the documentation module owns one check");
+        // The retrieval time is the run's own UTC instant, read from the store's clock so
+        // it is the same clock every row of this store is dated by.
+        let retrieved_at: String = self.connection.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+            [],
+            |row| row.get(0),
+        )?;
+        let scan = match native::documentation::scan_change(
+            self.repository.common_dir(),
+            &candidate.base_commit,
+            head,
+            &retrieved_at,
+        ) {
+            Ok(scan) => scan,
+            Err(error) => {
+                // A Git failure is the one real error this module can hit: the pinned
+                // commit cannot be resolved, the delta cannot be attributed, or the
+                // committed blobs cannot be read. Nothing about the change is claimed.
+                let module = self.record_analysis_result(
+                    ModuleId::Documentation.as_str(),
+                    ModuleStatus::Failed.as_str(),
+                    Some(&format!("the committed-tree reader failed: {error}")),
+                )?;
+                return Ok(NativeAnalysisRun {
+                    module,
+                    commit: head.to_owned(),
+                    scan: None,
+                    findings: Vec::new(),
+                });
+            }
+        };
+        // Every file this module reads for an item is source, so the shared scan shape
+        // reports that number twice and a zero in the other two; the documentation files
+        // it read are named in the reason instead, because the change does not carry them.
+        let scan_report = |findings: usize, new_findings: usize| NativeScan {
+            files_read: scan.source_files(),
+            source_files: scan.source_files(),
+            config_files: 0,
+            artifact_files: 0,
+            findings,
+            new_findings,
+        };
+        if scan.items().is_empty() {
+            // D4: nothing this module reads declares an external item. That is a
+            // statement, not a failure, and no judgement is recorded.
+            let reason = scan.unsupported_reason();
+            let module = self.record_analysis_result(
+                ModuleId::Documentation.as_str(),
+                ModuleStatus::Unsupported.as_str(),
+                Some(&reason),
+            )?;
+            return Ok(NativeAnalysisRun {
+                module,
+                commit: scan.commit().to_owned(),
+                scan: Some(scan_report(0, 0)),
+                findings: Vec::new(),
+            });
+        }
+        let undocumented = scan.undocumented();
+        let mut findings = Vec::with_capacity(undocumented.len());
+        let mut new_findings = 0;
+        let mut keys: Vec<String> = Vec::with_capacity(undocumented.len());
+        for item in undocumented {
+            let key = item.deduplication_key();
+            keys.push(key.clone());
+            let existing =
+                finding_by_key(&self.connection, self.repository.id, &candidate.id, &key)?;
+            let created = existing.is_none();
+            if created {
+                let title = item.title();
+                let detail = scan.detail(item, definition.version());
+                let recorded = self.record_finding(&NewFinding {
+                    candidate: &candidate.id,
+                    deduplication_key: &key,
+                    state: "open",
+                    first_seen_commit: scan.commit(),
+                    evidence_fingerprint: "",
+                    title: &title,
+                    detail: &detail,
+                    symbols: &[],
+                })?;
+                // The fingerprint is the store's own, bound to the identifier it minted.
+                let fingerprint = finding_fingerprint(&recorded.id, recorded.revision, "open", &[]);
+                self.connection.execute(
+                    "UPDATE findings SET evidence_fingerprint = ?1 WHERE id = ?2",
+                    params![fingerprint, recorded.id],
+                )?;
+                new_findings += 1;
+            }
+            findings.push(NativeFinding {
+                rule: native::documentation::UNDOCUMENTED_RULE.to_owned(),
+                path: item.path.clone(),
+                line_start: item.line_start,
+                line_end: item.line_end,
+                identifier: item.name.clone(),
+                // A name the repository does not document is a maintenance signal, not a
+                // proven defect: the detail says so and the finding stays proposed.
+                severity: "medium".to_owned(),
+                confidence: "low".to_owned(),
+                deduplication_key: key,
+                new: created,
+            });
+        }
+        let outcome = if keys.is_empty() {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        };
+        let support = FailedSupport::re_found_scan(check, &keys);
+        let rests_on_finding = outcome != Outcome::Failed
+            || self.failure_rests_on_finding(&candidate.id, scan.commit(), support)?;
+        let mut judgements = Vec::new();
+        let mut reason = scan.summary(new_findings);
+        if rests_on_finding {
+            judgements.push(ModuleJudgement {
+                check: check.to_owned(),
+                outcome,
+                // The evidence the check's own row names: the structure the change
+                // states, which is what a documentation judgement reads.
+                evidence: vec!["structure".to_owned()],
+                reason: None,
+                missing: None,
+            });
+        } else {
+            reason.push_str(
+                "; every external item this run found undocumented is already recorded as a \
+                 finding the candidate no longer holds open, so this run judges nothing",
+            );
+        }
+        let mut module = self.record_analysis_result(
+            ModuleId::Documentation.as_str(),
+            ModuleStatus::Completed.as_str(),
+            Some(&reason),
+        )?;
+        for judgement in &judgements {
+            let evidence: Vec<&str> = judgement.evidence.iter().map(String::as_str).collect();
+            self.record_native_coverage(
+                &candidate.id,
+                &judgement.check,
+                scan.commit(),
+                CoverageSubmission {
+                    outcome: judgement.outcome.as_str(),
+                    evidence: &evidence,
+                    reason: None,
+                    missing: None,
+                    historical: false,
+                },
+                &keys,
+            )?;
+        }
+        module.judgements = judgements;
+        Ok(NativeAnalysisRun {
+            module,
+            commit: scan.commit().to_owned(),
+            scan: Some(scan_report(findings.len(), new_findings)),
             findings,
         })
     }
@@ -8057,23 +8349,30 @@ fn migrate(connection: &mut Connection, path: &Path) -> Result<(), Error> {
         transaction.execute_batch(migration)?;
         transaction.pragma_update(None, "user_version", index as i64 + 1)?;
     }
+    // The recorded version says which migrations ran, not what the store holds: a version
+    // written in place while it was unmerged records this build's version and can lack
+    // what that version added. Refusing it here is what makes every command that opens the
+    // store state the remedy, instead of the first query that reads the missing part
+    // failing as a SQL error — and the check runs inside the migration's own transaction,
+    // so a store that fails it is rolled back to exactly what a person's tooling left
+    // behind instead of being left half-upgraded. The version it reports is the one the
+    // store recorded before this open, because that is the version whose shape is missing.
+    check_shape(&transaction, path, found)?;
     transaction.commit()?;
-    // The recorded version says which migrations ran, not what the store holds: an
-    // unmerged version is written in place, so a store an earlier build of it created
-    // records this version and lacks what that version added. Refusing it here is what
-    // makes every command that opens the store state the remedy, instead of the first
-    // query that reads the missing part failing as a SQL error.
-    check_shape(connection, path)
+    Ok(())
 }
 
-/// Check that the store has the shape this build reads at the version it records.
+/// Check that the store has the shape this build reads, naming `version` as the version
+/// the store recorded before this open.
 ///
 /// The check reads one list ([`REQUIRED_COLUMNS`]) instead of every command guarding
-/// its own query, so a further in-place addition is declared there once. It writes
-/// nothing: a store that fails it is reported as [`Error::SchemaShape`], naming the
-/// missing column, the version the store claims and the file to recreate.
-fn check_shape(connection: &Connection, path: &Path) -> Result<(), Error> {
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+/// its own query, so a further addition — in place while its version was unmerged, or by a
+/// released migration like seventeen's — is declared there once. It writes nothing itself
+/// and runs inside the migration's transaction: a store that fails it is reported as
+/// [`Error::SchemaShape`], naming the missing column, the version the store claims and the
+/// file to recreate, and the transaction it ran in is dropped, so the store is left as it
+/// was found.
+fn check_shape(connection: &Connection, path: &Path, version: i64) -> Result<(), Error> {
     for (table, column) in REQUIRED_COLUMNS {
         let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
         let names = statement
@@ -8124,8 +8423,8 @@ fn upsert_repository(connection: &mut Connection, common_dir: &Path) -> Result<R
 fn ensure_modules(connection: &Connection, repository_id: i64) -> Result<(), Error> {
     let mut statement = connection.prepare_cached(
         "INSERT OR IGNORE INTO analysis_modules
-            (repository_id, module_id, enabled, version, updated_at)
-         VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+            (repository_id, module_id, enabled, network, version, updated_at)
+         VALUES (?1, ?2, ?3, 0, ?4, datetime('now'))",
     )?;
     for definition in native::MODULES {
         statement.execute(params![
@@ -8246,21 +8545,22 @@ fn recorded_modules(
     repository_id: i64,
 ) -> Result<BTreeMap<&'static str, ModuleState>, Error> {
     let mut statement = connection.prepare(
-        "SELECT module_id, enabled, version, last_status, last_reason
+        "SELECT module_id, enabled, network, version, last_status, last_reason
            FROM analysis_modules WHERE repository_id = ?1",
     )?;
     let rows = statement.query_map([repository_id], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, bool>(1)?,
-            row.get::<_, u32>(2)?,
-            row.get::<_, Option<String>>(3)?,
+            row.get::<_, bool>(2)?,
+            row.get::<_, u32>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
         ))
     })?;
     let mut modules = BTreeMap::new();
     for row in rows {
-        let (name, enabled, version, status, reason) = row?;
+        let (name, enabled, network, version, status, reason) = row?;
         let Some(id) = ModuleId::parse(&name) else {
             continue;
         };
@@ -8268,6 +8568,7 @@ fn recorded_modules(
             id.as_str(),
             ModuleState {
                 enabled,
+                network,
                 version,
                 last_status: status.as_deref().and_then(ModuleStatus::parse),
                 last_reason: reason.filter(|_| status.is_some()),

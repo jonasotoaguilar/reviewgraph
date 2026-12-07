@@ -166,6 +166,9 @@ const BENCHMARK_WORDS: &[&str] = &["bench", "benches", "benchmark", "benchmarks"
 /// The words a documentation path is named with.
 const DOCUMENTATION_WORDS: &[&str] = &["doc", "docs", "documentation"];
 
+/// The file name that is documentation in every directory.
+const README_NAMES: &[&str] = &["readme"];
+
 /// The extensions a documentation file carries.
 const DOCUMENTATION_EXTENSIONS: &[&str] = &["md", "markdown", "rst", "adoc", "txt"];
 
@@ -283,8 +286,9 @@ const SLO_WORDS: &[&str] = &[
 /// - **fixture**: naming `fixture`, `fixtures`, `testdata` or `golden` as a word.
 /// - **benchmark**: naming `bench`, `benches`, `benchmark`, `benchmarks` or `perf` as
 ///   a word, so `perf/throughput.csv` is a benchmark.
-/// - **documentation**: naming `doc`, `docs` or `documentation` as a word, or
-///   carrying a `md`, `markdown`, `rst`, `adoc` or `txt` extension.
+/// - **documentation**: naming `doc`, `docs` or `documentation` as a word, carrying a
+///   `md`, `markdown`, `rst`, `adoc` or `txt` extension, or being named `README` (or
+///   `README.<extension>`) in any directory.
 /// - **data**: carrying a `csv`, `tsv`, `xml`, `jsonl` or `ndjson` extension anywhere,
 ///   carrying a `json`, `yaml` or `yml` extension under a `data`, `fixtures`,
 ///   `testdata`, `test`, `tests`, `__tests__`, `spec` or `specs` directory, or being
@@ -354,7 +358,10 @@ pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
     if names(BENCHMARK_WORDS) {
         kinds.insert(PathKind::Benchmark);
     }
-    if names(DOCUMENTATION_WORDS) || DOCUMENTATION_EXTENSIONS.contains(&extension) {
+    if names(DOCUMENTATION_WORDS)
+        || DOCUMENTATION_EXTENSIONS.contains(&extension)
+        || is_readme(name)
+    {
         kinds.insert(PathKind::Documentation);
     }
     let build = BUILD_FILE_NAMES.contains(&name) || BUILD_FILE_EXTENSIONS.contains(&extension);
@@ -398,6 +405,24 @@ pub fn path_kinds(path: &str) -> BTreeSet<PathKind> {
         kinds.insert(PathKind::Data);
     }
     kinds
+}
+
+/// Whether `name`, already lowercased, is a `README` or a `README` with one extension.
+///
+/// A `README` is the one documentation path every ecosystem shares, so `README`,
+/// `README.md` and `readme.rst` are documentation while `readme.txt.bak` is a different
+/// file and is classified by its extension alone.
+fn is_readme(name: &str) -> bool {
+    let Some(rest) = README_NAMES
+        .iter()
+        .find_map(|readme| name.strip_prefix(readme))
+    else {
+        return false;
+    };
+    match rest.strip_prefix('.') {
+        None => rest.is_empty(),
+        Some(extension) => !extension.is_empty() && !extension.contains('.'),
+    }
 }
 
 /// Whether `path` names `word` as a whole word, the path already lowercased.

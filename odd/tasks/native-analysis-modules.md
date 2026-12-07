@@ -92,6 +92,8 @@ Two deliveries.
 
 - T4 round 2 — both defects confirmed fixed, the eleven rules still find their shapes, and a mixed three-rule line fails all three checks from one finding. One residual overreach was corrected by the parent: nine catalog summaries said "call" where the matcher only looks for literal fragments, so a string assignment carrying `fetch( req.` described a call that never happened. The summaries now name the line and its fragments. The wording test rejected the parent's own first rewrite for naming the literal fragment `input`, which is how it is meant to work.
 
+- T5 — delivered with schema 17. The documentation module reads the change's external API (a column-one `export`/`pub` declaration in the repository's own source classifier) against the repository's documentation at the pinned commit, local always, with the origin, the run's instant, the declaration and snippet ranges, and the declared version or `unverifiable`. Three documented caps bound what it collects; an undocumented item is one proposed finding, never a claim that the change is wrong. The network opt-in needed a per-repository decision no existing column could hold, so 17 adds `analysis_modules.network` additively — 16 stays byte for byte — and turns the run `failed` with a reason saying no client ships and no request was made. The migration seeds only rows that hold no result, so a judgement made under the earlier version reports `stale` with the remedy instead of passing itself off as current, and the shape check runs inside the migration so a refused store comes back exactly as found.
+
 ## Named limits carried in
 
 - The rules module covers what its rule set covers. A language outside it reports `unsupported`, and its checks stay unreviewed rather than passing.

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
 use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
-use reviewgraph_core::native::{ModuleResult, ModuleStatus};
+use reviewgraph_core::native::{ModuleId, ModuleResult, ModuleStatus};
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
 use reviewgraph_core::verify;
@@ -806,6 +806,13 @@ enum AnalysisAction {
     /// older one of the same shape, and a change whose source is in another
     /// language reports `unsupported` naming that language. Its other checks stay
     /// unreviewed rather than passing, and a match is a shape, not a proven defect.
+    /// The documentation module reads the change's external API — the module-level
+    /// `export` and `pub` declarations it adds or changes — against the repository's own
+    /// documentation at the pinned commit: each association states its origin, the run's
+    /// UTC instant and the version the repository declares or `unverifiable`, an exported
+    /// item nothing documents becomes one `proposed` finding that is not proof the change
+    /// is wrong, and the module is `skipped` until `analysis enable documentation` because
+    /// it is opted out by default. No module reads the network or starts a process.
     Run(AnalysisRunArgs),
     /// Enable one module, recording the change for this repository.
     Enable(AnalysisModuleArgs),
@@ -831,6 +838,19 @@ struct AnalysisModuleArgs {
     /// Module to change: secrets, dependencies, rules, documentation or tests.
     #[arg(value_name = "MODULE")]
     module: String,
+
+    /// Record the documentation module's network opt-in, so a retrieval is permitted.
+    ///
+    /// Only the documentation module has a network opt-in, and asking for one elsewhere is
+    /// refused instead of recorded. This build ships no network client, so a run with the
+    /// opt-in on reports `failed` saying no request was made and reads the network not at
+    /// all; `--no-network` is how a person takes the decision back.
+    #[arg(long, conflicts_with = "no_network")]
+    network: bool,
+
+    /// Clear the documentation module's network opt-in, leaving the module enabled.
+    #[arg(long)]
+    no_network: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1343,16 +1363,55 @@ fn analysis_run(args: &AnalysisRunArgs) -> Result<(), Failure> {
 ///
 /// The store refuses a module this build does not know before it writes anything, so a
 /// refused change leaves every module exactly as it was.
+///
+/// The network opt-in is a second decision (S8, D5) and belongs to the documentation
+/// module alone: `--network` and `--no-network` are refused for any other module instead
+/// of being recorded somewhere they mean nothing, and `--network` is refused with
+/// `analysis disable` because a disabled module holds no standing decision. Neither flag
+/// makes a retrieval happen — this build ships no network client, which the module's
+/// `failed` reason states — and `--no-network` is how a person takes the decision back.
 fn analysis_change(args: &AnalysisModuleArgs, enabled: bool) -> Result<(), Failure> {
+    let network = match (args.network, args.no_network) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+    if let Some(network) = network {
+        if args.module != ModuleId::Documentation.as_str() {
+            return Err(Failure::invalid_usage(format!(
+                "module `{}` has no network opt-in: the documentation module is the one \
+                 module with a network path, and this build answers it for that module only",
+                args.module
+            )));
+        }
+        if network && !enabled {
+            return Err(Failure::invalid_usage(
+                "`--network` records an opt-in for a module that runs, so it belongs with \
+                 `analysis enable`; `analysis disable` clears the opt-in a module was given"
+                    .to_owned(),
+            ));
+        }
+    }
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let change = database
         .set_module_enabled(&args.module, enabled)
         .map_err(native_analysis_failure)?;
+    let mut changed = change.changed;
+    let module = match network {
+        Some(network) => {
+            let opt_in = database
+                .set_documentation_network(network)
+                .map_err(native_analysis_failure)?;
+            changed |= opt_in.changed;
+            opt_in.module
+        }
+        None => change.module,
+    };
     let report = NativeAnalysisChangeReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
-        changed: change.changed,
-        module: NativeModuleReport::from(&change.module),
+        changed,
+        module: NativeModuleReport::from(&module),
     };
     if args.target.json {
         print_json(&report, &[]);
@@ -2988,6 +3047,13 @@ fn print_module_human(module: &NativeModuleReport) {
         "  {} {enabled} {default} version {} status {}",
         module.module, module.version, module.status
     );
+    if module.network {
+        // S8's opt-in is stated in words beside the row it belongs to, and the words say
+        // what this build does with it: the decision is recorded, and no request is made.
+        println!(
+            "    network opt-in on (this build ships no network client, so no request is made)"
+        );
+    }
     if let Some(reason) = &module.reason {
         println!("    reason {reason}");
     }
@@ -4506,6 +4572,9 @@ struct NativeAnalysisChangeReport {
 struct NativeModuleReport {
     module: &'static str,
     enabled: bool,
+    /// Whether the module's network opt-in is recorded for this repository. Only the
+    /// documentation module can have one, and a reader never has to assume either way.
+    network: bool,
     enabled_by_default: bool,
     version: u32,
     status: &'static str,
@@ -4517,6 +4586,7 @@ impl From<&ModuleResult> for NativeModuleReport {
         Self {
             module: result.module.as_str(),
             enabled: result.enabled,
+            network: result.network,
             enabled_by_default: result.enabled_by_default,
             version: result.version,
             status: result.status.as_str(),

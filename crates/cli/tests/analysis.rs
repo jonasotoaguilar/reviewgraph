@@ -156,6 +156,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
             "secrets" => 4,
             "dependencies" => 3,
             "rules" => 4,
+            "documentation" => 3,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{id}");
@@ -184,7 +185,7 @@ fn a_fresh_repository_reports_every_module_with_its_default_and_no_analyzer() {
         "modules 5",
         "  secrets enabled (default) version 4 status unsupported",
         "    reason module `secrets` has not run for this repository yet",
-        "  documentation disabled (default) version 1 status skipped",
+        "  documentation disabled (default) version 3 status skipped",
         "    reason module `documentation` is disabled",
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
@@ -343,6 +344,7 @@ fn the_close_report_lists_every_module_even_when_nothing_ran() {
             "secrets" => 4,
             "dependencies" => 3,
             "rules" => 4,
+            "documentation" => 3,
             _ => 1,
         };
         assert_eq!(row["version"], json!(version), "{module}");
@@ -1594,12 +1596,36 @@ fn a_store_from_an_earlier_build_of_sixteen_is_refused_with_the_remedy_not_a_sql
     );
     assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
 
-    // The shape an earlier build of schema sixteen left behind: the version this build
-    // expects, without the module columns on the unit.
+    // The shape an earlier build of schema sixteen left behind: the version that build
+    // advertised, without the module columns on the unit and without the network column
+    // schema seventeen adds. The column cannot be dropped from the table the CHECK
+    // constraint names, so the table is rebuilt in its sixteen shape.
     let connection = rusqlite::Connection::open(&db).expect("open the store directly");
     connection
         .execute_batch(
-            "ALTER TABLE coverage_units DROP COLUMN module_version;
+            "ALTER TABLE analysis_modules RENAME TO analysis_modules_seventeen;
+             CREATE TABLE analysis_modules (
+                 repository_id INTEGER NOT NULL REFERENCES repositories (id),
+                 module_id TEXT NOT NULL CHECK (module_id IN (
+                     'secrets', 'dependencies', 'rules', 'documentation', 'tests'
+                 )),
+                 enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                 version INTEGER NOT NULL,
+                 last_status TEXT CHECK (last_status IS NULL OR last_status IN (
+                     'completed', 'skipped', 'unsupported', 'failed', 'stale'
+                 )),
+                 last_reason TEXT,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (repository_id, module_id)
+             );
+             INSERT INTO analysis_modules
+                 (repository_id, module_id, enabled, version, last_status, last_reason,
+                  updated_at)
+                 SELECT repository_id, module_id, enabled, version, last_status,
+                        last_reason, updated_at
+                   FROM analysis_modules_seventeen;
+             DROP TABLE analysis_modules_seventeen;
+             ALTER TABLE coverage_units DROP COLUMN module_version;
              ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
              PRAGMA user_version = 16;",
         )
@@ -2222,4 +2248,364 @@ fn a_rule_match_is_reported_by_the_run_with_its_rule_check_path_and_lines() {
     ] {
         assert!(text.contains(line), "`{text}` carries `{line}`");
     }
+}
+
+/// A repository whose change keeps one documented export and adds an undocumented one.
+///
+/// The documentation module is opted out by D5, so the run before the opt-in records
+/// nothing about it at all.
+fn documented_api_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    write(
+        repo,
+        "docs/api.md",
+        "# API\n\nThe `value` function returns one.\n",
+    );
+    commit(repo, "base");
+    let base = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    write(repo, "lib.ts", "export function value() { return 3; }\n");
+    write(
+        repo,
+        "src/render.ts",
+        "export function render(node, label) { node.textContent = label; }\n",
+    );
+    let head = commit(repo, "add a renderer");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    Fixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+#[test]
+fn the_documentation_module_stays_off_until_enabled_and_then_judges_the_change() {
+    let fixture = documented_api_fixture();
+    let module_row = |value: &Value, id: &str| {
+        modules(value)
+            .into_iter()
+            .find(|(row, _)| row == id)
+            .expect("the module is reported")
+            .1
+    };
+
+    // D5: nobody asked, so `analysis status` reports it disabled and a run records
+    // nothing for it.
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status = envelope(&status);
+    let documentation = module_row(&status, "documentation");
+    assert_eq!(documentation["enabled"], false);
+    assert_eq!(documentation["enabled_by_default"], false);
+    assert_eq!(documentation["network"], false);
+    assert_eq!(documentation["version"], json!(3));
+    assert_eq!(documentation["status"], "skipped");
+
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let executed = envelope(&executed);
+    let documentation = module_row(&executed, "documentation");
+    assert_eq!(documentation["status"], "skipped");
+    assert_eq!(
+        documentation["findings"].as_array().map(Vec::len),
+        Some(0),
+        "a disabled module reports no finding"
+    );
+
+    // After the opt-in, the same change is judged against the repository's own docs.
+    let enabled = run(
+        fixture.repo(),
+        &["analysis", "enable", "documentation", "--json"],
+    );
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    let enabled = envelope(&enabled);
+    assert_eq!(enabled["data"]["changed"], true);
+    assert_eq!(enabled["data"]["module"]["enabled"], true);
+
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(executed.status.code(), Some(0), "{}", stderr(&executed));
+    let executed = envelope(&executed);
+    let documentation = module_row(&executed, "documentation");
+    assert_eq!(documentation["status"], "completed");
+    let reason = documentation["reason"]
+        .as_str()
+        .expect("a completed run states what it read and associated");
+    assert!(
+        reason.contains("`value` declared at lib.ts:1-1 is documented at docs/api.md:3-3"),
+        "the documented item is associated with its origin, instant and version: {reason}"
+    );
+    assert!(reason.contains("origin local"), "{reason}");
+    assert!(
+        reason.contains("retrieved 20") && reason.contains("version unverifiable"),
+        "the association states the run's instant and the version it recorded: {reason}"
+    );
+    let findings = documentation["findings"]
+        .as_array()
+        .expect("the run lists its findings");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(
+        findings[0]["rule"],
+        "documentation/undocumented_external_api"
+    );
+    assert_eq!(findings[0]["path"], "src/render.ts");
+    assert_eq!(findings[0]["identifier"], "render");
+    assert_eq!(findings[0]["line_start"], json!(1));
+    assert_eq!(findings[0]["new"], true);
+
+    let human = run(
+        fixture.repo(),
+        &["analysis", "run", "--candidate", &fixture.candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        "  documentation enabled (not the default) version 3 status completed",
+        "    finding documentation/undocumented_external_api src/render.ts:1-1",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+
+    // The finding is `proposed`, so the close report shows it as unverified.
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    let unverified = closed["data"]["findings"]["unverified"]
+        .as_array()
+        .expect("the unverified section");
+    assert_eq!(unverified.len(), 1, "{unverified:?}");
+    assert_eq!(unverified[0]["verification_status"], "proposed");
+    let analysis = closed["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "documentation")
+        .expect("the documentation module is reported")
+        .clone();
+    assert_eq!(analysis["status"], "completed");
+}
+
+#[test]
+fn the_network_opt_in_is_recorded_reported_and_never_pretends_to_fetch() {
+    let fixture = documented_api_fixture();
+    let module_row = |value: &Value, id: &str| {
+        modules(value)
+            .into_iter()
+            .find(|(row, _)| row == id)
+            .expect("the module is reported")
+            .1
+    };
+
+    // The opt-in belongs to the documentation module: asking for one elsewhere is refused
+    // as the caller's mistake, not recorded on a module that has nowhere to send it.
+    for module in ["rules", "secrets", "dependencies", "tests"] {
+        let refused = run(
+            fixture.repo(),
+            &["analysis", "enable", module, "--network", "--json"],
+        );
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "`{module}` has no network opt-in: {}",
+            stderr(&refused)
+        );
+        let refused = envelope(&refused);
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["kind"], "invalid_usage");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .expect("a refusal states why")
+                .contains("no network opt-in"),
+            "{refused}"
+        );
+    }
+    // A disabled module holds no standing decision, so an opt-in cannot be recorded by the
+    // command that disables it.
+    let refused = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "disable",
+            "documentation",
+            "--network",
+            "--json",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+
+    let enabled = run(
+        fixture.repo(),
+        &["analysis", "enable", "documentation", "--network", "--json"],
+    );
+    assert_eq!(enabled.status.code(), Some(0), "{}", stderr(&enabled));
+    let enabled = envelope(&enabled);
+    assert_eq!(enabled["data"]["changed"], true);
+    assert_eq!(enabled["data"]["module"]["network"], true);
+    assert_eq!(enabled["data"]["module"]["enabled"], true);
+
+    // `analysis status` states the decision on the documentation row, in words, and says
+    // what this build does with it.
+    let status = run(fixture.repo(), &["analysis", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    assert_eq!(
+        module_row(&envelope(&status), "documentation")["network"],
+        true
+    );
+    let human = run(fixture.repo(), &["analysis", "status"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for line in [
+        "  documentation enabled (not the default) version 3 status unsupported",
+        "    network opt-in on (this build ships no network client, so no request is made)",
+    ] {
+        assert!(text.contains(line), "`{text}` carries `{line}`");
+    }
+
+    // A run with the opt-in on is `failed`: no client ships, no request was made, nothing
+    // was scanned and no retrieval is claimed anywhere.
+    let executed = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "run",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        executed.status.code(),
+        Some(5),
+        "a module that reports `failed` is a runtime failure: {}",
+        stderr(&executed)
+    );
+    let executed = envelope(&executed);
+    let documentation = module_row(&executed, "documentation");
+    assert_eq!(documentation["status"], "failed");
+    assert_eq!(documentation["network"], true);
+    let reason = documentation["reason"]
+        .as_str()
+        .expect("a failed module states why");
+    for expected in [
+        "no documentation network client",
+        "no request was made",
+        "nothing was retrieved from the network",
+    ] {
+        assert!(reason.contains(expected), "`{reason}` states `{expected}`");
+    }
+    assert_eq!(documentation["scan"], Value::Null, "{documentation}");
+    assert_eq!(documentation["findings"], json!([]), "{documentation}");
+
+    let db = database(&fixture);
+    for claim in [
+        "origin local",
+        "retrieved 20",
+        "docs/api.md",
+        "undocumented_external_api",
+    ] {
+        assert!(
+            !store_rows(&db).contains(claim),
+            "no stored row claims `{claim}`"
+        );
+        assert!(
+            !store_carries(&db, claim),
+            "no byte of the store claims `{claim}`"
+        );
+    }
+    assert_eq!(
+        store_count(
+            &db,
+            "SELECT count(*) FROM findings WHERE deduplication_key LIKE 'native:documentation:%';"
+        ),
+        "0",
+        "no documentation finding was written"
+    );
+
+    // The close report states the decision on the module row too.
+    let closed = run(
+        fixture.repo(),
+        &[
+            "candidate",
+            "close",
+            "--candidate",
+            &fixture.candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    let closed = envelope(&closed);
+    let analysis = closed["data"]["analysis"]
+        .as_array()
+        .expect("the close report carries the module section")
+        .iter()
+        .find(|row| row["module"] == "documentation")
+        .expect("the documentation module is reported")
+        .clone();
+    assert_eq!(analysis["network"], true);
+    assert_eq!(
+        analysis["status"], "unsupported",
+        "this candidate holds no judgement, because the run judged nothing: {analysis}"
+    );
+    assert_eq!(
+        analysis["repository"]["status"], "failed",
+        "the repository's own result is stated beside it, so the refusal is not hidden: {analysis}"
+    );
+
+    // `--no-network` takes the decision back, and the module runs on local sources again.
+    let cleared = run(
+        fixture.repo(),
+        &[
+            "analysis",
+            "enable",
+            "documentation",
+            "--no-network",
+            "--json",
+        ],
+    );
+    assert_eq!(cleared.status.code(), Some(0), "{}", stderr(&cleared));
+    let cleared = envelope(&cleared);
+    assert_eq!(cleared["data"]["changed"], true);
+    assert_eq!(cleared["data"]["module"]["network"], false);
+    let status = run(fixture.repo(), &["analysis", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    assert!(
+        !stdout(&status).contains("network opt-in on"),
+        "the cleared decision is stated nowhere: {}",
+        stdout(&status)
+    );
 }
