@@ -426,6 +426,7 @@ All names below are proposed public interfaces, not commands that exist today. H
 | `reviewgraph candidate status` | State, head, counts, pending/oversized/incomplete work |
 | `reviewgraph candidate finalize [--timeout 120s]` | Pin target, drain, freeze and return consolidated report; repeat safely |
 | `reviewgraph candidate reopen [--intent ...]` | Resume review generation and replay frozen-period changes |
+| `reviewgraph candidate promote --candidate <id> --to <ref>` | Advance the tracked base along a fast-forward or a merge, keeping the coverage that still applies and marking the checks whose input moved stale; any other advance is refused and a branch that does not yet contain the new base stays pinned |
 | `reviewgraph candidate close [--reason ...]` | Close after policy checks; preserve history |
 | `reviewgraph commit inspect <sha>` | Churn, size class, coverage and scheduled jobs |
 | `reviewgraph commit review <sha> --partition` | Explicitly schedule bounded review for oversized or uncovered commit |

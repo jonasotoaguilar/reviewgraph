@@ -548,6 +548,36 @@ pub fn objects(repo: &Path, prefix: &str) -> Result<Vec<String>, Error> {
     Ok(ids)
 }
 
+/// The parents of `commit`, in Git's own order; empty for a root commit.
+///
+/// This is a commit's lineage and nothing else: it says which commits a merge
+/// integrates, never whether the result is equivalent to anything. A caller that
+/// needs a commit's shape — a merge has more than one parent — asks here instead of
+/// inferring it from an id.
+pub fn parents(repo: &Path, commit: &str) -> Result<Vec<String>, Error> {
+    let listing = git_text(
+        repo,
+        &[
+            "rev-list",
+            "--no-walk",
+            "--parents",
+            "--end-of-options",
+            commit,
+        ],
+    )?;
+    let mut fields = listing.split_whitespace();
+    let Some(named) = fields.next() else {
+        return Ok(Vec::new());
+    };
+    if named != commit {
+        return Err(Error::Git {
+            command: format!("git rev-list --no-walk --parents {commit}"),
+            stderr: format!("asked for `{commit}` and Git answered about `{named}`"),
+        });
+    }
+    Ok(fields.map(str::to_owned).collect())
+}
+
 /// Whether `ancestor` is reachable from `descendant`; a commit reaches itself.
 ///
 /// Asked of Git (`git merge-base --is-ancestor`), so the answer is one commit's

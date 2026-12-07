@@ -39,6 +39,7 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 | Coverage units and invalidation | Implemented and verified | `coverage`, `coverage record`; a unit is stale when its check's digest or a declared path kind moved; schema fourteen |
 | Candidate finalization report | Implemented and verified | `candidate close` reports published, unverified, triage, rejected count, auto-resolved and elsewhere-recorded findings |
 | Independent challenge and verification (W7) | Implemented, verification pending | `create` stores a finding `pending` and hands it to a `verify` job; `job verify` records `static_verified`, `rejected` or `inconclusive`; schema fifteen; a close report states whether verification is complete and exits four when it is not; new evidence re-challenges once; four dimensions stay apart; `catalog verifier`; `job verify --runtime` answers inconclusive |
+| Base promotion (W10) | Implemented | `candidate promote`; fast-forward and merge advances decided from Git ancestry alone; keeps the coverage that still applies and names every check that went stale; a branch that does not contain the new base stays pinned |
 
 ## Workstreams and dependencies
 
@@ -187,11 +188,18 @@ Plan for building the engine described in `PRD.md`. It turns the product require
 
 **Requirements.** FR-14. Promotion is validated against the integrated tree, never by patch identity alone.
 
-**Tasks.** Promotion records with provenance; conservative invalidation on merge; cross-candidate interaction checks.
+**Tasks.** Feature document: `odd/tasks/base-promotion.md`.
 
-**Tests.** A patch-equivalent change that no longer compiles in the integrated tree keeps its coverage stale; a promoted finding retains its identity and history.
+1. T1: resolve and classify the advance from Git ancestry alone — fast-forward, merge, or a refusal naming both commits and the parents Git reported — and refuse anything else as invalid usage before anything is written. `reviewgraph_core::parents` is the one new Git read.
+2. T2: the promotion report. One row per judged check (kept with its outcome, or stale with the reason its input moved), a count of checks nobody judged, and the findings partitioned into preserved, confirmed resolutions and unverified fixes with an evidence statement for each open one.
+3. T3: the pinned case. A branch that does not yet contain the new base changes nothing and the report names the commit it is missing.
+4. T4: `candidate promote` with human and JSON output on the existing envelope, help text and this plan.
+
+**Tests.** A fast-forward that moved nothing a check depends on keeps its coverage; a merge base advance reuses validated coverage; a divergent advance is refused and leaves the store byte-identical; a check whose input moved is stale and named; open findings, confirmed resolutions and unverified fixes are carried as they stand; a branch that has not incorporated the new base keeps it pinned; a merge that moved a judged input promotes no coverage; a repeat promotion writes nothing.
 
 **Acceptance.** AC-13 to AC-16.
+
+**Named limits.** A judgement is invalidated by the symbols and path kinds its check's record declares, so FR-14's "dependency versions, reachability and policy" are validated only where they appear in those dependencies; the store keeps no base-move history of its own, so a `base_promotions` row belongs to a later schema version; a branch whose history was rewritten so that a judged commit is no longer an ancestor of the head is not distinguished from an ordinary advance, because the derivation compares committed trees; cross-candidate evidence reuse is not part of this cut.
 
 ## Known limits carried into delivery
 

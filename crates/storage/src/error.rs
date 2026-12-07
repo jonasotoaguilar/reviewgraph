@@ -75,6 +75,21 @@ pub enum Error {
         /// The identifier exactly as supplied by the caller.
         id: String,
     },
+    /// The base advance is neither a fast-forward nor a merge of the pinned base.
+    ///
+    /// FR-14 admits fast-forward and merge advances as its first promotion paths and
+    /// makes a patch identity or a cumulative diff a discovery hint rather than
+    /// evidence of equivalence, so an advance with no ancestry relationship to the
+    /// pinned base is refused instead of guessed at. The parents Git reported are
+    /// carried so the refusal names the shape it saw.
+    BaseAdvanceUnclassified {
+        /// The base commit the candidate pins.
+        from: String,
+        /// The commit the requested reference resolved to.
+        to: String,
+        /// The parents of `to`, in Git's order; empty for a root commit.
+        parents: Vec<String>,
+    },
     /// No job with that identifier is stored for this repository.
     /// The plan is not the one this job already routed.
     RouteReplayMismatch {
@@ -370,6 +385,20 @@ impl fmt::Display for Error {
             }
             Self::CandidateAlreadyClosed { id } => {
                 write!(formatter, "candidate `{id}` is already closed")
+            }
+            Self::BaseAdvanceUnclassified { from, to, parents } => {
+                let shape = if parents.is_empty() {
+                    "a root commit".to_owned()
+                } else {
+                    format!("parents {}", parents.join(", "))
+                };
+                write!(
+                    formatter,
+                    "commit `{to}` is neither a fast-forward of base `{from}` nor a merge \
+                     whose parent is that base ({shape}); a patch identity or a cumulative \
+                     diff is a discovery hint, not evidence of equivalence, so the base \
+                     stays pinned and nothing is promoted"
+                )
             }
             Self::RouteReplayMismatch { id } => {
                 write!(

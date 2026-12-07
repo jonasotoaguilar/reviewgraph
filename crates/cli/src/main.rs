@@ -30,8 +30,8 @@ use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
     Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
-    Job, OpenCandidate, RecordedEvent, ResultOutcome, RetentionPreview, RouteObservation,
-    RouteRefusal, Staleness, Transition, VerificationError,
+    Job, OpenCandidate, PromotionReport, RecordedEvent, ResultOutcome, RetentionPreview,
+    RouteObservation, RouteRefusal, Staleness, Transition, VerificationError,
 };
 use serde::Serialize;
 
@@ -95,7 +95,7 @@ enum Command {
     Impact(ImpactArgs),
     /// Classify the committed change of a base..head delta by review size.
     Size(SizeArgs),
-    /// Open and inspect review candidates bound to this repository.
+    /// Open, inspect, promote and close the review candidates of this repository.
     Candidate(CandidateArgs),
     /// Remove stored revision graphs no candidate references once they age out.
     Gc(GcArgs),
@@ -181,6 +181,19 @@ enum CandidateAction {
     Open(CandidateOpenArgs),
     /// Report the candidates this repository stores.
     Status(CandidateStatusArgs),
+    /// Advance a candidate's tracked base along a fast-forward or a merge.
+    ///
+    /// The advance is decided from Git ancestry alone: the new base has to be a
+    /// descendant of the pinned base, or a merge whose parents include it. Anything
+    /// else is refused as invalid usage and nothing is written — a patch identity or a
+    /// cumulative diff is a discovery hint, never evidence of equivalence.
+    ///
+    /// The report names every judged check whose coverage still applies and every one
+    /// whose input moved, which is then stale and has to be judged again. Open findings
+    /// are preserved, a confirmed resolution stays confirmed, and an unconfirmed fix is
+    /// carried as unverified. A branch that does not yet contain the new base keeps its
+    /// base pinned, and the command reports that and exits with status 4 (incomplete).
+    Promote(CandidatePromoteArgs),
     /// Close a candidate, keeping its record and binding as history.
     ///
     /// The report says whether verification is complete: `verification incomplete`
@@ -207,6 +220,28 @@ struct CandidateOpenArgs {
     /// Statement of intent recorded with the candidate.
     #[arg(long, value_name = "TEXT")]
     intent: Option<String>,
+
+    /// Emit one stable JSON envelope on stdout instead of the human report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CandidatePromoteArgs {
+    /// Git repository holding the candidate; defaults to the current directory.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
+    /// Candidate whose tracked base advances.
+    #[arg(long, value_name = "ID")]
+    candidate: String,
+
+    /// Reference the base advances to, resolved when the command runs.
+    ///
+    /// It has to be a fast-forward of the pinned base or a merge whose parents
+    /// include it; anything else is refused rather than guessed at.
+    #[arg(long, value_name = "REF")]
+    to: String,
 
     /// Emit one stable JSON envelope on stdout instead of the human report.
     #[arg(long)]
@@ -982,6 +1017,21 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_status_human(&status);
                 }
                 Ok(())
+            }
+            CandidateAction::Promote(args) => {
+                let promoted = promote_candidate(args)?;
+                if args.json {
+                    print_json(&promoted, &[]);
+                } else {
+                    print_promote_human(&promoted);
+                }
+                // A pinned base and a check that has to be judged again are work owed,
+                // not a failure: the report is on stdout and only the exit code says so.
+                if promoted.incomplete {
+                    Err(Failure::reported(EXIT_INCOMPLETE))
+                } else {
+                    Ok(())
+                }
             }
             CandidateAction::Close(args) => {
                 let closed = close_candidate(args)?;
@@ -1795,6 +1845,29 @@ fn candidate_status(args: &CandidateStatusArgs) -> Result<StatusReport, Failure>
 fn candidate_failure(error: StorageError) -> Failure {
     match error {
         StorageError::DetachedHead => Failure::invalid_usage(error.to_string()),
+        other => Failure::runtime(other),
+    }
+}
+
+/// Advance one candidate's tracked base, refusing an advance it cannot classify.
+///
+/// A revision that does not resolve and an advance that is neither a fast-forward nor a
+/// merge of the pinned base are caller mistakes, so both are invalid usage; a Git or
+/// store failure stays the runtime class.
+fn promote_candidate(args: &CandidatePromoteArgs) -> Result<PromoteReport, Failure> {
+    let mut database = Database::open(&args.repo).map_err(Failure::runtime)?;
+    let promoted = database
+        .promote_candidate(&args.repo, &args.candidate, &args.to)
+        .map_err(promotion_failure)?;
+    Ok(PromoteReport::new(&database, promoted))
+}
+
+/// Classify a promotion refusal: an advance outside the supported paths is usage.
+fn promotion_failure(error: StorageError) -> Failure {
+    match error {
+        StorageError::RevisionNotCommit { .. } | StorageError::BaseAdvanceUnclassified { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
         other => Failure::runtime(other),
     }
 }
@@ -2653,6 +2726,82 @@ fn retention_cutoff(days: i64) -> SystemTime {
     SystemTime::now()
         .checked_sub(Duration::from_secs(seconds))
         .unwrap_or(UNIX_EPOCH)
+}
+
+/// The promotion report in readable form: what kept, what went stale, what was carried
+/// as unverified, and what the promotion cost.
+fn print_promote_human(report: &PromoteReport) {
+    println!(
+        "candidate {} branch {}",
+        report.candidate.id, report.candidate.branch_ref
+    );
+    println!(
+        "base {} (was {})",
+        report.candidate.base_commit, report.from_base
+    );
+    println!("advance {} outcome {}", report.advance, report.outcome);
+    if let Some(reason) = &report.reason {
+        println!("reason {reason}");
+    }
+    println!("kept {}", report.kept.len());
+    for unit in &report.kept {
+        println!(
+            "  {} {} {}",
+            unit.check,
+            unit.outcome.unwrap_or("unreviewed"),
+            unit.state
+        );
+    }
+    println!("stale {}", report.stale.len());
+    for unit in &report.stale {
+        println!(
+            "  {} {} {}",
+            unit.check,
+            unit.outcome.unwrap_or("unreviewed"),
+            unit.state
+        );
+        if let Some(reason) = &unit.stale_reason {
+            println!("    stale {reason}");
+        }
+    }
+    println!("unreviewed {}", report.unreviewed);
+    println!("findings preserved {}", report.findings.preserved.len());
+    for finding in &report.findings.preserved {
+        println!(
+            "  {} {} {}",
+            finding.deduplication_key, finding.state, finding.verification_status
+        );
+        if !finding.evidence_current {
+            println!(
+                "    evidence not established for `{}`: its scope no longer holds the code it was seen with",
+                finding.finding_id
+            );
+        }
+    }
+    println!(
+        "resolutions confirmed {}",
+        report.findings.confirmed_resolutions.len()
+    );
+    for finding in &report.findings.confirmed_resolutions {
+        println!(
+            "  {} {} {}",
+            finding.deduplication_key, finding.state, finding.verification_status
+        );
+    }
+    println!(
+        "fixes carried as unverified {}",
+        report.findings.unverified_fixes.len()
+    );
+    for finding in &report.findings.unverified_fixes {
+        println!(
+            "  {} {} {} (not resolved)",
+            finding.deduplication_key, finding.state, finding.verification_status
+        );
+    }
+    println!(
+        "reconciliation {} check(s) to judge again ({} kept, {} never judged)",
+        report.cost.needs_rejudgment, report.cost.kept_checks, report.cost.unreviewed_checks
+    );
 }
 
 fn print_close_human(report: &CloseReport) {
@@ -3859,6 +4008,167 @@ impl From<&FinalizationCoverage> for FinalizationCoverageReport {
             missing: coverage.missing.clone(),
         }
     }
+}
+
+/// One promotion: the binding it moved, and what it did to the candidate's evidence.
+///
+/// `advance` and `outcome` are the stable names of the store's own enums, never inferred
+/// here. `kept` and `stale` are every judged check the promoted tree was read against: a
+/// kept check's coverage still applies, and a stale one has to be judged again. A pinned
+/// or unchanged promotion carries neither, because nothing was read against a new tree.
+#[derive(Serialize)]
+struct PromoteReport {
+    repository: String,
+    database: String,
+    candidate: CandidateReport,
+    from_revision: String,
+    from_base: String,
+    to_revision: String,
+    to_base: String,
+    head: String,
+    advance: &'static str,
+    outcome: &'static str,
+    duplicate: bool,
+    reason: Option<String>,
+    kept: Vec<PromotedUnitReport>,
+    stale: Vec<PromotedUnitReport>,
+    /// How many checks in scope nobody judged; a count, because a unit with no
+    /// judgement is neither a pass nor a loss.
+    unreviewed: usize,
+    findings: PromoteFindingsReport,
+    cost: PromotionCostReport,
+    /// True when the promotion printed a report but left work owed: the base stayed
+    /// pinned, or a check has to be judged again. The command then exits 4.
+    incomplete: bool,
+}
+
+impl PromoteReport {
+    fn new(database: &Database, promoted: PromotionReport) -> Self {
+        let kept: Vec<PromotedUnitReport> = promoted.kept().map(PromotedUnitReport::from).collect();
+        let stale: Vec<PromotedUnitReport> =
+            promoted.stale().map(PromotedUnitReport::from).collect();
+        let unreviewed = promoted.unreviewed().count();
+        let findings = PromoteFindingsReport::from(&promoted.findings);
+        let incomplete = promoted.incomplete();
+        let cost = PromotionCostReport {
+            kept_checks: kept.len(),
+            needs_rejudgment: stale.len(),
+            unreviewed_checks: unreviewed,
+            stale_checks: stale.iter().map(|unit| unit.check.clone()).collect(),
+            preserved_findings: findings.preserved.len(),
+            confirmed_resolutions: findings.confirmed_resolutions.len(),
+            unverified_fixes: findings.unverified_fixes.len(),
+        };
+        Self {
+            repository: path_text(database.repository().common_dir()),
+            database: path_text(database.path()),
+            candidate: CandidateReport::from(promoted.candidate),
+            from_revision: promoted.from_revision,
+            from_base: promoted.from_base,
+            to_revision: promoted.to_revision,
+            to_base: promoted.to_base,
+            head: promoted.head,
+            advance: promoted.advance.name(),
+            outcome: promoted.outcome.name(),
+            duplicate: promoted.duplicate,
+            reason: promoted.reason,
+            kept,
+            stale,
+            unreviewed,
+            findings,
+            cost,
+            incomplete,
+        }
+    }
+}
+
+/// One judged check the promotion read against the integrated tree.
+#[derive(Serialize)]
+struct PromotedUnitReport {
+    check: String,
+    /// The recorded outcome; `None` is never a pass.
+    outcome: Option<&'static str>,
+    state: &'static str,
+    /// Why the judgement no longer describes the tree; absent when it does.
+    stale_reason: Option<String>,
+}
+
+impl From<&reviewgraph_storage::CoverageUnit> for PromotedUnitReport {
+    fn from(unit: &reviewgraph_storage::CoverageUnit) -> Self {
+        Self {
+            check: unit.judgement.check.clone(),
+            outcome: unit
+                .judgement
+                .outcome
+                .map(reviewgraph_core::catalog::Outcome::as_str),
+            state: unit.state.name(),
+            stale_reason: unit.staleness.as_ref().map(Staleness::message),
+        }
+    }
+}
+
+/// The findings a promotion carries, in the three sections their rows decide.
+#[derive(Serialize)]
+struct PromoteFindingsReport {
+    /// Lifecycle-open findings, preserved wherever their evidence stands.
+    preserved: Vec<PromotedFindingReport>,
+    /// Closures a challenge confirmed; they stay confirmed.
+    confirmed_resolutions: Vec<PromotedFindingReport>,
+    /// Recorded fixes nobody confirmed; carried as unverified, never as resolved.
+    unverified_fixes: Vec<PromotedFindingReport>,
+}
+
+impl From<&reviewgraph_storage::PromotionFindings> for PromoteFindingsReport {
+    fn from(findings: &reviewgraph_storage::PromotionFindings) -> Self {
+        Self {
+            preserved: findings.preserved.iter().map(Into::into).collect(),
+            confirmed_resolutions: findings
+                .confirmed_resolutions
+                .iter()
+                .map(Into::into)
+                .collect(),
+            unverified_fixes: findings.unverified_fixes.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// One finding a promotion carries, with the evidence statement its row supports.
+#[derive(Serialize)]
+struct PromotedFindingReport {
+    finding_id: String,
+    deduplication_key: String,
+    state: String,
+    verification_status: &'static str,
+    /// True only when every primary scope still holds the code it was seen with; a
+    /// scope with no baseline counts as not established.
+    evidence_current: bool,
+}
+
+impl From<&reviewgraph_storage::PromotedFinding> for PromotedFindingReport {
+    fn from(finding: &reviewgraph_storage::PromotedFinding) -> Self {
+        Self {
+            finding_id: finding.id.clone(),
+            deduplication_key: finding.deduplication_key.clone(),
+            state: finding.state.clone(),
+            verification_status: finding.verification_status.as_str(),
+            evidence_current: finding.evidence_current,
+        }
+    }
+}
+
+/// What the promotion cost: the checks and findings it could not carry.
+#[derive(Serialize)]
+struct PromotionCostReport {
+    kept_checks: usize,
+    /// Checks whose input moved, so they must be judged again before the candidate's
+    /// coverage describes its tree.
+    needs_rejudgment: usize,
+    unreviewed_checks: usize,
+    /// The checks behind `needs_rejudgment`, named in report order.
+    stale_checks: Vec<String>,
+    preserved_findings: usize,
+    confirmed_resolutions: usize,
+    unverified_fixes: usize,
 }
 
 /// The findings a closed candidate's finalization reports, partitioned by whether a

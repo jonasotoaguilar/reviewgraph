@@ -985,6 +985,148 @@ pub struct OpenCandidate<'a> {
     pub intent: Option<&'a str>,
 }
 
+/// How a candidate's tracked base advanced to the commit it now pins.
+///
+/// FR-14 admits these two shapes as its first promotion paths, and both are decided
+/// from Git ancestry alone: a patch identity and a cumulative diff are discovery hints,
+/// never evidence of equivalence, so no advance outside them is promoted at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseAdvance {
+    /// The pinned base commit is an ancestor of the new base commit.
+    FastForward,
+    /// The new base commit is a merge whose parents include the pinned base commit.
+    Merge,
+}
+
+impl BaseAdvance {
+    /// The stable name a report and a JSON envelope spell this shape with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FastForward => "fast_forward",
+            Self::Merge => "merge",
+        }
+    }
+}
+
+/// What one promotion did to a candidate's pinned base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromotionOutcome {
+    /// The base moved, and every judged check was read against the promoted tree.
+    Applied,
+    /// The branch does not incorporate the new base, so the base stays pinned.
+    Pinned,
+    /// The candidate already pins the commit the reference resolves to.
+    Unchanged,
+}
+
+impl PromotionOutcome {
+    /// The stable name a report and a JSON envelope spell this outcome with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Pinned => "pinned",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+/// One finding a promotion carries, and whether its own evidence still stands.
+///
+/// A promotion never rewrites a finding: this is what the stored rows already state,
+/// read against the head the promotion validated. `evidence_current` is true only when
+/// every primary scope still holds the code it was seen with at that head; a scope with
+/// no baseline, or one whose code moved, is not established, and an unestablished
+/// evidence is never reported as applicable (FR-14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedFinding {
+    /// Stable identifier minted when the finding was first recorded.
+    pub id: String,
+    /// Key the finding's producer deduplicates it by.
+    pub deduplication_key: String,
+    /// Lifecycle state the finding holds now, unchanged by the promotion.
+    pub state: String,
+    /// Verification state the finding holds now, unchanged by the promotion.
+    pub verification_status: VerificationStatus,
+    /// True when every primary scope still holds the code it was seen with at the head.
+    pub evidence_current: bool,
+}
+
+/// The findings one promotion carries, partitioned by what their rows state.
+///
+/// The three sections are disjoint and decided from the stored state alone: a
+/// lifecycle-open finding is preserved wherever its evidence stands, a closure whose
+/// verification is confirmed stays confirmed, and every other recorded fix is carried
+/// as unverified — it is never counted as resolved by a promotion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionFindings {
+    /// Findings in `open` or `needs_revalidation`, in deduplication-key order.
+    pub preserved: Vec<PromotedFinding>,
+    /// Closures whose challenge confirmed them, in deduplication-key order.
+    pub confirmed_resolutions: Vec<PromotedFinding>,
+    /// Recorded fixes nobody confirmed, in deduplication-key order.
+    pub unverified_fixes: Vec<PromotedFinding>,
+}
+
+/// What one promotion did, and what it did to the candidate's evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionReport {
+    /// The candidate row after the promotion, which is the row before it when the
+    /// promotion was pinned or unchanged.
+    pub candidate: Candidate,
+    /// Base revision the candidate pinned before the promotion.
+    pub from_revision: String,
+    /// Base commit the candidate pinned before the promotion.
+    pub from_base: String,
+    /// The reference exactly as the caller supplied it.
+    pub to_revision: String,
+    /// The commit that reference resolved to now.
+    pub to_base: String,
+    /// The commit the candidate's branch resolves to now.
+    pub head: String,
+    /// How the advance relates to the pinned base, decided from Git ancestry alone.
+    pub advance: BaseAdvance,
+    /// What the promotion did.
+    pub outcome: PromotionOutcome,
+    /// True when the promotion wrote nothing because the base already pinned it.
+    pub duplicate: bool,
+    /// Why the base did not move, when it did not.
+    pub reason: Option<String>,
+    /// Every judged check and the state it has against the promoted tree, empty when
+    /// the base did not move.
+    pub coverage: Vec<CoverageUnit>,
+    /// The findings the promotion carries, and whether their evidence stands.
+    pub findings: PromotionFindings,
+}
+
+impl PromotionReport {
+    /// Every judged check whose coverage the promotion keeps.
+    pub fn kept(&self) -> impl Iterator<Item = &CoverageUnit> {
+        self.coverage
+            .iter()
+            .filter(|unit| unit.state == CoverageState::Current)
+    }
+
+    /// Every judged check whose input moved, so it has to be judged again.
+    pub fn stale(&self) -> impl Iterator<Item = &CoverageUnit> {
+        self.coverage
+            .iter()
+            .filter(|unit| unit.state == CoverageState::Stale)
+    }
+
+    /// Every check nobody judged, whose state is neither a pass nor a loss.
+    pub fn unreviewed(&self) -> impl Iterator<Item = &CoverageUnit> {
+        self.coverage
+            .iter()
+            .filter(|unit| unit.state == CoverageState::Unreviewed)
+    }
+
+    /// True when the promotion left work owed: it was pinned, or a check must be judged
+    /// again before the candidate's coverage describes its tree.
+    pub fn incomplete(&self) -> bool {
+        self.outcome == PromotionOutcome::Pinned || self.stale().next().is_some()
+    }
+}
+
 /// Rows of stored graph revisions selected by the retention rule.
 ///
 /// A collection reports the same shape as a dry run of the same rule at the
@@ -2627,17 +2769,7 @@ impl Database {
             return Ok(candidate);
         }
 
-        transaction.execute(
-            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha, created_at)
-             VALUES (?1, ?2, ?3, datetime('now'))
-             ON CONFLICT (repository_id, commit_sha) DO NOTHING",
-            params![repository_id, base_commit, tree_sha],
-        )?;
-        let base_commit_id: i64 = transaction.query_row(
-            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
-            params![repository_id, base_commit],
-            |row| row.get(0),
-        )?;
+        let base_commit_id = revision_id(&transaction, repository_id, &base_commit, &tree_sha)?;
 
         let id = mint_uuid(&transaction)?;
         let generation = 1;
@@ -2779,6 +2911,175 @@ impl Database {
         transaction.commit()?;
         select_candidate(&self.connection, self.repository.id, id)?
             .ok_or_else(|| Error::CandidateNotFound { id: id.to_owned() })
+    }
+
+    /// Advance a candidate's tracked base to the commit `to` resolves to now.
+    ///
+    /// FR-14's first supported promotion paths only: the advance has to be a
+    /// fast-forward of the pinned base or a merge whose parents include it, decided from
+    /// Git ancestry alone. Anything else is refused with
+    /// [`Error::BaseAdvanceUnclassified`] and nothing is written — a patch identity or a
+    /// cumulative diff is a discovery hint, never evidence of equivalence.
+    ///
+    /// The base row moves only when the candidate's own branch already contains the new
+    /// base (FR-14). When it does not, the promotion writes nothing and reports
+    /// [`PromotionOutcome::Pinned`] with the commit the branch is missing: reconciling a
+    /// base a branch has not incorporated would change what its evidence describes
+    /// without changing its code. A commit the candidate already pins makes the promotion
+    /// [`PromotionOutcome::Unchanged`], which writes nothing either.
+    ///
+    /// What the promotion reports about evidence is the state this store already derives
+    /// for the candidate after the base moves: a judged check whose symbols and file kinds
+    /// did not move between its judged commit and the pinned head keeps its coverage, and
+    /// one whose input moved is `stale` with the derived reason. Nothing is promoted by
+    /// inference: a check no judgement describes stays `unreviewed`, and a finding is
+    /// never rewritten — an open one is preserved, a confirmed closure stays confirmed and
+    /// an unconfirmed fix is carried as unverified.
+    ///
+    /// The store keeps no base-move history of its own: the previous base is reported and
+    /// its `graph_revisions` row stays until collection reclaims it, but no row pairs the
+    /// two. A `base_promotions` table belongs to a later schema version.
+    pub fn promote_candidate(
+        &mut self,
+        worktree: &Path,
+        id: &str,
+        to: &str,
+    ) -> Result<PromotionReport, Error> {
+        let candidate = self
+            .candidate(id)?
+            .ok_or_else(|| Error::CandidateNotFound { id: id.to_owned() })?;
+        let to_base = git::rev_parse(worktree, &format!("{}^{{commit}}", to))?
+            .ok_or_else(|| Error::RevisionNotCommit { rev: to.to_owned() })?;
+        let head = pinned_head(self.repository.common_dir(), &candidate)?;
+        let advance = self.classify_advance(worktree, &candidate.base_commit, &to_base)?;
+
+        let outcome = if to_base == candidate.base_commit {
+            PromotionOutcome::Unchanged
+        } else if !is_ancestor(self.repository.common_dir(), &to_base, &head)
+            .map_err(Error::CommittedTree)?
+        {
+            PromotionOutcome::Pinned
+        } else {
+            let tree_sha = git::rev_parse(worktree, &format!("{to_base}^{{tree}}"))?
+                .ok_or_else(|| Error::RevisionNotCommit { rev: to.to_owned() })?;
+            let repository_id = self.repository.id;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let base_commit_id = revision_id(&transaction, repository_id, &to_base, &tree_sha)?;
+            transaction.execute(
+                "UPDATE candidates SET base_revision = ?1, base_commit_id = ?2
+                  WHERE repository_id = ?3 AND id = ?4",
+                params![to, base_commit_id, repository_id, id],
+            )?;
+            transaction.commit()?;
+            PromotionOutcome::Applied
+        };
+
+        let stored = self
+            .candidate(id)?
+            .ok_or_else(|| Error::CandidateNotFound { id: id.to_owned() })?;
+        // A pinned promotion moved nothing, so reporting a kept or stale check would
+        // claim a validation of a tree the candidate's base still does not describe.
+        let coverage = match outcome {
+            PromotionOutcome::Pinned => Vec::new(),
+            _ => self.coverage_state(id)?,
+        };
+        let findings = self.promotion_findings(&stored, &head)?;
+        let reason = (outcome == PromotionOutcome::Pinned).then(|| {
+            format!(
+                "`{}` does not incorporate `{to_base}`, so the base stays pinned at `{}` \
+                 and no evidence is promoted; the promotion is reconciled once the branch \
+                 contains the new base",
+                candidate.branch_ref, candidate.base_commit
+            )
+        });
+        Ok(PromotionReport {
+            candidate: stored,
+            from_revision: candidate.base_revision,
+            from_base: candidate.base_commit,
+            to_revision: to.to_owned(),
+            to_base: to_base.clone(),
+            head,
+            advance,
+            outcome,
+            duplicate: outcome == PromotionOutcome::Unchanged,
+            reason,
+            coverage,
+            findings,
+        })
+    }
+
+    /// How `to` relates to the pinned base, from Git ancestry alone.
+    ///
+    /// A merge is asked about first, because a merge whose parent is the pinned base is
+    /// also a descendant of it: the merge shape is the more specific of the two answers
+    /// FR-14 names, and the report distinguishes them. A commit is a fast-forward of
+    /// itself, so a repeat promotion to the pinned base classifies as one; nothing about
+    /// that answer is evidence, and the caller treats the repeat as the no-op it is.
+    fn classify_advance(
+        &self,
+        worktree: &Path,
+        from: &str,
+        to: &str,
+    ) -> Result<BaseAdvance, Error> {
+        let parents = reviewgraph_core::parents(worktree, to).map_err(Error::CommittedTree)?;
+        if parents.len() > 1 && parents.iter().any(|parent| parent == from) {
+            return Ok(BaseAdvance::Merge);
+        }
+        if is_ancestor(worktree, from, to).map_err(Error::CommittedTree)? {
+            return Ok(BaseAdvance::FastForward);
+        }
+        Err(Error::BaseAdvanceUnclassified {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            parents,
+        })
+    }
+
+    /// The findings of one candidate, partitioned as a promotion has to carry them.
+    ///
+    /// Nothing is written: the sections are read from the rows and the only derived
+    /// fact is whether an open finding's own scopes still hold the code they were seen
+    /// with at `head`.
+    fn promotion_findings(
+        &self,
+        candidate: &Candidate,
+        head: &str,
+    ) -> Result<PromotionFindings, Error> {
+        let mut sources: Option<BTreeMap<String, String>> = None;
+        let mut findings = PromotionFindings {
+            preserved: Vec::new(),
+            confirmed_resolutions: Vec::new(),
+            unverified_fixes: Vec::new(),
+        };
+        for finding in candidate_findings(&self.connection, self.repository.id, &candidate.id)? {
+            let open = matches!(finding.state.as_str(), "open" | "needs_revalidation");
+            let evidence_current = if open {
+                let scopes = symbol_scopes(&self.connection, &finding.id)?;
+                scope_evidence_current(self.repository.common_dir(), &scopes, head, &mut sources)?
+            } else {
+                false
+            };
+            let row = PromotedFinding {
+                id: finding.id,
+                deduplication_key: finding.deduplication_key,
+                state: finding.state,
+                verification_status: finding.verification_status,
+                evidence_current,
+            };
+            if open {
+                findings.preserved.push(row);
+            } else if matches!(
+                row.verification_status,
+                VerificationStatus::StaticVerified | VerificationStatus::RuntimeConfirmed
+            ) {
+                findings.confirmed_resolutions.push(row);
+            } else {
+                findings.unverified_fixes.push(row);
+            }
+        }
+        Ok(findings)
     }
 
     /// Store the structural graph of one indexed revision, replacing whatever was
@@ -9819,6 +10120,69 @@ fn route_evidence(
     .map_err(Error::CommittedTree)?;
     route::derive(&delta, &base_sources, &head_sources, route::EVIDENCE_DEPTH)
         .map_err(Error::CommittedTree)
+}
+
+/// The stored revision row for `commit`, written if this repository has none yet.
+///
+/// One row per commit is the store's identity for a revision, so every writer that
+/// pins a commit goes through here: a candidate's base and a stored graph then share
+/// one row instead of two that disagree about the tree.
+fn revision_id(
+    connection: &Connection,
+    repository_id: i64,
+    commit: &str,
+    tree_sha: &str,
+) -> Result<i64, Error> {
+    connection.execute(
+        "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha, created_at)
+         VALUES (?1, ?2, ?3, datetime('now'))
+         ON CONFLICT (repository_id, commit_sha) DO NOTHING",
+        params![repository_id, commit, tree_sha],
+    )?;
+    Ok(connection.query_row(
+        "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+        params![repository_id, commit],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether every primary scope of a finding still holds the code it was seen with.
+///
+/// This is the fact a promotion needs about an open finding's evidence, and it is read
+/// the same way a `resolve` reads it: a scope whose committed span hashes to the value
+/// it was recorded with still describes the head, and a scope whose code moved — or
+/// which this store cannot hash, because it recorded no baseline or the span is gone —
+/// does not. An unestablished answer is never "current": FR-14 invalidates what it
+/// cannot validate.
+fn scope_evidence_current(
+    repo: &Path,
+    scopes: &[SymbolScope],
+    head: &str,
+    sources: &mut Option<BTreeMap<String, String>>,
+) -> Result<bool, Error> {
+    let primaries: Vec<&SymbolScope> = scopes
+        .iter()
+        .filter(|scope| scope.origin == SYMBOL_PRIMARY)
+        .collect();
+    if primaries.is_empty() {
+        return Ok(false);
+    }
+    if sources.is_none() {
+        *sources = Some(symbol_sources(repo, head).map_err(Error::CommittedTree)?);
+    }
+    let Some(sources) = sources.as_ref() else {
+        return Ok(false);
+    };
+    for scope in primaries {
+        let (Some(seen), Some(text)) = (scope.seen_hash.as_deref(), sources.get(&scope.symbol))
+        else {
+            return Ok(false);
+        };
+        if source_hash(repo, text).map_err(Error::CommittedTree)? != seen {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The commit the candidate's branch resolves to now, as an immutable id.
