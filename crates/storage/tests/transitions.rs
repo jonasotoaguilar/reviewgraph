@@ -2491,7 +2491,7 @@ fn a_schema_eleven_store_migrates_with_every_row_intact() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
     assert_eq!(
         legacy_rows(&connection),
         previous,

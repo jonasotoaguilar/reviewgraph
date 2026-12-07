@@ -4,8 +4,10 @@
 //! A module is analysis the engine performs itself, without a model (FR-15). This
 //! module owns the lifecycle half of that — which modules exist, which one a person has
 //! to ask for, which version each one is, and what status a module reports — and the
-//! analysis the engine ships for the secrets module ([`secrets`]). The other modules
-//! have no analyzer yet; nothing here writes the store.
+//! analysis the engine ships: the secrets module ([`secrets`]), the dependencies
+//! module ([`dependencies`]), the rules module ([`rules`]), the documentation module
+//! ([`documentation`]) and the tests module ([`tests`]), which associates the change's
+//! tests with its production code and executes nothing. Nothing here writes the store.
 //!
 //! Three rules are structural rather than conventional:
 //!
@@ -32,10 +34,13 @@ use crate::paths::{PathKind, is_source_code, path_kinds};
 ///
 /// **How the declaration is made.** A module declares its reads by filling in the
 /// `reads` field of its [`ModuleDefinition`] in this file, next to the analyzer that
-/// performs them: [`SECRETS`] declares [`secrets::READS`], and a module whose analyzer
-/// this build does not ship yet declares none (W8b declares its own there). The
-/// declaration is a promise about the module's analyzer, so a test pins it against the
-/// analyzer's own file classifier ([`secrets::file_kind`]).
+/// performs them: [`SECRETS`] declares [`secrets::READS`], [`DEPENDENCIES`] declares
+/// [`dependencies::READS`], [`RULES`] declares [`rules::READS`] and [`DOCUMENTATION`]
+/// declares [`documentation::READS`], and a module whose analyzer this build does not
+/// ship yet declares none. The declaration is a promise
+/// about the module's analyzer, so a test pins it against the analyzer's own file
+/// classifier ([`secrets::file_kind`], [`dependencies::file_of`],
+/// [`rules::Language::of_path`]).
 ///
 /// **What uses it.** The store records one dependency per declared read on every
 /// judgement the module makes, so a change to any of those classes stales the coverage
@@ -93,7 +98,8 @@ pub enum ModuleId {
     Dependencies,
     /// Rule-backed structural and taint analysis over the changed source.
     Rules,
-    /// The changed external API read against the repository's own documentation.
+    /// The changed external API read against the repository's own documentation at the
+    /// pinned commit, with the network opt-in recorded and never used silently.
     Documentation,
     /// Static associations between changed tests and changed production code.
     Tests,
@@ -226,6 +232,11 @@ impl ModuleDefinition {
     /// D5: secrets, dependencies and rules are on; documentation and tests stay off
     /// until a person asks for them, because documentation retrieval is a network
     /// question (S8) and test associations are a project-code question (S9).
+    ///
+    /// Asking is two decisions for the documentation module: whether it runs here, which
+    /// is this value, and whether a network retrieval is permitted here, which is the
+    /// per-repository opt-in ([`ModuleState::network`]) and is off until a person records
+    /// it. No other module has a network path, so no other module can record one.
     pub const fn enabled_by_default(&self) -> bool {
         self.enabled_by_default
     }
@@ -262,18 +273,18 @@ const SECRETS: ModuleDefinition = ModuleDefinition {
 
 const DEPENDENCIES: ModuleDefinition = ModuleDefinition {
     id: ModuleId::Dependencies,
-    version: 1,
+    version: dependencies::RULE_SET_VERSION,
     enabled_by_default: true,
-    has_analyzer: false,
+    has_analyzer: true,
     checks: &["security/dependency_risk"],
-    reads: &[],
+    reads: dependencies::READS,
 };
 
 const RULES: ModuleDefinition = ModuleDefinition {
     id: ModuleId::Rules,
-    version: 1,
+    version: rules::RULE_SET_VERSION,
     enabled_by_default: true,
-    has_analyzer: false,
+    has_analyzer: true,
     checks: &[
         "security/command_injection",
         "security/input_validation",
@@ -283,25 +294,25 @@ const RULES: ModuleDefinition = ModuleDefinition {
         "security/unsafe_deserialization",
         "security/xss",
     ],
-    reads: &[],
+    reads: rules::READS,
 };
 
 const DOCUMENTATION: ModuleDefinition = ModuleDefinition {
     id: ModuleId::Documentation,
-    version: 1,
+    version: documentation::RULE_SET_VERSION,
     enabled_by_default: false,
-    has_analyzer: false,
+    has_analyzer: true,
     checks: &["maintainability/documentation_contract"],
-    reads: &[],
+    reads: documentation::READS,
 };
 
 const TESTS: ModuleDefinition = ModuleDefinition {
     id: ModuleId::Tests,
-    version: 1,
+    version: tests::RULE_SET_VERSION,
     enabled_by_default: false,
-    has_analyzer: false,
+    has_analyzer: true,
     checks: &["correctness/regression_tests"],
-    reads: &[],
+    reads: tests::READS,
 };
 
 /// Every native analysis module this build knows, in [`ModuleId::ALL`] order.
@@ -335,6 +346,30 @@ pub fn module_of_check(check: &str) -> Option<&'static ModuleDefinition> {
         .find(|definition| definition.checks.contains(&check))
 }
 
+/// The prefix every finding a native module's scan records is keyed under.
+///
+/// A finding row carries no module column, and the rule is stated in its title and detail
+/// in a shape that differs between modules (`secrets/<shape>` for a credential, the
+/// advisory's own identifier for an advisory). The deduplication key is the one marker
+/// both analyzers mint through this function and the only one a row states exactly, so it
+/// is what attributes a native finding to a module: `<prefix><rule and place>`.
+/// [`module_of_finding_key`] reads it back.
+pub fn native_key_prefix(module: ModuleId) -> String {
+    format!("native:{}:", module.as_str())
+}
+
+/// The module a finding's deduplication key attributes that finding to, or `None` when the
+/// key names no module.
+///
+/// Only a native analyzer mints a key beginning with a [`native_key_prefix`], so a finding a
+/// reviewer or a reconciliation recorded is attributed to no module: none of them can
+/// support a module's judgement.
+pub fn module_of_finding_key(deduplication_key: &str) -> Option<ModuleId> {
+    let rest = deduplication_key.strip_prefix("native:")?;
+    let (name, _) = rest.split_once(':')?;
+    ModuleId::parse(name)
+}
+
 /// One coverage judgement a module produced.
 ///
 /// It carries exactly what a reviewer's submission carries, so a module's judgement
@@ -364,6 +399,13 @@ pub struct ModuleJudgement {
 pub struct ModuleState {
     /// Whether the module may run for this repository.
     pub enabled: bool,
+    /// Whether the module's network opt-in is recorded for this repository.
+    ///
+    /// Only the documentation module has one (S8, D5): the other modules read the
+    /// committed change and the engine's own cache, and no socket is opened anywhere in
+    /// this build. The opt-in is a decision about a module that runs, so a disabled module
+    /// records none.
+    pub network: bool,
     /// The module version the recorded state belongs to.
     pub version: u32,
     /// The status of the module's last result, or `None` when it never produced one.
@@ -378,6 +420,7 @@ impl ModuleState {
     pub fn unrecorded(definition: &ModuleDefinition) -> Self {
         ModuleState {
             enabled: definition.enabled_by_default,
+            network: false,
             version: definition.version,
             last_status: None,
             last_reason: None,
@@ -392,6 +435,12 @@ pub struct ModuleResult {
     pub module: ModuleId,
     /// Whether the module may run for this repository now.
     pub enabled: bool,
+    /// Whether the module's network opt-in is recorded for this repository.
+    ///
+    /// It is stated for every module and can be true only for one whose analyzer has a
+    /// network path — the documentation module — so a reader never has to assume either
+    /// way.
+    pub network: bool,
     /// Whether it runs for a repository nobody configured, from D5.
     pub enabled_by_default: bool,
     /// The module version this build declares.
@@ -414,7 +463,9 @@ pub struct ModuleResult {
 ///
 /// 1. A disabled module is `skipped`, whatever an earlier run concluded.
 /// 2. A module whose recorded version is not the one this build declares is `stale`:
-///    its earlier judgement describes less than what this build reads (D7).
+///    its earlier judgement describes less than what this build reads (D7). The reason
+///    states which versions moved and what clears it — a run of the module in this
+///    repository — so a reader is not left with a status and no recourse.
 /// 3. A module that recorded a result reports that result and its reason.
 /// 4. A module that never recorded one is `unsupported`, because it has no judgement
 ///    for this repository — either because a module with no analyzer cannot answer, or
@@ -431,8 +482,9 @@ pub fn result(definition: &ModuleDefinition, state: &ModuleState) -> ModuleResul
         (
             ModuleStatus::Stale,
             Some(format!(
-                "the module version changed: version {} is declared, {} was recorded",
-                definition.version, state.version
+                "the module's rule set moved from {} to {}; run analysis again in this \
+                 repository to judge it under the current rules",
+                state.version, definition.version
             )),
         )
     } else if let Some(status) = state.last_status {
@@ -454,6 +506,7 @@ pub fn result(definition: &ModuleDefinition, state: &ModuleState) -> ModuleResul
     ModuleResult {
         module: id,
         enabled: state.enabled,
+        network: state.network,
         enabled_by_default: definition.enabled_by_default,
         version: definition.version,
         status,
@@ -735,11 +788,18 @@ pub mod secrets {
         /// re-run at the same commit names the same finding and a credential that moves
         /// is a new one. The same value written twice on one line is therefore one
         /// finding — one credential recorded once — while two distinct values on one
-        /// line are two findings, told apart by their masks.
+        /// line are two findings, told apart by their masks. It opens with
+        /// [`super::native_key_prefix`], which is what attributes the finding to this
+        /// module.
         pub fn deduplication_key(&self) -> String {
             format!(
-                "native:secrets:{}:{}:{}:{}-{}",
-                self.rule.id, self.path, self.masked, self.line_start, self.line_end
+                "{}{}:{}:{}:{}-{}",
+                super::native_key_prefix(super::ModuleId::Secrets),
+                self.rule.id,
+                self.path,
+                self.masked,
+                self.line_start,
+                self.line_end
             )
         }
 
@@ -1527,5 +1587,5321 @@ pub mod secrets {
             digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         digest
+    }
+}
+
+/// The dependencies module of FR-15 (S6): the manifests and lockfiles one committed
+/// change touches, read against an advisory cache the engine owns.
+///
+/// **What it reads, and what it deliberately does not.** Two ecosystems, both by exact
+/// file name at any depth of the committed tree:
+///
+/// - `cargo` — `Cargo.toml` (manifest) and `Cargo.lock` (lockfile);
+/// - `npm` — `package.json` (manifest) and `package-lock.json` (lockfile), the
+///   JavaScript ecosystem the corpus this project reviews is written in.
+///
+/// A lockfile is parsed for the packages it resolved and the line its entry names each
+/// one on:
+///
+/// - `Cargo.lock` — every `[[package]]` block's `name = "…"` and `version = "…"`, over
+///   the block's lines. The file is read by this one shape, not by a TOML parser, so a
+///   lockfile written by hand in another layout yields fewer packages and never a wrong
+///   one.
+/// - `package-lock.json` — lockfile versions two and three by their `packages` object,
+///   where an entry is read only when its key names `node_modules/…` (the last such
+///   segment is the package name, so a nested install is its own package) and its
+///   object carries a string `version`; and lockfile version one by walking its
+///   `dependencies` tree, one object per level. A workspace or `link` path names a
+///   local package rather than an installed version, so it is not read.
+///
+/// A manifest is read for one fact: that the change moved dependency declarations. It
+/// is never parsed for a version, because what it names is a *requirement* — Cargo's
+/// `"1.2.3"` means `^1.2.3` and npm's `"^1.2.3"` is a range — and treating a
+/// requirement as a resolved version would both miss hits and invent them. Everything
+/// else is deliberately not read: no transitive resolution, no range or wildcard
+/// interpretation, no `[patch]`/`[replace]`/git/path dependency, no alternative
+/// lockfile format (`yarn.lock`, `pnpm-lock.yaml`, `npm-shrinkwrap.json`), no workspace
+/// or feature resolution, and no manifest that is not one of the four names above.
+///
+/// **The advisory cache** is a JSON document the engine owns at
+/// `<git-common-dir>/reviewgraph/advisories.json` — the store directory beside the
+/// database ([`dependencies::cache_path`]). Refreshing it is a documented manual step:
+/// the engine makes no network call and starts no project tooling (D6), so an advisory
+/// database update is a person replacing this file.
+///
+/// ```json
+/// {
+///   "fetched_at": "2024-05-01",
+///   "advisories": [
+///     {
+///       "ecosystem": "cargo",
+///       "package": "openssl",
+///       "id": "RUSTSEC-2023-0071",
+///       "severity": "medium",
+///       "published": "2023-11-01",
+///       "affected": ["0.10.55", "0.10.56"]
+///     }
+///   ]
+/// }
+/// ```
+///
+/// - `fetched_at` — the UTC date the cache was filled, `YYYY-MM-DD`, and required.
+/// - `ecosystem` — exactly `cargo` or `npm`; an entry naming another ecosystem is
+///   refused rather than read as one of the two (S6, D6).
+/// - `package`, `id`, `published` — non-empty strings; `id` is the advisory's own
+///   identifier (`RUSTSEC-…`, `GHSA-…`, `CVE-…`), stored and reported as written.
+/// - `severity` — one of [`dependencies::SEVERITIES`]: `critical`, `high`, `medium`,
+///   `low`.
+/// - `affected` — a non-empty list of versions.
+///
+/// **The lookup rule** is exact, on three keys at once: an advisory matches a locked
+/// package when the ecosystem, the package name and the version are each equal by
+/// string. Exact version equality is the rule the engine ships because it is the one it
+/// can state exactly: semver ranges are not interpreted, and an `affected` entry that is
+/// not a plain version (it holds a space, `<`, `>`, `=`, `^`, `~`, `*`, `,` or `|`)
+/// matches nothing and is *counted*
+/// ([`dependencies::AdvisoryCache::uninterpreted_versions`]) so a run that could not
+/// interpret part of its cache says so instead of passing silently.
+///
+/// **Freshness** is the cache's own `fetched_at`, compared with today's UTC date against
+/// [`dependencies::MAX_AGE_DAYS`] (thirty days by default, inclusive). The file's
+/// modification time is deliberately not the clock: it says when the file last changed
+/// — a copy, an archive restore or a checkout rewrites it — while `fetched_at` is the
+/// cache's own statement about the data inside it, and it travels with the file. A cache
+/// that is absent, or older than the limit, is [`ModuleStatus::Stale`]: absent coverage
+/// is never a silent pass (S6), and neither is coverage from a snapshot the engine no
+/// longer trusts.
+pub mod dependencies {
+    use std::collections::BTreeSet;
+    use std::fmt;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::Error;
+    use crate::git::{DeltaChange, read_commit_delta, read_committed_files};
+    use crate::native::ModuleRead;
+    use crate::paths::PathKind;
+
+    /// The version of the rule set this module consults.
+    ///
+    /// It is the module's own version ([`super::ModuleDefinition::version`]), and it
+    /// covers everything that decides a judgement: the two ecosystems and the four file
+    /// names in [`DependencyFile`], the shapes [`lockfile_packages`] reads, the cache
+    /// schema, the exact lookup rule and the freshness limit. Any of those changing is
+    /// a version move, so a judgement made under the earlier set is stale (D7). It moved
+    /// to two when the analyzer shipped, and to three when the readers it consults
+    /// stopped guessing: the Cargo reader reads a package block only between
+    /// `[[package]]` markers and refuses a field it cannot decode exactly, both readers
+    /// refuse a key stated twice and a value nested past
+    /// [`MAX_NESTING_DEPTH`], and a lockfile either reader cannot understand is reported
+    /// as unreadable instead of as a change with nothing to check. Every one of those
+    /// decides a judgement, so an earlier one describes less than what this build reads.
+    pub const RULE_SET_VERSION: u32 = 3;
+
+    /// The file name of the advisory cache inside the store directory.
+    pub const CACHE_FILE: &str = "advisories.json";
+
+    /// How many days a cache may age before the module reports `stale`.
+    ///
+    /// Thirty days: long enough that a person refreshes it monthly, short enough that a
+    /// forgotten cache is visible within a review cycle. A cache fetched exactly this
+    /// many days ago is still read.
+    pub const MAX_AGE_DAYS: i64 = 30;
+
+    /// The severities the cache may state, worst first.
+    pub const SEVERITIES: &[&str] = &["critical", "high", "medium", "low"];
+
+    /// How deeply a value in a cache or a lockfile may nest.
+    ///
+    /// Sixty-four levels, the document root counted as one: real JSON nests a handful
+    /// of levels (an advisory's `affected` list inside an entry inside the document is
+    /// three), and a document that nests far deeper than that is describing no lockfile
+    /// or cache this build reads. The reader recurses once per level, so the limit is
+    /// what keeps a hostile document from exhausting the stack: past it the reader
+    /// refuses the document with the limit named, and the module reports a read failure
+    /// instead of the process aborting.
+    pub const MAX_NESTING_DEPTH: usize = 64;
+
+    /// The advisory cache path inside one store directory, existing or not.
+    ///
+    /// The caller supplies the store directory the store itself uses, so the cache lives
+    /// beside the database instead of this module owning a second idea of where the store
+    /// is.
+    pub fn cache_path(store_directory: &Path) -> PathBuf {
+        store_directory.join(CACHE_FILE)
+    }
+
+    /// One ecosystem whose manifests and lockfiles this module reads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Ecosystem {
+        /// Rust: `Cargo.toml` and `Cargo.lock`.
+        Cargo,
+        /// JavaScript: `package.json` and `package-lock.json`.
+        Npm,
+    }
+
+    impl Ecosystem {
+        /// Every ecosystem this build reads.
+        pub const ALL: [Ecosystem; 2] = [Ecosystem::Cargo, Ecosystem::Npm];
+
+        /// The key the cache schema and a report spell this ecosystem with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Ecosystem::Cargo => "cargo",
+                Ecosystem::Npm => "npm",
+            }
+        }
+
+        /// The ecosystem `name` spells, or `None` when it names none.
+        pub fn parse(name: &str) -> Option<Ecosystem> {
+            Ecosystem::ALL
+                .into_iter()
+                .find(|ecosystem| ecosystem.name() == name)
+        }
+    }
+
+    /// One manifest or lockfile this module reads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum DependencyFile {
+        /// `Cargo.toml`: the declared requirements, which name no resolved version.
+        CargoManifest,
+        /// `Cargo.lock`: the resolved packages.
+        CargoLock,
+        /// `package.json`: the declared requirements.
+        NpmManifest,
+        /// `package-lock.json`: the resolved packages.
+        NpmLock,
+    }
+
+    impl DependencyFile {
+        /// Every file this module reads, in reporting order.
+        pub const ALL: [DependencyFile; 4] = [
+            DependencyFile::CargoManifest,
+            DependencyFile::CargoLock,
+            DependencyFile::NpmManifest,
+            DependencyFile::NpmLock,
+        ];
+
+        /// The exact file name, which is how a path is recognized.
+        pub const fn name(self) -> &'static str {
+            match self {
+                DependencyFile::CargoManifest => "Cargo.toml",
+                DependencyFile::CargoLock => "Cargo.lock",
+                DependencyFile::NpmManifest => "package.json",
+                DependencyFile::NpmLock => "package-lock.json",
+            }
+        }
+
+        /// The ecosystem this file belongs to.
+        pub const fn ecosystem(self) -> Ecosystem {
+            match self {
+                DependencyFile::CargoManifest | DependencyFile::CargoLock => Ecosystem::Cargo,
+                DependencyFile::NpmManifest | DependencyFile::NpmLock => Ecosystem::Npm,
+            }
+        }
+
+        /// Whether this file names resolved versions, or only requirements.
+        pub const fn is_lockfile(self) -> bool {
+            matches!(self, DependencyFile::CargoLock | DependencyFile::NpmLock)
+        }
+
+        /// The class of file this is, as a judgement's dependency names it.
+        ///
+        /// All four are configuration paths by the repository's one classifier, so this
+        /// is the read the module declares and the reason a manifest or a lockfile that
+        /// moves stales its judgement (D7).
+        pub const fn read(self) -> ModuleRead {
+            ModuleRead::Kind(PathKind::Configuration)
+        }
+    }
+
+    /// The file classes this module reads, declared once for the registry.
+    ///
+    /// It is one class because the repository's classifier reads all four files as
+    /// configuration, so a manifest that moves and a lockfile that moves are one kind of
+    /// change for the judgement's dependencies ([`DependencyFile::read`]).
+    pub const READS: &[ModuleRead] = &[ModuleRead::Kind(PathKind::Configuration)];
+
+    /// The dependency file `path` is, or `None` when it is not one of the four names.
+    ///
+    /// The match is on the exact base name, case-sensitively: a Git path is
+    /// case-sensitive, and `cargo.lock` is not the file Cargo writes.
+    pub fn file_of(path: &str) -> Option<DependencyFile> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        DependencyFile::ALL
+            .into_iter()
+            .find(|file| file.name() == name)
+    }
+
+    /// One package a lockfile resolved.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LockedPackage {
+        /// The ecosystem whose lockfile named it.
+        pub ecosystem: Ecosystem,
+        /// The package name, as the lockfile writes it.
+        pub name: String,
+        /// The resolved version, exactly as the lockfile writes it.
+        pub version: String,
+        /// Repository-relative path of the lockfile.
+        pub path: String,
+        /// The line the lockfile names the package on, 1-based.
+        pub line_start: usize,
+        /// The line the lockfile names its version on, 1-based.
+        pub line_end: usize,
+    }
+
+    /// The packages `text` resolves as `file`, or `None` when it is a manifest or a
+    /// lockfile this build cannot read.
+    ///
+    /// A lockfile in neither documented shape parses to an error rather than to an
+    /// empty list: the store reports that path as one it cannot read, and never as a
+    /// change with nothing to check. [`scan_change`] states which shapes are "no
+    /// lockfile to read" and which are "a lockfile this build does not understand".
+    pub fn lockfile_packages(file: DependencyFile, text: &str) -> Option<Vec<LockedPackage>> {
+        let ecosystem = file.ecosystem();
+        let mut packages = match file {
+            DependencyFile::CargoManifest | DependencyFile::NpmManifest => return None,
+            DependencyFile::CargoLock => cargo_packages(text, "", ecosystem).ok()?,
+            DependencyFile::NpmLock => npm_packages(text, "", ecosystem).ok()?,
+        };
+        sort_packages(&mut packages);
+        Some(packages)
+    }
+
+    /// Order packages by the lockfile and line that name them, so a run reports them
+    /// in the order a reader reads the change.
+    fn sort_packages(packages: &mut [LockedPackage]) {
+        packages.sort_by(|left, right| {
+            (
+                &left.path,
+                left.line_start,
+                left.ecosystem,
+                &left.name,
+                &left.version,
+            )
+                .cmp(&(
+                    &right.path,
+                    right.line_start,
+                    right.ecosystem,
+                    &right.name,
+                    &right.version,
+                ))
+        });
+    }
+
+    /// One advisory entry the cache holds.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Advisory {
+        /// The ecosystem this advisory is about.
+        pub ecosystem: Ecosystem,
+        /// The package name, matched exactly.
+        pub package: String,
+        /// The advisory's own identifier, as its database writes it.
+        pub id: String,
+        /// One of [`SEVERITIES`].
+        pub severity: String,
+        /// The date the advisory was published, as the cache writes it.
+        pub published: String,
+        /// The versions it affects, matched exactly.
+        pub affected: Vec<String>,
+    }
+
+    /// The advisory cache as one revision of the document holds it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AdvisoryCache {
+        /// The UTC date the cache was filled, `YYYY-MM-DD`.
+        pub fetched_at: String,
+        /// The advisories the cache holds, in document order.
+        pub advisories: Vec<Advisory>,
+    }
+
+    impl AdvisoryCache {
+        /// Read one cache document, refusing a shape this build does not understand.
+        ///
+        /// The refusal is the statement a `failed` result quotes: it names the field
+        /// and the value, and a cache read this way is never a cache read as empty.
+        pub fn parse(text: &str) -> Result<AdvisoryCache, String> {
+            let root = json::parse(text)?;
+            let fetched_at = field(&root, "fetched_at", "")?;
+            if day_number(&fetched_at).is_none() {
+                return Err(not_a_date(&fetched_at));
+            }
+            let entries = root
+                .member("advisories")
+                .and_then(json::Node::as_array)
+                .ok_or_else(|| "`advisories` is a required list of entries".to_owned())?;
+            let mut advisories = Vec::with_capacity(entries.len());
+            for (index, entry) in entries.iter().enumerate() {
+                let at = format!("advisories[{index}]");
+                let ecosystem_name = field(entry, "ecosystem", &at)?;
+                let package = field(entry, "package", &at)?;
+                let id = field(entry, "id", &at)?;
+                let severity = field(entry, "severity", &at)?;
+                let published = field(entry, "published", &at)?;
+                let ecosystem = Ecosystem::parse(&ecosystem_name).ok_or_else(|| {
+                    format!(
+                        "`{at}.ecosystem` is `{ecosystem_name}`, which is no ecosystem this build reads: it reads {}",
+                        Ecosystem::ALL
+                            .iter()
+                            .map(|ecosystem| format!("`{}`", ecosystem.name()))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    )
+                })?;
+                if !SEVERITIES.contains(&severity.as_str()) {
+                    return Err(format!(
+                        "`{at}.severity` is `{severity}`, which is none of {}",
+                        SEVERITIES.join(", ")
+                    ));
+                }
+                let affected = entry
+                    .member("affected")
+                    .and_then(json::Node::as_array)
+                    .ok_or_else(|| format!("`{at}.affected` is a required list of versions"))?;
+                let mut versions = Vec::with_capacity(affected.len());
+                for version in affected {
+                    let Some(version) = version.as_str() else {
+                        return Err(format!(
+                            "`{at}.affected` holds an entry that is not a version string"
+                        ));
+                    };
+                    if version.trim().is_empty() {
+                        return Err(format!("`{at}.affected` holds an empty version"));
+                    }
+                    versions.push(version.to_owned());
+                }
+                if versions.is_empty() {
+                    return Err(format!("`{at}.affected` names no version"));
+                }
+                advisories.push(Advisory {
+                    ecosystem,
+                    package,
+                    id,
+                    severity,
+                    published,
+                    affected: versions,
+                });
+            }
+            Ok(AdvisoryCache {
+                fetched_at,
+                advisories,
+            })
+        }
+
+        /// Every hit the cache holds for `packages`, in package order.
+        ///
+        /// The lookup is exact on all three keys — ecosystem, package and version — so
+        /// an advisory for one ecosystem never matches a package of the same name in the
+        /// other, and a version the cache does not name is not a hit.
+        pub fn hits(&self, packages: &[LockedPackage]) -> Vec<AdvisoryHit> {
+            let mut hits = Vec::new();
+            let mut seen = BTreeSet::new();
+            for package in packages {
+                for advisory in &self.advisories {
+                    if advisory.ecosystem != package.ecosystem
+                        || advisory.package != package.name
+                        || !advisory
+                            .affected
+                            .iter()
+                            .any(|version| version == &package.version && is_exact_version(version))
+                    {
+                        continue;
+                    }
+                    let hit = AdvisoryHit {
+                        ecosystem: package.ecosystem,
+                        package: package.name.clone(),
+                        version: package.version.clone(),
+                        advisory: advisory.id.clone(),
+                        severity: advisory.severity.clone(),
+                        published: advisory.published.clone(),
+                        path: package.path.clone(),
+                        line_start: package.line_start,
+                        line_end: package.line_end,
+                    };
+                    if seen.insert(hit.deduplication_key()) {
+                        hits.push(hit);
+                    }
+                }
+            }
+            hits
+        }
+
+        /// How many `affected` entries are not versions this build can match.
+        ///
+        /// A range is counted rather than interpreted, so a run whose cache holds one
+        /// states that part of its cache went unread instead of passing silently.
+        pub fn uninterpreted_versions(&self) -> usize {
+            self.advisories
+                .iter()
+                .flat_map(|advisory| advisory.affected.iter())
+                .filter(|version| !is_exact_version(version))
+                .count()
+        }
+    }
+
+    /// Whether `text` is a version this build matches exactly.
+    ///
+    /// A version is letters, digits, `.`, `-`, `+` and `_`; anything else is a range, a
+    /// wildcard or prose, and is deliberately not interpreted.
+    fn is_exact_version(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphanumeric())
+            && text.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+' | '_')
+            })
+    }
+
+    /// One advisory that matches one locked package at one place in one lockfile.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AdvisoryHit {
+        /// The ecosystem whose lockfile named the package.
+        pub ecosystem: Ecosystem,
+        /// The package name.
+        pub package: String,
+        /// The resolved version the advisory affects.
+        pub version: String,
+        /// The advisory's own identifier.
+        pub advisory: String,
+        /// How bad the advisory is.
+        pub severity: String,
+        /// The date the advisory was published.
+        pub published: String,
+        /// Repository-relative path of the lockfile.
+        pub path: String,
+        /// First line of the range the lockfile names the package over, 1-based.
+        pub line_start: usize,
+        /// Last line of that range, 1-based.
+        pub line_end: usize,
+    }
+
+    impl AdvisoryHit {
+        /// The short identity a report shows: the package and the version it resolved.
+        pub fn identifier(&self) -> String {
+            format!("{}@{}", self.package, self.version)
+        }
+
+        /// The key the store deduplicates this finding by within one candidate.
+        ///
+        /// It binds the advisory, the ecosystem, the package and version, the lockfile
+        /// and the line range, so a rescan at the same commit names the same finding and
+        /// an upgrade that moves the version or its line is a new one. It opens with
+        /// [`super::native_key_prefix`], which is what attributes the finding to this
+        /// module.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}{}:{}:{}:{}:{}-{}",
+                super::native_key_prefix(super::ModuleId::Dependencies),
+                self.advisory,
+                self.ecosystem.name(),
+                self.identifier(),
+                self.path,
+                self.line_start,
+                self.line_end
+            )
+        }
+
+        /// The short title a report shows: the advisory, the package and the place.
+        pub fn title(&self) -> String {
+            format!(
+                "{}: {}: {}:{}",
+                self.advisory,
+                self.identifier(),
+                self.path,
+                self.line_start
+            )
+        }
+
+        /// The stored detail: provenance, advisory, package, place and dimensions.
+        ///
+        /// It states the rule set the hit was made under, so a reader can tell which
+        /// version of the reader and the lookup rule produced it.
+        pub fn detail(&self, module_version: u32) -> String {
+            format!(
+                "origin: native\n\
+                 module: dependencies version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 ecosystem: {}\n\
+                 package: {}\n\
+                 version: {}\n\
+                 advisory: {}\n\
+                 severity: {}\n\
+                 published: {}\n\
+                 path: {}\n\
+                 lines: {}-{}",
+                self.ecosystem.name(),
+                self.package,
+                self.version,
+                self.advisory,
+                self.severity,
+                self.published,
+                self.path,
+                self.line_start,
+                self.line_end,
+            )
+        }
+    }
+
+    /// What one read of the advisory cache found.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum CacheState {
+        /// The cache is present and within [`MAX_AGE_DAYS`].
+        Fresh(AdvisoryCache),
+        /// No cache file is at the path the engine looked for.
+        Absent {
+            /// The path that was looked for.
+            path: PathBuf,
+        },
+        /// The cache is present and older than [`MAX_AGE_DAYS`].
+        Aged {
+            /// The path that was read.
+            path: PathBuf,
+            /// The date the cache says it was filled.
+            fetched_at: String,
+            /// How many days ago that was, by the current UTC date.
+            age_days: i64,
+        },
+    }
+
+    /// Why the cache could not be read at all.
+    ///
+    /// A failure is the one real read error the module reports as
+    /// [`super::ModuleStatus::Failed`]: the file is there but this build cannot read it
+    /// as a cache. An absent file is [`CacheState::Absent`], never a failure.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CacheFailure {
+        /// The path that could not be read.
+        pub path: String,
+        /// What stopped the read, quoted for the report.
+        pub detail: String,
+    }
+
+    impl fmt::Display for CacheFailure {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "the advisory cache at {} could not be read: {}",
+                self.path, self.detail
+            )
+        }
+    }
+
+    /// Read the advisory cache at `path` as of the UTC day number `today`.
+    ///
+    /// The day number is passed in rather than read here, so the freshness rule is a
+    /// function of its inputs and a test states both sides of the limit exactly.
+    pub fn consult(path: &Path, today: i64) -> Result<CacheState, CacheFailure> {
+        let failure = |detail: String| CacheFailure {
+            path: path.display().to_string(),
+            detail,
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CacheState::Absent {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(error) => return Err(failure(format!("the file could not be read: {error}"))),
+        };
+        let text = String::from_utf8(bytes)
+            .map_err(|_| failure("the file is not UTF-8 text".to_owned()))?;
+        let cache = AdvisoryCache::parse(&text).map_err(failure)?;
+        let fetched =
+            day_number(&cache.fetched_at).ok_or_else(|| failure(not_a_date(&cache.fetched_at)))?;
+        let age_days = today - fetched;
+        if age_days > MAX_AGE_DAYS {
+            return Ok(CacheState::Aged {
+                path: path.to_path_buf(),
+                fetched_at: cache.fetched_at.clone(),
+                age_days,
+            });
+        }
+        Ok(CacheState::Fresh(cache))
+    }
+
+    /// Days since the Unix epoch for `at`, in UTC.
+    pub fn utc_day_number(at: SystemTime) -> i64 {
+        match at.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => (elapsed.as_secs() / 86_400) as i64,
+            Err(before) => -(before.duration().as_secs().div_ceil(86_400) as i64),
+        }
+    }
+
+    /// The `YYYY-MM-DD` text of a day number since the Unix epoch, in UTC.
+    pub fn day_text(day: i64) -> String {
+        let (year, month, date) = civil_from_days(day);
+        format!("{year:04}-{month:02}-{date:02}")
+    }
+
+    /// The refusal a `fetched_at` that names no calendar day is quoted with.
+    fn not_a_date(text: &str) -> String {
+        format!(
+            "`fetched_at` is `{text}`, which is not a day of the calendar: \
+             the schema writes a real day as `YYYY-MM-DD`"
+        )
+    }
+
+    /// The day number `YYYY-MM-DD` names, or `None` when it names no date.
+    ///
+    /// A day the month does not have names no date, so the civil date the fields
+    /// spell is converted back and has to be the same date: `2026-02-30` and
+    /// `2026-11-31` are refused while `2024-02-29` — a leap year's February — is a
+    /// day. Nothing here is a month table, so no month length is restated.
+    fn day_number(text: &str) -> Option<i64> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        let number = |range: std::ops::Range<usize>| -> Option<i64> {
+            let slice = std::str::from_utf8(&bytes[range]).ok()?;
+            if !slice.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            slice.parse().ok()
+        };
+        let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let days = days_from_civil(year, month as u32, day as u32);
+        if civil_from_days(days) != (year, month as u32, day as u32) {
+            return None;
+        }
+        Some(days)
+    }
+
+    /// Days since the Unix epoch to a civil date, without a date library.
+    fn civil_from_days(days: i64) -> (i64, u32, u32) {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let day_of_era = z - era * 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let year = year_of_era + era * 400;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_position = (5 * day_of_year + 2) / 153;
+        let day = (day_of_year - (153 * month_position + 2) / 5 + 1) as u32;
+        let month = if month_position < 10 {
+            month_position + 3
+        } else {
+            month_position - 9
+        } as u32;
+        (year + i64::from(month <= 2), month, day)
+    }
+
+    /// A civil date to days since the Unix epoch, without a date library.
+    fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+        let year = year - i64::from(month <= 2);
+        let era = if year >= 0 { year } else { year - 399 } / 400;
+        let year_of_era = year - era * 400;
+        let month = i64::from(month);
+        let day_of_year =
+            (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        era * 146_097 + day_of_era - 719_468
+    }
+
+    /// One manifest or lockfile the change touched, and what it is.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DependencyFileRead {
+        /// Repository-relative path.
+        pub path: String,
+        /// Which of the four files it is.
+        pub file: DependencyFile,
+    }
+
+    /// What one committed change holds for the dependencies module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DependencyScan {
+        commit: String,
+        files: Vec<DependencyFileRead>,
+        unreadable: Vec<String>,
+        packages: Vec<LockedPackage>,
+    }
+
+    impl DependencyScan {
+        /// The full object id of the commit the scan read.
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        /// The files the scan read, in path order.
+        pub fn files(&self) -> &[DependencyFileRead] {
+            &self.files
+        }
+
+        /// The packages the change's lockfiles resolved, in path and line order.
+        pub fn packages(&self) -> &[LockedPackage] {
+            &self.packages
+        }
+
+        /// The dependency paths the commit carries no readable text for.
+        pub fn unreadable(&self) -> &[String] {
+            &self.unreadable
+        }
+
+        /// How many manifests the change touched.
+        pub fn manifest_count(&self) -> usize {
+            self.files
+                .iter()
+                .filter(|file| !file.file.is_lockfile())
+                .count()
+        }
+
+        /// How many lockfiles the change touched.
+        pub fn lockfile_count(&self) -> usize {
+            self.files
+                .iter()
+                .filter(|file| file.file.is_lockfile())
+                .count()
+        }
+
+        /// Whether the change resolved a version this module could check.
+        ///
+        /// A manifest names requirements, never a resolved version, so a change that
+        /// only moved manifests cannot answer for a version at all.
+        pub fn has_lockfile(&self) -> bool {
+            self.lockfile_count() > 0
+        }
+
+        /// The reason a completed run states: what it read, what it checked, what it
+        /// found, and each shape of gap it left.
+        pub fn summary(&self, report: &AdvisoryReport) -> String {
+            let mut summary = format!(
+                "read {} manifest(s) and {} lockfile(s): checked {} resolved package(s) against {} advisory entr{} fetched on {}: {} advisory hit(s), {} new",
+                self.manifest_count(),
+                self.lockfile_count(),
+                self.packages.len(),
+                report.cache_entries,
+                if report.cache_entries == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                report.fetched_at,
+                report.hits,
+                report.new_findings,
+            );
+            if report.uninterpreted_versions > 0 {
+                summary.push_str(&format!(
+                    "; {} affected-version entr{} {} a range this build does not interpret, so {} matched nothing",
+                    report.uninterpreted_versions,
+                    if report.uninterpreted_versions == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    },
+                    if report.uninterpreted_versions == 1 {
+                        "is"
+                    } else {
+                        "are"
+                    },
+                    if report.uninterpreted_versions == 1 {
+                        "it"
+                    } else {
+                        "they"
+                    },
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} of the change's dependency path(s) carry no readable text: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", ")
+                ));
+            }
+            summary
+        }
+
+        /// The reason an `unsupported` run states: why no resolved version could be
+        /// checked.
+        ///
+        /// A module that needs a file the commit does not carry is `unsupported`, never
+        /// `failed` (D4), so this states every shape of "nothing to check": no dependency
+        /// path at all, dependency paths whose text is unreadable, and a manifest with no
+        /// lockfile beside it.
+        pub fn unsupported_reason(&self) -> String {
+            let reads = DependencyFile::ALL
+                .iter()
+                .map(|file| format!("`{}` ({})", file.name(), file.ecosystem().name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.files.is_empty() && !self.unreadable.is_empty() {
+                return format!(
+                    "the pinned commit carries no readable text at the change's dependency paths: {}; this module reads {reads}",
+                    self.unreadable.join(", ")
+                );
+            }
+            if !self.files.is_empty() && !self.has_lockfile() {
+                return format!(
+                    "the change moves {} manifest(s) but no lockfile this module reads, so it names no resolved version; this module reads {reads}, and only `Cargo.lock` and `package-lock.json` name a version it can check",
+                    self.manifest_count()
+                );
+            }
+            format!(
+                "the change adds or changes no dependency manifest or lockfile: this module reads {reads} and the delta holds none"
+            )
+        }
+    }
+
+    /// What one completed run checked and found, for the reason it states.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AdvisoryReport {
+        /// The `fetched_at` of the cache the run read.
+        pub fetched_at: String,
+        /// How many advisory entries the cache held.
+        pub cache_entries: usize,
+        /// How many `affected` entries the run could not interpret.
+        pub uninterpreted_versions: usize,
+        /// How many advisories matched a locked package.
+        pub hits: usize,
+        /// How many of those the store did not already hold.
+        pub new_findings: usize,
+    }
+
+    /// Scan the dependency files one committed change added or modified, at `head`.
+    ///
+    /// The change is the committed delta of `base..head` — never worktree state — and
+    /// the text comes from [`read_committed_files`], the committed-tree reader. A path
+    /// the change deleted is not read, and a renamed path is read at its head path for
+    /// the reason the secrets scan reads it there. A Git failure is an error: that is
+    /// the one real failure the module can hit.
+    ///
+    /// **What is "no lockfile to read" and what is "a lockfile this build does not
+    /// understand"**, because the two are different statements and neither is a pass:
+    ///
+    /// - *No lockfile to read*: the change moves no dependency file at all, or moves a
+    ///   manifest and no lockfile. A manifest names requirements, never a resolved
+    ///   version, so there is nothing to check; the module reports `unsupported` and
+    ///   [`DependencyScan::unsupported_reason`] names the four files it reads.
+    /// - *A lockfile this build does not understand*: the changed lockfile's committed
+    ///   text is not UTF-8, or is a shape the module's Cargo and npm readers refuse
+    ///   — an empty file, a `Cargo.lock` with no `[[package]]` block, a `packages` member
+    ///   that is a list rather than a map of installed paths, a document stating neither
+    ///   documented shape, a field holding an escape this build does not decode, a key
+    ///   stated twice, or a value nested past [`MAX_NESTING_DEPTH`]. The path is reported
+    ///   as unreadable, the module reports `unsupported`, and the reason names it, so a
+    ///   lockfile nobody could read is never a clean change.
+    pub fn scan_change(repo: &Path, base: &str, head: &str) -> Result<DependencyScan, Error> {
+        let delta = read_commit_delta(repo, base, head)?;
+        let mut wanted = Vec::new();
+        for file in delta.files() {
+            if matches!(file.change(), DeltaChange::Deleted) {
+                continue;
+            }
+            if let Some(kind) = file_of(file.path()) {
+                wanted.push(DependencyFileRead {
+                    path: file.path().to_owned(),
+                    file: kind,
+                });
+            }
+        }
+        let paths: Vec<String> = wanted.iter().map(|file| file.path.clone()).collect();
+        let committed = read_committed_files(repo, delta.head(), &paths)?;
+        let mut files = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut packages = Vec::new();
+        for wanted in wanted {
+            let Some(text) = committed.files().get(&wanted.path) else {
+                unreadable.push(wanted.path);
+                continue;
+            };
+            match wanted.file {
+                DependencyFile::CargoManifest | DependencyFile::NpmManifest => {}
+                DependencyFile::CargoLock => {
+                    match cargo_packages(text, &wanted.path, wanted.file.ecosystem()) {
+                        Ok(mut found) => packages.append(&mut found),
+                        Err(cause) => {
+                            unreadable.push(format!("`{}` ({cause})", wanted.path));
+                            continue;
+                        }
+                    }
+                }
+                DependencyFile::NpmLock => {
+                    match npm_packages(text, &wanted.path, wanted.file.ecosystem()) {
+                        Ok(mut found) => packages.append(&mut found),
+                        Err(cause) => {
+                            unreadable.push(format!("`{}` ({cause})", wanted.path));
+                            continue;
+                        }
+                    }
+                }
+            }
+            files.push(wanted);
+        }
+        sort_packages(&mut packages);
+        Ok(DependencyScan {
+            commit: delta.head().to_owned(),
+            files,
+            unreadable,
+            packages,
+        })
+    }
+
+    /// The packages a `Cargo.lock` resolves, one `[[package]]` block at a time.
+    ///
+    /// A package block is read only between a `[[package]]` marker and the next marker
+    /// or table header, so a `name`/`version` pair in a preamble or in the `[metadata]`
+    /// table a real lockfile ends with belongs to no package. A block names a package
+    /// on its `name` line and its version on its `version` line; the range is those two
+    /// lines in document order, whichever field comes first, so a block written with
+    /// `version` before `name` still spans an ordered range. A block missing either
+    /// field, or stating one twice, names no package this module can check.
+    ///
+    /// A field's value is an escape-free TOML basic string. A value holding an escape
+    /// is refused with the line that holds it rather than truncated, because a prefix of
+    /// an escaped name names a different package than the lockfile states. A lockfile
+    /// with no `[[package]]` block at all is refused for the same reason — this build
+    /// understands no package in it — so the caller reports the path as one it cannot
+    /// read instead of as a change with nothing to check ([`scan_change`] states which
+    /// shapes are "no lockfile to read" and which are "a lockfile this build does not
+    /// understand").
+    fn cargo_packages(
+        text: &str,
+        path: &str,
+        ecosystem: Ecosystem,
+    ) -> Result<Vec<LockedPackage>, String> {
+        let mut packages = Vec::new();
+        let mut block: Option<BlockFields> = None;
+        let mut blocks = 0;
+        for (index, line) in text.lines().enumerate() {
+            let number = index + 1;
+            let trimmed = line.strip_suffix('\r').unwrap_or(line).trim();
+            if trimmed == "[[package]]" {
+                if let Some(fields) = block.take() {
+                    push_block(&mut packages, fields, path, ecosystem);
+                }
+                blocks += 1;
+                block = Some(BlockFields::default());
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                // Any other table header closes the open block: what follows it is
+                // that table's, not the package's.
+                if let Some(fields) = block.take() {
+                    push_block(&mut packages, fields, path, ecosystem);
+                }
+                continue;
+            }
+            let Some(fields) = block.as_mut() else {
+                continue;
+            };
+            for key in ["name", "version"] {
+                if let Some(value) = toml_field(trimmed, key, number)? {
+                    fields.set(key, value, number)?;
+                }
+            }
+        }
+        if let Some(fields) = block.take() {
+            push_block(&mut packages, fields, path, ecosystem);
+        }
+        if blocks == 0 {
+            return Err("the file states no `[[package]]` block, so it resolves no package this build reads".to_owned());
+        }
+        Ok(packages)
+    }
+
+    /// The two fields one `[[package]]` block states, and the lines that state them.
+    #[derive(Default)]
+    struct BlockFields {
+        name: Option<(String, usize)>,
+        version: Option<(String, usize)>,
+    }
+
+    impl BlockFields {
+        /// Record the `key` field this line states, refusing a second statement of it.
+        fn set(&mut self, key: &str, value: String, line: usize) -> Result<(), String> {
+            let slot = match key {
+                "name" => &mut self.name,
+                _ => &mut self.version,
+            };
+            if slot.is_some() {
+                return Err(format!(
+                    "line {line}: this block states `{key}` twice, which is ambiguous"
+                ));
+            }
+            *slot = Some((value, line));
+            Ok(())
+        }
+    }
+
+    /// The package one closed block states, when it states a whole one.
+    fn push_block(
+        packages: &mut Vec<LockedPackage>,
+        fields: BlockFields,
+        path: &str,
+        ecosystem: Ecosystem,
+    ) {
+        let (Some((name, named)), Some((version, numbered))) = (fields.name, fields.version) else {
+            return;
+        };
+        packages.push(LockedPackage {
+            ecosystem,
+            name,
+            version,
+            path: path.to_owned(),
+            line_start: named.min(numbered),
+            line_end: named.max(numbered),
+        });
+    }
+
+    /// The value a `key = "value"` line states, or `None` when the line states no such
+    /// key.
+    ///
+    /// The reader decodes no TOML escape, so a value holding a `\` is refused with the
+    /// line rather than read as the prefix before it: a truncated name is a different
+    /// package. A value that is not one quoted string on the line — an empty string, an
+    /// unclosed one, trailing text — is refused the same way.
+    pub(crate) fn toml_field(
+        line: &str,
+        key: &str,
+        number: usize,
+    ) -> Result<Option<String>, String> {
+        let Some(rest) = line.strip_prefix(key) else {
+            return Ok(None);
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            return Ok(None);
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('"') else {
+            return Err(format!(
+                "line {number}: `{key}` is not a quoted string this build reads"
+            ));
+        };
+        let mut value = String::new();
+        let mut characters = rest.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '"' => {
+                    let rest = characters.as_str().trim_start();
+                    if !rest.is_empty() && !rest.starts_with('#') {
+                        return Err(format!(
+                            "line {number}: `{key}` is followed by text this build does not read"
+                        ));
+                    }
+                    if value.is_empty() {
+                        return Err(format!("line {number}: `{key}` is empty"));
+                    }
+                    return Ok(Some(value));
+                }
+                '\\' => {
+                    return Err(format!(
+                        "line {number}: `{key}` holds an escape this build does not decode, so \
+                         the package is refused instead of read as a prefix"
+                    ));
+                }
+                other => value.push(other),
+            }
+        }
+        Err(format!("line {number}: `{key}` is not closed on its line"))
+    }
+
+    /// The packages a `package-lock.json` resolves, in either documented shape.
+    ///
+    /// A document that is not JSON, or whose root states neither a `packages` map nor a
+    /// `dependencies` tree, is an error: the caller reports that path as one it cannot
+    /// read, never as a lockfile with nothing to check. A `packages` member that is a
+    /// list rather than a map of installed paths is refused the same way: no install is
+    /// named by a list.
+    fn npm_packages(
+        text: &str,
+        path: &str,
+        ecosystem: Ecosystem,
+    ) -> Result<Vec<LockedPackage>, String> {
+        let root = json::parse(text)?;
+        let lines = Lines::new(text);
+        let mut packages = Vec::new();
+        match root.member("packages") {
+            Some(node) => {
+                // Lockfile versions two and three: one object per installed path.
+                let Some(entries) = node.members() else {
+                    return Err(
+                        "`packages` is a map of installed paths, not a list, so it names no \
+                         installed package this build reads"
+                            .to_owned(),
+                    );
+                };
+                for entry in entries {
+                    let Some(name) = installed_name(&entry.key) else {
+                        continue;
+                    };
+                    let Some(version) = entry.value.member("version") else {
+                        continue;
+                    };
+                    let Some(version) = version.as_str() else {
+                        continue;
+                    };
+                    let named_at = entry
+                        .value
+                        .member("version")
+                        .map(|node| node.start)
+                        .unwrap_or(entry.key_start);
+                    packages.push(LockedPackage {
+                        ecosystem,
+                        name: name.to_owned(),
+                        version: version.to_owned(),
+                        path: path.to_owned(),
+                        line_start: lines.line(entry.key_start),
+                        line_end: lines.line(named_at),
+                    });
+                }
+            }
+            None => {
+                // Lockfile version one: a tree, one object per level of nesting.
+                let Some(tree) = root.member("dependencies") else {
+                    return Err(
+                        "the file states neither a `packages` map nor a `dependencies` tree, \
+                         which are the two lockfile shapes this build reads"
+                            .to_owned(),
+                    );
+                };
+                collect_npm_tree(tree, ecosystem, path, &lines, &mut packages);
+            }
+        }
+        Ok(packages)
+    }
+
+    /// The package name an installed path names, or `None` when it names no install.
+    ///
+    /// `node_modules/lodash` is lodash, `node_modules/@scope/pkg` is `@scope/pkg`, and
+    /// `node_modules/a/node_modules/b` is b, the version that directory resolves. A
+    /// workspace or linked path holds no `node_modules/`, and names a local package
+    /// rather than a version from a registry.
+    fn installed_name(key: &str) -> Option<&str> {
+        let name = key.rsplit("node_modules/").next()?;
+        (name != key && !name.is_empty()).then_some(name)
+    }
+
+    /// Every package one level of a lockfile-version-one `dependencies` tree names.
+    fn collect_npm_tree(
+        node: &json::Node,
+        ecosystem: Ecosystem,
+        path: &str,
+        lines: &Lines,
+        packages: &mut Vec<LockedPackage>,
+    ) {
+        let Some(entries) = node.members() else {
+            return;
+        };
+        for entry in entries {
+            let Some(version) = entry.value.member("version") else {
+                continue;
+            };
+            let Some(version) = version.as_str() else {
+                continue;
+            };
+            let named_at = entry
+                .value
+                .member("version")
+                .map(|node| node.start)
+                .unwrap_or(entry.key_start);
+            packages.push(LockedPackage {
+                ecosystem,
+                name: entry.key.clone(),
+                version: version.to_owned(),
+                path: path.to_owned(),
+                line_start: lines.line(entry.key_start),
+                line_end: lines.line(named_at),
+            });
+            if let Some(nested) = entry.value.member("dependencies") {
+                collect_npm_tree(nested, ecosystem, path, lines, packages);
+            }
+        }
+    }
+
+    /// The `key` field of `node`, required to be a non-empty string.
+    fn field(node: &json::Node, key: &str, at: &str) -> Result<String, String> {
+        let field = if at.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{at}.{key}")
+        };
+        match node.member(key).and_then(json::Node::as_str) {
+            Some(text) if !text.trim().is_empty() => Ok(text.to_owned()),
+            Some(_) => Err(format!("`{field}` is empty")),
+            None => Err(format!("`{field}` is a required string")),
+        }
+    }
+
+    /// The line each byte offset of one document sits on.
+    struct Lines {
+        starts: Vec<usize>,
+    }
+
+    impl Lines {
+        fn new(text: &str) -> Lines {
+            let mut starts = vec![0];
+            starts.extend(
+                text.bytes()
+                    .enumerate()
+                    .filter(|(_, byte)| *byte == b'\n')
+                    .map(|(index, _)| index + 1),
+            );
+            Lines { starts }
+        }
+
+        /// The 1-based line of byte `offset`.
+        fn line(&self, offset: usize) -> usize {
+            self.starts.partition_point(|start| *start <= offset)
+        }
+    }
+
+    /// A small JSON reader that keeps the byte range every value spans.
+    ///
+    /// A lockfile entry's line and the cache's fields both need to say *where* a
+    /// document states something, which a parsed value alone does not carry, and this
+    /// crate ships no JSON parser to reuse (no new dependency). It reads exactly the
+    /// language a lockfile and the cache are written in — objects, arrays, strings,
+    /// numbers, `true`, `false`, `null` — and refuses anything else with the byte it
+    /// stopped at.
+    ///
+    /// Two shapes are refused rather than resolved, because choosing would state
+    /// something the document does not:
+    ///
+    /// - A key stated twice at one level. Two statements about one key are ambiguous,
+    ///   and picking the first or the last would silently drop one.
+    /// - A value nested deeper than [`super::MAX_NESTING_DEPTH`] containers. The reader
+    ///   recurses once per level, so the limit is what keeps a hostile document from
+    ///   exhausting the stack: past it the document is refused and the module reports a
+    ///   read failure instead of the process aborting.
+    ///
+    /// The JSON reader the lockfile parsing and the documented version share.
+    ///
+    /// One reader for one format, so a `package.json` and a lockfile cannot be read two
+    /// ways.
+    pub(crate) mod json {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum Value {
+            Null,
+            Bool(bool),
+            Number,
+            String(String),
+            Array(Vec<Node>),
+            Object(Vec<Member>),
+        }
+
+        /// One value and the byte range it spans in the document.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct Node {
+            pub start: usize,
+            #[allow(dead_code)]
+            pub end: usize,
+            pub value: Value,
+        }
+
+        /// One object member, with the byte its key starts at.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct Member {
+            pub key: String,
+            pub key_start: usize,
+            pub value: Node,
+        }
+
+        impl Node {
+            /// The member named `key`, when this value is an object that has one.
+            pub fn member(&self, key: &str) -> Option<&Node> {
+                self.members()?
+                    .iter()
+                    .find(|member| member.key == key)
+                    .map(|member| &member.value)
+            }
+
+            /// The members of this value, when it is an object.
+            pub fn members(&self) -> Option<&[Member]> {
+                match &self.value {
+                    Value::Object(members) => Some(members),
+                    _ => None,
+                }
+            }
+
+            /// The items of this value, when it is an array.
+            pub fn as_array(&self) -> Option<&[Node]> {
+                match &self.value {
+                    Value::Array(items) => Some(items),
+                    _ => None,
+                }
+            }
+
+            /// This value's text, when it is a string.
+            pub fn as_str(&self) -> Option<&str> {
+                match &self.value {
+                    Value::String(text) => Some(text),
+                    _ => None,
+                }
+            }
+        }
+
+        pub fn parse(text: &str) -> Result<Node, String> {
+            let mut parser = Parser {
+                text,
+                at: 0,
+                depth: 0,
+            };
+            let node = parser.value()?;
+            parser.whitespace();
+            if parser.at != text.len() {
+                return Err(parser.error("trailing text after the document"));
+            }
+            Ok(node)
+        }
+
+        struct Parser<'a> {
+            text: &'a str,
+            at: usize,
+            /// How many containers enclose the value being parsed, the outermost
+            /// counted as one.
+            depth: usize,
+        }
+
+        impl Parser<'_> {
+            fn error(&self, detail: &str) -> String {
+                format!("byte {}: {detail}", self.at)
+            }
+
+            fn peek(&self) -> Option<u8> {
+                self.text.as_bytes().get(self.at).copied()
+            }
+
+            fn whitespace(&mut self) {
+                while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                    self.at += 1;
+                }
+            }
+
+            fn value(&mut self) -> Result<Node, String> {
+                self.whitespace();
+                let start = self.at;
+                let value = match self.peek() {
+                    // One recursion per level of nesting, so the depth is counted
+                    // here, where a container starts: past the documented limit the
+                    // reader refuses the document instead of recursing into it.
+                    Some(b'{' | b'[') => {
+                        if self.depth >= super::MAX_NESTING_DEPTH {
+                            return Err(self.error(&format!(
+                                "this value nests deeper than the {}-level limit",
+                                super::MAX_NESTING_DEPTH
+                            )));
+                        }
+                        self.depth += 1;
+                        let value = if self.peek() == Some(b'{') {
+                            self.object()?
+                        } else {
+                            self.array()?
+                        };
+                        self.depth -= 1;
+                        value
+                    }
+                    Some(b'"') => Value::String(self.string()?),
+                    Some(b't') => {
+                        self.literal("true")?;
+                        Value::Bool(true)
+                    }
+                    Some(b'f') => {
+                        self.literal("false")?;
+                        Value::Bool(false)
+                    }
+                    Some(b'n') => {
+                        self.literal("null")?;
+                        Value::Null
+                    }
+                    Some(b'-' | b'0'..=b'9') => self.number()?,
+                    Some(_) => return Err(self.error("this byte starts no value")),
+                    None => return Err(self.error("a value ends the document")),
+                };
+                Ok(Node {
+                    start,
+                    end: self.at,
+                    value,
+                })
+            }
+
+            fn literal(&mut self, word: &str) -> Result<(), String> {
+                if self.text[self.at..].starts_with(word) {
+                    self.at += word.len();
+                    Ok(())
+                } else {
+                    Err(self.error(&format!("expected `{word}`")))
+                }
+            }
+
+            fn object(&mut self) -> Result<Value, String> {
+                self.at += 1;
+                let mut members = Vec::new();
+                // A key stated twice at one level is ambiguous: this reader does not
+                // pick one statement over the other, it refuses the document.
+                let mut keys: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                self.whitespace();
+                if self.peek() == Some(b'}') {
+                    self.at += 1;
+                    return Ok(Value::Object(members));
+                }
+                loop {
+                    self.whitespace();
+                    if self.peek() != Some(b'"') {
+                        return Err(self.error("an object key is a string"));
+                    }
+                    let key_start = self.at;
+                    let key = self.string()?;
+                    if !keys.insert(key.clone()) {
+                        return Err(self.error(&format!(
+                            "the key `{key}` is stated twice in one object, which is ambiguous"
+                        )));
+                    }
+                    self.whitespace();
+                    if self.peek() != Some(b':') {
+                        return Err(self.error("an object member needs a `:` after its key"));
+                    }
+                    self.at += 1;
+                    let value = self.value()?;
+                    members.push(Member {
+                        key,
+                        key_start,
+                        value,
+                    });
+                    self.whitespace();
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b'}') => {
+                            self.at += 1;
+                            return Ok(Value::Object(members));
+                        }
+                        _ => return Err(self.error("an object member ends with `,` or `}`")),
+                    }
+                }
+            }
+
+            fn array(&mut self) -> Result<Value, String> {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.whitespace();
+                if self.peek() == Some(b']') {
+                    self.at += 1;
+                    return Ok(Value::Array(items));
+                }
+                loop {
+                    items.push(self.value()?);
+                    self.whitespace();
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b']') => {
+                            self.at += 1;
+                            return Ok(Value::Array(items));
+                        }
+                        _ => return Err(self.error("an array element ends with `,` or `]`")),
+                    }
+                }
+            }
+
+            fn string(&mut self) -> Result<String, String> {
+                self.at += 1;
+                let mut text = String::new();
+                loop {
+                    let Some(byte) = self.peek() else {
+                        return Err(self.error("a string ends the document"));
+                    };
+                    if byte == b'"' {
+                        self.at += 1;
+                        return Ok(text);
+                    }
+                    if byte == b'\\' {
+                        self.at += 1;
+                        let escape = self
+                            .peek()
+                            .ok_or_else(|| self.error("an escape ends the document"))?;
+                        self.at += 1;
+                        match escape {
+                            b'"' => text.push('"'),
+                            b'\\' => text.push('\\'),
+                            b'/' => text.push('/'),
+                            b'b' => text.push('\u{8}'),
+                            b'f' => text.push('\u{c}'),
+                            b'n' => text.push('\n'),
+                            b'r' => text.push('\r'),
+                            b't' => text.push('\t'),
+                            b'u' => self.unicode_escape(&mut text)?,
+                            _ => return Err(self.error("this escape names no character")),
+                        }
+                        continue;
+                    }
+                    let character = self.text[self.at..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| self.error("a string ends the document"))?;
+                    if (character as u32) < 0x20 {
+                        return Err(self.error("a control character must be escaped"));
+                    }
+                    self.at += character.len_utf8();
+                    text.push(character);
+                }
+            }
+
+            fn unicode_escape(&mut self, text: &mut String) -> Result<(), String> {
+                let high = self.hex4()?;
+                let code = if (0xd800..0xdc00).contains(&high) {
+                    if !self.text[self.at.min(self.text.len())..].starts_with("\\u") {
+                        return Err(self.error("a high surrogate needs its pair"));
+                    }
+                    self.at += 2;
+                    let low = self.hex4()?;
+                    if !(0xdc00..0xe000).contains(&low) {
+                        return Err(self.error("a high surrogate needs its pair"));
+                    }
+                    0x1_0000 + ((high as u32 - 0xd800) << 10) + (low as u32 - 0xdc00)
+                } else {
+                    high as u32
+                };
+                text.push(
+                    char::from_u32(code)
+                        .ok_or_else(|| self.error("this escape is not a character"))?,
+                );
+                Ok(())
+            }
+
+            fn hex4(&mut self) -> Result<u16, String> {
+                let end = self.at + 4;
+                let digits = self
+                    .text
+                    .as_bytes()
+                    .get(self.at..end)
+                    .and_then(|slice| std::str::from_utf8(slice).ok())
+                    .ok_or_else(|| self.error("a `\\u` escape needs four hex digits"))?;
+                let code = u16::from_str_radix(digits, 16)
+                    .map_err(|_| self.error("a `\\u` escape needs four hex digits"))?;
+                self.at = end;
+                Ok(code)
+            }
+
+            fn number(&mut self) -> Result<Value, String> {
+                if self.peek() == Some(b'-') {
+                    self.at += 1;
+                }
+                fn digits(parser: &mut Parser<'_>) -> bool {
+                    let start = parser.at;
+                    while matches!(parser.peek(), Some(b'0'..=b'9')) {
+                        parser.at += 1;
+                    }
+                    parser.at > start
+                }
+                if !digits(self) {
+                    return Err(self.error("a number needs a digit"));
+                }
+                if self.peek() == Some(b'.') {
+                    self.at += 1;
+                    if !digits(self) {
+                        return Err(self.error("a fraction needs a digit"));
+                    }
+                }
+                if matches!(self.peek(), Some(b'e' | b'E')) {
+                    self.at += 1;
+                    if matches!(self.peek(), Some(b'+' | b'-')) {
+                        self.at += 1;
+                    }
+                    if !digits(self) {
+                        return Err(self.error("an exponent needs a digit"));
+                    }
+                }
+                Ok(Value::Number)
+            }
+        }
+    }
+}
+
+/// The rules module of FR-15 (S7): a small native rule catalog over the change's
+/// committed source, with the before/after baseline the field requires.
+///
+/// **What it is.** A rule is a documented shape: a small set of literal fragments that
+/// must all appear on one line of the file. A rule that matches says *the shape is
+/// here*; it never says a defect is proven. The value may be a constant, already
+/// sanitized, or unreachable, and nothing here follows a value from where it enters the
+/// program to the sink it reaches — that would be taint analysis, and it is not what
+/// this module claims. So every hit is reported as a match, with the fragments it
+/// matched, and it is published `proposed` (D2): a reader, or a challenge, decides
+/// whether it is a defect (S12).
+///
+/// **What a finding says.** The stored detail states only what the scan established: the
+/// rule, the check it maps to, the literal fragments that appeared on that line, the path
+/// and the line range, the baseline occurrence count, and a standing note that a match
+/// states the shape is present and not that the value is untrusted, unsanitized or
+/// reachable. No phrase names where the value came from, whether it is safe, or whether
+/// anything reaches it: the rule, its fragments and their place are the whole claim, and
+/// the catalog's own summaries are held to the same wording rule ([`RuleHit::detail`]).
+///
+/// **What it covers.** The two languages the corpus this project reviews is written in
+/// — TypeScript and JavaScript, by the repository's one source classifier — plus Rust,
+/// and nothing else. A source file of another language is named in the result's reason
+/// with its language and never read; a change that holds no covered source is
+/// `unsupported` with the languages it did hold named (D4). A mix runs on the covered
+/// files and states the uncovered ones, so a partial scan is visible, never silent.
+///
+/// **The before/after baseline (S7).** The baseline compares occurrences, not the
+/// presence of a rule, so a change cannot hide behind an older match of the same shape.
+/// A match is keyed by its rule and the text of its line with whitespace runs collapsed
+/// and the ends trimmed; the base commit's version of the same file is counted the same
+/// way, and a head occurrence becomes a finding only while it exceeds its count at the
+/// base. Three identical matches at the head against one at the base are therefore two
+/// findings, a second match on a line of its own is a finding even when the rule already
+/// matched elsewhere in that file, and a match that merely moved — same normalized line,
+/// the file changed elsewhere — is none of them. The head occurrences consume the base's
+/// in document order, so the surplus, the later ones, is what the change introduced. An
+/// added file has no base version, so every match in it is a finding. The base
+/// occurrences a file consumed are counted and stated in the reason and never published;
+/// a match only at the base, a deleted file, and a file that is not covered source are
+/// not findings either.
+///
+/// **One span is one finding.** Two rules can match the same line — a coercion beside a
+/// `req.` fragment and a query beside a template-interpolation fragment match both the
+/// `input_validation` and the `sql_injection` rule. Exactly one finding is minted for the
+/// span: the rule listed first in [`RULES`] wins, [`RULES`] is ordered by the check's
+/// position in the module's `checks` list and then by rule id, and the finding states the
+/// rule the precedence passed over ([`RuleHit::detail`]). That keeps the store's
+/// deduplication key, which binds a rule to a place, from recording one line twice.
+///
+/// **Precedence decides findings, never a check's outcome.** The catalog order decides how
+/// many findings one line yields, and nothing else. Each check is judged from what its own
+/// rules matched *before* that precedence: it is `failed` when a rule of it matched a line
+/// at the head the baseline does not account for, and `passed` only when none did
+/// ([`RuleHit::matched_checks`]). A line two rules match therefore fails both checks while
+/// producing one finding, and one check's failure may rest on the same finding another
+/// check also rests on. A `passed` check after one of its rules matched would be a false
+/// clean, which is the one outcome this engine must never produce.
+///
+/// **Versioning.** [`RULE_SET_VERSION`] is the module's own version, so any change to
+/// the rule set, the covered languages or the baseline rule re-judges: a judgement made
+/// under an earlier set is stale (D7).
+pub mod rules {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use crate::Error;
+    use crate::git::{DeltaChange, read_commit_delta, read_committed_files};
+    use crate::native::ModuleRead;
+
+    /// The version of the rule set this module ships.
+    ///
+    /// It is the module's own version ([`super::ModuleDefinition::version`]), and it
+    /// covers everything that decides a judgement: the catalog, the languages it reads,
+    /// the sources of the checks it maps to and the baseline rule. It moved to two when
+    /// the analyzer shipped — an earlier store's `rules` result was recorded by a build
+    /// that read no source at all — and to three when the baseline started comparing
+    /// occurrences rather than the presence of a rule, so a judgement made under an
+    /// earlier set describes less than what this build reads (D7). It moved to four when
+    /// a check's outcome stopped following the catalog precedence: a judgement made under
+    /// three could read a check `passed` although one of its own rules had matched the
+    /// same line another check's rule was minted for.
+    pub const RULE_SET_VERSION: u32 = 4;
+
+    /// The file classes this module reads, declared once for the registry.
+    ///
+    /// The rule catalog is a scan of source code and nothing else, so this is the one
+    /// class the judgement depends on: a source file the change moves after the judged
+    /// commit stales the unit and the module ([`ModuleRead`] states the mechanism).
+    pub const READS: &[ModuleRead] = &[ModuleRead::Source];
+
+    /// One language the rule set covers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Language {
+        /// `*.ts`, `*.tsx`, `*.mts`, `*.cts`.
+        TypeScript,
+        /// `*.js`, `*.jsx`, `*.mjs`, `*.cjs`.
+        JavaScript,
+        /// `*.rs`.
+        Rust,
+    }
+
+    impl Language {
+        /// Every language the rule set covers, in reporting order.
+        pub const ALL: [Language; 3] = [Language::TypeScript, Language::JavaScript, Language::Rust];
+
+        /// The stable name a reason and a finding use.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Language::TypeScript => "typescript",
+                Language::JavaScript => "javascript",
+                Language::Rust => "rust",
+            }
+        }
+
+        /// The language `path` is written in, or `None` when the rule set covers none of
+        /// its kind.
+        ///
+        /// The match is on the extension the repository's one source classifier reads,
+        /// case-insensitively, so this and `is_source_code` cannot disagree about which
+        /// files are source: a path this answers for is source, and a source path of
+        /// another language answers `None` and is therefore reported as uncovered rather
+        /// than read.
+        pub fn of_path(path: &str) -> Option<Language> {
+            let extension = extension(path);
+            let names = |extensions: &[&str]| {
+                extensions
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            };
+            if names(&["ts", "tsx", "mts", "cts"]) {
+                return Some(Language::TypeScript);
+            }
+            if names(&["js", "jsx", "mjs", "cjs"]) {
+                return Some(Language::JavaScript);
+            }
+            names(&["rs"]).then_some(Language::Rust)
+        }
+    }
+
+    /// The language names a reason states for a source file this rule set does not
+    /// cover.
+    ///
+    /// The table names every source extension the repository's classifier reads, so an
+    /// uncovered file is reported as `python` rather than as `py`. A path whose extension
+    /// is in no row is named by the extension itself, so nothing is reported without a
+    /// language.
+    const LANGUAGE_NAMES: &[(&str, &str)] = &[
+        ("py", "python"),
+        ("pyi", "python"),
+        ("go", "go"),
+        ("rb", "ruby"),
+        ("java", "java"),
+        ("kt", "kotlin"),
+        ("kts", "kotlin"),
+        ("c", "c"),
+        ("h", "c"),
+        ("cc", "c++"),
+        ("cpp", "c++"),
+        ("cxx", "c++"),
+        ("hpp", "c++"),
+        ("hh", "c++"),
+        ("cs", "csharp"),
+        ("swift", "swift"),
+        ("scala", "scala"),
+        ("php", "php"),
+        ("sh", "shell"),
+        ("bash", "shell"),
+        ("zsh", "shell"),
+        ("fish", "shell"),
+        ("lua", "lua"),
+        ("pl", "perl"),
+        ("pm", "perl"),
+        ("ex", "elixir"),
+        ("exs", "elixir"),
+        ("erl", "erlang"),
+        ("hrl", "erlang"),
+        ("hs", "haskell"),
+        ("ml", "ocaml"),
+        ("mli", "ocaml"),
+        ("clj", "clojure"),
+        ("cljs", "clojure"),
+        ("dart", "dart"),
+        ("vue", "vue"),
+        ("svelte", "svelte"),
+        ("sql", "sql"),
+        ("proto", "protobuf"),
+        ("graphql", "graphql"),
+        ("gql", "graphql"),
+        ("asm", "assembly"),
+        ("s", "assembly"),
+        ("zig", "zig"),
+        ("nim", "nim"),
+        ("r", "r"),
+        ("jl", "julia"),
+        ("groovy", "groovy"),
+        ("gradle", "groovy"),
+        ("cmake", "cmake"),
+        ("mk", "make"),
+        ("wat", "webassembly"),
+        ("ts", "typescript"),
+        ("tsx", "typescript"),
+        ("mts", "typescript"),
+        ("cts", "typescript"),
+        ("js", "javascript"),
+        ("jsx", "javascript"),
+        ("mjs", "javascript"),
+        ("cjs", "javascript"),
+        ("rs", "rust"),
+    ];
+
+    /// The name a reason states `path`'s language with: the language its extension
+    /// names, or the extension itself when the table has no row for it.
+    pub fn language_name(path: &str) -> &str {
+        let extension = extension(path);
+        match LANGUAGE_NAMES
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(extension))
+        {
+            Some((_, language)) => language,
+            None => extension,
+        }
+    }
+
+    /// The extension of `path`, as written, empty when it has none.
+    fn extension(path: &str) -> &str {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        name.rsplit_once('.')
+            .map(|(_, extension)| extension)
+            .unwrap_or_default()
+    }
+
+    /// One rule of the catalog.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Rule {
+        /// The stable identifier a finding names this rule with.
+        pub id: &'static str,
+        /// The one catalog check this rule maps to.
+        pub check: &'static str,
+        /// The languages this rule reads.
+        pub languages: &'static [Language],
+        /// What the rule matches, stated as the shape and nothing about the value.
+        ///
+        /// It is the catalog summary a reader sees and it travels into a finding's
+        /// detail, so it is held to the same wording rule as [`RuleHit::detail`]: it names
+        /// the fragments and their arrangement, never a value's provenance, its safety or
+        /// its reachability, because the fragments prove none of them.
+        pub description: &'static str,
+        /// How bad a match is when it is a defect: `critical`, `high` or `medium`.
+        pub severity: &'static str,
+        /// How likely a match is to be the defect it names: `medium` or `low`. No rule
+        /// claims `high`, because a match is a shape and not a proof.
+        pub confidence: &'static str,
+        /// The shapes the rule matches, each a set of literal fragments that must all
+        /// appear on one line.
+        pub shapes: &'static [&'static [&'static str]],
+    }
+
+    impl Rule {
+        /// Whether this rule reads `language`.
+        pub fn reads(&self, language: Language) -> bool {
+            self.languages.contains(&language)
+        }
+
+        /// Whether any documented shape of this rule matches `line`.
+        pub fn matches(&self, line: &str) -> Option<&'static [&'static str]> {
+            self.shapes
+                .iter()
+                .find(|shape| shape.iter().all(|fragment| line.contains(fragment)))
+                .copied()
+        }
+    }
+
+    static RULE_JS_COMMAND: Rule = Rule {
+        id: "rules/js/command_injection/dynamic_shell",
+        check: "security/command_injection",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a line carrying `exec(`, `execSync(` or `spawn(` beside a \
+                      template-interpolation or concatenation fragment",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[
+            &["exec(", "${"],
+            &["exec(", " + "],
+            &["execSync(", "${"],
+            &["spawn(", "${"],
+        ],
+    };
+
+    static RULE_RUST_COMMAND: Rule = Rule {
+        id: "rules/rust/command_injection/formatted_command",
+        check: "security/command_injection",
+        languages: &[Language::Rust],
+        description: "a line carrying `Command::new` beside `format!`, or \
+                      `Command::new(\"sh\")` beside `\"-c\"`",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[
+            &["Command::new", "format!"],
+            &["Command::new(\"sh\")", "\"-c\""],
+        ],
+    };
+
+    static RULE_JS_INPUT_VALIDATION: Rule = Rule {
+        id: "rules/js/input_validation/unvalidated_request_value",
+        check: "security/input_validation",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a line carrying `Number(` or `parseInt(` beside `req.`, or \
+                      holding `req.body` beside ` as `",
+        severity: "medium",
+        confidence: "low",
+        shapes: &[
+            &["Number(", "req."],
+            &["parseInt(", "req."],
+            &["req.body", " as "],
+        ],
+    };
+
+    static RULE_JS_PATH: Rule = Rule {
+        id: "rules/js/path_traversal/request_path",
+        check: "security/path_traversal",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a line carrying `readFile(`, `sendFile(` or `createReadStream(` \
+                      beside `path.join(` or a template-interpolation fragment",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[
+            &["readFile(", "path.join("],
+            &["readFile(", "${"],
+            &["sendFile(", "${"],
+            &["createReadStream(", "${"],
+        ],
+    };
+
+    static RULE_RUST_PATH: Rule = Rule {
+        id: "rules/rust/path_traversal/formatted_path",
+        check: "security/path_traversal",
+        languages: &[Language::Rust],
+        description: "a line carrying `File::open` or `Path::new` beside `format!`",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[&["File::open", "format!"], &["Path::new", "format!"]],
+    };
+
+    static RULE_JS_SQL: Rule = Rule {
+        id: "rules/js/sql_injection/interpolated_query",
+        check: "security/sql_injection",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a line carrying `query(` or `execute(` beside a \
+                      template-interpolation or concatenation fragment",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[&["query(", "${"], &["query(", " + "], &["execute(", "${"]],
+    };
+
+    static RULE_RUST_SQL: Rule = Rule {
+        id: "rules/rust/sql_injection/formatted_query",
+        check: "security/sql_injection",
+        languages: &[Language::Rust],
+        description: "a line carrying `query(` or `execute(` beside `format!`",
+        severity: "critical",
+        confidence: "medium",
+        shapes: &[&["query(", "format!"], &["execute(", "format!"]],
+    };
+
+    static RULE_JS_SSRF: Rule = Rule {
+        id: "rules/js/ssrf/request_url",
+        check: "security/ssrf",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a line carrying `fetch(` or `axios.get(` beside a \
+                      template-interpolation fragment or `req.`",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[
+            &["fetch(", "${"],
+            &["fetch(", "req."],
+            &["axios.get(", "${"],
+        ],
+    };
+
+    static RULE_JS_DESERIALIZE: Rule = Rule {
+        id: "rules/js/unsafe_deserialization/untrusted_parse",
+        check: "security/unsafe_deserialization",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a line carrying `JSON.parse(` or `unserialize(` beside the \
+                      second fragment this rule declares",
+        severity: "high",
+        confidence: "low",
+        shapes: &[
+            &["JSON.parse(", "req."],
+            &["JSON.parse(", "input"],
+            &["unserialize(", "req."],
+        ],
+    };
+
+    static RULE_RUST_DESERIALIZE: Rule = Rule {
+        id: "rules/rust/unsafe_deserialization/untrusted_deserialize",
+        check: "security/unsafe_deserialization",
+        languages: &[Language::Rust],
+        description: "a line carrying `serde_json::from_str`, `serde_json::from_slice` or \
+                      `bincode::deserialize`",
+        severity: "high",
+        confidence: "low",
+        shapes: &[
+            &["serde_json::from_str"],
+            &["serde_json::from_slice"],
+            &["bincode::deserialize"],
+        ],
+    };
+
+    static RULE_JS_XSS: Rule = Rule {
+        id: "rules/js/xss/inner_html",
+        check: "security/xss",
+        languages: &[Language::TypeScript, Language::JavaScript],
+        description: "a line carrying `innerHTML` beside `=`, `dangerouslySetInnerHTML`, \
+                      or `document.write(` beside a template-interpolation fragment",
+        severity: "high",
+        confidence: "medium",
+        shapes: &[
+            &["innerHTML", "="],
+            &["dangerouslySetInnerHTML"],
+            &["document.write(", "${"],
+        ],
+    };
+
+    /// The rule catalog this module ships.
+    ///
+    /// The order is the precedence (see the module docs): a rule is listed by the
+    /// position of its check in [`super::RULES`]'s `checks` field and then by rule id,
+    /// so two rules that match one span are told apart mechanically. Every rule maps to
+    /// exactly one of the checks the module owns, and every check the module owns has a
+    /// rule in at least one language — a check without a rule for the languages a change
+    /// holds is therefore unreviewed, never passed by silence (D1).
+    pub const RULES: &[Rule] = &[
+        RULE_JS_COMMAND,
+        RULE_RUST_COMMAND,
+        RULE_JS_INPUT_VALIDATION,
+        RULE_JS_PATH,
+        RULE_RUST_PATH,
+        RULE_JS_SQL,
+        RULE_RUST_SQL,
+        RULE_JS_SSRF,
+        RULE_JS_DESERIALIZE,
+        RULE_RUST_DESERIALIZE,
+        RULE_JS_XSS,
+    ];
+
+    /// One rule match in one file, with the fragments it matched and nothing of the
+    /// line's text.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RuleHit {
+        /// The rule that matched.
+        pub rule: &'static Rule,
+        /// Repository-relative path of the file the match is in.
+        pub path: String,
+        /// The language the file was read as.
+        pub language: Language,
+        /// First line of the match, 1-based.
+        pub line_start: usize,
+        /// Last line of the match, 1-based. A shape is matched within one line, so this
+        /// is the first line.
+        pub line_end: usize,
+        /// The fragments of the shape that matched, in the words the finding states.
+        pub matched: String,
+        /// The rules that matched the same span and are not minted, in catalog order.
+        /// The store deduplicates one span by one rule, so the precedence keeps them
+        /// out of the store and states them here instead; the checks they map to are still
+        /// judged from what they matched ([`RuleHit::matched_checks`]).
+        pub also_matched: Vec<&'static str>,
+        /// How many matches of this rule the same normalized line already held in the
+        /// file's base version.
+        ///
+        /// Zero for a hit [`scan_file`] mints, because it reads one version of a file.
+        /// [`scan_change`] states it for the findings it keeps, so a finding the base
+        /// already held the same line for says so instead of claiming the line was new.
+        pub base_occurrences: usize,
+    }
+
+    impl RuleHit {
+        /// The stable rule identifier this match reports.
+        pub fn rule_id(&self) -> &'static str {
+            self.rule.id
+        }
+
+        /// The catalog check this match maps to.
+        pub fn check(&self) -> &'static str {
+            self.rule.check
+        }
+
+        /// The checks whose own rules matched this line, in catalog order, the minted
+        /// rule's check first.
+        ///
+        /// Precedence decides which rule is minted for a span, never what a check's rules
+        /// matched: this is every check of a rule that matched the line, including the
+        /// ones the precedence passed over ([`RuleHit::also_matched`]). A check is judged
+        /// from this set, so a line two rules match fails both checks while producing one
+        /// finding.
+        pub fn matched_checks(&self) -> Vec<&'static str> {
+            let mut checks = vec![self.rule.check];
+            for rule in RULES {
+                if self.also_matched.contains(&rule.id) && !checks.contains(&rule.check) {
+                    checks.push(rule.check);
+                }
+            }
+            checks
+        }
+
+        /// The key the store deduplicates this finding by within one candidate.
+        ///
+        /// It binds the rule, the path and the line range, so a rescan at the same
+        /// commit names the same finding and a match that moves is a new one. It opens
+        /// with [`super::native_key_prefix`], which is what attributes the finding to
+        /// this module.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}{}:{}:{}-{}",
+                super::native_key_prefix(super::ModuleId::Rules),
+                self.rule.id,
+                self.path,
+                self.line_start,
+                self.line_end
+            )
+        }
+
+        /// The short title a report shows: the rule id, the path and the first line.
+        pub fn title(&self) -> String {
+            format!("{}: {}:{}", self.rule.id, self.path, self.line_start)
+        }
+
+        /// The stored detail: provenance, the rule, the check it maps to, the place, the
+        /// fragments that matched, the baseline that made it a finding, and what a match
+        /// does and does not say.
+        ///
+        /// It states only what the scan established, because a rule match establishes only
+        /// that: the rule, the check it maps to, the literal fragments that appeared on
+        /// that line, the path, the line range and the baseline occurrence count, with the
+        /// rule's own summary describing the shape and a standing note saying that
+        /// presence is not proof. No phrase here names where the value came from, whether
+        /// it is safe, or whether anything reaches it — the catalog's summaries are held to
+        /// the same rule (see [`Rule::description`]) — because a stored detail is what a
+        /// challenge and an independent reader see (S12).
+        pub fn detail(&self, module_version: u32, base: &str, head: &str) -> String {
+            let baseline = if self.base_occurrences == 0 {
+                format!("absent at the base commit {base}, so this match is introduced at {head}")
+            } else {
+                format!(
+                    "{} occurrence(s) of this same line at the base commit {base}, and the \
+                     change holds more, so this match is introduced at {head}",
+                    self.base_occurrences
+                )
+            };
+            let mut detail = format!(
+                "origin: native\n\
+                 module: rules version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 rule: {}\n\
+                 check: {}\n\
+                 description: {}\n\
+                 path: {}\n\
+                 lines: {}-{}\n\
+                 language: {}\n\
+                 matched: {}\n\
+                 baseline: {baseline}",
+                self.rule.id,
+                self.rule.check,
+                self.rule.description,
+                self.path,
+                self.line_start,
+                self.line_end,
+                self.language.name(),
+                self.matched,
+            );
+            if !self.also_matched.is_empty() {
+                detail.push_str(&format!("\nalso_matched: {}", self.also_matched.join(", ")));
+            }
+            detail.push_str(&format!(
+                "\nseverity: {}\n\
+                 confidence: {}\n\
+                 note: a rule match states the shape is present, not that the value is \
+                 untrusted, unsanitized or reachable",
+                self.rule.severity, self.rule.confidence,
+            ));
+            detail
+        }
+    }
+
+    /// One covered source file the scan read.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RuleFile {
+        /// Repository-relative path.
+        pub path: String,
+        /// The language it was read as.
+        pub language: Language,
+    }
+
+    /// One source file the change touched that no rule of the catalog reads.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UncoveredSource {
+        /// Repository-relative path.
+        pub path: String,
+        /// The language its extension names.
+        pub language: String,
+    }
+
+    /// What one committed change holds for the rules module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RuleScan {
+        commit: String,
+        base: String,
+        files: Vec<RuleFile>,
+        uncovered: Vec<UncoveredSource>,
+        unreadable: Vec<String>,
+        unbaselined: Vec<String>,
+        hits: Vec<RuleHit>,
+        pre_existing: usize,
+    }
+
+    impl RuleScan {
+        /// The full object id of the head commit the scan read.
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        /// The full object id of the base commit each file's baseline was read at.
+        pub fn base(&self) -> &str {
+            &self.base
+        }
+
+        /// The covered source files the scan read, in path order.
+        pub fn files(&self) -> &[RuleFile] {
+            &self.files
+        }
+
+        /// The source files the change touched that no rule of the catalog reads.
+        pub fn uncovered(&self) -> &[UncoveredSource] {
+            &self.uncovered
+        }
+
+        /// The covered source paths the commit carries no readable text for.
+        pub fn unreadable(&self) -> &[String] {
+            &self.unreadable
+        }
+
+        /// The covered source paths whose base-commit version carries no readable text.
+        ///
+        /// Nothing in such a file can be baselined, so no match in it becomes a finding:
+        /// the comparison needs that version's occurrences, and it cannot be established
+        /// here. The path is stated rather than read as "no match at the base".
+        pub fn unbaselined(&self) -> &[String] {
+            &self.unbaselined
+        }
+
+        /// The matches that exceed what the base commit's version of the same file
+        /// already held, in path and line order. Every one of them becomes a finding.
+        pub fn hits(&self) -> &[RuleHit] {
+            &self.hits
+        }
+
+        /// How many head occurrences the base commit's version of the same file already
+        /// held, and which are therefore counted and stated but never published.
+        pub fn pre_existing(&self) -> usize {
+            self.pre_existing
+        }
+
+        /// How many covered files were read as `language`.
+        pub fn count(&self, language: Language) -> usize {
+            self.files
+                .iter()
+                .filter(|file| file.language == language)
+                .count()
+        }
+
+        /// The checks this run could evaluate: every check the module owns whose catalog
+        /// rule reads a language this change holds, in the module's check order.
+        ///
+        /// A check whose rules this run did not evaluate records no judgement, so its
+        /// coverage stays `unreviewed` (D1). That is the module's rule for "matched
+        /// nothing": a check is judged `passed` only when a rule of it actually read this
+        /// change, and a match nothing had a rule for is never a pass.
+        pub fn evaluated_checks(&self) -> Vec<&'static str> {
+            let present: BTreeSet<Language> = self.files.iter().map(|file| file.language).collect();
+            super::module(super::ModuleId::Rules)
+                .checks()
+                .iter()
+                .copied()
+                .filter(|check| {
+                    RULES.iter().any(|rule| {
+                        rule.check == *check
+                            && rule
+                                .languages
+                                .iter()
+                                .any(|language| present.contains(language))
+                    })
+                })
+                .collect()
+        }
+
+        /// The reason a completed run states: what it read, both ends of the baseline,
+        /// what it found, and each shape of gap it left.
+        pub fn summary(&self, new_findings: usize) -> String {
+            let mut breakdown = Vec::new();
+            for language in Language::ALL {
+                let count = self.count(language);
+                if count > 0 {
+                    breakdown.push(format!("{count} {}", language.name()));
+                }
+            }
+            let mut summary = format!(
+                "scanned {} source file(s) ({}): {} rule match(es) introduced, {} pre-existing match(es) at the base, {new_findings} new finding(s)",
+                self.files.len(),
+                breakdown.join(", "),
+                self.hits.len(),
+                self.pre_existing,
+            );
+            if !self.uncovered.is_empty() {
+                summary.push_str(&format!(
+                    "; {} source file(s) in a language this rule set does not cover: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} covered source file(s) carry no readable text at the head commit: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", ")
+                ));
+            }
+            if !self.unbaselined.is_empty() {
+                summary.push_str(&format!(
+                    "; {} covered source file(s) carry no readable text at the base commit, so no match in them can be baselined or reported: {}",
+                    self.unbaselined.len(),
+                    self.unbaselined.join(", ")
+                ));
+            }
+            summary
+        }
+
+        /// The reason an `unsupported` run states: why no rule could read anything.
+        ///
+        /// A module that needs a file the commit does not carry, a language it does not
+        /// cover, or a base version it cannot read is `unsupported`, never `failed` (D4),
+        /// so this states every shape of "nothing to read" and names what the change did
+        /// hold.
+        pub fn unsupported_reason(&self) -> String {
+            let covers = format!(
+                "this rule set covers {} source",
+                Language::ALL
+                    .iter()
+                    .map(|language| language.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let mut gaps = Vec::new();
+            if !self.uncovered.is_empty() {
+                gaps.push(format!(
+                    "{} source file(s) in a language this rule set does not cover: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                gaps.push(format!(
+                    "{} covered source file(s) carry no readable text at the head commit: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", ")
+                ));
+            }
+            if !self.unbaselined.is_empty() {
+                gaps.push(format!(
+                    "{} covered source file(s) carry no readable text at the base commit, so no match in them can be baselined: {}",
+                    self.unbaselined.len(),
+                    self.unbaselined.join(", ")
+                ));
+            }
+            if gaps.is_empty() {
+                return format!(
+                    "the change adds or changes no source file: {covers}, and the delta holds none"
+                );
+            }
+            format!(
+                "the change gives this rule set no covered source it can read and baseline: {}; {covers}",
+                gaps.join("; ")
+            )
+        }
+    }
+
+    /// Match the catalog against one file's committed text.
+    ///
+    /// Every line is matched on its own: all fragments of a shape must appear on that
+    /// line, so a hit's range is that line. When several rules match one line, the one
+    /// listed first in [`RULES`] is minted and the rest are stated on its hit
+    /// ([`RuleHit::also_matched`]), which is the precedence the module documents. That
+    /// precedence decides the finding and never a check's outcome: every rule that
+    /// matched is still stated by [`RuleHit::matched_checks`], so each check is judged
+    /// from what its own rules found.
+    pub fn scan_file(path: &str, language: Language, text: &str) -> Vec<RuleHit> {
+        let mut hits = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let number = index + 1;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let mut matched: Vec<(&'static Rule, &'static [&'static str])> = Vec::new();
+            for rule in RULES.iter().filter(|rule| rule.reads(language)) {
+                if let Some(shape) = rule.matches(line) {
+                    matched.push((rule, shape));
+                }
+            }
+            let Some(((rule, shape), others)) = matched.split_first() else {
+                continue;
+            };
+            hits.push(RuleHit {
+                rule,
+                path: path.to_owned(),
+                language,
+                line_start: number,
+                line_end: number,
+                matched: shape.join(" and "),
+                also_matched: others.iter().map(|(rule, _)| rule.id).collect(),
+                // One version of one file is read here, so nothing is pre-existing in it.
+                base_occurrences: 0,
+            });
+        }
+        hits
+    }
+
+    /// Scan the source one committed change added or modified, at the pinned commit.
+    ///
+    /// The change is the committed delta of `base..head` — never worktree state — and
+    /// the text comes from [`read_committed_files`], the committed-tree reader. The
+    /// baseline is the base commit's version of the same file, compared by occurrence: a
+    /// match is keyed by its rule and the normalized text of its line, the base's matches
+    /// are counted the same way, and a head occurrence is kept only while it exceeds its
+    /// count there. A match that merely moved is therefore pre-existing, while a second,
+    /// different match of a rule the base already carried is a finding of its own. A path
+    /// the change deleted is not read. A renamed path is read at its head path and
+    /// its baseline at its base path, because Git's rename record does not say whether
+    /// the content changed too. Only a source path of a covered language is asked for; a
+    /// path the head commit does not carry as UTF-8 text is reported as unreadable, and a
+    /// changed path whose *base* version is not readable text is reported as unbaselined
+    /// ([`RuleScan::unbaselined`]) — nothing in it becomes a finding — instead of failing
+    /// the module (D4). A Git failure is an error: that is the one real failure the module
+    /// can hit.
+    pub fn scan_change(repo: &Path, base: &str, head: &str) -> Result<RuleScan, Error> {
+        let delta = read_commit_delta(repo, base, head)?;
+        let mut wanted: Vec<Wanted> = Vec::new();
+        let mut uncovered = Vec::new();
+        for file in delta.files() {
+            if matches!(file.change(), DeltaChange::Deleted) {
+                continue;
+            }
+            if !crate::paths::is_source_code(file.path()) {
+                continue;
+            }
+            let path = file.path().to_owned();
+            match Language::of_path(&path) {
+                Some(language) => wanted.push(Wanted {
+                    baseline: match file.change() {
+                        DeltaChange::Renamed => file.previous_path().map(str::to_owned),
+                        _ => Some(path.clone()),
+                    },
+                    // A file the change adds has no base version, so it needs none: a rule
+                    // that matches its head version is introduced by definition. Any
+                    // other change has a base version, and it decides the baseline.
+                    needs_baseline: !matches!(file.change(), DeltaChange::Added),
+                    path,
+                    language,
+                }),
+                None => uncovered.push(UncoveredSource {
+                    language: language_name(&path).to_owned(),
+                    path,
+                }),
+            }
+        }
+        let head_paths: Vec<String> = wanted.iter().map(|file| file.path.clone()).collect();
+        let base_paths: Vec<String> = wanted
+            .iter()
+            .filter_map(|file| file.baseline.clone())
+            .collect();
+        let committed = read_committed_files(repo, delta.head(), &head_paths)?;
+        let baseline = read_committed_files(repo, delta.base(), &base_paths)?;
+        let mut files = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut unbaselined = Vec::new();
+        let mut hits = Vec::new();
+        let mut pre_existing = 0;
+        for file in wanted {
+            let Some(text) = committed.files().get(&file.path) else {
+                unreadable.push(file.path);
+                continue;
+            };
+            let base_text = file
+                .baseline
+                .as_ref()
+                .and_then(|baseline_path| baseline.files().get(baseline_path));
+            if file.needs_baseline && base_text.is_none() {
+                // The comparison needs the base version's occurrences; an unreadable base
+                // version establishes nothing, so nothing in this file is reported
+                // instead of reading silence as a clean baseline.
+                unbaselined.push(file.path);
+                continue;
+            }
+            // The base version's matches, counted by the rule and the line's normalized
+            // text. A file the change adds has no base version, so nothing in it is
+            // pre-existing and every match is a finding.
+            let base_counts = match (file.baseline.as_deref(), base_text) {
+                (Some(baseline_path), Some(base_text)) => {
+                    occurrences(baseline_path, file.language, base_text)
+                }
+                _ => BTreeMap::new(),
+            };
+            let mut unconsumed = base_counts.clone();
+            let lines: Vec<&str> = text.lines().collect();
+            // In document order, so the base occurrences consume the earliest head ones
+            // and the surplus the change introduced is reported at its own lines.
+            for mut hit in scan_file(&file.path, file.language, text) {
+                let line = lines.get(hit.line_start - 1).copied().unwrap_or_default();
+                let key = (hit.rule.id, normalized_line(line));
+                match unconsumed.get_mut(&key) {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        pre_existing += 1;
+                        continue;
+                    }
+                    _ => {
+                        hit.base_occurrences = base_counts.get(&key).copied().unwrap_or(0);
+                        hits.push(hit);
+                    }
+                }
+            }
+            files.push(RuleFile {
+                path: file.path,
+                language: file.language,
+            });
+        }
+        Ok(RuleScan {
+            commit: delta.head().to_owned(),
+            base: delta.base().to_owned(),
+            files,
+            uncovered,
+            unreadable,
+            unbaselined,
+            hits,
+            pre_existing,
+        })
+    }
+
+    /// One covered source file the scan reads, and the base version that decides its
+    /// baseline.
+    struct Wanted {
+        path: String,
+        baseline: Option<String>,
+        language: Language,
+        needs_baseline: bool,
+    }
+
+    /// The matches one version of a file holds, counted by the rule that matched and the
+    /// text of the line it matched.
+    ///
+    /// [`scan_file`] applies the catalog precedence, so a line two rules match is counted
+    /// under the rule that is minted for it; the two versions of a file are therefore
+    /// counted by the same key and a moved line compares equal.
+    fn occurrences(
+        path: &str,
+        language: Language,
+        text: &str,
+    ) -> BTreeMap<(&'static str, String), usize> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut counts: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
+        for hit in scan_file(path, language, text) {
+            let line = lines.get(hit.line_start - 1).copied().unwrap_or_default();
+            *counts
+                .entry((hit.rule.id, normalized_line(line)))
+                .or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The text a match is compared by: its whitespace runs collapsed and its ends
+    /// trimmed, so a line that only moved or was re-indented is the same occurrence. It
+    /// states no judgement of its own — two lines that differ in anything but whitespace
+    /// are different occurrences.
+    fn normalized_line(line: &str) -> String {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The documentation module of FR-15 (S8): the change's external API read against the
+/// repository's own documentation at the pinned commit.
+///
+/// **The subject is a declaration the change adds or modifies.** A changed source file of
+/// a language this module reads is scanned for the declarations it makes public *to code
+/// outside the module*, and nothing else is a subject: an internal helper is not reported
+/// however little it is documented, because it is not the API this module answers about.
+///
+/// **An item this change did not touch is not its subject.** A declaration is the subject
+/// of a run only when the change adds or modifies the line it sits on, or when the change
+/// adds the file it sits in (nothing in an added file pre-existed). The line is read from
+/// Git's own diff of the two committed trees ([`changed_line_ranges`]), so a declaration
+/// that only moved because lines were inserted above it is context and not a change. An
+/// item that already existed and was already undocumented is therefore not reported,
+/// documented or not, and is not counted as judged evidence: this module answers what the
+/// change published, never the repository's whole undocumented surface.
+///
+/// - TypeScript and JavaScript: a line at column one that begins `export ` and then,
+///   after at most the modifiers `default`, `async`, `abstract` and `declare`, states one
+///   of the declaration keywords `function`, `class`, `const`, `let`, `var`, `interface`,
+///   `type`, `enum`, `namespace` or `module`. An exported route handler is an exported
+///   symbol like any other. `export { … }`, `export * from …` and `export default` of an
+///   expression name no declaration here and are not items.
+/// - Rust: a line at column one that begins `pub ` exactly and then states one of the
+///   keywords `fn`, `struct`, `enum`, `trait`, `const`, `static`, `type`, `mod` or
+///   `union`, possibly after `unsafe`, `async`, `extern` (with its ABI string), `const`
+///   before `fn` or `default`. `pub(crate)`, `pub(super)` and `pub(in …)` are not `pub `
+///   and are not external; `pub use` re-exports a name declared elsewhere and is not a
+///   declaration.
+///
+/// The item's name is the identifier that begins the token after that keyword, and its
+/// range is the declaration's own line: the name is stated there, and the body is not
+/// part of the API a reader documents. A declaration that carries no name — a nameless
+/// default export — is not an item, because nothing can be searched for it.
+///
+/// **Only code is read.** The declaration rule runs over code, never over text. A per-file
+/// state machine ([`code_lines`]) tracks block comments (`/* … */`, nested for Rust), line
+/// comments, and strings and template literals across lines, and a line whose beginning
+/// sits inside one of them is not code, so a declaration-shaped line there is never an
+/// item. The machine is not a full grammar: regular-expression literals, `${ … }` inside a
+/// template literal, and a Rust character literal holding a quote are the shapes it can
+/// misread, and they are named where it is defined.
+///
+/// **Local sources first, and only.** The documentation this build reads is the
+/// repository at the pinned commit: a documentation file the repository's own path
+/// classifier names ([`PathKind::Documentation`]) or a `README` in any directory, and the
+/// doc comment attached above the item's declaration. An item is documented when its own
+/// doc comment documents it, or when a documentation file names it as a whole word; the
+/// first mention in the file is the one quoted. One association is recorded per item:
+/// its own doc comment when that is documentation, otherwise the nearest documentation
+/// file that names it.
+///
+/// Only a doc-comment form (`///`, `//!`, `/** … */`) documents an item by attachment; a
+/// plain `//` or `/* … */` comment is documentation only when its text names the item,
+/// because an ordinary implementation comment is not a contract with a reader.
+///
+/// **Network is opt-in, and this build has no client.** Nothing here opens a socket or
+/// shells out. The opt-in is a second decision beside the module's enablement, recorded
+/// per repository (`analysis_modules.network`, schema seventeen) and defaulted off
+/// everywhere: `analysis enable documentation --network` records it and
+/// `analysis disable` clears it. With it on, a run reads nothing — no committed tree, no
+/// document — and reports `failed` with [`NETWORK_ABSENT_REASON`], so no request is made
+/// and nothing in the record claims a retrieval, a remote origin, an instant or a snippet
+/// that did not happen.
+///
+/// **The recorded opt-in is part of the module's input state.** A judgement made with the
+/// decision one way does not answer the question the other way asks, so turning it on or
+/// off stales the module and invalidates the coverage units that judgement produced, in the
+/// same call and exactly as a module version move does (D7). The result states the decision
+/// that stands now, so a reader is never shown the reason a run recorded under the opposite
+/// one, and the next run is what judges again.
+///
+/// **The version is never inferred.** Each association records the version the repository
+/// declares at that commit for the item's language, and states the section it read it
+/// from: the root `package.json`'s `version` for JavaScript and TypeScript, and for Rust
+/// the root `Cargo.toml`'s `[package] version` — which wins whenever the package declares
+/// one — or, only when the package delegates with `version.workspace = true` or declares
+/// no version at all, its `[workspace.package] version`. A commit that carries no such
+/// manifest, or one this build cannot read as text, states [`UNVERIFIABLE`] with the
+/// reason instead.
+///
+/// **The recorded version is why a manifest is an input.** The version an association
+/// states is read from the commit's manifest, so a manifest that changes after the judged
+/// commit can change what the judgement should say; the module therefore declares the
+/// configuration class it reads ([`READS`]) beside source and documentation.
+///
+/// **The budget is bounded** and each limit states what it left unread:
+/// [`MAX_DOC_FILES`], [`MAX_SNIPPETS`] and [`MAX_SNIPPET_CHARS`] say why.
+///
+/// A budget bounds what a run stores, never what counts as documented: an item whose
+/// mention the snippet budget left unrecorded is reported in the reason and never as a
+/// finding. The file budget is the one limit that bounds what a run *read*, and it
+/// therefore bounds what it may claim: when it leaves a single document the commit carries
+/// unread, the run mints no undocumented-item finding at all and judges nothing about
+/// missing documentation, because an item no read document names may be documented in the
+/// one left out. Its reason states the cap, the count of unread documents, their paths, and
+/// that the run judged nothing about missing documentation.
+///
+/// **An undocumented item is a proposal, never a proof.** It becomes one `proposed`
+/// finding ([`ExternalItem::deduplication_key`]) whose detail states the item, its
+/// declaration, what was searched, the version and the retrieval time, and that a name
+/// appearing nowhere in the repository's documentation is not proof that the change is
+/// wrong: the repository may document elsewhere, or not at all.
+pub mod documentation {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use crate::Error;
+    use crate::git::{
+        DeltaChange, changed_line_ranges, commit_entry, list_committed_files, read_commit_delta,
+        read_committed_files,
+    };
+    use crate::native::ModuleRead;
+    use crate::native::rules::{Language, UncoveredSource, language_name};
+    use crate::paths::{PathKind, is_source_code, path_kinds};
+
+    /// The version of this module's rule set.
+    ///
+    /// It is the module's own version ([`super::ModuleDefinition::version`]) and covers
+    /// everything that decides a judgement: the externality rule, the documentation
+    /// sources searched, which declarations are subjects, the association rule, the budget
+    /// and what it permits a run to claim, the version lookup and the finding's wording, and
+    /// the network opt-in's path. It moved to two when the analyzer shipped — a store
+    /// recorded under one was written by a build that read nothing at all — to three when
+    /// the network opt-in became part of what the module is, so a judgement recorded under
+    /// two was made by a build that could not answer an opt-in, and to four when the subject
+    /// became the declaration the change adds or modifies, a run that left documents unread
+    /// stopped judging missing documentation at all, and the externality rule began reading
+    /// code only: each of those makes an earlier judgement describe something this build
+    /// would not conclude.
+    pub const RULE_SET_VERSION: u32 = 4;
+
+    /// The classes of file this module reads, declared once for the registry.
+    ///
+    /// The item comes from source code and the mention from the repository's
+    /// documentation, so those are two classes a judgement depends on: a change to either
+    /// after the judged commit stales the unit and the module ([`ModuleRead`] states the
+    /// mechanism).
+    ///
+    /// The third is configuration, and the manifest is why: every association records the
+    /// version the repository declares at the judged commit, read from `package.json` or
+    /// `Cargo.toml`, so a manifest that changed afterwards can change what the judgement
+    /// should have said. A version bump therefore stales the judgement that recorded the
+    /// old one, instead of leaving a stored version that describes no commit of this head.
+    pub const READS: &[ModuleRead] = &[
+        ModuleRead::Source,
+        ModuleRead::Kind(PathKind::Documentation),
+        ModuleRead::Kind(PathKind::Configuration),
+    ];
+
+    /// How many documentation files one run reads.
+    ///
+    /// Sixteen is what the nearest documentation of a change fits in: a change names one
+    /// or a few items, and the documents that answer for them are the ones beside the
+    /// changed files. Reading the rest of a large repository's prose would cost the run
+    /// time and store a great deal a reader never needs, and every file past this budget
+    /// is named in the reason instead of silently dropped.
+    pub const MAX_DOC_FILES: usize = 16;
+
+    /// How many associations one run records.
+    ///
+    /// Thirty-two covers a change that publishes a handful of names several times over,
+    /// and bounds what one run stores when a single file exports a large surface. An
+    /// association past the budget is named in the reason with the item and the document
+    /// it was found in.
+    pub const MAX_SNIPPETS: usize = 32;
+
+    /// How many characters one snippet carries.
+    ///
+    /// A documented name normally sits on one line of prose; 240 characters is that line
+    /// with room to spare and still a quote rather than a copy. A longer line is cut
+    /// there, the association states that it was cut, and the path and line it names are
+    /// what a reader follows to read the rest.
+    pub const MAX_SNIPPET_CHARS: usize = 240;
+
+    /// The origin every association this build records states.
+    ///
+    /// There is exactly one: the repository at the pinned commit. A network association
+    /// would state another, which is why this build states none — see
+    /// [`NETWORK_ABSENT_REASON`].
+    pub const ORIGIN_LOCAL: &str = "local";
+
+    /// The version statement an association makes when the repository declares none.
+    ///
+    /// It is a statement, never a guess: a version read from a tag, an installed package
+    /// or a nearby manifest would claim what the commit does not say.
+    pub const UNVERIFIABLE: &str = "unverifiable";
+
+    /// The statement a run makes when the network opt-in is on.
+    ///
+    /// The opt-in is a decision a person records, so it is honoured as a decision and
+    /// still answered honestly: this build ships no network client, so no request was
+    /// made and no association claims one. What an opt-in would need is a client, a
+    /// network policy the engine enforces and a bounded, verifiable retrieval — none of
+    /// which this module adds.
+    pub const NETWORK_ABSENT_REASON: &str = "the network opt-in is on, but this build ships \
+         no documentation network client, so no request was made and nothing was retrieved \
+         from the network; a network association would need a client, an enforced network \
+         policy and a bounded retrieval contract, and the local sources this run reads are \
+         the repository's own documentation at the pinned commit";
+
+    /// The stable identifier the finding an undocumented item produces names.
+    pub const UNDOCUMENTED_RULE: &str = "documentation/undocumented_external_api";
+
+    /// The declaration keywords a JavaScript or TypeScript `export` may introduce.
+    const JS_DECLARATIONS: &[&str] = &[
+        "function",
+        "class",
+        "const",
+        "let",
+        "var",
+        "interface",
+        "type",
+        "enum",
+        "namespace",
+        "module",
+    ];
+
+    /// The words that may stand between `export` and a JavaScript declaration keyword.
+    const JS_MODIFIERS: &[&str] = &["default", "async", "abstract", "declare"];
+
+    /// The declaration keywords a Rust `pub` item may introduce.
+    const RUST_DECLARATIONS: &[&str] = &[
+        "fn", "struct", "enum", "trait", "static", "type", "mod", "union",
+    ];
+
+    /// One documentation comment attached above a declaration.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DocComment {
+        /// First line of the comment, 1-based.
+        pub line_start: usize,
+        /// Last line of the comment, 1-based.
+        pub line_end: usize,
+        /// The comment's text with its markers removed and its whitespace collapsed.
+        pub text: String,
+        /// True for a doc-comment form (`///`, `//!`, `/** … */`), false for a plain
+        /// comment, which documents an item only when its text names the item.
+        pub doc_form: bool,
+    }
+
+    /// One declaration a changed source file makes external to its own module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExternalItem {
+        /// The documented name.
+        pub name: String,
+        /// Repository-relative path of the declaring file.
+        pub path: String,
+        /// The language the file was read as.
+        pub language: Language,
+        /// The declaration's line, 1-based.
+        pub line_start: usize,
+        /// The declaration's last line, 1-based. The name is stated on the first line, so
+        /// this is that line.
+        pub line_end: usize,
+        /// The documentation comment attached above the declaration, when it has one.
+        pub doc_comment: Option<DocComment>,
+    }
+
+    impl ExternalItem {
+        /// The key the store deduplicates this item's finding by within one candidate.
+        ///
+        /// It binds the name, the path and the declaration's line range, so a rescan at
+        /// the same commit names the same finding and a declaration that moves is a new
+        /// one. It opens with [`super::native_key_prefix`], which is what attributes the
+        /// finding to this module.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}{}:{}:{}-{}",
+                super::native_key_prefix(super::ModuleId::Documentation),
+                self.name,
+                self.path,
+                self.line_start,
+                self.line_end
+            )
+        }
+
+        /// The short title a report shows: the name, the path and the declaration's line.
+        pub fn title(&self) -> String {
+            format!(
+                "{UNDOCUMENTED_RULE}: {}: {}:{}",
+                self.name, self.path, self.line_start
+            )
+        }
+    }
+
+    /// The version the repository declares at one commit, or the statement that it
+    /// declares none.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Version {
+        /// The version a manifest at the commit declares, with the manifest that states it
+        /// and the section it was read from.
+        Declared {
+            /// The manifest's repository-relative path.
+            manifest: String,
+            /// The section and field the version was read from, or `None` for a manifest
+            /// that has no sections (`package.json`).
+            section: Option<&'static str>,
+            /// The version it declares, exactly as written.
+            version: String,
+        },
+        /// The repository declares no version this build can read.
+        Unverifiable {
+            /// Why nothing is verifiable, in the words the association and a finding use.
+            reason: String,
+        },
+    }
+
+    impl Version {
+        /// The statement an association or a finding makes about the version.
+        pub fn statement(&self) -> String {
+            match self {
+                Version::Declared {
+                    manifest,
+                    section: Some(section),
+                    version,
+                } => format!("{version} (declared by {manifest} {section})"),
+                Version::Declared {
+                    manifest,
+                    section: None,
+                    version,
+                } => format!("{version} (declared by {manifest})"),
+                Version::Unverifiable { reason } => format!("{UNVERIFIABLE} ({reason})"),
+            }
+        }
+    }
+
+    /// One name documented by one local source.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Association {
+        /// The documented name: the external item's own.
+        pub name: String,
+        /// Repository-relative path of the item's declaration.
+        pub item_path: String,
+        /// The declaration's line range.
+        pub item_line_start: usize,
+        pub item_line_end: usize,
+        /// Repository-relative path of the document the name was found in, or the
+        /// declaration's own path when the association is its attached doc comment.
+        pub doc_path: String,
+        /// The document's line range the snippet quotes.
+        pub line_start: usize,
+        pub line_end: usize,
+        /// Always [`ORIGIN_LOCAL`] in this build.
+        pub origin: &'static str,
+        /// The run's UTC instant.
+        pub retrieved_at: String,
+        /// The version the repository declares at that commit.
+        pub version: Version,
+        /// The quoted documentation, cut at [`MAX_SNIPPET_CHARS`].
+        pub snippet: String,
+        /// True when the snippet was cut at [`MAX_SNIPPET_CHARS`].
+        pub cut: bool,
+    }
+
+    impl Association {
+        /// The statement this association makes, in the words the reason and the store use.
+        pub fn statement(&self) -> String {
+            let cut = if self.cut {
+                format!(", snippet cut at {MAX_SNIPPET_CHARS} characters")
+            } else {
+                String::new()
+            };
+            format!(
+                "`{}` declared at {}:{}-{} is documented at {}:{}-{} (origin {}, retrieved \
+                 {}, version {}{cut}): {}",
+                self.name,
+                self.item_path,
+                self.item_line_start,
+                self.item_line_end,
+                self.doc_path,
+                self.line_start,
+                self.line_end,
+                self.origin,
+                self.retrieved_at,
+                self.version.statement(),
+                self.snippet,
+            )
+        }
+    }
+
+    /// What one committed change holds for the documentation module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DocumentationScan {
+        commit: String,
+        base: String,
+        retrieved_at: String,
+        items: Vec<ExternalItem>,
+        associations: Vec<Association>,
+        doc_files: Vec<String>,
+        doc_files_available: usize,
+        doc_files_left: Vec<String>,
+        snippets_left: Vec<(String, String)>,
+        documented_unrecorded: Vec<(String, String, usize)>,
+        snippets_cut: usize,
+        source_files: usize,
+        unreadable: Vec<String>,
+        doc_unreadable: Vec<String>,
+        uncovered: Vec<UncoveredSource>,
+        versions: BTreeMap<&'static str, Version>,
+    }
+
+    impl DocumentationScan {
+        /// The full object id of the head commit the scan read.
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        /// The full object id of the base commit the change was read against.
+        pub fn base(&self) -> &str {
+            &self.base
+        }
+
+        /// The run's UTC instant, which every association records.
+        pub fn retrieved_at(&self) -> &str {
+            &self.retrieved_at
+        }
+
+        /// The external items the change declares, in path and line order.
+        pub fn items(&self) -> &[ExternalItem] {
+            &self.items
+        }
+
+        /// How many changed source files the scan read for declarations.
+        pub fn source_files(&self) -> usize {
+            self.source_files
+        }
+
+        /// The associations the scan recorded, in item order.
+        pub fn associations(&self) -> &[Association] {
+            &self.associations
+        }
+
+        /// The documentation files the scan read, in the order it read them.
+        pub fn doc_files(&self) -> &[String] {
+            &self.doc_files
+        }
+
+        /// The documentation files the commit carries, whether read or not.
+        pub fn doc_files_available(&self) -> usize {
+            self.doc_files_available
+        }
+
+        /// The documentation files left unread by [`MAX_DOC_FILES`].
+        pub fn doc_files_left(&self) -> &[String] {
+            &self.doc_files_left
+        }
+
+        /// Whether [`MAX_DOC_FILES`] left documentation the commit carries unread.
+        ///
+        /// It decides what a run may claim: an item no *read* document names may still be
+        /// documented in a file the budget left out, so a run that left one unread
+        /// establishes nothing about missing documentation and mints no undocumented-item
+        /// finding. Only this file budget has that consequence; [`MAX_SNIPPETS`] and
+        /// [`MAX_SNIPPET_CHARS`] bound what a run stores, never what counts as documented.
+        pub fn documentation_left_unread(&self) -> bool {
+            !self.doc_files_left.is_empty()
+        }
+
+        /// The associations left unrecorded by [`MAX_SNIPPETS`], as the item's name and
+        /// the document it was found in.
+        pub fn snippets_left(&self) -> &[(String, String)] {
+            &self.snippets_left
+        }
+
+        /// How many snippets were cut at [`MAX_SNIPPET_CHARS`].
+        pub fn snippets_cut(&self) -> usize {
+            self.snippets_cut
+        }
+
+        /// The changed source paths the commit carries no readable text for.
+        pub fn unreadable(&self) -> &[String] {
+            &self.unreadable
+        }
+
+        /// The documentation files the commit carries no readable text for.
+        pub fn doc_unreadable(&self) -> &[String] {
+            &self.doc_unreadable
+        }
+
+        /// The changed source files in a language this module does not read.
+        pub fn uncovered(&self) -> &[UncoveredSource] {
+            &self.uncovered
+        }
+
+        /// The version the scan recorded for one language, when it recorded one.
+        pub fn version(&self, language: Language) -> Option<&Version> {
+            self.versions.get(language.name())
+        }
+
+        /// The external items no local source documents, in path and line order.
+        ///
+        /// An item whose documentation was found and left unrecorded by
+        /// [`MAX_SNIPPETS`] is documented: the budget bounds what the run stores, never
+        /// what counts as missing, so it is not listed here and the reason states it
+        /// instead.
+        ///
+        /// A caller mints no finding from this list while
+        /// [`Self::documentation_left_unread`] holds: the item may be documented in a
+        /// document the file budget left unread, so the list is not a statement about
+        /// documentation at all then.
+        pub fn undocumented(&self) -> Vec<&ExternalItem> {
+            self.items
+                .iter()
+                .filter(|item| {
+                    let identity = |name: &str, path: &str, line: usize| {
+                        name == item.name && path == item.path && line == item.line_start
+                    };
+                    !self.associations.iter().any(|association| {
+                        identity(
+                            &association.name,
+                            &association.item_path,
+                            association.item_line_start,
+                        )
+                    }) && !self
+                        .documented_unrecorded
+                        .iter()
+                        .any(|(name, path, line)| identity(name, path, *line))
+                })
+                .collect()
+        }
+
+        /// The reason a completed run states: what it read, each association with its
+        /// origin, retrieval time and version, and each shape of gap it left.
+        ///
+        /// It states a count of undocumented items only when the file budget read every
+        /// document the commit carries; when it left one unread it says so, names the
+        /// documents and the cap, and states that the run therefore judged nothing about
+        /// missing documentation.
+        pub fn summary(&self, new_findings: usize) -> String {
+            let mut summary = format!(
+                "read {} documentation file(s) of {} the commit carries and {} changed \
+                 source file(s) declaring {} external item(s): {} association(s)",
+                self.doc_files.len(),
+                self.doc_files_available,
+                self.source_files,
+                self.items.len(),
+                self.associations.len(),
+            );
+            if !self.documentation_left_unread() {
+                summary.push_str(&format!(
+                    ", {} item(s) with no local documentation",
+                    self.undocumented().len()
+                ));
+            }
+            summary.push_str(&format!(", {new_findings} new finding(s)"));
+            for association in &self.associations {
+                summary.push_str("; ");
+                summary.push_str(&association.statement());
+            }
+            if !self.doc_files_left.is_empty() {
+                summary.push_str(&format!(
+                    "; {} documentation file(s) left unread after the {MAX_DOC_FILES}-file \
+                     budget: {}",
+                    self.doc_files_left.len(),
+                    self.doc_files_left.join(", "),
+                ));
+                summary.push_str(
+                    "; the run therefore judged nothing about missing documentation, because \
+                     an item may be documented in a file the budget left unread, so no item \
+                     is reported as undocumented",
+                );
+            }
+            if !self.snippets_left.is_empty() {
+                summary.push_str(&format!(
+                    "; {} association(s) left unrecorded after the {MAX_SNIPPETS}-snippet \
+                     budget: {}",
+                    self.snippets_left.len(),
+                    self.snippets_left
+                        .iter()
+                        .map(|(name, path)| format!("`{name}` in {path}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if self.snippets_cut > 0 {
+                summary.push_str(&format!(
+                    "; {} snippet(s) cut at the {MAX_SNIPPET_CHARS}-character budget, so each \
+                     association states the document path and line to read the rest from",
+                    self.snippets_cut,
+                ));
+            }
+            if !self.doc_unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} documentation file(s) carry no readable text at the head commit: {}",
+                    self.doc_unreadable.len(),
+                    self.doc_unreadable.join(", "),
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed source file(s) carry no readable text at the head commit: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", "),
+                ));
+            }
+            if !self.uncovered.is_empty() {
+                summary.push_str(&format!(
+                    "; {} source file(s) in a language this module does not read: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            summary
+        }
+
+        /// The reason an `unsupported` run states: why the change declares no external
+        /// item this module can answer about, and the classes it read looking for one.
+        pub fn unsupported_reason(&self) -> String {
+            let classes = format!(
+                "the classes it reads are {} (source for the item, documentation for the \
+                 mention)",
+                READS
+                    .iter()
+                    .map(|read| read.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let mut gaps = Vec::new();
+            if !self.uncovered.is_empty() {
+                gaps.push(format!(
+                    "{} source file(s) in a language this module does not read: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !self.unreadable.is_empty() {
+                gaps.push(format!(
+                    "{} changed source file(s) carry no readable text at the head commit: {}",
+                    self.unreadable.len(),
+                    self.unreadable.join(", "),
+                ));
+            }
+            if gaps.is_empty() {
+                return format!(
+                    "the change adds or modifies no external declaration, so there is no API \
+                     for this module to document: a declaration is the subject only when the \
+                     change adds or modifies its line, or adds the file it sits in; {classes}"
+                );
+            }
+            format!(
+                "the change gives this module no external item it can read: {}; {classes}",
+                gaps.join("; ")
+            )
+        }
+
+        /// The stored detail for one undocumented item.
+        ///
+        /// It states what the scan established and nothing more: the item, its
+        /// declaration, the documentation sources it searched, the version the repository
+        /// declares, the run's instant, and a standing note that a name nothing names is
+        /// not proof the change is wrong — the repository may document elsewhere, or not
+        /// at all.
+        pub fn detail(&self, item: &ExternalItem, module_version: u32) -> String {
+            let version = self
+                .versions
+                .get(item.language.name())
+                .map(Version::statement)
+                .unwrap_or_else(|| format!("{UNVERIFIABLE} (no manifest this build reads)"));
+            let mut searched = format!(
+                "searched: {} documentation file(s) at the commit, the doc comment attached \
+                 above the declaration, and a README beside the file and in its ancestors",
+                self.doc_files.len(),
+            );
+            if !self.doc_files.is_empty() {
+                searched.push_str(&format!(" — {}", self.doc_files.join(", ")));
+            }
+            if !self.doc_files_left.is_empty() {
+                searched.push_str(&format!(
+                    "; {} further documentation file(s) were left unread after the \
+                     {MAX_DOC_FILES}-file budget",
+                    self.doc_files_left.len(),
+                ));
+            }
+            format!(
+                "origin: native\n\
+                 module: documentation version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 rule: {UNDOCUMENTED_RULE}\n\
+                 item: {}\n\
+                 path: {}\n\
+                 lines: {}-{}\n\
+                 language: {}\n\
+                 {searched}\n\
+                 found: no documentation this run read names `{}`\n\
+                 version: {version}\n\
+                 retrieved: {}\n\
+                 note: a name appearing nowhere in the repository's documentation is not \
+                 proof that the change is wrong",
+                item.name,
+                item.path,
+                item.line_start,
+                item.line_end,
+                item.language.name(),
+                item.name,
+                self.retrieved_at,
+            )
+        }
+    }
+
+    /// Whether `path` is a documentation file this module searches.
+    ///
+    /// It is what the repository's own path classifier calls documentation
+    /// ([`PathKind::Documentation`]), which includes a `README` in any directory as of
+    /// the rule that classifier states, so a change this module reads is exactly a change
+    /// its declared reads cover.
+    pub fn is_documentation(path: &str) -> bool {
+        path_kinds(path).contains(&PathKind::Documentation)
+    }
+
+    /// The version the committed text of `manifest` declares, or why it declares none.
+    ///
+    /// Only the two manifests the FR-15 row names are read, and only for a literal
+    /// version: `package.json`'s top-level `version` string and `Cargo.toml`'s own.
+    ///
+    /// A Cargo manifest states a version in one of three shapes, and which one it used is
+    /// part of the answer ([`Version::Declared::section`]): `[package] version` wins
+    /// whenever the package declares it, because the workspace's version is another
+    /// package's; a package that writes `version.workspace = true` delegates the field and
+    /// reads `[workspace.package] version`; and a package that declares no version at all
+    /// is read the same way. Anything else — an absent field, a shape this build does not
+    /// decode — is [`Version::Unverifiable`] with the reason, because a version read from
+    /// a tag or an installed package is a guess.
+    pub fn version_in(manifest: &str, text: &str) -> Version {
+        let name = manifest.rsplit('/').next().unwrap_or(manifest);
+        if name.eq_ignore_ascii_case("package.json") {
+            let document = match super::dependencies::json::parse(text) {
+                Ok(document) => document,
+                Err(detail) => {
+                    return Version::Unverifiable {
+                        reason: format!("`{manifest}` could not be read: {detail}"),
+                    };
+                }
+            };
+            return match document.member("version").and_then(|node| node.as_str()) {
+                Some(version) => Version::Declared {
+                    manifest: manifest.to_owned(),
+                    section: None,
+                    version: version.to_owned(),
+                },
+                None => Version::Unverifiable {
+                    reason: format!("`{manifest}` declares no version"),
+                },
+            };
+        }
+        if name.eq_ignore_ascii_case("Cargo.toml") {
+            let mut section = "";
+            let mut package: Option<String> = None;
+            let mut workspace: Option<String> = None;
+            let mut delegates: Option<bool> = None;
+            for (index, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    section = trimmed;
+                    continue;
+                }
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if section != "[package]" && section != "[workspace.package]" {
+                    continue;
+                }
+                match super::dependencies::toml_field(trimmed, "version", index + 1) {
+                    Ok(Some(value)) => {
+                        let slot = if section == "[package]" {
+                            &mut package
+                        } else {
+                            &mut workspace
+                        };
+                        if slot.is_none() {
+                            *slot = Some(value);
+                        }
+                    }
+                    Ok(None) => {
+                        // `version.workspace = true` is a `[package]` line, and it is what
+                        // makes the workspace's version this package's own.
+                        if section == "[package]"
+                            && let Some(delegated) = workspace_delegation(trimmed)
+                        {
+                            delegates = Some(delegated);
+                        }
+                    }
+                    Err(detail) => {
+                        return Version::Unverifiable {
+                            reason: format!("`{manifest}` could not be read: {detail}"),
+                        };
+                    }
+                }
+            }
+            let declared = |section: &'static str, version: String| Version::Declared {
+                manifest: manifest.to_owned(),
+                section: Some(section),
+                version,
+            };
+            if let Some(version) = package {
+                return declared("[package] version", version);
+            }
+            return match (workspace, delegates) {
+                (Some(version), Some(true)) => {
+                    declared("[package] version.workspace = true", version)
+                }
+                (Some(version), _) => declared("[workspace.package] version", version),
+                (None, Some(true)) => Version::Unverifiable {
+                    reason: format!(
+                        "`{manifest}` delegates its version to a workspace that declares none"
+                    ),
+                },
+                (None, _) => Version::Unverifiable {
+                    reason: format!("`{manifest}` declares no version"),
+                },
+            };
+        }
+        Version::Unverifiable {
+            reason: format!("`{manifest}` is no manifest this build reads a version from"),
+        }
+    }
+
+    /// Whether one `[package]` line delegates the version to the workspace, and whether it
+    /// delegates at all: `version.workspace = true` is what makes
+    /// `[workspace.package] version` this package's, while any other literal there states
+    /// that the package does not.
+    fn workspace_delegation(line: &str) -> Option<bool> {
+        let rest = line.strip_prefix("version.workspace")?;
+        let rest = rest.trim_start().strip_prefix('=')?;
+        // A trailing comment is not part of the literal.
+        let literal = rest.split('#').next().unwrap_or_default().trim();
+        Some(literal == "true")
+    }
+
+    /// The external items `text` declares, in line order.
+    ///
+    /// The rule is the module's own and is stated in full there: a line at column one
+    /// that makes a module-level declaration public, with the name the declaration states.
+    /// Only a line that begins in code is read ([`code_lines`] states what that means), so a
+    /// declaration-shaped line inside a comment, a string or a template literal is text.
+    pub fn external_items(path: &str, language: Language, text: &str) -> Vec<ExternalItem> {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let code = code_lines(&lines, language);
+        let mut items = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if !code[index] {
+                continue;
+            }
+            let Some(name) = declaration(line, language) else {
+                continue;
+            };
+            let number = index + 1;
+            items.push(ExternalItem {
+                name,
+                path: path.to_owned(),
+                language,
+                line_start: number,
+                line_end: number,
+                doc_comment: doc_comment_above(&lines, index),
+            });
+        }
+        items
+    }
+
+    /// The lexical state one source line carries into the next.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lex {
+        /// Ordinary code.
+        Code,
+        /// Inside a block comment; the depth is what a Rust comment nests with, and one
+        /// everywhere else.
+        Comment(u32),
+        /// Inside a string or a template literal that spans lines.
+        Quoted {
+            /// What closes it.
+            close: Close,
+            /// Whether the previous character was a backslash escaping this one.
+            escaped: bool,
+        },
+    }
+
+    /// What closes a string or a template literal.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Close {
+        /// A quote character with backslash escapes: a Rust string, a JavaScript string or
+        /// a JavaScript template literal.
+        Escaped(char),
+        /// A Rust raw string: a `"` followed by this many `#`s, with no escapes.
+        Raw(usize),
+    }
+
+    /// Whether each line of `lines` begins in code, rather than inside a comment, a string
+    /// or a template literal.
+    ///
+    /// The machine reads the whole file in order, so a construct that opens on one line and
+    /// closes on another is tracked across the lines between them: block comments (`/* … */`,
+    /// nesting for Rust), line comments (which end with their line), Rust strings — including
+    /// raw strings, which carry no escapes — and JavaScript template literals. A line that
+    /// opens with `/*` is code by this rule and still cannot satisfy the column-one
+    /// declaration rule, so the two together decide what is a declaration.
+    ///
+    /// **What it does not understand**, and may therefore misread in either direction:
+    /// regular-expression literals in JavaScript and TypeScript (a `/` that opens a pattern,
+    /// or an unmatched `/*` inside one, loses the tracking), an unescaped backtick inside a
+    /// `${ … }` expression of a template literal, a Rust character literal that holds a quote
+    /// (`'"'` reads as a string opener), and a JavaScript `'` or `"` string written across a
+    /// line. Each is a shape the module accepts as unread rather than parsing a whole
+    /// grammar.
+    pub(super) fn code_lines(lines: &[&str], language: Language) -> Vec<bool> {
+        let mut state = Lex::Code;
+        let mut code = Vec::with_capacity(lines.len());
+        for line in lines {
+            code.push(matches!(state, Lex::Code));
+            state = scan_line(line, language, state);
+        }
+        code
+    }
+
+    /// The state one line leaves behind, given the state it opened in.
+    fn scan_line(line: &str, language: Language, mut state: Lex) -> Lex {
+        let template = matches!(language, Language::TypeScript | Language::JavaScript);
+        let raw = matches!(language, Language::Rust);
+        let characters: Vec<char> = line.chars().collect();
+        let mut index = 0;
+        while index < characters.len() {
+            let character = characters[index];
+            let next = characters.get(index + 1).copied();
+            match state {
+                Lex::Comment(depth) => {
+                    if character == '*' && next == Some('/') {
+                        state = if depth <= 1 {
+                            Lex::Code
+                        } else {
+                            Lex::Comment(depth - 1)
+                        };
+                        index += 2;
+                    } else if raw && character == '/' && next == Some('*') {
+                        state = Lex::Comment(depth + 1);
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                Lex::Quoted { close, escaped } => {
+                    if escaped {
+                        state = Lex::Quoted {
+                            close,
+                            escaped: false,
+                        };
+                        index += 1;
+                        continue;
+                    }
+                    match close {
+                        Close::Escaped(_) if character == '\\' => {
+                            state = Lex::Quoted {
+                                close,
+                                escaped: true,
+                            };
+                            index += 1;
+                        }
+                        Close::Escaped(quote) if character == quote => {
+                            state = Lex::Code;
+                            index += 1;
+                        }
+                        Close::Raw(hashes)
+                            if character == '"'
+                                && characters.get(index + 1..index + 1 + hashes).is_some_and(
+                                    |window| window.iter().all(|character| *character == '#'),
+                                ) =>
+                        {
+                            state = Lex::Code;
+                            index += 1 + hashes;
+                        }
+                        _ => index += 1,
+                    }
+                }
+                Lex::Code => {
+                    if character == '/' && next == Some('/') {
+                        // A line comment ends with its line, so nothing after it is read.
+                        return Lex::Code;
+                    }
+                    if character == '/' && next == Some('*') {
+                        state = Lex::Comment(1);
+                        index += 2;
+                        continue;
+                    }
+                    let close = if template && character == '`' {
+                        Some(Close::Escaped('`'))
+                    } else if template && character == '\'' {
+                        Some(Close::Escaped('\''))
+                    } else if character == '"' {
+                        match raw.then(|| raw_string_hashes(&characters, index)) {
+                            Some(Some(hashes)) => Some(Close::Raw(hashes)),
+                            _ => Some(Close::Escaped('"')),
+                        }
+                    } else {
+                        None
+                    };
+                    match close {
+                        Some(close) => {
+                            state = Lex::Quoted {
+                                close,
+                                escaped: false,
+                            };
+                            index += 1;
+                        }
+                        None => index += 1,
+                    }
+                }
+            }
+        }
+        // A JavaScript `'` or `"` string ends with its line: carrying the state would read
+        // the next line as prose, which it is not.
+        match state {
+            Lex::Quoted {
+                close: Close::Escaped('\'' | '"'),
+                ..
+            } if template => Lex::Code,
+            other => other,
+        }
+    }
+
+    /// How many `#`s precede the `"` at `index` when it opens a Rust raw string, or `None`
+    /// when the quote belongs to an ordinary string.
+    fn raw_string_hashes(characters: &[char], index: usize) -> Option<usize> {
+        let mut hashes = 0;
+        while index > hashes && characters[index - 1 - hashes] == '#' {
+            hashes += 1;
+        }
+        let prefix = index.checked_sub(hashes + 1)?;
+        let before = prefix.checked_sub(1).and_then(|at| characters.get(at));
+        (characters[prefix] == 'r'
+            && before.is_none_or(|character| !character.is_alphanumeric() && *character != '_'))
+        .then_some(hashes)
+    }
+
+    /// The name one line declares as external to its module, or `None`.
+    fn declaration(line: &str, language: Language) -> Option<String> {
+        match language {
+            Language::TypeScript | Language::JavaScript => js_declaration(line),
+            Language::Rust => rust_declaration(line),
+        }
+    }
+
+    /// The name a JavaScript or TypeScript `export` line declares.
+    fn js_declaration(line: &str) -> Option<String> {
+        let rest = line.strip_prefix("export ")?;
+        let mut tokens = rest.split_whitespace();
+        let mut token = tokens.next()?;
+        while JS_MODIFIERS.contains(&token) {
+            token = tokens.next()?;
+        }
+        if !JS_DECLARATIONS.contains(&token) {
+            return None;
+        }
+        let name = identifier(tokens.next()?);
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The name a Rust `pub` line declares.
+    ///
+    /// `pub(crate)`, `pub(super)` and `pub(in …)` do not begin `pub ` and are therefore
+    /// not external, and `pub use` re-exports a name declared elsewhere instead of
+    /// declaring one here.
+    fn rust_declaration(line: &str) -> Option<String> {
+        let rest = line.strip_prefix("pub ")?;
+        let mut tokens = rest.split_whitespace();
+        loop {
+            let token = tokens.next()?;
+            match token {
+                "unsafe" | "async" | "extern" | "default" => {
+                    if token == "extern" {
+                        // An ABI string sits between `extern` and `fn`.
+                        if tokens
+                            .clone()
+                            .next()
+                            .is_some_and(|next| next.starts_with('"'))
+                        {
+                            tokens.next();
+                        }
+                    }
+                }
+                "const" => {
+                    let next = tokens.next()?;
+                    let name = if next == "fn" {
+                        identifier(tokens.next()?)
+                    } else {
+                        identifier(next)
+                    };
+                    return (!name.is_empty()).then_some(name);
+                }
+                _ if RUST_DECLARATIONS.contains(&token) => {
+                    let name = identifier(tokens.next()?);
+                    return (!name.is_empty()).then_some(name);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The identifier one token begins, with a Rust raw-identifier prefix removed.
+    fn identifier(token: &str) -> String {
+        let token = token.strip_prefix("r#").unwrap_or(token);
+        token
+            .chars()
+            .take_while(|character| character.is_alphanumeric() || matches!(character, '_' | '$'))
+            .collect()
+    }
+
+    /// The documentation comment attached above the declaration on `index`, when it has
+    /// one.
+    ///
+    /// The block is the contiguous run of comment lines immediately above the
+    /// declaration, with attribute lines skipped, because a Rust doc comment normally sits
+    /// above the attributes. It is one comment block only when every line of the run is a
+    /// `//` comment, or the run opens with `/*` and closes with `*/`: a line of code that
+    /// happens to begin with `*` is then never read as a comment. A blank line, a line of
+    /// code or the start of the file detaches the block.
+    fn doc_comment_above(lines: &[&str], index: usize) -> Option<DocComment> {
+        let mut run: Vec<(usize, &str)> = Vec::new();
+        let mut number = index;
+        while number > 0 {
+            let trimmed = lines[number - 1].trim();
+            if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+                number -= 1;
+                continue;
+            }
+            if trimmed.is_empty()
+                || !(trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*'))
+            {
+                break;
+            }
+            run.push((number, trimmed));
+            number -= 1;
+        }
+        if run.is_empty() {
+            return None;
+        }
+        run.reverse();
+        let first = run.first()?.1;
+        let last = run.last()?.1;
+        let line_comment = run.iter().all(|(_, text)| text.starts_with("//"));
+        let block_comment = first.starts_with("/*") && last.contains("*/");
+        if !line_comment && !block_comment {
+            return None;
+        }
+        let text = run
+            .iter()
+            .map(|(_, text)| strip_comment_marker(text))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            return None;
+        }
+        let doc_form = if line_comment {
+            run.iter()
+                .any(|(_, text)| text.starts_with("///") || text.starts_with("//!"))
+        } else {
+            first.starts_with("/**")
+        };
+        Some(DocComment {
+            line_start: run.first()?.0,
+            line_end: run.last()?.0,
+            text,
+            doc_form,
+        })
+    }
+
+    /// The text of one comment line, with its marker removed.
+    fn strip_comment_marker(trimmed: &str) -> String {
+        let mut text = trimmed;
+        for marker in ["///", "//!", "/**", "/*", "*/", "//", "*"] {
+            if let Some(rest) = text.strip_prefix(marker) {
+                text = rest;
+                break;
+            }
+        }
+        text.trim().to_owned()
+    }
+
+    /// The first line of `text` that names `name`, with its number and text.
+    fn mention(text: &str, name: &str) -> Option<(usize, String)> {
+        text.lines()
+            .enumerate()
+            .find(|(_, line)| names(line, name))
+            .map(|(index, line)| {
+                (
+                    index + 1,
+                    line.strip_suffix('\r').unwrap_or(line).trim().to_owned(),
+                )
+            })
+    }
+
+    /// Whether `text` names `name` where the name starts and ends at a character an
+    /// identifier does not carry, so `item1` is not named by `item10`.
+    pub(super) fn names(text: &str, name: &str) -> bool {
+        let identifier_character =
+            |character: char| character.is_alphanumeric() || matches!(character, '_' | '$');
+        let mut from = 0;
+        while let Some(index) = text[from..].find(name) {
+            let start = from + index;
+            let end = start + name.len();
+            let starts = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|character| !identifier_character(character));
+            let ends = text[end..]
+                .chars()
+                .next()
+                .is_none_or(|character| !identifier_character(character));
+            if starts && ends {
+                return true;
+            }
+            from = end;
+        }
+        false
+    }
+
+    /// One snippet and whether the character budget cut it.
+    fn cut_snippet(text: &str) -> (String, bool) {
+        let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.chars().count() <= MAX_SNIPPET_CHARS {
+            return (trimmed, false);
+        }
+        (trimmed.chars().take(MAX_SNIPPET_CHARS).collect(), true)
+    }
+
+    /// The manifest that declares the version of one language's repository.
+    fn manifest_of(language: Language) -> &'static str {
+        match language {
+            Language::TypeScript | Language::JavaScript => "package.json",
+            Language::Rust => "Cargo.toml",
+        }
+    }
+
+    /// The directory segments of `path`.
+    fn directories(path: &str) -> Vec<&str> {
+        let mut segments: Vec<&str> = path.split('/').collect();
+        segments.pop();
+        segments
+    }
+
+    /// How far `path`'s directory is from the nearest directory an item is declared in:
+    /// the number of path segments the two do not share.
+    fn proximity(path: &str, item_directories: &[Vec<&str>]) -> usize {
+        let mine = directories(path);
+        item_directories
+            .iter()
+            .map(|theirs| {
+                let shared = mine
+                    .iter()
+                    .zip(theirs.iter())
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                mine.len() + theirs.len() - 2 * shared
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Read the external items one committed change declares and the local documentation
+    /// that names them, at the pinned commit.
+    ///
+    /// The change is the committed delta of `base..head` — never worktree state — and the
+    /// text comes from [`read_committed_files`], the committed-tree reader. Only a source
+    /// path of a language this module reads is asked for; a path the head commit does not
+    /// carry as UTF-8 text is named rather than failed on (D4). The documentation is every
+    /// file the commit carries that the classifier calls documentation, read in
+    /// proximity order up to [`MAX_DOC_FILES`], and each item's own attached comment. The
+    /// version comes from the root manifest of the item's language. A Git failure is an
+    /// error: that is the one real failure the module can hit.
+    pub fn scan_change(
+        repo: &Path,
+        base: &str,
+        head: &str,
+        retrieved_at: &str,
+    ) -> Result<DocumentationScan, Error> {
+        let delta = read_commit_delta(repo, base, head)?;
+        let mut wanted: Vec<(String, Language, DeltaChange, Option<String>)> = Vec::new();
+        let mut uncovered = Vec::new();
+        for file in delta.files() {
+            if matches!(file.change(), DeltaChange::Deleted) {
+                continue;
+            }
+            if !is_source_code(file.path()) {
+                continue;
+            }
+            let path = file.path().to_owned();
+            match Language::of_path(&path) {
+                Some(language) => wanted.push((
+                    path,
+                    language,
+                    file.change(),
+                    file.previous_path().map(str::to_owned),
+                )),
+                None => uncovered.push(UncoveredSource {
+                    language: language_name(&path).to_owned(),
+                    path,
+                }),
+            }
+        }
+        let head_paths: Vec<String> = wanted.iter().map(|wanted| wanted.0.clone()).collect();
+        let committed = read_committed_files(repo, delta.head(), &head_paths)?;
+        let mut items = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut source_files = 0;
+        let mut languages: BTreeSet<Language> = BTreeSet::new();
+        for (path, language, change, previous) in wanted {
+            let Some(text) = committed.files().get(&path) else {
+                unreadable.push(path);
+                continue;
+            };
+            source_files += 1;
+            // The subject is the declaration this change adds or modifies, or any
+            // declaration of a file it adds. An item on a line the change left alone is
+            // not what this run answers about, so it is not read as one.
+            let ranges = if matches!(change, DeltaChange::Added) {
+                None
+            } else {
+                Some(changed_line_ranges(
+                    repo,
+                    delta.base(),
+                    delta.head(),
+                    &path,
+                    previous.as_deref(),
+                )?)
+            };
+            let found: Vec<ExternalItem> = external_items(&path, language, text)
+                .into_iter()
+                .filter(|item| match &ranges {
+                    None => true,
+                    Some(ranges) => ranges
+                        .iter()
+                        .any(|(start, end)| item.line_start >= *start && item.line_start <= *end),
+                })
+                .collect();
+            if !found.is_empty() {
+                languages.insert(language);
+            }
+            items.extend(found);
+        }
+        items.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then(left.line_start.cmp(&right.line_start))
+        });
+
+        let manifests: Vec<String> = languages
+            .iter()
+            .map(|language| manifest_of(*language).to_owned())
+            .collect();
+        let manifest_texts = read_committed_files(repo, delta.head(), &manifests)?;
+        let mut versions: BTreeMap<&'static str, Version> = BTreeMap::new();
+        for language in &languages {
+            let manifest = manifest_of(*language);
+            let version = match manifest_texts.files().get(manifest) {
+                Some(text) => version_in(manifest, text),
+                // A manifest the commit carries but this build cannot read as text is not
+                // an absent manifest: the file is there, and calling it absent would
+                // misdescribe the commit.
+                None => match commit_entry(repo, delta.head(), manifest)? {
+                    Some(entry) if entry.is_regular_file() => Version::Unverifiable {
+                        reason: format!("the manifest at {manifest} is not readable text"),
+                    },
+                    _ => Version::Unverifiable {
+                        reason: format!(
+                            "the commit carries no `{manifest}` at the repository root"
+                        ),
+                    },
+                },
+            };
+            versions.insert(language.name(), version);
+        }
+
+        let mut doc_files_available = 0;
+        let mut doc_files: Vec<String> = Vec::new();
+        let mut doc_files_left: Vec<String> = Vec::new();
+        if !items.is_empty() {
+            let item_directories: Vec<Vec<&str>> =
+                items.iter().map(|item| directories(&item.path)).collect();
+            let mut candidates: Vec<String> = list_committed_files(repo, delta.head())?
+                .into_iter()
+                .map(|entry| entry.path)
+                .filter(|path| is_documentation(path))
+                .collect();
+            doc_files_available = candidates.len();
+            candidates.sort_by(|left, right| {
+                proximity(left, &item_directories)
+                    .cmp(&proximity(right, &item_directories))
+                    .then(left.cmp(right))
+            });
+            for (index, path) in candidates.into_iter().enumerate() {
+                if index < MAX_DOC_FILES {
+                    doc_files.push(path);
+                } else {
+                    doc_files_left.push(path);
+                }
+            }
+        }
+        let doc_texts = read_committed_files(repo, delta.head(), &doc_files)?;
+        let doc_unreadable: Vec<String> = doc_files
+            .iter()
+            .filter(|path| !doc_texts.files().contains_key(*path))
+            .cloned()
+            .collect();
+
+        let mut associations: Vec<Association> = Vec::new();
+        let mut snippets_left: Vec<(String, String)> = Vec::new();
+        let mut documented_unrecorded: Vec<(String, String, usize)> = Vec::new();
+        let mut snippets_cut = 0;
+        for item in &items {
+            let version =
+                versions
+                    .get(item.language.name())
+                    .cloned()
+                    .unwrap_or(Version::Unverifiable {
+                        reason: "the repository declares no version for this language".to_owned(),
+                    });
+            let found = own_documentation(item).or_else(|| {
+                doc_files.iter().find_map(|path| {
+                    let text = doc_texts.files().get(path)?;
+                    let (line, line_text) = mention(text, &item.name)?;
+                    let (snippet, cut) = cut_snippet(&line_text);
+                    Some((path.clone(), line, line, snippet, cut))
+                })
+            });
+            let Some((doc_path, line_start, line_end, snippet, cut)) = found else {
+                continue;
+            };
+            if associations.len() >= MAX_SNIPPETS {
+                documented_unrecorded.push((item.name.clone(), item.path.clone(), item.line_start));
+                snippets_left.push((item.name.clone(), doc_path));
+                continue;
+            }
+            if cut {
+                snippets_cut += 1;
+            }
+            associations.push(Association {
+                name: item.name.clone(),
+                item_path: item.path.clone(),
+                item_line_start: item.line_start,
+                item_line_end: item.line_end,
+                doc_path,
+                line_start,
+                line_end,
+                origin: ORIGIN_LOCAL,
+                retrieved_at: retrieved_at.to_owned(),
+                version,
+                snippet,
+                cut,
+            });
+        }
+
+        Ok(DocumentationScan {
+            commit: delta.head().to_owned(),
+            base: delta.base().to_owned(),
+            retrieved_at: retrieved_at.to_owned(),
+            items,
+            associations,
+            doc_files,
+            doc_files_available,
+            doc_files_left,
+            snippets_left,
+            documented_unrecorded,
+            snippets_cut,
+            source_files,
+            unreadable,
+            doc_unreadable,
+            uncovered,
+            versions,
+        })
+    }
+
+    /// The documentation an item carries itself, when its attached comment documents it.
+    ///
+    /// A doc-comment form documents the item it is attached to, so its text need not
+    /// repeat the name; a plain comment documents it only when its text names the item,
+    /// because an ordinary implementation comment is not a contract with a reader.
+    fn own_documentation(item: &ExternalItem) -> Option<(String, usize, usize, String, bool)> {
+        let comment = item.doc_comment.as_ref()?;
+        if !comment.doc_form && !names(&comment.text, &item.name) {
+            return None;
+        }
+        let (snippet, cut) = cut_snippet(&comment.text);
+        Some((
+            item.path.clone(),
+            comment.line_start,
+            comment.line_end,
+            snippet,
+            cut,
+        ))
+    }
+}
+
+/// The tests module of FR-15 (S9): the static associations between a change's tests and
+/// its production code.
+///
+/// **It executes nothing and infers nothing.** No project code, no test runner, no build
+/// tool and no shell command is started, and no test result is read from anywhere: the
+/// one entry point ([`tests::scan_change`]) reads the committed delta and committed
+/// blobs and returns. A static association says nothing about whether a test ran or
+/// passed, and neither does the absence of one; the module states that in every reason
+/// and in every finding it writes ([`tests::ASSOCIATION_NOTE`]).
+///
+/// **What a test file is** ([`tests::is_test_file`]): the repository's own path
+/// classifier calls it a test *and* the source classifier reads its extension. The
+/// classifier's rule is `tests/`, `test/`, `__tests__/`, `spec/` or `specs/` as a
+/// directory component, or a file name carrying `.test.`, `.spec.`, `_test.` or
+/// `_spec.`, so a Rust integration test under `tests/` and a TypeScript `*.test.ts` are
+/// both test files and `tests/fixtures/sample.json` is a fixture. A Rust source file
+/// that carries a `#[cfg(test)]` module is read as a test file too, because its tests
+/// live in it.
+///
+/// **What a declaration is** ([`tests::declarations_of`]): a line of code whose first
+/// token is a declaration keyword whose next identifier is the declared name. TypeScript
+/// and JavaScript read `function`, `class`, `const`, `let`, `var`, `interface`, `type`,
+/// `enum`, `namespace` and `module` (with `export`, `default`, `declare`, `abstract` and
+/// `async` as modifiers), and Rust reads `fn`, `struct`, `enum`, `trait`, `static`,
+/// `type`, `mod` and `union` (with `pub`, `unsafe`, `async`, `default`, `extern` and
+/// `const fn` as modifiers). A line that opens inside a comment, a string or a template
+/// literal is text, never a declaration ([`documentation::code_lines`]).
+///
+/// **What an association is** ([`tests::Association`]): a changed test file of the
+/// change and a changed production file of the change are associated when the test's
+/// committed text names a whole identifier the production file declares, or when the two
+/// sit beside each other by the naming convention `tests::beside` states. Names are
+/// matched as text, so an import, a call, a type reference and a mention in a comment
+/// all count the same; the module never claims which one it saw, and never claims the
+/// test covers the declaration.
+///
+/// **What it deliberately does not associate.** A dynamic import or a module path built
+/// at runtime associates only when some declared name appears literally in the test's
+/// text. Re-exports, generated tests and snapshot data are read as text like anything
+/// else. A test file the head commit carries but this build cannot read as UTF-8 text
+/// may name any declaration, so no gap of either kind is established while one exists —
+/// not a production file no test names, and not a deleted production file a test is
+/// associated with — and a pass is not established either. A production file whose
+/// declarations this build does not read (a
+/// language outside [`rules::Language`], a declaration shape the reader misses, a file
+/// of only statements) produces no gap, and the reason names it. A `#[cfg(all(test, …))]`
+/// attribute and a `#[test]` function in a file without `#[cfg(test)]` are not read as an
+/// inline test module.
+///
+/// **What it reports.** Two gaps can be established mechanically, and only these: a
+/// changed production file whose declarations no changed test file names and which no
+/// changed test sits beside ([`tests::GAP_RULE`]), and a changed test associated with a
+/// production file the change deletes ([`tests::DELETED_RULE`]). Each becomes one
+/// `proposed` finding and is what its check's failure rests on; the check is judged
+/// `passed` only when the module read every changed production file it covers and found
+/// no gap, and never otherwise (D1).
+pub mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use crate::Error;
+    use crate::git::{DeltaChange, read_commit_delta, read_committed_files};
+    use crate::native::ModuleRead;
+    use crate::native::documentation::{code_lines, names};
+    use crate::native::rules::{Language, UncoveredSource, language_name};
+    use crate::paths::{PathKind, TEST_DIRECTORIES, TEST_NAMES, is_source_code, path_kinds};
+
+    /// The version of this module's rule set.
+    ///
+    /// It is the module's own version ([`super::ModuleDefinition::version`]) and covers
+    /// everything that decides a judgement: the test-file rule, the languages and shapes
+    /// its declaration reader accepts, the named and co-located association rules, the
+    /// inline `#[cfg(test)]` rule, what a gap is, and the finding's wording. It moved to
+    /// two when the analyzer shipped: version one is the build that shipped no analyzer
+    /// at all, so a result or a unit recorded under it describes nothing this build
+    /// reads, and D7 makes that `stale` rather than current.
+    pub const RULE_SET_VERSION: u32 = 2;
+
+    /// The classes of file this module reads, declared once for the registry.
+    ///
+    /// A test file is source and a production file is source, so source is the one class
+    /// a judgement depends on: a source file the change moves after the judged commit
+    /// stales the unit and the module ([`ModuleRead`] states the mechanism).
+    pub const READS: &[ModuleRead] = &[ModuleRead::Source];
+
+    /// The statement every reason and every finding makes about what an association is
+    /// worth.
+    ///
+    /// S9 forbids inferring from test source that a test passed; this is the module's own
+    /// words for that boundary, and it is stated beside every association it claims and
+    /// every gap it reports.
+    pub const ASSOCIATION_NOTE: &str = "a static association says nothing about whether a \
+        test ran or passed: this module executes no project code and reads no test result";
+
+    /// The stable identifier the finding a changed production file with no associated
+    /// changed test names.
+    pub const GAP_RULE: &str = "tests/unassociated_production_change";
+
+    /// The stable identifier the finding a changed test associated with a deleted
+    /// production file names.
+    pub const DELETED_RULE: &str = "tests/associated_production_deleted";
+
+    /// How many associations one reason lists.
+    ///
+    /// A change names a few tests and a few production files; thirty-two is what a reader
+    /// follows without losing the thread of the judgement. An association past it is
+    /// counted in the reason instead of named, because the budget bounds what the reason
+    /// states, never what the run established.
+    pub const MAX_ASSOCIATIONS_LISTED: usize = 32;
+
+    /// The declaration keywords a JavaScript or TypeScript line may open with.
+    const SCRIPT_DECLARATIONS: &[&str] = &[
+        "function",
+        "class",
+        "const",
+        "let",
+        "var",
+        "interface",
+        "type",
+        "enum",
+        "namespace",
+        "module",
+    ];
+
+    /// The words that may stand between `export` and a script declaration keyword.
+    const SCRIPT_MODIFIERS: &[&str] = &["default", "declare", "abstract", "async"];
+
+    /// The declaration keywords a Rust line may carry after its modifiers.
+    const RUST_DECLARATIONS: &[&str] = &[
+        "fn", "struct", "enum", "trait", "static", "type", "mod", "union",
+    ];
+
+    /// One name one production file declares, and the line it declares it on.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Declaration {
+        /// The declared name, with a Rust raw-identifier prefix removed.
+        pub name: String,
+        /// Repository-relative path of the declaring file.
+        pub path: String,
+        /// The declaration line, 1-based.
+        pub line_start: usize,
+        /// The declaration's last line. The name is stated on its first line, so this is
+        /// that line.
+        pub line_end: usize,
+    }
+
+    /// How one tested production file and one changed test are associated.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum AssociationRule {
+        /// The test's text names a whole identifier the production file declares.
+        Named,
+        /// The test sits beside the production file by the naming convention
+        /// [`beside`] states, which includes a file that carries its own test module.
+        Beside,
+    }
+
+    impl AssociationRule {
+        /// The stable name a reason and a finding use.
+        pub const fn name(self) -> &'static str {
+            match self {
+                AssociationRule::Named => "named",
+                AssociationRule::Beside => "beside",
+            }
+        }
+    }
+
+    /// One static association between a changed production file and a changed test file.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Association {
+        /// Repository-relative path of the changed production file.
+        pub production: String,
+        /// Repository-relative path of the changed test file.
+        pub test: String,
+        /// Which rule associated the two.
+        pub rule: AssociationRule,
+        /// The declarations the test names, empty for a co-located association.
+        pub names: Vec<String>,
+    }
+
+    impl Association {
+        /// The statement this association makes, in the words the reason uses.
+        pub fn statement(&self) -> String {
+            if self.production == self.test {
+                return format!(
+                    "`{}` carries its own test module, so the changed test is the file itself",
+                    self.production
+                );
+            }
+            match self.rule {
+                AssociationRule::Named => format!(
+                    "`{}` is named by `{}` ({})",
+                    self.production,
+                    self.test,
+                    self.names
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                AssociationRule::Beside => format!(
+                    "`{}` has the changed test file `{}` beside it by the naming convention",
+                    self.production, self.test
+                ),
+            }
+        }
+    }
+
+    /// One changed production file whose declarations no changed test is associated with.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Gap {
+        /// Repository-relative path of the changed production file.
+        pub path: String,
+        /// The declarations the module read in it, in line order.
+        pub declarations: Vec<Declaration>,
+    }
+
+    impl Gap {
+        /// The key the store deduplicates this gap's finding by within one candidate.
+        ///
+        /// It binds the module and the production path, so a rescan at the same commit
+        /// names the same finding and a rescan at a later commit that holds the same gap
+        /// names it too instead of writing a second row. It opens with
+        /// [`super::native_key_prefix`], which is what attributes the finding to this
+        /// module.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}unassociated:{}",
+                super::native_key_prefix(super::ModuleId::Tests),
+                self.path
+            )
+        }
+
+        /// The short title a report shows: the rule and the production path.
+        pub fn title(&self) -> String {
+            format!("{GAP_RULE}: {}", self.path)
+        }
+
+        /// The declaration names the module read, as the finding identifies the gap.
+        pub fn identifier(&self) -> String {
+            self.declarations
+                .iter()
+                .map(|declaration| declaration.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+
+        /// The range of the declarations this gap reports, first to last.
+        pub fn line_range(&self) -> (usize, usize) {
+            match (self.declarations.first(), self.declarations.last()) {
+                (Some(first), Some(last)) => (first.line_start, last.line_end),
+                _ => (1, 1),
+            }
+        }
+
+        /// The stored detail for one gap.
+        ///
+        /// It states what the scan established and nothing more: the production file, the
+        /// declarations it read there, what it searched, and a standing note that an
+        /// absence of an association is not proof the change is wrong (D2, S9).
+        pub fn detail(&self, module_version: u32, searched: &str) -> String {
+            format!(
+                "origin: native\n\
+                 module: tests version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 rule: {GAP_RULE}\n\
+                 path: {}\n\
+                 declarations: {}\n\
+                 searched: {searched}\n\
+                 associated test: none\n\
+                 note: a static association says nothing about whether a test ran or passed; \
+                 no changed test naming any of these declarations is not proof that the \
+                 change is wrong",
+                self.path,
+                self.declarations
+                    .iter()
+                    .map(|declaration| format!(
+                        "{} at {}-{}",
+                        declaration.name, declaration.line_start, declaration.line_end
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+    }
+
+    /// One changed test associated with a production file the change deletes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DeletedAssociation {
+        /// Repository-relative path of the changed test file.
+        pub test: String,
+        /// Repository-relative path of the production file the change deletes.
+        pub path: String,
+        /// Which rule associated the two.
+        pub rule: AssociationRule,
+        /// The base-commit declarations the test names, empty for a co-located
+        /// association.
+        pub names: Vec<String>,
+        /// First line of the association in the base version of the deleted file.
+        pub line_start: usize,
+        /// Last line of the association in the base version of the deleted file.
+        pub line_end: usize,
+    }
+
+    impl DeletedAssociation {
+        /// The key the store deduplicates this association's finding by.
+        pub fn deduplication_key(&self) -> String {
+            format!(
+                "{}deleted:{}:{}",
+                super::native_key_prefix(super::ModuleId::Tests),
+                self.path,
+                self.test
+            )
+        }
+
+        /// The short title a report shows.
+        pub fn title(&self) -> String {
+            format!("{DELETED_RULE}: {} ({})", self.path, self.test)
+        }
+
+        /// The statement this association makes, in the words the reason uses.
+        pub fn statement(&self) -> String {
+            match self.rule {
+                AssociationRule::Named => format!(
+                    "`{}` names {} declared at `{}`, which the change deletes",
+                    self.test,
+                    self.names.join(", "),
+                    self.path
+                ),
+                AssociationRule::Beside => format!(
+                    "`{}` sits beside `{}`, which the change deletes",
+                    self.test, self.path
+                ),
+            }
+        }
+
+        /// The stored detail for one deleted-production association.
+        pub fn detail(&self, module_version: u32) -> String {
+            let declarations = if self.names.is_empty() {
+                "declarations: none named; the association is the naming convention".to_owned()
+            } else {
+                format!("declarations: {}", self.names.join(", "))
+            };
+            format!(
+                "origin: native\n\
+                 module: tests version {module_version}\n\
+                 rule_set: {RULE_SET_VERSION}\n\
+                 rule: {DELETED_RULE}\n\
+                 path: {}\n\
+                 test: {}\n\
+                 association: {}\n\
+                 {declarations}\n\
+                 lines: {}-{} at the base commit, which the head commit no longer carries\n\
+                 note: a static association says nothing about whether a test ran or passed; \
+                 the deletion and the test were read as committed text, and nothing was \
+                 executed",
+                self.path,
+                self.test,
+                self.rule.name(),
+                self.line_start,
+                self.line_end,
+            )
+        }
+    }
+
+    /// What one committed change holds for the tests module.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TestsScan {
+        commit: String,
+        base: String,
+        files: usize,
+        test_files: Vec<String>,
+        test_unreadable: Vec<String>,
+        production_files: Vec<String>,
+        production_readable: Vec<String>,
+        production_unreadable: Vec<String>,
+        uncovered: Vec<UncoveredSource>,
+        undeclared: Vec<String>,
+        deleted_files: Vec<String>,
+        deleted_unreadable: Vec<String>,
+        deleted_uncovered: Vec<UncoveredSource>,
+        other: BTreeMap<String, usize>,
+        associations: Vec<Association>,
+        gaps: Vec<Gap>,
+        deleted: Vec<DeletedAssociation>,
+    }
+
+    impl TestsScan {
+        /// The full object id of the head commit the scan read.
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        /// The full object id of the base commit the change was read against.
+        pub fn base(&self) -> &str {
+            &self.base
+        }
+
+        /// How many files the committed change holds.
+        pub fn files(&self) -> usize {
+            self.files
+        }
+
+        /// The changed test files the scan read, in path order.
+        pub fn test_files(&self) -> &[String] {
+            &self.test_files
+        }
+
+        /// The changed test files the head commit carries no readable text for.
+        pub fn test_unreadable(&self) -> &[String] {
+            &self.test_unreadable
+        }
+
+        /// Every changed production source path the change holds, in path order.
+        pub fn production_files(&self) -> &[String] {
+            &self.production_files
+        }
+
+        /// The changed production files the scan read, in path order.
+        pub fn production_readable(&self) -> &[String] {
+            &self.production_readable
+        }
+
+        /// How many distinct changed paths the scan read.
+        ///
+        /// A path is one file. A Rust source file that carries its own `#[cfg(test)]`
+        /// module is read both as a test file and as production code, and it is counted once
+        /// here; [`Self::test_files`] and [`Self::production_readable`] state the roles that
+        /// one path plays, so their lengths can sum to more than this number and the reason
+        /// says so in words.
+        pub fn files_read(&self) -> usize {
+            self.test_files
+                .iter()
+                .chain(self.production_readable.iter())
+                .collect::<BTreeSet<&String>>()
+                .len()
+        }
+
+        /// How many read paths play both roles: a changed test file and production code.
+        pub fn both_roles(&self) -> usize {
+            self.test_files
+                .iter()
+                .filter(|path| self.production_readable.contains(path))
+                .count()
+        }
+
+        /// The changed production files the head commit carries no readable text for.
+        pub fn production_unreadable(&self) -> &[String] {
+            &self.production_unreadable
+        }
+
+        /// The changed production files in a language this build reads no declarations
+        /// in.
+        pub fn uncovered(&self) -> &[UncoveredSource] {
+            &self.uncovered
+        }
+
+        /// The changed production files the scan read but found no declaration in.
+        pub fn undeclared(&self) -> &[String] {
+            &self.undeclared
+        }
+
+        /// The production source files the change deletes, in path order.
+        pub fn deleted_files(&self) -> &[String] {
+            &self.deleted_files
+        }
+
+        /// The associations the scan established, in production and test path order.
+        pub fn associations(&self) -> &[Association] {
+            &self.associations
+        }
+
+        /// The gaps the scan established, in path order.
+        pub fn gaps(&self) -> &[Gap] {
+            &self.gaps
+        }
+
+        /// The deleted-production associations the scan established.
+        ///
+        /// Empty while any changed test is unreadable: such a test may name a declaration of
+        /// a deleted production file too, so it blocks this gap kind exactly as it blocks an
+        /// absence-based one.
+        pub fn deleted(&self) -> &[DeletedAssociation] {
+            &self.deleted
+        }
+
+        /// Whether the change holds no test file and no production file this build can
+        /// read, so there is nothing to associate.
+        pub fn reads_nothing(&self) -> bool {
+            self.test_files.is_empty() && self.production_readable.is_empty()
+        }
+
+        /// Whether a `passed` judgement rests on a complete read of the change's
+        /// production code.
+        ///
+        /// A pass is a claim that no gap exists, so it needs every changed production file
+        /// the classifier calls source to be read: a file this build cannot read, a
+        /// language it reads no declarations in, a file whose declarations it did not find
+        /// and a changed test it could not read (which may name any declaration) each mean
+        /// the run establishes nothing about gaps. When this is false the run records no
+        /// judgement at all, and [`Self::pass_blocker`] says what stopped it (D1).
+        pub fn pass_establishable(&self) -> bool {
+            !self.production_readable.is_empty()
+                && self.production_unreadable.is_empty()
+                && self.uncovered.is_empty()
+                && self.undeclared.is_empty()
+                && self.test_unreadable.is_empty()
+        }
+
+        /// Why a `passed` judgement is not established by this run.
+        pub fn pass_blocker(&self) -> String {
+            let mut blocked = Vec::new();
+            if self.production_files.is_empty() {
+                blocked.push("the change holds no changed production source file".to_owned());
+            }
+            if !self.test_unreadable.is_empty() {
+                blocked.push(format!(
+                    "{} changed test file(s) carry no readable text at the head commit and may \
+                     name any declaration, so no gap of either kind is established: {}",
+                    self.test_unreadable.len(),
+                    self.test_unreadable.join(", "),
+                ));
+            }
+            if !self.production_unreadable.is_empty() {
+                blocked.push(format!(
+                    "{} changed production file(s) carry no readable text at the head commit: {}",
+                    self.production_unreadable.len(),
+                    self.production_unreadable.join(", "),
+                ));
+            }
+            if !self.uncovered.is_empty() {
+                blocked.push(format!(
+                    "{} changed production file(s) are in a language this build reads no \
+                     declarations in: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !self.undeclared.is_empty() {
+                blocked.push(format!(
+                    "{} changed production file(s) declare nothing this build reads: {}",
+                    self.undeclared.len(),
+                    self.undeclared.join(", "),
+                ));
+            }
+            blocked.join("; ")
+        }
+
+        /// The statement one gap's finding makes about what the scan searched.
+        pub fn searched_statement(&self, production: &str) -> String {
+            let tests = if self.test_files.is_empty() {
+                "no changed test file".to_owned()
+            } else {
+                format!(
+                    "{} changed test file(s) ({})",
+                    self.test_files.len(),
+                    self.test_files.join(", "),
+                )
+            };
+            format!(
+                "{tests} of the change at the head commit for each declaration name, and a \
+                 test file beside `{production}` by the naming convention this module reads: \
+                 a marker name (`*.test.*`, `*.spec.*`, `*_test.*`, `*_spec.*`) in the same \
+                 directory, a test directory removed, or `src/` in place of a `tests/` \
+                 directory"
+            )
+        }
+
+        /// The reason a completed run states: what it read, each association, each gap and
+        /// each shape it could not read.
+        pub fn summary(&self, new_findings: usize) -> String {
+            let mut summary = format!(
+                "read {} changed file(s) of a change holding {} file(s): {} in a test role, {} \
+                 in a production role, {} of them in both; {} association(s), {} gap finding(s) \
+                 ({new_findings} new), {} deleted-production association(s); {ASSOCIATION_NOTE}",
+                self.files_read(),
+                self.files,
+                self.test_files.len(),
+                self.production_readable.len(),
+                self.both_roles(),
+                self.associations.len(),
+                self.gaps.len(),
+                self.deleted.len(),
+            );
+            for association in self.associations.iter().take(MAX_ASSOCIATIONS_LISTED) {
+                summary.push_str("; ");
+                summary.push_str(&association.statement());
+            }
+            if self.associations.len() > MAX_ASSOCIATIONS_LISTED {
+                summary.push_str(&format!(
+                    "; {} further association(s) left unlisted after the \
+                     {MAX_ASSOCIATIONS_LISTED}-association budget",
+                    self.associations.len() - MAX_ASSOCIATIONS_LISTED,
+                ));
+            }
+            for gap in &self.gaps {
+                summary.push_str("; ");
+                summary.push_str(&format!(
+                    "`{}` has no changed test that names any declaration it declares ({})",
+                    gap.path,
+                    gap.identifier(),
+                ));
+            }
+            for deleted in &self.deleted {
+                summary.push_str("; ");
+                summary.push_str(&deleted.statement());
+            }
+            if !self.test_unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed test file(s) carry no readable text at the head commit: {}",
+                    self.test_unreadable.len(),
+                    self.test_unreadable.join(", "),
+                ));
+            }
+            if !self.production_unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed production file(s) carry no readable text at the head \
+                     commit: {}",
+                    self.production_unreadable.len(),
+                    self.production_unreadable.join(", "),
+                ));
+            }
+            if !self.uncovered.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed production file(s) are in a language this build reads no \
+                     declarations in: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !self.undeclared.is_empty() {
+                summary.push_str(&format!(
+                    "; {} changed production file(s) declare nothing this build reads: {}",
+                    self.undeclared.len(),
+                    self.undeclared.join(", "),
+                ));
+            }
+            if !self.deleted_files.is_empty() {
+                summary.push_str(&format!(
+                    "; the change deletes {} production source file(s): {}",
+                    self.deleted_files.len(),
+                    self.deleted_files.join(", "),
+                ));
+            }
+            if !self.deleted_unreadable.is_empty() {
+                summary.push_str(&format!(
+                    "; {} production file(s) the change deletes carry no readable text at the \
+                     base commit: {}",
+                    self.deleted_unreadable.len(),
+                    self.deleted_unreadable.join(", "),
+                ));
+            }
+            if !self.deleted_uncovered.is_empty() {
+                summary.push_str(&format!(
+                    "; {} production file(s) the change deletes are in a language this build \
+                     reads no declarations in: {}",
+                    self.deleted_uncovered.len(),
+                    self.deleted_uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            summary
+        }
+
+        /// The reason an `unsupported` run states: why the change holds nothing this
+        /// module can associate, the classes it reads, and what the change did hold.
+        pub fn unsupported_reason(&self) -> String {
+            let classes = "the classes it reads are source: a changed test file by the path \
+                 convention (`tests/`, `test/`, `__tests__/`, `spec/` or `specs/` as a \
+                 directory component, or a `*.test.*`, `*.spec.*`, `*_test.*` or `*_spec.*` \
+                 name over a source file) and every other source file as production code";
+            let mut gaps = Vec::new();
+            if !self.test_unreadable.is_empty() {
+                gaps.push(format!(
+                    "{} changed test file(s) carry no readable text at the head commit: {}",
+                    self.test_unreadable.len(),
+                    self.test_unreadable.join(", "),
+                ));
+            }
+            if !self.production_unreadable.is_empty() {
+                gaps.push(format!(
+                    "{} changed production file(s) carry no readable text at the head commit: {}",
+                    self.production_unreadable.len(),
+                    self.production_unreadable.join(", "),
+                ));
+            }
+            if !self.uncovered.is_empty() {
+                gaps.push(format!(
+                    "{} changed production file(s) are in a language this build reads no \
+                     declarations in: {}",
+                    self.uncovered.len(),
+                    self.uncovered
+                        .iter()
+                        .map(|file| format!("`{}` ({})", file.path, file.language))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !self.deleted_files.is_empty() {
+                gaps.push(format!(
+                    "the change deletes {} production source file(s) at the head commit ({}), \
+                     and a deleted production file is associated only with a changed test",
+                    self.deleted_files.len(),
+                    self.deleted_files.join(", "),
+                ));
+            }
+            let other = if self.other.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; the change's other changed files are {}",
+                    self.other
+                        .iter()
+                        .map(|(kind, count)| format!("{kind} {count}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            };
+            if gaps.is_empty() {
+                format!(
+                    "the change holds no changed test file and no changed production source \
+                     file: {classes}{other}; {ASSOCIATION_NOTE}"
+                )
+            } else {
+                format!(
+                    "the change holds nothing this module can associate: {}; {classes}{other}; \
+                     {ASSOCIATION_NOTE}",
+                    gaps.join("; "),
+                )
+            }
+        }
+    }
+
+    /// Whether `path` is a test file by the repository's own conventions.
+    ///
+    /// The rule is two classifiers agreeing: [`path_kinds`] calls the path a test (a
+    /// `tests/`, `test/`, `__tests__/`, `spec/` or `specs/` directory component, or a name
+    /// carrying `.test.`, `.spec.`, `_test.` or `_spec.`) and [`is_source_code`] reads its
+    /// extension as source. A fixture under `tests/fixtures/` and a document named
+    /// `guide.test.md` are therefore not tests, and a Rust integration test file under
+    /// `tests/` is.
+    pub fn is_test_file(path: &str) -> bool {
+        is_source_code(path) && path_kinds(path).contains(&PathKind::Test)
+    }
+
+    /// The declarations `text` makes in `path`, in line order.
+    ///
+    /// Only a line that begins in code is read ([`code_lines`] states what that means), so
+    /// a declaration shape inside a comment, a string or a template literal is text. What
+    /// counts as a declaration is the module's own rule, stated in [`super::tests`].
+    pub fn declarations_of(path: &str, language: Language, text: &str) -> Vec<Declaration> {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let code = code_lines(&lines, language);
+        let mut declarations = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if !code[index] {
+                continue;
+            }
+            let Some(name) = declared_name(line, language) else {
+                continue;
+            };
+            let number = index + 1;
+            declarations.push(Declaration {
+                name,
+                path: path.to_owned(),
+                line_start: number,
+                line_end: number,
+            });
+        }
+        declarations
+    }
+
+    /// Whether `test` sits beside `production` by the naming convention the module reads.
+    ///
+    /// The convention is four shapes, all stated in the module's documentation:
+    ///
+    /// - the same file, which is how a file that carries its own test module is beside
+    ///   itself;
+    /// - a marker name in the same directory: `render.test.ts`, `render.spec.ts`,
+    ///   `render_test.rs` and `render_spec.ts` are beside `render.ts` and `render.rs`;
+    /// - a test directory removed: `src/__tests__/render.ts` is beside `src/render.ts`;
+    /// - `src/` in place of a test directory: `crates/x/tests/render.rs` is beside
+    ///   `crates/x/src/render.rs`.
+    ///
+    /// Nothing else associates two paths, so a test with no convention relating it to the
+    /// file is associated only when it names a declaration.
+    pub fn beside(production: &str, test: &str) -> bool {
+        if production == test {
+            return true;
+        }
+        beside_candidates(test)
+            .iter()
+            .any(|candidate| candidate == production)
+    }
+
+    /// The production paths one test path can sit beside, by [`beside`]'s convention.
+    fn beside_candidates(test: &str) -> Vec<String> {
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        push_candidate(&mut candidates, test);
+        let segments: Vec<&str> = test.split('/').collect();
+        let lowered: Vec<String> = segments
+            .iter()
+            .map(|segment| segment.to_ascii_lowercase())
+            .collect();
+        if let Some(index) = lowered
+            .iter()
+            .position(|segment| TEST_DIRECTORIES.contains(&segment.as_str()))
+        {
+            let mut rest: Vec<&str> = segments.clone();
+            rest.remove(index);
+            push_candidate(&mut candidates, &rest.join("/"));
+            // A test directory mirrors a source root, so the file is also beside its
+            // `src/` counterpart at the directory the test directory was removed from.
+            let mut mirrored = rest;
+            mirrored.insert(index.min(mirrored.len()), "src");
+            push_candidate(&mut candidates, &mirrored.join("/"));
+        }
+        candidates.remove(test);
+        candidates.into_iter().collect()
+    }
+
+    /// Add one path to `candidates`, with the test marker removed when it carries one.
+    fn push_candidate(candidates: &mut BTreeSet<String>, path: &str) {
+        candidates.insert(path.to_owned());
+        if let Some(stripped) = strip_test_marker(path) {
+            candidates.insert(stripped);
+        }
+    }
+
+    /// The path with one test marker removed from its file name, or `None` when it carries
+    /// none.
+    fn strip_test_marker(path: &str) -> Option<String> {
+        let (directory, name) = match path.rsplit_once('/') {
+            Some((directory, name)) => (Some(directory), name),
+            None => (None, path),
+        };
+        for marker in TEST_NAMES {
+            let Some((stem, rest)) = name.split_once(marker) else {
+                continue;
+            };
+            if stem.is_empty() || rest.is_empty() {
+                continue;
+            }
+            let replaced = format!("{stem}.{rest}");
+            return Some(match directory {
+                Some(directory) => format!("{directory}/{replaced}"),
+                None => replaced,
+            });
+        }
+        None
+    }
+
+    /// Whether a Rust file carries a `#[cfg(test)]` module.
+    ///
+    /// Only the attribute exactly spelled `#[cfg(test)]` is read, on a line that begins in
+    /// code: `#[cfg(all(test, feature = "x"))]`, `#[cfg(test)]` inside a comment and a file
+    /// whose tests carry only `#[test]` are not read as one.
+    fn carries_inline_tests(text: &str) -> bool {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let code = code_lines(&lines, Language::Rust);
+        lines
+            .iter()
+            .enumerate()
+            .any(|(index, line)| code[index] && line.trim_start().starts_with("#[cfg(test)]"))
+    }
+
+    /// The name one line declares, or `None` when it declares none.
+    fn declared_name(line: &str, language: Language) -> Option<String> {
+        match language {
+            Language::TypeScript | Language::JavaScript => script_name(line),
+            Language::Rust => rust_name(line),
+        }
+    }
+
+    /// The name a JavaScript or TypeScript declaration line states.
+    fn script_name(line: &str) -> Option<String> {
+        let mut tokens = line.split_whitespace();
+        let mut token = tokens.next()?;
+        if token == "export" {
+            token = tokens.next()?;
+        }
+        while SCRIPT_MODIFIERS.contains(&token) {
+            token = tokens.next()?;
+        }
+        // `function*` declares a generator, and the star is not part of the keyword.
+        if !SCRIPT_DECLARATIONS.contains(&token.trim_end_matches('*')) {
+            return None;
+        }
+        let name = identifier(tokens.next()?);
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The name a Rust declaration line states.
+    ///
+    /// `pub` is a modifier, so `pub fn add` and `fn add` both declare `add`; `pub(crate)`,
+    /// `pub(super)` and `pub(in ...)` do not begin `pub ` and are therefore not read, and
+    /// `impl`, `use` and `macro_rules!` declare no name this rule reads.
+    fn rust_name(line: &str) -> Option<String> {
+        let mut tokens = line.split_whitespace();
+        let mut token = tokens.next()?;
+        loop {
+            match token {
+                "pub" | "unsafe" | "async" | "default" => token = tokens.next()?,
+                "extern" => {
+                    token = tokens.next()?;
+                    // An ABI string sits between `extern` and `fn`.
+                    if token.starts_with('"') {
+                        token = tokens.next()?;
+                    }
+                }
+                "const" => {
+                    let next = tokens.next()?;
+                    let name = if next == "fn" {
+                        identifier(tokens.next()?)
+                    } else {
+                        identifier(next)
+                    };
+                    return (!name.is_empty()).then_some(name);
+                }
+                _ if RUST_DECLARATIONS.contains(&token) => {
+                    let name = identifier(tokens.next()?);
+                    return (!name.is_empty()).then_some(name);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The identifier one token begins, with a Rust raw-identifier prefix removed.
+    fn identifier(token: &str) -> String {
+        let token = token.strip_prefix("r#").unwrap_or(token);
+        token
+            .chars()
+            .take_while(|character| character.is_alphanumeric() || matches!(character, '_' | '$'))
+            .collect()
+    }
+
+    /// The path kinds one changed file the module does not read shows, for the reason an
+    /// `unsupported` run states.
+    fn kind_names(path: &str) -> String {
+        let kinds: Vec<&str> = path_kinds(path).iter().map(|kind| kind.name()).collect();
+        if kinds.is_empty() {
+            "unclassified".to_owned()
+        } else {
+            kinds.join("+")
+        }
+    }
+
+    /// Read the changed tests and changed production files of one committed change, and
+    /// associate them statically, at the pinned commit.
+    ///
+    /// The change is the committed delta of `base..head` -- never worktree state -- and
+    /// the text comes from [`read_committed_files`], the committed-tree reader. Nothing is
+    /// executed and no test result is read (S9, D6): a file the head commit does not carry
+    /// as UTF-8 text is named rather than failed on (D4), and a Git failure is the one real
+    /// error.
+    pub fn scan_change(repo: &Path, base: &str, head: &str) -> Result<TestsScan, Error> {
+        let delta = read_commit_delta(repo, base, head)?;
+        let mut test_paths: Vec<String> = Vec::new();
+        let mut production_paths: Vec<String> = Vec::new();
+        let mut deleted_production: Vec<String> = Vec::new();
+        let mut other: BTreeMap<String, usize> = BTreeMap::new();
+        for file in delta.files() {
+            let path = file.path();
+            if matches!(file.change(), DeltaChange::Deleted) {
+                if is_source_code(path) && !is_test_file(path) {
+                    deleted_production.push(path.to_owned());
+                }
+                continue;
+            }
+            if is_test_file(path) {
+                test_paths.push(path.to_owned());
+            } else if is_source_code(path) {
+                production_paths.push(path.to_owned());
+            } else {
+                *other.entry(kind_names(path)).or_insert(0) += 1;
+            }
+        }
+        let mut reading: Vec<String> = test_paths
+            .iter()
+            .chain(production_paths.iter())
+            .cloned()
+            .collect();
+        reading.sort();
+        reading.dedup();
+        let committed = read_committed_files(repo, delta.head(), &reading)?;
+        let deleted_base = if deleted_production.is_empty() {
+            None
+        } else {
+            Some(read_committed_files(
+                repo,
+                delta.base(),
+                &deleted_production,
+            )?)
+        };
+
+        let mut test_files = Vec::new();
+        let mut test_unreadable = Vec::new();
+        for path in test_paths {
+            if committed.files().contains_key(&path) {
+                test_files.push(path);
+            } else {
+                test_unreadable.push(path);
+            }
+        }
+        let mut production_readable = Vec::new();
+        let mut production_unreadable = Vec::new();
+        let mut uncovered = Vec::new();
+        let mut undeclared = Vec::new();
+        let mut declarations: BTreeMap<String, Vec<Declaration>> = BTreeMap::new();
+        for path in &production_paths {
+            let Some(text) = committed.files().get(path) else {
+                production_unreadable.push(path.clone());
+                continue;
+            };
+            let Some(language) = Language::of_path(path) else {
+                uncovered.push(UncoveredSource {
+                    path: path.clone(),
+                    language: language_name(path).to_owned(),
+                });
+                continue;
+            };
+            production_readable.push(path.clone());
+            let found = declarations_of(path, language, text);
+            if found.is_empty() {
+                undeclared.push(path.clone());
+            } else {
+                declarations.insert(path.clone(), found);
+            }
+            // A Rust file that carries its own test module holds its tests in itself, so
+            // it is read as a test file too.
+            if language == Language::Rust && carries_inline_tests(text) {
+                test_files.push(path.clone());
+            }
+        }
+        test_files.sort();
+        test_files.dedup();
+
+        let mut associations = Vec::new();
+        for production in &production_readable {
+            let Some(found) = declarations.get(production) else {
+                continue;
+            };
+            for test in &test_files {
+                let named: Vec<String> = if production == test {
+                    Vec::new()
+                } else {
+                    match committed.files().get(test) {
+                        Some(text) => found
+                            .iter()
+                            .filter(|declaration| names(text, &declaration.name))
+                            .map(|declaration| declaration.name.clone())
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                };
+                let beside = beside(production, test);
+                if named.is_empty() && !beside {
+                    continue;
+                }
+                associations.push(Association {
+                    production: production.clone(),
+                    test: test.clone(),
+                    rule: if named.is_empty() {
+                        AssociationRule::Beside
+                    } else {
+                        AssociationRule::Named
+                    },
+                    names: named,
+                });
+            }
+        }
+        associations.sort_by(|left, right| {
+            left.production
+                .cmp(&right.production)
+                .then(left.test.cmp(&right.test))
+        });
+
+        let mut gaps = Vec::new();
+        if test_unreadable.is_empty() {
+            for production in &production_readable {
+                let Some(found) = declarations.get(production) else {
+                    continue;
+                };
+                if associations
+                    .iter()
+                    .any(|association| association.production == *production)
+                {
+                    continue;
+                }
+                gaps.push(Gap {
+                    path: production.clone(),
+                    declarations: found.clone(),
+                });
+            }
+        }
+        gaps.sort_by(|left, right| left.path.cmp(&right.path));
+
+        let mut deleted = Vec::new();
+        let mut deleted_unreadable = Vec::new();
+        let mut deleted_uncovered = Vec::new();
+        if let Some(base_texts) = &deleted_base {
+            for path in &deleted_production {
+                let Some(text) = base_texts.files().get(path) else {
+                    deleted_unreadable.push(path.clone());
+                    continue;
+                };
+                let Some(language) = Language::of_path(path) else {
+                    deleted_uncovered.push(UncoveredSource {
+                        path: path.clone(),
+                        language: language_name(path).to_owned(),
+                    });
+                    continue;
+                };
+                let found = declarations_of(path, language, text);
+                // A changed test this build cannot read may name a declaration of a deleted
+                // production file, so no association with one is established either (S9).
+                if !test_unreadable.is_empty() {
+                    continue;
+                }
+                for test in &test_files {
+                    let Some(test_text) = committed.files().get(test) else {
+                        continue;
+                    };
+                    let named: Vec<String> = found
+                        .iter()
+                        .filter(|declaration| names(test_text, &declaration.name))
+                        .map(|declaration| declaration.name.clone())
+                        .collect();
+                    let beside = beside(path, test);
+                    if named.is_empty() && !beside {
+                        continue;
+                    }
+                    let named_declarations: Vec<&Declaration> = found
+                        .iter()
+                        .filter(|declaration| named.contains(&declaration.name))
+                        .collect();
+                    let (line_start, line_end) =
+                        match (named_declarations.first(), named_declarations.last()) {
+                            (Some(first), Some(last)) => (first.line_start, last.line_end),
+                            _ => (1, text.lines().count().max(1)),
+                        };
+                    deleted.push(DeletedAssociation {
+                        test: test.clone(),
+                        path: path.clone(),
+                        rule: if named.is_empty() {
+                            AssociationRule::Beside
+                        } else {
+                            AssociationRule::Named
+                        },
+                        names: named,
+                        line_start,
+                        line_end,
+                    });
+                }
+            }
+        }
+        deleted.sort_by(|left, right| left.path.cmp(&right.path).then(left.test.cmp(&right.test)));
+        production_paths.sort();
+
+        Ok(TestsScan {
+            commit: delta.head().to_owned(),
+            base: delta.base().to_owned(),
+            files: delta.files().len(),
+            test_files,
+            test_unreadable,
+            production_files: production_paths,
+            production_readable,
+            production_unreadable,
+            uncovered,
+            undeclared,
+            deleted_files: deleted_production.clone(),
+            deleted_unreadable,
+            deleted_uncovered,
+            other,
+            associations,
+            gaps,
+            deleted,
+        })
     }
 }
