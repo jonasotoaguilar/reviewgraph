@@ -321,8 +321,14 @@ pub fn read_commit_delta(repo: &Path, base: &str, head: &str) -> Result<CommitDe
 }
 
 /// The commit `rev` names, or the reason it names no commit.
+///
+/// A revision can only be unresolved inside a repository this build can open, so the
+/// repository is asked for first. `git rev-parse --git-dir` failing means there is no
+/// repository to resolve anything in — a Git failure, with the command and the standard error
+/// Git reported — and it is never reported as "that reference does not exist". The two send a
+/// caller to different places: one to `--repo`, the other to a typo in a commit id.
 pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
-    let commit = git_text(
+    match git_text(
         repo,
         &[
             "rev-parse",
@@ -330,11 +336,19 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, Error> {
             "--end-of-options",
             &format!("{rev}^{{commit}}"),
         ],
-    )
-    .map_err(|_| Error::RevisionNotCommit {
-        rev: rev.to_owned(),
-    })?;
-    Ok(commit.trim().to_owned())
+    ) {
+        Ok(commit) => Ok(commit.trim().to_owned()),
+        // A failed resolve is only an unresolved reference inside a repository this build can
+        // open, so the repository is asked for on the failure path and not on every call: the
+        // question costs one Git invocation and only a caller who is already failing pays it.
+        Err(Error::Git { .. }) => {
+            git_text(repo, &["rev-parse", "--git-dir"])?;
+            Err(Error::RevisionNotCommit {
+                rev: rev.to_owned(),
+            })
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Whether this Git reads `--attr-source`, which pins attribute lookup to a committed

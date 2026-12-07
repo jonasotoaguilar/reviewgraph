@@ -30,8 +30,9 @@ Five deliveries.
 - The readers the inventory reuses are shipped: the committed-tree listing and blob readers
   (`list_committed_files`, `read_committed_files`), the one path classifier (`paths::path_kinds`,
   `paths::is_source_code`), the rules module's language and rule catalog (`rules::Language`,
-  `rules::RULES`), the code-only line reader the documentation and tests modules share
-  (`documentation::code_lines`, `tests::declarations_of`), and the per-check version digest the
+  `rules::RULES`), the code-only reader the documentation and tests modules share and this cut's
+  shape table reuses for masked code text (`documentation::code_lines`,
+  `documentation::code_text`, `tests::declarations_of`), and the per-check version digest the
   catalog already keys coverage by (`CheckRecord::version`).
 
 ## Specs
@@ -111,7 +112,8 @@ Five deliveries.
   in-scope check was attempted inside a budget (S17), which is the scan run's claim and not a
   structural read's, and `reviewed_changes` describes an inventory built from a reviewed delta,
   which this deliverable does not read. A test asserts a pass that read one subsystem never
-  records `full_scan` and never records `repository_mapping`.
+  records `full_scan` and never records `repository_mapping`. The whole tree is reachable only by
+  omitting `--scope` (D12): no spelling of a scope is read as "no scope".
 - D2 — The inventory reuses the shipped classifiers and the shipped rule catalog and invents no
   second one (S3). Source classification is `paths::is_source_code` plus `rules::Language::of_path`;
   a sink is a match of `rules::RULES`, so its check is the rule's own check and the catalog is the
@@ -120,7 +122,11 @@ Five deliveries.
   The one new catalog is the entry-point, boundary and control shape table, because no shipped
   catalog knows those shapes; each shape is a set of literal fragments on one line, and a match
   establishes that the line carries those fragments — never that the route is reachable, the
-  boundary is crossed or the control applies.
+  boundary is crossed or the control applies. That table is matched in the line's **code text**
+  only (D13): a route-shaped line in a comment or inside a string literal is text, and code beside
+  a string on the same line is still code. The sink lane keeps the rules module's own matching of
+  a line of committed text, so the map can never disagree with the module that mints the finding
+  about whether a sink shape is there.
 - D3 — Applicability is derived from the catalog, not restated (S7). A lane's applicable checks are
   the security-lens checks whose own `invalidation` declarations name the scope that lane is about:
   `entrypoints` for entry points and trust boundaries, `policy and guard definitions` for access
@@ -164,40 +170,59 @@ Five deliveries.
   from the applicable rows and shown with its rationale, and a unit whose every row is
   `not_applicable` is excluded scope, not a passed unit (S10). Badges and counts are reported
   independently of the displayed label, so a node with a finding and stale checks shows both.
-- D7 — "Covers" is a read, not an invalidation scope, and never a file-wide guess (S7, S10). Two
-  statements, and only these:
+- D7 — "Covers" is a read, not an invalidation scope, and never a file-wide guess (S7, S10).
+  Three statements, and only these:
   1. A judgement covers the unit whose own symbol identity `{path}#{name}` it recorded. A unit's
      symbol identity is established only when the unit's own line is a declaration line, read
      through `tests::declarations_of`; containment is not parsed.
-  2. A judgement of a check a native module owns covers every unit of a file in which it recorded a
+  2. A judgement whose evidence cites the unit's own path at the judged commit covers it. The
+     `<sha>:<path>` citation is contact with that file made by the judgement itself, and the store
+     records it exactly; a citation of one path covers no other path.
+  3. A judgement of a check a native module owns covers every unit of a file in which it recorded a
      changed definition — the module read that file's whole text, so its judgement is about all of
      it. The rules module, for example, matches every line of the changed file it scanned.
   A recorded path kind — `configuration`, `data`, `source` — is **not** read as coverage. The store
   records a kind dependency to say what *invalidates* a judgement, not which files it read, and
   reading it as read-scope would report every configuration file as assessed because one judgement
   declared the configuration class. That is exactly the "100% of a known subset" error S2 forbids, so
-  this cut under-claims: a configuration or data unit carries no symbol and therefore reads
-  `unverified`, with the row's note naming the recorded scopes and the unit's kinds, until some
-  judgement names its path. A finding is attached to a unit when a native `rules` finding's
-  deduplication key names the unit's exact path and an overlapping line range, or when a finding's
-  recorded symbol scope equals the unit's own declaration identity. A finding that attaches to no
-  discovered unit is reported as unattached, never spread across a file.
+  this cut under-claims: a configuration or data unit reads `unverified` unless a judgement cites
+  its path (statement 2) or a module recorded a change in it (statement 3), and the row's note names
+  the scopes the judgement did record together with the unit's kinds. An earlier cut had only
+  statements 1 and 3, so a path-exact citation read `unverified`; that is fixed here and both halves
+  are pinned by a test — the kind-only judgement still reads `unverified`, the exact-path one reads
+  `verified`, and a citation of one path leaves its neighbour unverified.
+  A finding is attached to a unit when a native `rules` finding's deduplication key names the unit's
+  exact path and an overlapping line range, or when a finding's recorded symbol scope equals the
+  unit's own declaration identity. The key is read **structurally**: its rule half must be one of
+  the catalog's own identifiers and the path half is everything between that and the last
+  `:<start>-<end>`, so a path carrying `:` or `#` survives (`prefix:src/leaf#.ts` is that file and
+  not `src/leaf#.ts`), and a key naming no catalog rule attaches to nothing. When the candidate's
+  pinned head is not the inventory's ref the rows cover nothing, and nothing attaches either: an
+  attachment is the same evidence claim the row refused, so one rule decides both. A finding that
+  attaches to no discovered unit is reported as unattached, never spread across a file.
 - D8 — Evaluated and clean-current are separate counts over the same denominator (S10). The
   denominator is the discovered in-scope units: units with at least one applicable row, after
   `not_applicable` rows are removed. A unit is evaluated when a judgement covers it and is current
-  with any outcome, or when an attached finding's verification is `static_verified` or
-  `runtime_confirmed`; it is clean-current only when every applicable row is current and `passed`
-  and no unresolved finding is attached. A proposed finding is unresolved and blocks clean; a
-  static-verified finding counts as evaluated and is explicitly not clean.
+  with **any** outcome — `passed`, `failed` and `inconclusive` all count, because a judgement that
+  could not decide is still a judgement that was made — or when an attached finding's verification
+  is `static_verified` or `runtime_confirmed`; it is clean-current only when every applicable row is
+  current and `passed` and no unresolved finding is attached. An `inconclusive` row keeps the
+  `unverified` label FR-24 gives it and is counted separately as `inconclusive_checks`, so the
+  report shows the gap and the evaluation it came from. A proposed finding is unresolved and blocks
+  clean; a static-verified finding counts as evaluated and is explicitly not clean.
 - D9 — The command is `reviewgraph surface --ref <REV> [--candidate <ID>] [--scope <PATH>]
   [--json]`. `--ref` defaults to `HEAD`; the inventory is a read of one committed tree, so the ref
   is the primary input. `--candidate` names the candidate whose stored coverage and findings are
   projected; without it the inventory is printed with every row `unverified` and the report says so,
   because an inventory of a bare tree has no judgements behind it. A `--candidate` whose pinned head
   is not the ref's commit does not refuse: its judgements are reported as not covering the ref, with
-  both commits named, which is the honest statement about evidence of another tree. Exit codes:
-  `0` for a printed report, `2` for a reference that does not resolve or a candidate that does not
-  exist, `5` for a Git or store failure.
+  both commits named, and nothing attaches (D7). Exit codes: `0` for a printed report; `2` for a
+  reference that does not resolve inside a repository this build could open, for a scope that is
+  not a usable scope or selects no committed file (D12), and for a candidate that does not exist;
+  `5` for a Git or store failure, a directory that is not a repository included. A candidate that
+  cannot exist is refused **before** the store is opened, from the path the store would occupy, so
+  a failing read never creates a database: `Database::open` creates and migrates, and a read must
+  not leave a new file behind.
 - D10 — Bounded reads are stated, never silent (S6, S10). The pass selects source files of the
   three languages the rule set reads and reads their committed text up to a documented file budget;
   the paths it leaves unread, the languages it does not read and the files it cannot decode are
@@ -208,6 +233,29 @@ Five deliveries.
   because no manifest in this project declares subsystems and a mechanical rule that a reader can
   reproduce beats a guess. Grouping is presentation only: it never changes a unit's identity, its
   evidence fingerprint or its coverage.
+
+- D12 — A `--scope` narrows a read and never widens one. It is a plain repository-relative path by
+  the store's own plain-path rule (not absolute, no `.` or `..` segment, no empty segment, no NUL),
+  read as written apart from surrounding whitespace and one trailing `/`, which name the same path.
+  An empty scope and an absolute scope are refused as invalid usage rather than read as "no scope":
+  `--scope ''` and `--scope /` used to select the whole tree silently and report it as
+  `repository_mapping`, which is a provenance claim the caller never made. A scope that matches no
+  committed file is **refused** as well, naming the scope and the commit: an empty selection
+  reported as an inventory would be indistinguishable from a tree that holds nothing. The whole
+  tree is the absence of `--scope`, which is the one case that may legitimately reach
+  `repository_mapping`. A lane emptied by a scoped pass states the scope it read and says nothing
+  about the repository (D2's lane reason), so the lane level cannot claim more than the read either.
+- D13 — Code-only reading, for the shape table, means the line's **code text**: comments and the
+  contents of string and template literals are masked, and the code around them stays where it was.
+  One walk of the module's existing state machine produces both the per-line code boolean the
+  documentation and tests modules use and this masked text, so the two readings cannot disagree, and
+  the machine's stated limits (regular-expression literals, `${ … }` expressions, a Rust character
+  literal holding a quote) carry over. A route, middleware or control shape in a comment or inside a
+  string literal is therefore text, and a shape split by a delimiter (`app./**/get(`) is read as
+  "unread rather than a whole grammar" — it is not matched. The sink lane is the one exception, and
+  it is deliberate: it keeps the rules module's own matching of a line of committed text, gated to
+  lines that begin in code, because the map must not disagree with the module that mints the
+  finding.
 
 ## Tasks
 
@@ -256,12 +304,46 @@ Five deliveries.
   hash matched); the order deviation is stated in the handoff rather than hidden. GREEN: 7 CLI tests,
   the workspace at 825 passing (818 on the base plus seven), clippy exit 0 with no new warning and
   `cargo fmt --check` clean.
+- T1 round 1 — the independent verification found nine defects, each fixed with its test written
+  first and its RED observed against the previous build (nine new tests, one per defect):
+  1. A scope that selected everything lied about provenance: `--scope ''` and `--scope /` returned
+     the whole tree as `repository_mapping`, exit 0. A scope is now validated (D12): empty and
+     absolute scopes are refused as invalid usage, a scope selecting no committed file is refused
+     naming the scope and the commit, and only the absence of `--scope` can reach
+     `repository_mapping`.
+  2. A limited pass claimed it read everything: a scoped run's empty-lane reasons borrowed the
+     repository-wide wording. The reason now names the scope and says the statement is about what
+     the scope holds (D2, D12).
+  3. Finding attachment mis-parsed a key: a finding for `prefix:src/leaf#.ts` attached to a unit at
+     `src/leaf#.ts`, because the key was split from the right. The parse is now structural — the
+     rule half must be a catalog identifier — and both a `:` and a `#` in a path are pinned by
+     tests, with an unknown rule id attaching to nothing (D7).
+  4. Entry-point shapes matched inside comments and string literals. The shape table is now matched
+     in the line's code text, from the same state-machine walk the documentation and tests modules
+     use, so a route in a comment or a string is text while code beside a string is still code
+     (D13). The sink lane deliberately keeps the rules module's own matching (D13).
+  5. A current `inconclusive` judgement was not counted evaluated, contradicting D8. It now counts
+     as evaluated, is never clean, keeps the `unverified` label and is counted as
+     `inconclusive_checks`.
+  6. D7's under-claim hid a real judgement: a judgement citing `<commit>:<path>` was stripped. A
+     path-exact citation now covers its unit (D7); the kind-only under-claim is kept, and a test
+     pins both halves and that a citation of one path leaves its neighbour unverified.
+  7. A non-repository was reported as an unresolved ref: `resolve_commit` masked every Git failure.
+     It now asks for the repository first, so "no repository here" is a Git failure and exits 5
+     while an unresolved reference inside a repository stays invalid usage (D9).
+  8. The store was created before the command could refuse: `surface --candidate <missing>` left a
+     new database behind. The candidate is refused from the store path before the open, and a test
+     asserts no store file exists afterwards (D9).
+  9. Findings attached on a mismatched ref: with `--ref` other than the candidate's pinned head the
+     rows were blocked but a finding still attached. Attachment is now gated on the same ref, so one
+     rule decides both (D7).
 
 ## Verification
 
-- Focused: `cargo test --test surface` — 7 passed, 0 failed (one test per rule (a) to (g)).
-- Workspace: `cargo test --workspace --no-fail-fast` — 825 passed, 0 failed (818 on the base plus
-  the seven); the known daemon flake did not fire.
+- Focused: `cargo test --test surface` — 16 passed, 0 failed: one test per rule (a) to (g) and one
+  per defect of round 1, each with its RED observed against the build before its fix.
+- Workspace: `cargo test --workspace --no-fail-fast` — 834 passed, 0 failed (818 on the base, seven
+  for T1 and nine for round 1); the known daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
   `Database::findings` and the projection, `reviewgraph surface`). No existing command, option,

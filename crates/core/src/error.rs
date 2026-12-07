@@ -43,6 +43,28 @@ pub enum Error {
         /// Repository-relative path of the offending file.
         path: String,
     },
+    /// The surface inventory's scope is not a plain repository-relative path.
+    ///
+    /// A scope narrows a read; it never widens one. An empty scope and an absolute scope both
+    /// select everything or something outside the repository, and reading them as "no scope"
+    /// would report a whole-tree read the caller never asked for (FR-24's provenance rule).
+    InvalidSurfaceScope {
+        /// The scope exactly as the caller supplied it.
+        scope: String,
+        /// Why it is refused, in one sentence a caller can act on.
+        reason: &'static str,
+    },
+    /// The surface inventory's scope selects no committed file.
+    ///
+    /// A selection that matches nothing is refused instead of reported: an ordinary scope that
+    /// happened to be misspelled would otherwise be indistinguishable from a tree that holds
+    /// nothing, and both would read as a complete inventory of an empty scope.
+    EmptySurfaceScope {
+        /// The scope exactly as the caller supplied it.
+        scope: String,
+        /// The commit the reference resolved to.
+        commit: String,
+    },
     /// Extraction or resolution of the committed sources failed.
     Code(code2graph::CodegraphError),
     /// The selected file has no symbol of that name.
@@ -132,6 +154,17 @@ impl fmt::Display for Error {
             Self::RevisionNotCommit { rev } => {
                 write!(formatter, "revision `{rev}` does not resolve to a commit")
             }
+            Self::InvalidSurfaceScope { scope, reason } => {
+                write!(
+                    formatter,
+                    "the scope `{scope}` is not a usable scope: {reason}"
+                )
+            }
+            Self::EmptySurfaceScope { scope, commit } => write!(
+                formatter,
+                "the scope `{scope}` selects no committed file at {commit}: a selection that \
+                 matches nothing is refused rather than reported as an inventory"
+            ),
             Self::InvalidDiffOutput { detail } => {
                 write!(formatter, "invalid Git diff output: {detail}")
             }

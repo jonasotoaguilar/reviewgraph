@@ -5486,6 +5486,7 @@ struct SurfaceUnitCoverageReport {
     failed_checks: usize,
     stale_checks: usize,
     unverified_checks: usize,
+    inconclusive_checks: usize,
     verified_checks: usize,
     excluded_checks: usize,
     rows: Vec<SurfaceRowReport>,
@@ -5545,6 +5546,7 @@ struct SurfaceCoverageReport {
     failed_rows: usize,
     stale_rows: usize,
     unverified_rows: usize,
+    inconclusive_rows: usize,
     attached_findings: usize,
     unattached_findings: usize,
     unattached: Vec<SurfaceFindingReport>,
@@ -5556,6 +5558,16 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
         .map_err(surface_failure)?;
     let projection = match &args.candidate {
         Some(id) => {
+            // A read must not create the store. `Database::open` creates and migrates it, so a
+            // candidate that cannot exist is refused first, from the path the store would
+            // occupy: a repository that never had a store does not gain one from a failure.
+            let path =
+                reviewgraph_storage::database_path(&args.target.repo).map_err(Failure::runtime)?;
+            if !path.exists() {
+                return Err(Failure::invalid_usage(format!(
+                    "no candidate `{id}` in this repository"
+                )));
+            }
             let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
             if database.candidate(id).map_err(Failure::runtime)?.is_none() {
                 return Err(Failure::invalid_usage(format!(
@@ -5613,7 +5625,14 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     surface::RowLabel::Verified => counts.verified_checks += 1,
                     surface::RowLabel::Failed => counts.failed_checks += 1,
                     surface::RowLabel::Stale => counts.stale_checks += 1,
-                    surface::RowLabel::Unverified => counts.unverified_checks += 1,
+                    surface::RowLabel::Unverified => {
+                        counts.unverified_checks += 1;
+                        // A current inconclusive judgement is a gap in the label and an
+                        // evaluation all the same: it counts as evaluated, never as clean.
+                        if row.is_inconclusive_current() {
+                            counts.inconclusive_checks += 1;
+                        }
+                    }
                     surface::RowLabel::NotApplicable => counts.excluded_checks += 1,
                 }
                 rows.push(SurfaceRowReport {
@@ -5633,6 +5652,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             let mut findings = Vec::new();
             if let Some((_, projection)) = &projection {
                 for finding in projection.attached(
+                    &inventory.commit,
                     &unit.path,
                     unit.line_start.unwrap_or(0),
                     unit.line_end.unwrap_or(0),
@@ -5681,6 +5701,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     failed_checks: counts.failed_checks,
                     stale_checks: counts.stale_checks,
                     unverified_checks: counts.unverified_checks,
+                    inconclusive_checks: counts.inconclusive_checks,
                     verified_checks: counts.verified_checks,
                     excluded_checks: counts.excluded_checks,
                     rows,
@@ -5722,6 +5743,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 failed_rows: totals.failed_rows,
                 stale_rows: totals.stale_rows,
                 unverified_rows: totals.unverified_rows,
+                inconclusive_rows: totals.inconclusive_rows,
                 attached_findings: totals.attached_findings,
                 unattached_findings: unattached.len(),
                 unattached,
@@ -5745,6 +5767,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 failed_rows: 0,
                 stale_rows: 0,
                 unverified_rows: totals.unverified_rows,
+                inconclusive_rows: 0,
                 attached_findings: 0,
                 unattached_findings: 0,
                 unattached,
@@ -5791,7 +5814,13 @@ impl From<&Finding> for SurfaceFindingReport {
 /// a Git failure is this build's runtime failure.
 fn surface_failure(error: reviewgraph_core::Error) -> Failure {
     match &error {
-        reviewgraph_core::Error::RevisionNotCommit { .. } => {
+        // A caller mistake: a reference that names no commit inside a repository this build
+        // could open, and a scope that is not a usable scope or selects nothing. Every other
+        // failure is this build's runtime failure — a directory that is not a repository
+        // included, because there is nothing for a caller to correct there but `--repo`.
+        reviewgraph_core::Error::RevisionNotCommit { .. }
+        | reviewgraph_core::Error::InvalidSurfaceScope { .. }
+        | reviewgraph_core::Error::EmptySurfaceScope { .. } => {
             Failure::invalid_usage(error.to_string())
         }
         _ => Failure::runtime(error),

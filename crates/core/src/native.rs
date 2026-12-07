@@ -3638,18 +3638,34 @@ pub mod rules {
     /// The place a [`RuleHit::deduplication_key`] names, or `None` when `key` is not one
     /// this module minted.
     ///
-    /// It is the inverse of the key format stated beside [`RuleHit::deduplication_key`]
-    /// and lives here so the format is defined once. The surface projection reads it to
-    /// attach a stored finding to the unit on the line the finding was found at; a key
-    /// that does not parse is no evidence of a place and attaches to nothing.
+    /// It is the inverse of the key format stated beside [`RuleHit::deduplication_key`], and
+    /// it is structural: the rule half must be one of this catalog's identifiers, read from
+    /// [`RULES`], and only then is the rest a path and a range. Splitting from the right alone
+    /// reads a path that carries a `:` as a shorter path with the rule id glued to it, so a
+    /// finding for `prefix:src/leaf#.ts` would name `src/leaf#.ts` and attach to an unrelated
+    /// unit. A key that names no catalog rule is no evidence of a place and attaches to nothing.
+    ///
+    /// The path half may itself carry `:` and `#`; the range is the last `:`-separated part,
+    /// which is why the path is everything between the rule and it. A path whose own name ends
+    /// with a `:<digits>-<digits>` tail is therefore read as a range — the format cannot tell
+    /// the two apart — and that remains the format's stated ambiguity.
     pub fn key_place(key: &str) -> Option<(String, usize, usize)> {
         let rest = key.strip_prefix(&super::native_key_prefix(super::ModuleId::Rules))?;
-        // The path may itself carry a `:`, so the range and then the path are taken from
-        // the right; the rule identifier is whatever remains before them.
-        let (head, range) = rest.rsplit_once(':')?;
-        let (_, path) = head.rsplit_once(':')?;
-        let (start, end) = range.split_once('-')?;
-        Some((path.to_owned(), start.parse().ok()?, end.parse().ok()?))
+        for rule in RULES {
+            let Some(tail) = rest
+                .strip_prefix(rule.id)
+                .and_then(|tail| tail.strip_prefix(':'))
+            else {
+                continue;
+            };
+            let (path, range) = tail.rsplit_once(':')?;
+            if path.is_empty() {
+                return None;
+            }
+            let (start, end) = range.split_once('-')?;
+            return Some((path.to_owned(), start.parse().ok()?, end.parse().ok()?));
+        }
+        None
     }
 
     /// The rule catalog this module ships.
@@ -5139,23 +5155,53 @@ pub mod documentation {
         let mut code = Vec::with_capacity(lines.len());
         for line in lines {
             code.push(matches!(state, Lex::Code));
-            state = scan_line(line, language, state);
+            state = scan_line(line, language, state).0;
         }
         code
     }
 
-    /// The state one line leaves behind, given the state it opened in.
-    fn scan_line(line: &str, language: Language, mut state: Lex) -> Lex {
+    /// The code text of each line: every character a comment, a string or a template literal
+    /// carries is replaced by a space, and the code around it stays where it was.
+    ///
+    /// A line that begins inside one of them keeps only what follows its closing delimiter,
+    /// which is what a caller matching literal fragments in code needs: a route-shaped line in
+    /// a comment or inside a string is text, and neighbouring code on the same line is still
+    /// code. One walk decides this and [`code_lines`], so the two readings cannot disagree.
+    ///
+    /// The mask has the limits [`code_lines`] states, and one of its own: a delimiter that
+    /// splits a shape (`app./**/get(`) is masked, so the shape reads as code around a comment
+    /// and is not matched. Both are accepted as "unread rather than a whole grammar".
+    pub(super) fn code_text(lines: &[&str], language: Language) -> Vec<String> {
+        let mut state = Lex::Code;
+        let mut text = Vec::with_capacity(lines.len());
+        for line in lines {
+            let (next, masked) = scan_line(line, language, state);
+            text.push(masked);
+            state = next;
+        }
+        text
+    }
+
+    /// The state one line leaves behind, given the state it opened in, and the line's code
+    /// text with comments, strings and template literals masked to spaces.
+    ///
+    /// One walk produces both: the state decides [`code_lines`] and the masked text decides
+    /// [`code_text`], so a line read as code and a line whose characters survive the mask are
+    /// the same decision.
+    fn scan_line(line: &str, language: Language, mut state: Lex) -> (Lex, String) {
         let template = matches!(language, Language::TypeScript | Language::JavaScript);
         let raw = matches!(language, Language::Rust);
         let characters: Vec<char> = line.chars().collect();
+        let mut masked = String::with_capacity(line.len());
         let mut index = 0;
         while index < characters.len() {
             let character = characters[index];
             let next = characters.get(index + 1).copied();
             match state {
                 Lex::Comment(depth) => {
+                    masked.push(' ');
                     if character == '*' && next == Some('/') {
+                        masked.push(' ');
                         state = if depth <= 1 {
                             Lex::Code
                         } else {
@@ -5163,6 +5209,7 @@ pub mod documentation {
                         };
                         index += 2;
                     } else if raw && character == '/' && next == Some('*') {
+                        masked.push(' ');
                         state = Lex::Comment(depth + 1);
                         index += 2;
                     } else {
@@ -5170,6 +5217,7 @@ pub mod documentation {
                     }
                 }
                 Lex::Quoted { close, escaped } => {
+                    masked.push(' ');
                     if escaped {
                         state = Lex::Quoted {
                             close,
@@ -5196,6 +5244,9 @@ pub mod documentation {
                                     |window| window.iter().all(|character| *character == '#'),
                                 ) =>
                         {
+                            for _ in 0..hashes {
+                                masked.push(' ');
+                            }
                             state = Lex::Code;
                             index += 1 + hashes;
                         }
@@ -5204,10 +5255,16 @@ pub mod documentation {
                 }
                 Lex::Code => {
                     if character == '/' && next == Some('/') {
-                        // A line comment ends with its line, so nothing after it is read.
-                        return Lex::Code;
+                        // A line comment ends with its line, so nothing after it is read: it is
+                        // masked to the end and the state stays code.
+                        for _ in index..characters.len() {
+                            masked.push(' ');
+                        }
+                        return (Lex::Code, masked);
                     }
                     if character == '/' && next == Some('*') {
+                        masked.push(' ');
+                        masked.push(' ');
                         state = Lex::Comment(1);
                         index += 2;
                         continue;
@@ -5226,26 +5283,31 @@ pub mod documentation {
                     };
                     match close {
                         Some(close) => {
+                            masked.push(' ');
                             state = Lex::Quoted {
                                 close,
                                 escaped: false,
                             };
                             index += 1;
                         }
-                        None => index += 1,
+                        None => {
+                            masked.push(character);
+                            index += 1;
+                        }
                     }
                 }
             }
         }
         // A JavaScript `'` or `"` string ends with its line: carrying the state would read
         // the next line as prose, which it is not.
-        match state {
+        let state = match state {
             Lex::Quoted {
                 close: Close::Escaped('\'' | '"'),
                 ..
             } if template => Lex::Code,
             other => other,
-        }
+        };
+        (state, masked)
     }
 
     /// How many `#`s precede the `"` at `index` when it opens a Rust raw string, or `None`
@@ -6953,14 +7015,17 @@ pub mod tests {
 /// names the unknowns that bound the absence: an empty lane in a partially read tree is not
 /// the same statement as an empty lane in a tree that was read whole.
 ///
-/// **Declared shapes are one line of literal fragments.** A shape matches when every
-/// fragment appears on one line that begins in code, read through the same state machine the
-/// documentation and tests modules use, so a route inside a comment or a string is text and
-/// not an entry point. The shapes are literal and documented; a registration whose route,
-/// handler or middleware is computed, generated or registered from a table is not
-/// discovered, and [`LIMITS`] states that as a limit rather than leaving it implicit. Shapes
-/// are matched in table order and a line matching two shapes of the same kind and family
-/// yields one entry, so the map never doubles a node because two of its shapes overlap.
+/// **Declared shapes are one line of literal fragments, matched in code only.** A shape matches
+/// when every fragment appears on one line's *code text*: comments and the contents of string and
+/// template literals are masked, by the same state-machine walk the documentation and tests
+/// modules use, so a route inside a comment or a string is text and code beside a string is still
+/// code. The shapes are literal and documented; a registration whose route, handler or middleware
+/// is computed, generated or registered from a table is not discovered, and [`LIMITS`] states that
+/// as a limit rather than leaving it implicit. Shapes are matched in table order and a line
+/// matching two shapes of the same kind and family yields one entry, so the map never doubles a
+/// node because two of its shapes overlap. The sink lane is the deliberate exception: it keeps the
+/// rules module's own matching of a line of committed text, so the map cannot disagree with the
+/// module that mints the finding about whether a sink shape is there.
 ///
 /// **Provenance is the read, not the product** (FR-24's second paragraph). This cut produces
 /// exactly two of the four words:
@@ -7236,15 +7301,17 @@ pub mod surface {
         "a sink is a matched shape of the rules catalog, not a proven defect, and the catalog \
          reads TypeScript, JavaScript and Rust only: a sink in another language is an unknown, \
          never silence",
-        "an entry point, trust boundary or control is a declared literal shape on one line that \
-         begins in code; a registration whose route, handler or middleware is computed, \
-         generated or registered from a table is not discovered",
+        "an entry point, trust boundary or control is a declared literal shape on one line's code \
+         text: comments and string literals are masked, a shape a delimiter splits is not matched, \
+         and a registration whose route, handler or middleware is computed, generated or \
+         registered from a table is not discovered",
         "an entry carries a symbol identity only when its own line declares a name; containment \
          is not parsed, so a symbol-scoped judgement covers an entry only when it recorded \
          exactly that identity, and a shape inside a declaration's body is under-claimed",
-        "a configuration or data entry is discovered by path: this pass reads no configuration \
-         content, so a secret reference, policy flag or dependency version inside one is not \
-         established, and the secrets and dependencies modules keep owning what a change shows",
+        "a configuration or data entry is discovered by path and its content is never read, so a \
+         credential reference, policy flag or dependency version inside one is not established; a \
+         judgement covers such an entry only when its evidence cites that exact path at the judged \
+         commit, never because it declares the entry's kind",
         "no edge is drawn: calls, may_flow_to, crosses_boundary, guarded_by and the rest of \
          FR-24's edge set belong to the edges task, so no entry-to-sink corridor is established \
          here",
@@ -7509,15 +7576,27 @@ pub mod surface {
         reference: &str,
         scope: Option<&str>,
     ) -> Result<Inventory, Error> {
+        let requested = scope;
+        let scope = match requested {
+            None => None,
+            Some(raw) => Some(validate_scope(raw)?),
+        };
         let commit = resolve_commit(repo, reference)?;
         let listing = list_committed_files(repo, &commit)?;
-        let scope = scope
-            .map(|path| path.trim_end_matches('/').to_owned())
-            .filter(|path| !path.is_empty());
         let in_scope = |path: &str| match scope.as_deref() {
             None => true,
             Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
         };
+        // A selection that matches nothing is refused, before anything is reported: a
+        // misspelled scope would otherwise read as a complete inventory of an empty scope.
+        if let (Some(raw), Some(_)) = (requested, scope.as_deref())
+            && !listing.iter().any(|entry| in_scope(&entry.path))
+        {
+            return Err(Error::EmptySurfaceScope {
+                scope: raw.to_owned(),
+                commit,
+            });
+        }
         let mut wanted: Vec<(String, Language)> = Vec::new();
         let mut assets: Vec<(String, Vec<&'static str>)> = Vec::new();
         let mut unknowns: Vec<Unknown> = Vec::new();
@@ -7666,7 +7745,9 @@ pub mod surface {
                         .then(left.kind.cmp(&right.kind))
                         .then(left.rule.cmp(&right.rule))
                 });
-                let reason = selected.is_empty().then(|| empty_reason(*lane, &unknowns));
+                let reason = selected
+                    .is_empty()
+                    .then(|| empty_reason(*lane, &unknowns, scope.as_deref()));
                 LaneView {
                     lane: *lane,
                     units: selected,
@@ -7687,22 +7768,69 @@ pub mod surface {
     }
 
     /// Why a lane holds nothing, in a sentence that names the bound on the absence.
-    fn empty_reason(lane: Lane, unknowns: &[Unknown]) -> String {
+    ///
+    /// A scoped pass states what its scope holds and nothing about the repository: the
+    /// repository-wide wording is only true when there is no scope, and a limited pass that
+    /// borrowed it would claim a read it never made (FR-24's provenance rule, from the lane
+    /// level).
+    fn empty_reason(lane: Lane, unknowns: &[Unknown], scope: Option<&str>) -> String {
         let searched = lane.searched();
-        if unknowns.is_empty() {
-            format!(
+        match (scope, unknowns.is_empty()) {
+            (None, true) => format!(
                 "no {searched} this build reads appears in the content this pass read, and the \
                  pass read every committed source file of a language it reads at this commit: \
                  the lane is empty, not unreported"
-            )
-        } else {
-            format!(
+            ),
+            (None, false) => format!(
                 "no {searched} this build reads appears in the content this pass read; \
                  {} committed path(s) are unknown to it, so their absence from this lane states \
                  nothing about them",
                 unknowns.len()
-            )
+            ),
+            (Some(prefix), true) => format!(
+                "no {searched} this build reads appears in the committed content of \
+                 `{prefix}`; the pass read every committed source file of a language it reads \
+                 within that scope and nothing outside it, so this lane states what the scope \
+                 holds, not what the repository holds"
+            ),
+            (Some(prefix), false) => format!(
+                "no {searched} this build reads appears in the committed content of \
+                 `{prefix}`; {} committed path(s) within the scope are unknown to the pass, so \
+                 their absence from this lane states nothing about them",
+                unknowns.len()
+            ),
         }
+    }
+
+    /// The scope this pass reads, or why the caller's spelling is not one.
+    ///
+    /// A scope narrows a read and never widens one. The rule is the store's own plain-path
+    /// rule: a repository-relative path that is not absolute, has no `.` or `..` segment, no
+    /// empty segment and no NUL, with a trailing `/` normalized away because it names the same
+    /// path. An empty scope and an absolute scope are refused rather than read as "no scope":
+    /// `--scope ''` and `--scope /` used to select the whole tree silently, and reporting that
+    /// as a repository-wide read claims a scope the caller never gave. The way to inventory
+    /// the whole tree is to omit `--scope`.
+    fn validate_scope(scope: &str) -> Result<String, Error> {
+        // Surrounding whitespace and a trailing `/` name the same path a caller meant; nothing
+        // else about the spelling is normalized, so a scope is read as written.
+        let trimmed = scope.trim();
+        let path = trimmed.trim_end_matches('/');
+        let reason = if trimmed.is_empty() {
+            "an empty scope names no path; omit `--scope` to inventory the whole tree"
+        } else if trimmed.starts_with('/') {
+            "an absolute path is not repository-relative; omit `--scope` to inventory the whole \
+             tree"
+        } else if !crate::reconcile::plain_path(path) {
+            "a scope is a plain repository-relative path: no `.` or `..` segment, no empty \
+             segment and no NUL"
+        } else {
+            return Ok(path.to_owned());
+        };
+        Err(Error::InvalidSurfaceScope {
+            scope: scope.to_owned(),
+            reason,
+        })
     }
 
     /// The evidence fingerprint of one entry: a digest of the committed facts it rests on.
@@ -7745,6 +7873,10 @@ pub mod surface {
             .map(|line| line.strip_suffix('\r').unwrap_or(line))
             .collect();
         let code = super::documentation::code_lines(&lines, language);
+        // The entry-point, boundary and control shapes are matched in the line's code text:
+        // a route in a comment or inside a string literal is text, and code beside a string on
+        // the same line is still code.
+        let masked = super::documentation::code_text(&lines, language);
         let declarations: BTreeMap<usize, String> =
             super::tests::declarations_of(path, language, text)
                 .into_iter()
@@ -7754,9 +7886,6 @@ pub mod surface {
         let subsystem = subsystem(path);
         let mut units = Vec::new();
         for (index, line) in lines.iter().enumerate() {
-            if !code[index] {
-                continue;
-            }
             let number = index + 1;
             let symbol = declarations
                 .get(&number)
@@ -7766,7 +7895,9 @@ pub mod surface {
             // it.
             let mut matched: Vec<(NodeKind, Option<&'static str>, String)> = Vec::new();
             for shape in SHAPES {
-                if !shape.languages.contains(&language) || !line_has(line, shape.fragments) {
+                if !shape.languages.contains(&language)
+                    || !line_has(&masked[index], shape.fragments)
+                {
                     continue;
                 }
                 if matched
@@ -7808,7 +7939,13 @@ pub mod surface {
                 });
             }
             // A sink is one entry per rule that matched: two rules name two checks, and the
-            // row that decides each one's coverage is its own.
+            // row that decides each one's coverage is its own. The rules catalog matches a
+            // line of committed text, so this lane keeps the module's own matching — masked to
+            // lines that begin in code, so a match inside a block comment is not a node here —
+            // because the sink lane must not disagree with the module that mints the finding.
+            if !code[index] {
+                continue;
+            }
             for rule in super::rules::RULES
                 .iter()
                 .filter(|rule| rule.reads(language))
@@ -7930,7 +8067,16 @@ pub mod surface {
         /// Rows whose judgement was invalidated.
         pub stale_checks: usize,
         /// Rows with nothing covering them, nothing judged, or an inconclusive judgement.
+        ///
+        /// It is the count behind the `unverified` label and includes
+        /// [`UnitCounts::inconclusive_checks`].
         pub unverified_checks: usize,
+        /// Of the unverified rows, the ones a current judgement concluded `inconclusive` about.
+        ///
+        /// The label is still `unverified` (FR-24's gloss covers "incomplete"), but the row is
+        /// not unjudged: a judgement with an outcome was made, so the unit counts as evaluated
+        /// and never as clean.
+        pub inconclusive_checks: usize,
         /// Rows whose judgement is current and passed.
         pub verified_checks: usize,
         /// Rows the check does not apply to.
@@ -7969,10 +8115,13 @@ pub mod surface {
         /// Whether the unit counts as evaluated: a current judgement of any outcome covers it,
         /// or a published finding is attached to it.
         ///
-        /// A static-verified finding counts as evaluated and is explicitly not clean; a merely
-        /// proposed one is unresolved and counts as neither.
+        /// "Any outcome" includes `inconclusive`: a judgement that could not decide is still a
+        /// judgement that was made, so the unit is evaluated and never clean. A static-verified
+        /// finding counts as evaluated and is explicitly not clean; a merely proposed one is
+        /// unresolved and counts as neither.
         pub fn is_evaluated(&self) -> bool {
-            self.verified_checks + self.failed_checks > 0 || self.published_findings > 0
+            self.verified_checks + self.failed_checks + self.inconclusive_checks > 0
+                || self.published_findings > 0
         }
 
         /// Whether the unit is clean-current: every applicable row is current and passed, and
@@ -8016,6 +8165,8 @@ pub mod surface {
         pub stale_rows: usize,
         /// Rows with nothing covering them, nothing judged, or an inconclusive judgement.
         pub unverified_rows: usize,
+        /// Of the unverified rows, the ones a current judgement concluded `inconclusive` about.
+        pub inconclusive_rows: usize,
         /// Open findings attached to some unit.
         pub attached_findings: usize,
     }
@@ -8041,6 +8192,7 @@ pub mod surface {
             self.failed_rows += counts.failed_checks;
             self.stale_rows += counts.stale_checks;
             self.unverified_rows += counts.unverified_checks;
+            self.inconclusive_rows += counts.inconclusive_checks;
             self.attached_findings += counts.findings;
         }
     }

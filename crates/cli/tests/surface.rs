@@ -128,6 +128,26 @@ fn units<'a>(data: &'a Value, name: &str) -> &'a Vec<Value> {
         .expect("a lane carries its units")
 }
 
+/// The unit of one lane sitting at `path`.
+fn unit_at<'a>(data: &'a Value, lane_name: &str, path: &str) -> &'a Value {
+    units(data, lane_name)
+        .iter()
+        .find(|unit| unit["path"] == path)
+        .unwrap_or_else(|| panic!("lane `{lane_name}` holds a unit at `{path}`: {data}"))
+}
+
+/// The label of one coverage row of a unit.
+fn row_label<'a>(unit: &'a Value, check: &str) -> &'a str {
+    unit["coverage"]["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["check"] == check)
+        .unwrap_or_else(|| panic!("the unit holds a row for `{check}`: {unit}"))["label"]
+        .as_str()
+        .expect("a row label")
+}
+
 fn only_unit<'a>(data: &'a Value, name: &str) -> &'a Value {
     let units = units(data, name);
     assert_eq!(units.len(), 1, "the lane holds one unit: {units:?}");
@@ -139,6 +159,9 @@ fn only_unit<'a>(data: &'a Value, name: &str) -> &'a Value {
 struct SinkFixture {
     dir: tempfile::TempDir,
     candidate: String,
+    /// The commit that introduced the sink, which is the candidate's head when the fixture is
+    /// built and stops being it once the branch moves.
+    head: String,
 }
 
 fn sink_fixture() -> SinkFixture {
@@ -156,7 +179,7 @@ fn sink_fixture() -> SinkFixture {
         "src/db/query.ts",
         "export function load(id: string) {\n  return client.query(`select * from orders where id = ${id}`);\n}\n",
     );
-    commit(repo, "add the query");
+    let head = commit(repo, "add the query");
     let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
     assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
     let candidate = envelope(&opened)["data"]["candidate"]["id"]
@@ -168,7 +191,11 @@ fn sink_fixture() -> SinkFixture {
         &["analysis", "run", "--candidate", &candidate, "--json"],
     );
     assert_eq!(analyzed.status.code(), Some(0), "{}", stderr(&analyzed));
-    SinkFixture { dir, candidate }
+    SinkFixture {
+        dir,
+        candidate,
+        head,
+    }
 }
 
 /// A repository whose candidate adds one exported request handler.
@@ -727,4 +754,435 @@ fn provenance_is_never_stronger_than_what_was_read() {
         "a pass that could not read one file still reports the sink it did read"
     );
     assert_eq!(units(&unreadable, "security_configuration").len(), 1);
+}
+
+/// Run `surface` and return the exit code, the envelope and the stderr, for a refusal test.
+fn refused(repo: &Path, args: &[&str]) -> (Option<i32>, Value, String) {
+    let mut arguments = vec!["surface", "--json"];
+    arguments.extend_from_slice(args);
+    let output = run(repo, &arguments);
+    (output.status.code(), envelope(&output), stderr(&output))
+}
+
+/// Defect 1: a scope that selects everything, or nothing, is refused and says which rule it
+/// broke. The whole tree is the absence of `--scope`, not a scope spelling.
+#[test]
+fn a_scope_must_be_plain_relative_and_select_something() {
+    let dir = inventory_repository();
+    let repo = dir.path();
+
+    for scope in ["", "/", "/src"] {
+        let (code, body, err) = refused(repo, &["--scope", scope]);
+        assert_eq!(code, Some(2), "scope `{scope}` is refused: {err}");
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"]["kind"], "invalid_usage");
+        assert!(
+            err.contains("--scope"),
+            "the refusal names the flag and the way out: {err}"
+        );
+    }
+
+    let (code, body, err) = refused(repo, &["--scope", "src/absent"]);
+    assert_eq!(code, Some(2), "a scope selecting nothing is refused: {err}");
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    assert!(
+        err.contains("src/absent") && err.contains("selects no committed file"),
+        "the refusal names the scope and the commit it selected nothing from: {err}"
+    );
+
+    // The whole tree is still reachable: that is the absence of `--scope`.
+    let whole = surface(repo, &["--ref", "HEAD"]);
+    assert_eq!(whole["provenance"], "repository_mapping");
+    assert_eq!(whole["scope"], Value::Null);
+}
+
+/// Defect 2: a limited pass never claims it read the repository. An empty lane's reason names
+/// the scope it looked in and says the statement is about that scope.
+#[test]
+fn a_scoped_pass_never_claims_it_read_the_whole_repository() {
+    let dir = inventory_repository();
+    let scoped = surface(dir.path(), &["--ref", "HEAD", "--scope", "src/api"]);
+    let boundaries = lane(&scoped, "trust_boundaries");
+    let reason = boundaries["reason"]
+        .as_str()
+        .expect("the empty lane states why it is empty");
+    assert!(
+        reason.contains("`src/api`"),
+        "the reason names the scope the pass read: {reason}"
+    );
+    assert!(
+        reason.contains("nothing outside it"),
+        "the reason says the statement is about the scope and not the repository: {reason}"
+    );
+    assert!(
+        !reason.contains("at this commit"),
+        "a scoped pass does not claim the repository was read: {reason}"
+    );
+
+    // The unscoped run still makes the repository-wide statement, so the two are distinct.
+    let whole = surface(dir.path(), &["--ref", "HEAD"]);
+    let reason = lane(&whole, "trust_boundaries")["reason"]
+        .as_str()
+        .expect("the empty lane states why it is empty");
+    assert!(
+        reason.contains("at this commit"),
+        "the unscoped reason states the repository-wide read: {reason}"
+    );
+}
+
+/// Defect 3: attachment is exact. A key minted for `prefix:src/leaf#.ts` must never attach to a
+/// unit at `src/leaf#.ts`, and both a `#` and a `:` in a path survive the parse.
+#[test]
+fn a_finding_attaches_only_to_the_exact_path_its_key_names() {
+    use reviewgraph_core::native::rules::key_place;
+
+    // The parse itself, pinned for the shapes a path can carry.
+    assert_eq!(
+        key_place("native:rules:rules/js/sql_injection/interpolated_query:src/leaf#.ts:2-2"),
+        Some(("src/leaf#.ts".to_owned(), 2, 2)),
+        "a `#` in the path is part of the path"
+    );
+    assert_eq!(
+        key_place("native:rules:rules/js/sql_injection/interpolated_query:prefix:src/leaf#.ts:2-2"),
+        Some(("prefix:src/leaf#.ts".to_owned(), 2, 2)),
+        "a `:` in the path is part of the path, not a separator the parse drops"
+    );
+    assert_eq!(
+        key_place("native:rules:rules/js/sql_injection/interpolated_query:src/a:1-2:3-3"),
+        Some(("src/a:1-2".to_owned(), 3, 3)),
+        "the rightmost range decides, so a path may look like one"
+    );
+    assert_eq!(
+        key_place("native:rules:rules/js/not_a_rule/src/leaf.ts:2-2"),
+        None,
+        "a key naming no catalog rule is no evidence of a place"
+    );
+
+    // And the behaviour: two files, each with a unit on its own line 2, and one finding.
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/base.ts", "export const base = 1;\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "src/leaf#.ts",
+        "export function load(id: string) {\n  router.get(\"/x\", handler);\n  return client.query(`select ${id}`);\n}\n",
+    );
+    write(
+        repo,
+        "prefix:src/leaf#.ts",
+        "export const prefix = 1;\nconst rows = client.query(`select ${id}`);\n",
+    );
+    commit(repo, "add both files");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let analyzed = run(
+        repo,
+        &["analysis", "run", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(analyzed.status.code(), Some(0), "{}", stderr(&analyzed));
+
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &candidate]);
+    let entry = units(&data, "entry_points")
+        .iter()
+        .find(|unit| unit["path"] == "src/leaf#.ts")
+        .unwrap_or_else(|| panic!("the route in `src/leaf#.ts` is a unit: {data}"));
+    assert_eq!(entry["line_start"], json!(2));
+    assert_eq!(
+        entry["coverage"]["open_findings"],
+        json!(0),
+        "the finding keyed to `prefix:src/leaf#.ts` attaches to no unit in `src/leaf#.ts`: {entry}"
+    );
+
+    let colon = units(&data, "sinks")
+        .iter()
+        .find(|unit| unit["path"] == "prefix:src/leaf#.ts")
+        .unwrap_or_else(|| panic!("the sink in the colon path is a unit: {data}"));
+    assert_eq!(colon["line_start"], json!(2));
+    assert_eq!(
+        colon["coverage"]["open_findings"],
+        json!(1),
+        "its own finding attaches to it: {colon}"
+    );
+
+    let sharp = units(&data, "sinks")
+        .iter()
+        .find(|unit| unit["path"] == "src/leaf#.ts")
+        .unwrap_or_else(|| panic!("the sink in the `#` path is a unit: {data}"));
+    assert_eq!(sharp["line_start"], json!(3));
+    assert_eq!(
+        sharp["coverage"]["open_findings"],
+        json!(1),
+        "its own finding attaches to it: {sharp}"
+    );
+    assert_eq!(
+        sharp["coverage"]["rows"][0]["label"], "failed",
+        "the rules judgement on the declaration in `src/leaf#.ts` covers its units: the `#`\
+         separator does not truncate the file half: {sharp}"
+    );
+}
+
+/// Defect 4: the code-only reading applies to the entry-point, boundary and control shapes. A
+/// shape in a comment or inside a string literal is text; code after a string on the same line
+/// is still code.
+#[test]
+fn an_entry_point_shape_in_a_comment_or_a_string_is_not_an_entry_point() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/app.ts",
+        "export const t = 1;\n\
+         // router.get(\"/commented\", handler);\n\
+         const route = \"app.get(\\\"/string\\\")\";\n\
+         /* router.post(\"/block\", handler);\n\
+            app.use(\"/middleware\"); */\n\
+         const control = \"requireAuth()\";\n\
+         router.get(\"/real\", handler);\n\
+         const wrap = \"x\"; router.put(\"/after\", handler);\n",
+    );
+    commit(repo, "base");
+
+    let data = surface(repo, &["--ref", "HEAD"]);
+    let entries = units(&data, "entry_points");
+    let lines: Vec<i64> = entries
+        .iter()
+        .map(|unit| unit["line_start"].as_i64().expect("a line"))
+        .collect();
+    assert_eq!(
+        lines,
+        [7, 8],
+        "only the two code lines are entry points: {entries:?}"
+    );
+    assert!(
+        entries.iter().all(|unit| unit["kind"] == "route"),
+        "a commented-out route is not a route: {entries:?}"
+    );
+    assert!(
+        lane(&data, "trust_boundaries")["units"]
+            .as_array()
+            .expect("units")
+            .is_empty(),
+        "a middleware call inside a block comment is not a boundary: {data}"
+    );
+    assert!(
+        lane(&data, "access_controls")["units"]
+            .as_array()
+            .expect("units")
+            .is_empty(),
+        "a control name inside a string literal is not a control: {data}"
+    );
+}
+
+/// Defect 5: a current `inconclusive` judgement is an evaluation with an outcome. It counts as
+/// evaluated and never as clean.
+#[test]
+fn an_inconclusive_current_judgement_counts_as_evaluated_and_is_never_clean() {
+    let fixture = handler_fixture();
+    for check in &IDENTITY_CHECKS {
+        let recorded = record(
+            &fixture,
+            check,
+            "inconclusive",
+            &["--missing", "the identity paths were not readable"],
+        );
+        assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+    }
+    let data = surface(
+        fixture.dir.path(),
+        &["--ref", "HEAD", "--candidate", &fixture.candidate],
+    );
+    let handler = only_unit(&data, "entry_points");
+    assert_eq!(handler["coverage"]["inconclusive_checks"], json!(4));
+    assert_eq!(handler["coverage"]["verified_checks"], json!(0));
+    assert_eq!(
+        handler["coverage"]["label"], "unverified",
+        "inconclusive is a gap in the four labels: {handler}"
+    );
+    assert_eq!(
+        data["coverage"]["evaluated_units"],
+        json!(1),
+        "a current judgement with any outcome is an evaluation: {data}"
+    );
+    assert_eq!(
+        data["coverage"]["clean_current_units"],
+        json!(0),
+        "an inconclusive judgement is never clean: {data}"
+    );
+    assert_eq!(data["coverage"]["inconclusive_rows"], json!(4));
+}
+
+/// Defect 6: a judgement that cites the unit's own path covers it; a judgement that only
+/// declares the unit's kind does not. Both halves, in one fixture.
+#[test]
+fn a_path_exact_citation_covers_its_unit_and_a_kind_only_judgement_does_not() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "settings/site.toml", "[site]\nname = \"x\"\n");
+    write(repo, "config/app.json", "{\"debug\": true}\n");
+    write(repo, "src/base.ts", "export const base = 1;\n");
+    let base = commit(repo, "base");
+    write(repo, "src/changed.ts", "export const changed = 1;\n");
+    let head = commit(repo, "change");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+
+    let record_path = |evidence: &[&str]| {
+        let mut arguments = vec![
+            "coverage",
+            "record",
+            "--candidate",
+            &candidate,
+            "--check",
+            "security/security_configuration",
+            "--outcome",
+            "passed",
+            "--commit",
+            &head,
+        ];
+        for id in evidence {
+            arguments.push("--evidence");
+            arguments.push(id);
+        }
+        arguments.push("--json");
+        run(repo, &arguments)
+    };
+
+    // Kind-only: the judgement declares the configuration class and cites no path.
+    let kind_only = record_path(&["assets-and-config"]);
+    assert_eq!(kind_only.status.code(), Some(0), "{}", stderr(&kind_only));
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &candidate]);
+    let site = unit_at(&data, "security_configuration", "settings/site.toml");
+    assert_eq!(
+        site["coverage"]["verified_checks"],
+        json!(0),
+        "a declared kind is not read scope: {site}"
+    );
+    assert_eq!(
+        row_label(site, "security/security_configuration"),
+        "unverified",
+        "the kind-only judgement does not cover the file: {site}"
+    );
+
+    // Exact-path: the same check, citing this file at the judged commit.
+    let exact = record_path(&["assets-and-config", &format!("{head}:settings/site.toml")]);
+    assert_eq!(exact.status.code(), Some(0), "{}", stderr(&exact));
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &candidate]);
+    let site = unit_at(&data, "security_configuration", "settings/site.toml");
+    assert_eq!(
+        row_label(site, "security/security_configuration"),
+        "verified",
+        "the citation names this file, so the judgement is about it: {site}"
+    );
+    assert_eq!(site["coverage"]["verified_checks"], json!(1));
+    let other = unit_at(&data, "security_configuration", "config/app.json");
+    assert_eq!(
+        other["coverage"]["verified_checks"],
+        json!(0),
+        "a citation of one path covers no other path: {other}"
+    );
+    assert!(
+        other["coverage"]["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|row| row["label"] == "unverified"),
+        "the kind is not promoted to a read: {other}"
+    );
+}
+
+/// Defect 7: outside any repository the failure is a Git failure (5), not an unresolved
+/// reference (2). Inside one, an unresolved reference stays invalid usage.
+#[test]
+fn a_directory_that_is_not_a_repository_is_a_runtime_failure() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let (code, body, err) = refused(dir.path(), &["--ref", "HEAD"]);
+    assert_eq!(
+        code,
+        Some(5),
+        "no repository is a Git failure, not an unresolved ref: {err}"
+    );
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["kind"], "runtime_failure");
+    assert!(
+        err.to_lowercase().contains("repository") || err.contains("git"),
+        "the failure says what could not be opened: {err}"
+    );
+
+    let dir = inventory_repository();
+    let (code, body, err) = refused(dir.path(), &["--ref", "does-not-exist"]);
+    assert_eq!(
+        code,
+        Some(2),
+        "an unresolved reference stays invalid usage: {err}"
+    );
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+}
+
+/// Defect 8: a refused read leaves no store behind. The candidate is looked up before the store
+/// is opened, so a repository that never had one does not gain one from a failure.
+#[test]
+fn refusing_an_unknown_candidate_leaves_no_store_behind() {
+    let dir = inventory_repository();
+    let repo = dir.path();
+    let (code, body, err) = refused(repo, &["--candidate", "no-such-candidate"]);
+    assert_eq!(code, Some(2), "{}", err);
+    assert_eq!(body["error"]["kind"], "invalid_usage");
+    assert!(
+        !repo.join(".git/reviewgraph").exists(),
+        "a failing read created the store: {}",
+        repo.join(".git/reviewgraph").display()
+    );
+}
+
+/// Defect 9: when the rows are blocked for a ref, nothing attaches either. Attachment is the
+/// same evidence claim the row refused.
+#[test]
+fn nothing_attaches_when_the_ref_is_not_the_candidates_head() {
+    let fixture = sink_fixture();
+    // Move the branch past the commit the sink is at, so the sink's tree is reachable only by
+    // the explicit ref and the candidate's pinned head is another commit.
+    write(
+        fixture.dir.path(),
+        "src/other.ts",
+        "export const other = 1;\n",
+    );
+    commit(fixture.dir.path(), "move the head");
+
+    let data = surface(
+        fixture.dir.path(),
+        &["--ref", &fixture.head, "--candidate", &fixture.candidate],
+    );
+    assert_eq!(data["coverage"]["at_ref"], false);
+    let sink = only_unit(&data, "sinks");
+    assert_eq!(
+        sink["coverage"]["open_findings"],
+        json!(0),
+        "a finding attaches to nothing when its evidence describes another tree: {sink}"
+    );
+    assert_eq!(
+        data["coverage"]["attached_findings"],
+        json!(0),
+        "the report counts no attachment: {data}"
+    );
+    assert_eq!(
+        data["coverage"]["unattached_findings"],
+        json!(1),
+        "the finding is still reported, as unattached: {data}"
+    );
+    assert_eq!(
+        data["coverage"]["unattached"][0]["state"], "open",
+        "the unattached finding is the open one: {data}"
+    );
 }

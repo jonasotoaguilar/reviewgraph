@@ -2024,13 +2024,21 @@ impl SurfaceProjection {
     /// its recorded symbol scopes equals the unit's own declaration identity. Nothing
     /// attaches by file: a finding about one symbol is not evidence about a neighbour, and a
     /// finding that attaches to no unit is reported as unattached instead of spread.
+    ///
+    /// `ref_commit` is the commit the inventory was read at. When the candidate's pinned head
+    /// is another commit the rows cover nothing, and neither does any attachment: an attachment
+    /// is the same evidence claim the row refused, so one rule decides both.
     pub fn attached(
         &self,
+        ref_commit: &str,
         path: &str,
         line_start: usize,
         line_end: usize,
         symbol: Option<&str>,
     ) -> Vec<&Finding> {
+        if self.head != ref_commit {
+            return Vec::new();
+        }
         self.findings
             .iter()
             .filter(|finding| {
@@ -2050,13 +2058,16 @@ impl SurfaceProjection {
     }
 }
 
-/// The scope a coverage judgement's recorded dependencies cover.
+/// The scope a coverage judgement covers.
 ///
-/// Two statements, and only these:
+/// Three statements, and only these:
 ///
 /// 1. A symbol dependency is the identity a judgement was made on, so it covers the unit that
 ///    carries that identity and nothing else.
-/// 2. A native module that scanned a changed file read that file's whole text — the rules
+/// 2. A judgement whose evidence cites the unit's own path at the judged commit covers it. The
+///    citation is contact with that file made by the judgement itself, and it is recorded
+///    exactly; a citation of one path covers no other path.
+/// 3. A native module that scanned a changed file read that file's whole text — the rules
 ///    module matches every line of it — so a module's judgement covers every unit of a file
 ///    whose changed definition it recorded, because the module says so by recording a symbol
 ///    in that file.
@@ -2070,12 +2081,19 @@ impl SurfaceProjection {
 /// is the same statement in the other direction: it says a source change invalidates the
 /// judgement, not that the scan read every source file.
 ///
-/// The cost is stated rather than hidden: a configuration or data unit carries no symbol, so
-/// this cut reads it `unverified` until some judgement names its path, and the report says so
-/// in the row's note.
+/// The cost is stated rather than hidden: a configuration or data unit carries no symbol, so it
+/// reads `unverified` unless a judgement cites its path (statement 2) or a module recorded a
+/// change in it (statement 3), and the row's note says which scopes the judgement did record.
 fn covers(judgement: &CoverageJudgement, path: &str, symbol: Option<&str>) -> bool {
     if let Some(symbol) = symbol
         && judgement.symbols.iter().any(|recorded| recorded == symbol)
+    {
+        return true;
+    }
+    if judgement
+        .evidence
+        .iter()
+        .any(|id| cited_path(id, &judgement.judged_commit) == Some(path))
     {
         return true;
     }
@@ -2105,6 +2123,18 @@ impl SurfaceRow {
     /// current judgement is `verified` only when it passed: `failed` is a supported failure
     /// (the store refuses one with no finding behind it), `not_applicable` is excluded scope,
     /// and `inconclusive` is a gap, never a pass.
+    /// Whether this row is a judgement that covers the unit, is current and concluded
+    /// `inconclusive`.
+    ///
+    /// The row is labelled `unverified` — FR-24's gloss for it is "unknown, pending, incomplete,
+    /// not yet assessed" — but it is not unjudged: a judgement with an outcome was made, so the
+    /// unit counts as evaluated and never as clean.
+    pub fn is_inconclusive_current(&self) -> bool {
+        self.covers
+            && self.state == CoverageState::Current
+            && self.outcome == Some(Outcome::Inconclusive)
+    }
+
     pub fn label(&self) -> RowLabel {
         if !self.covers {
             return RowLabel::Unverified;
@@ -2120,6 +2150,24 @@ impl SurfaceRow {
             },
         }
     }
+}
+
+/// The path one evidence identifier cites at `commit`, when it cites one.
+///
+/// The shape is the store's `<sha>:<path>` form, read exhaustively as the gate reads it: an id
+/// with a colon is a citation and never opaque text. The commit half has to be hex digits and to
+/// name the judged commit — the full id, or an abbreviation the judged id starts with, which is
+/// the same binding the store accepted when it recorded the judgement. A citation of another
+/// commit names no path here, and a bare identifier (a declared evidence name) cites none.
+fn cited_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
+    let (sha, path) = commit_path_shape(evidence_id)?;
+    if !commit_reference(sha) || sha.len() > commit.len() {
+        return None;
+    }
+    commit
+        .to_ascii_lowercase()
+        .starts_with(&sha.to_ascii_lowercase())
+        .then_some(path)
 }
 
 /// One list of names as a sentence, or a statement that the list is empty.
