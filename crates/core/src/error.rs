@@ -54,6 +54,14 @@ pub enum Error {
         /// Why it is refused, in one sentence a caller can act on.
         reason: &'static str,
     },
+    /// The traversal depth the caller asked for is not a bound.
+    ///
+    /// A depth of zero is not a bound a traversal can honour: it is the absence of a
+    /// traversal, and reporting an empty result for it would read as "nothing is reachable".
+    InvalidTraceDepth {
+        /// The depth exactly as the caller supplied it.
+        depth: usize,
+    },
     /// The surface inventory's scope selects no committed file.
     ///
     /// A selection that matches nothing is refused instead of reported: an ordinary scope that
@@ -160,6 +168,11 @@ impl fmt::Display for Error {
                     "the scope `{scope}` is not a usable scope: {reason}"
                 )
             }
+            Self::InvalidTraceDepth { depth } => write!(
+                formatter,
+                "a traversal depth of {depth} is not a usable bound: a depth of zero would \
+                 report an empty result as nothing being reachable"
+            ),
             Self::EmptySurfaceScope { scope, commit } => write!(
                 formatter,
                 "the scope `{scope}` selects no committed file at {commit}: a selection that \

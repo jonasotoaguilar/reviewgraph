@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use reviewgraph_core::contract;
 use reviewgraph_core::manifest::{LensManifest, ManifestError, ReviewPrompt, lens_manifest};
+use reviewgraph_core::native::edges as surface_edges;
 use reviewgraph_core::native::{ModuleId, ModuleResult, ModuleStatus, surface};
 use reviewgraph_core::reconcile;
 use reviewgraph_core::route;
@@ -854,6 +855,18 @@ struct SurfaceArgs {
     /// `repository_mapping`: the map says what it read and nothing more.
     #[arg(long, value_name = "PATH")]
     scope: Option<String>,
+
+    /// The most call edges one traversal follows from one start node.
+    ///
+    /// The bound is stated in the report, and reaching it makes a trace partial with the
+    /// truncation named: a pair beyond the bound is not established, which is not the same
+    /// statement as "no path exists". A depth of zero is refused.
+    #[arg(
+        long,
+        value_name = "DEPTH",
+        default_value_t = reviewgraph_core::native::edges::MAX_TRACE_DEPTH
+    )]
+    depth: usize,
 }
 
 #[derive(Debug, Args)]
@@ -5444,7 +5457,117 @@ struct SurfaceReport {
     limits: &'static [&'static str],
     lanes: Vec<SurfaceLaneReport>,
     unknowns: Vec<SurfaceUnknownReport>,
+    graph: SurfaceGraphReport,
     coverage: SurfaceCoverageReport,
+}
+
+/// FR-24's edge set over the persisted structural graph, its inferred edges, its unknowns and
+/// its bounded traversal.
+#[derive(Serialize)]
+struct SurfaceGraphReport {
+    commit: String,
+    /// Whether the store holds a revision row for the commit, which is its identity and not a
+    /// graph.
+    revision: bool,
+    /// Whether the store holds the commit's structural graph with rows in it.
+    stored: bool,
+    /// The tables the read cut at its row bound, empty when it read every row.
+    truncated: Vec<&'static str>,
+    nodes: usize,
+    /// Every edge name with its source, so a reader can tell a stored fact from an inference
+    /// without reading the prose.
+    sources: Vec<SurfaceEdgeSourceReport>,
+    /// The exact edges, sorted by kind, then endpoints.
+    edges: Vec<SurfaceEdgeReport>,
+    /// The inferred edges. Never merged into `edges`.
+    inferred: Vec<SurfaceEdgeReport>,
+    /// The edges this build does not draw, with the reason.
+    not_drawn: Vec<SurfaceNotDrawnReport>,
+    /// The call graph's cycles, summarised rather than enumerated.
+    components: Vec<SurfaceComponentReport>,
+    unknowns: Vec<SurfaceGraphUnknownReport>,
+    /// The kinds no stored row records, stated for every report.
+    standing_unknowns: Vec<SurfaceGraphUnknownReport>,
+    bound: SurfaceBoundReport,
+    /// Traces the trace budget left out.
+    starts_truncated: usize,
+    traversal: SurfaceTraversalReport,
+}
+
+#[derive(Serialize)]
+struct SurfaceEdgeSourceReport {
+    edge: &'static str,
+    source: Option<&'static str>,
+    derivation: &'static str,
+}
+
+#[derive(Serialize)]
+struct SurfaceEdgeReport {
+    kind: &'static str,
+    from: String,
+    to: String,
+    derivation: &'static str,
+    /// Whether the edge is read from a stored row. An inferred edge is never exact.
+    exact: bool,
+    source: Option<&'static str>,
+    basis: Option<String>,
+    evidence: String,
+}
+
+#[derive(Serialize)]
+struct SurfaceNotDrawnReport {
+    edge: &'static str,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct SurfaceComponentReport {
+    size: usize,
+    nodes: Vec<String>,
+    summary: String,
+}
+
+#[derive(Serialize)]
+struct SurfaceGraphUnknownReport {
+    kind: &'static str,
+    node: Option<String>,
+    path: Option<String>,
+    line: Option<usize>,
+    name: Option<String>,
+    note: String,
+}
+
+#[derive(Serialize)]
+struct SurfaceBoundReport {
+    depth: usize,
+    nodes: usize,
+    traces: usize,
+    /// What the traversal does and does not claim, stated once.
+    claim: &'static str,
+}
+
+#[derive(Serialize)]
+struct SurfaceTraversalReport {
+    /// Forward and reverse traces together, forward first.
+    traces: Vec<SurfaceTraceReport>,
+}
+
+#[derive(Serialize)]
+struct SurfaceTraceReport {
+    direction: &'static str,
+    start: String,
+    steps: Vec<SurfaceStepReport>,
+    partial: bool,
+    stopped_at: Option<String>,
+    dropped: usize,
+    component: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SurfaceStepReport {
+    node: String,
+    distance: usize,
+    parent: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -5586,6 +5709,50 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
         }
         None => None,
     };
+    // The edge set is the projection of the persisted graph of the inventory's commit, read
+    // through a read-only connection: a report never builds a graph of its own and never
+    // changes the store it reads (D9's rule, applied to the graph read too).
+    let rows = reviewgraph_storage::stored_graph(&args.target.repo, &inventory.commit)
+        .map_err(Failure::runtime)?
+        .map(|stored| surface_edges::Rows {
+            commit: stored.commit,
+            definitions: stored
+                .definitions
+                .into_iter()
+                .map(|definition| surface_edges::Definition {
+                    path: definition.path,
+                    name: definition.name,
+                    kind: definition.kind,
+                    line: definition.line,
+                    span_start: definition.span_start,
+                    span_end: definition.span_end,
+                })
+                .collect(),
+            calls: stored
+                .calls
+                .into_iter()
+                .map(|call| surface_edges::Call {
+                    caller_path: call.caller_path,
+                    caller_name: call.caller_name,
+                    caller_line: call.caller_line,
+                    callee_path: call.callee_path,
+                    callee_name: call.callee_name,
+                    confidence: call.confidence,
+                })
+                .collect(),
+            unresolved: stored
+                .unresolved
+                .into_iter()
+                .map(|site| surface_edges::CallSite {
+                    path: site.path,
+                    name: site.name,
+                    line: site.line,
+                })
+                .collect(),
+            truncated: stored.truncated,
+        });
+    let mut graph = surface_edges::project(&args.target.repo, &inventory, rows, args.depth)
+        .map_err(surface_failure)?;
     let mut totals = surface::Totals::default();
     let mut attached: BTreeSet<String> = BTreeSet::new();
     // The report's attached count is of findings, not of attachments: one finding that
@@ -5722,6 +5889,69 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
         });
     }
     totals.attached_findings = attached_open;
+    // The two edge kinds the report adds from the rows the inventory already projects: a unit
+    // is a review unit for its applicable checks, and a finding that attached to it is an edge
+    // from the node it sits on. Without a stored graph there are no nodes, so nothing is added.
+    let mut seen: BTreeSet<(surface_edges::EdgeKind, String, String)> = graph
+        .edges
+        .iter()
+        .map(|edge| (edge.kind, edge.from.clone(), edge.to.clone()))
+        .collect();
+    for lane in &lanes {
+        for unit in &lane.units {
+            let Some(node) = graph.node_of(&unit.evidence).map(str::to_owned) else {
+                continue;
+            };
+            let place = match unit.line_start {
+                Some(line) => format!("{}:{line}", unit.path),
+                None => unit.path.clone(),
+            };
+            for check in &unit.checks {
+                let target = format!("check:{check}");
+                if !seen.insert((
+                    surface_edges::EdgeKind::CheckedBy,
+                    node.clone(),
+                    target.clone(),
+                )) {
+                    continue;
+                }
+                graph.edges.push(surface_edges::Edge {
+                    kind: surface_edges::EdgeKind::CheckedBy,
+                    from: node.clone(),
+                    to: target,
+                    derivation: surface_edges::Derivation::Exact,
+                    basis: None,
+                    evidence: format!(
+                        "the unit at {place} is a review unit for this check, by the catalog's own scope declarations"
+                    ),
+                });
+            }
+            for finding in &unit.coverage.findings {
+                let target = format!("finding:{}", finding.key);
+                if !seen.insert((
+                    surface_edges::EdgeKind::HasFinding,
+                    node.clone(),
+                    target.clone(),
+                )) {
+                    continue;
+                }
+                graph.edges.push(surface_edges::Edge {
+                    kind: surface_edges::EdgeKind::HasFinding,
+                    from: node.clone(),
+                    to: target,
+                    derivation: surface_edges::Derivation::Exact,
+                    basis: None,
+                    evidence: format!("{} ({})", finding.title, finding.state),
+                });
+            }
+        }
+    }
+    graph.edges.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then(left.from.cmp(&right.from))
+            .then(left.to.cmp(&right.to))
+    });
     let mut unattached = Vec::new();
     if let Some((_, projection)) = &projection {
         for finding in projection.findings() {
@@ -5780,6 +6010,110 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             },
         ),
     };
+    let graph = SurfaceGraphReport {
+        commit: graph.commit.clone(),
+        revision: graph.revision,
+        stored: graph.stored,
+        truncated: graph.truncated.clone(),
+        nodes: graph.nodes.len(),
+        sources: surface_edges::EdgeKind::ALL
+            .iter()
+            .map(|kind| SurfaceEdgeSourceReport {
+                edge: kind.name(),
+                source: kind.source(),
+                derivation: if kind.inferred() {
+                    surface_edges::Derivation::Inferred.name()
+                } else {
+                    surface_edges::Derivation::Exact.name()
+                },
+            })
+            .collect(),
+        edges: graph
+            .edges
+            .iter()
+            .map(|edge| SurfaceEdgeReport {
+                kind: edge.kind.name(),
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                derivation: edge.derivation.name(),
+                exact: edge.derivation == surface_edges::Derivation::Exact,
+                source: edge.kind.source(),
+                basis: edge.basis.clone(),
+                evidence: edge.evidence.clone(),
+            })
+            .collect(),
+        inferred: graph
+            .inferred
+            .iter()
+            .map(|edge| SurfaceEdgeReport {
+                kind: edge.kind.name(),
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                derivation: edge.derivation.name(),
+                exact: edge.derivation == surface_edges::Derivation::Exact,
+                source: edge.kind.source(),
+                basis: edge.basis.clone(),
+                evidence: edge.evidence.clone(),
+            })
+            .collect(),
+        not_drawn: graph
+            .not_drawn
+            .iter()
+            .map(|(kind, reason)| SurfaceNotDrawnReport {
+                edge: kind.name(),
+                reason,
+            })
+            .collect(),
+        components: graph
+            .components
+            .iter()
+            .map(|component| SurfaceComponentReport {
+                size: component.size,
+                nodes: component.nodes.clone(),
+                summary: component.summary.clone(),
+            })
+            .collect(),
+        unknowns: graph
+            .unknowns
+            .iter()
+            .map(SurfaceGraphUnknownReport::from)
+            .collect(),
+        standing_unknowns: graph
+            .standing
+            .iter()
+            .map(SurfaceGraphUnknownReport::from)
+            .collect(),
+        bound: SurfaceBoundReport {
+            depth: graph.depth,
+            nodes: graph.max_nodes,
+            traces: graph.max_traces,
+            claim: "bounded traversal with cycle detection and summarised strongly connected components: a trace states its bound and its truncation, and the report makes no path enumeration claim",
+        },
+        starts_truncated: graph.starts_truncated,
+        traversal: SurfaceTraversalReport {
+            traces: graph
+                .traces
+                .iter()
+                .map(|trace| SurfaceTraceReport {
+                    direction: trace.direction.name(),
+                    start: trace.start.clone(),
+                    steps: trace
+                        .steps
+                        .iter()
+                        .map(|step| SurfaceStepReport {
+                            node: step.node.clone(),
+                            distance: step.distance,
+                            parent: step.parent.clone(),
+                        })
+                        .collect(),
+                    partial: trace.partial,
+                    stopped_at: trace.stopped_at.clone(),
+                    dropped: trace.dropped,
+                    component: trace.component.clone(),
+                })
+                .collect(),
+        },
+    };
     Ok(SurfaceReport {
         repository: path_text(&args.target.repo),
         database,
@@ -5800,8 +6134,22 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 reason: unknown.reason,
             })
             .collect(),
+        graph,
         coverage,
     })
+}
+
+impl From<&surface_edges::GraphUnknown> for SurfaceGraphUnknownReport {
+    fn from(unknown: &surface_edges::GraphUnknown) -> Self {
+        Self {
+            kind: unknown.kind,
+            node: unknown.node.clone(),
+            path: unknown.path.clone(),
+            line: unknown.line,
+            name: unknown.name.clone(),
+            note: unknown.note.clone(),
+        }
+    }
 }
 
 impl From<&Finding> for SurfaceFindingReport {
@@ -5826,6 +6174,7 @@ fn surface_failure(error: reviewgraph_core::Error) -> Failure {
         // included, because there is nothing for a caller to correct there but `--repo`.
         reviewgraph_core::Error::RevisionNotCommit { .. }
         | reviewgraph_core::Error::InvalidSurfaceScope { .. }
+        | reviewgraph_core::Error::InvalidTraceDepth { .. }
         | reviewgraph_core::Error::EmptySurfaceScope { .. } => {
             Failure::invalid_usage(error.to_string())
         }
@@ -5900,6 +6249,117 @@ fn print_surface_human(report: &SurfaceReport) {
                     "      finding {} {} {} revision {}",
                     finding.key, finding.state, finding.verification_status, finding.revision
                 );
+            }
+        }
+    }
+    let graph = &report.graph;
+    if graph.stored {
+        println!(
+            "graph {} stored: {} nodes; {} exact edges; {} inferred edges; {} summarised cycle(s)",
+            graph.commit,
+            graph.nodes,
+            graph.edges.len(),
+            graph.inferred.len(),
+            graph.components.len()
+        );
+    } else if graph.revision {
+        println!(
+            "graph {} revision only, no definitions or calls stored: no edge is drawn, and the \
+             empty edge set says nothing about the code",
+            graph.commit
+        );
+    } else {
+        println!(
+            "graph {} not stored: no edge is drawn, and nothing here says a call does not exist",
+            graph.commit
+        );
+    }
+    if !graph.truncated.is_empty() {
+        println!(
+            "graph truncated at its row bound in {}",
+            graph.truncated.join(", ")
+        );
+    }
+    for edge in &graph.edges {
+        let source = edge.source.unwrap_or("no stored source");
+        println!(
+            "  edge {} {} -> {} ({source}) {}",
+            edge.kind, edge.from, edge.to, edge.evidence
+        );
+    }
+    for edge in &graph.inferred {
+        println!(
+            "  inferred {} {} -> {}: {}",
+            edge.kind,
+            edge.from,
+            edge.to,
+            edge.basis.as_deref().unwrap_or("")
+        );
+    }
+    for entry in &graph.not_drawn {
+        println!("  not drawn {}: {}", entry.edge, entry.reason);
+    }
+    for component in &graph.components {
+        println!(
+            "  cycle {} ({})",
+            component.nodes.join(", "),
+            component.summary
+        );
+    }
+    for unknown in &graph.unknowns {
+        let place = match (&unknown.path, unknown.line) {
+            (Some(path), Some(line)) => format!(" {path}:{line}"),
+            (Some(path), None) => format!(" {path}"),
+            (None, _) => String::new(),
+        };
+        let name = match &unknown.name {
+            Some(name) => format!(" `{name}`"),
+            None => String::new(),
+        };
+        let node = match &unknown.node {
+            Some(node) => format!(" at {node}"),
+            None => String::new(),
+        };
+        println!(
+            "  unknown {}{place}{name}{node}: {}",
+            unknown.kind, unknown.note
+        );
+    }
+    for unknown in &graph.standing_unknowns {
+        println!("  standing unknown {}: {}", unknown.kind, unknown.note);
+    }
+    println!(
+        "graph bound depth {}, at most {} nodes per trace and {} traces; {}",
+        graph.bound.depth, graph.bound.nodes, graph.bound.traces, graph.bound.claim
+    );
+    if graph.starts_truncated > 0 {
+        println!(
+            "  {} start node(s) beyond the trace bound were not traced",
+            graph.starts_truncated
+        );
+    }
+    for trace in &graph.traversal.traces {
+        let mut line = format!(
+            "  traversal {} {}: {} node(s)",
+            trace.direction,
+            trace.start,
+            trace.steps.len()
+        );
+        if trace.partial {
+            line.push_str(&format!(
+                ", partial: stopped at {}, {} edge(s) not expanded",
+                trace.stopped_at.as_deref().unwrap_or("the bound"),
+                trace.dropped
+            ));
+        }
+        if let Some(component) = &trace.component {
+            line.push_str(&format!(", in {component}"));
+        }
+        println!("{line}");
+        for step in &trace.steps {
+            match &step.parent {
+                Some(parent) => println!("    {} {} from {}", step.distance, step.node, parent),
+                None => println!("    {} {}", step.distance, step.node),
             }
         }
     }

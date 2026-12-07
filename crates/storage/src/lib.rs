@@ -11818,6 +11818,224 @@ pub fn database_path(repo: &Path) -> Result<PathBuf, Error> {
         .join(DATABASE_FILE))
 }
 
+/// The most rows this build reads from one table of a persisted structural graph.
+///
+/// The bound exists so a surface report of a very large graph finishes: the caller states the
+/// bound and names the tables it cut, so reaching it costs a stated gap and never a silent
+/// truncation of the edge set.
+pub const MAX_GRAPH_ROWS: usize = 20_000;
+
+/// One stored definition of a persisted structural graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDefinition {
+    /// Repository-relative path of the file holding the definition.
+    pub path: String,
+    /// Name of the definition.
+    pub name: String,
+    /// Element kind, `module` for a file namespace symbol.
+    pub kind: String,
+    /// 1-based line the definition starts on.
+    pub line: usize,
+    /// Byte offset where the definition starts in its committed file.
+    pub span_start: usize,
+    /// Byte offset where the definition ends in its committed file.
+    pub span_end: usize,
+}
+
+/// One stored resolved call edge of a persisted structural graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCall {
+    /// Path of the file holding the calling definition.
+    pub caller_path: String,
+    /// Name of the calling definition.
+    pub caller_name: String,
+    /// 1-based line of the calling definition.
+    pub caller_line: usize,
+    /// Path of the file holding the called definition.
+    pub callee_path: String,
+    /// Name of the called definition.
+    pub callee_name: String,
+    /// The confidence tier the resolver recorded.
+    pub confidence: String,
+}
+
+/// One stored call site that produced no resolved call edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCallSite {
+    /// Path of the file holding the call site.
+    pub path: String,
+    /// The callee name exactly as written at the call site.
+    pub name: String,
+    /// 1-based line of the call site.
+    pub line: usize,
+}
+
+/// The persisted structural graph of one commit, as its three tables hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGraph {
+    /// The commit the graph revision is stored for.
+    pub commit: String,
+    /// The stored definitions, in path, name and line order.
+    pub definitions: Vec<StoredDefinition>,
+    /// The stored resolved calls, in caller and callee order.
+    pub calls: Vec<StoredCall>,
+    /// The stored unresolved call sites, in path, name and line order.
+    pub unresolved: Vec<StoredCallSite>,
+    /// The tables the read cut at [`MAX_GRAPH_ROWS`], empty when it read every row.
+    pub truncated: Vec<&'static str>,
+}
+
+/// The persisted structural graph of `commit`, read without opening the store for writing.
+///
+/// The surface command reads the graph the index stored and never builds one: `definitions`,
+/// `resolved_calls` and `unresolved_call_sites` are the tables an indexed repository already
+/// has, and the graph revision they hang from is keyed by the commit. `Ok(None)` is the three
+/// absences a reader can act on — no store, no repository row, no graph revision for this
+/// commit — and a store this build does not read at its schema is an error instead, because
+/// "another build wrote this" and "nothing is stored" send a caller to different places.
+///
+/// The connection is read-only for the same reason [`candidate_exists`] is: a report must not
+/// change the store it reads, and opening read-write would set the journal mode and migrate the
+/// schema. A store in another journal mode gains nothing from a read.
+pub fn stored_graph(repo: &Path, commit: &str) -> Result<Option<StoredGraph>, Error> {
+    let path = database_path(repo)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let connection = open_read_only(&path)?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != i64::from(SCHEMA_VERSION) {
+        return Err(Error::UnsupportedSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let common_dir = git::common_dir(repo)?;
+    let Some(key) = common_dir.to_str() else {
+        return Ok(None);
+    };
+    let repository_id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM repositories WHERE common_dir = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(repository_id) = repository_id else {
+        return Ok(None);
+    };
+    let graph_revision_id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+            params![repository_id, commit],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(graph_revision_id) = graph_revision_id else {
+        return Ok(None);
+    };
+    let mut truncated = Vec::new();
+    let mut definitions = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT file, name, kind, line, span_start, span_end FROM definitions
+          WHERE graph_revision_id = ?1
+          ORDER BY file, name, line, span_start
+          LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![graph_revision_id, (MAX_GRAPH_ROWS + 1) as i64],
+        |row| {
+            Ok(StoredDefinition {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                line: row.get::<_, i64>(3)? as usize,
+                span_start: row.get::<_, i64>(4)? as usize,
+                span_end: row.get::<_, i64>(5)? as usize,
+            })
+        },
+    )?;
+    for row in rows {
+        definitions.push(row?);
+    }
+    if definitions.len() > MAX_GRAPH_ROWS {
+        definitions.truncate(MAX_GRAPH_ROWS);
+        truncated.push("definitions");
+    }
+    let mut calls = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT caller_file, caller_name, caller_line, callee_file, callee_name, confidence
+           FROM resolved_calls
+          WHERE graph_revision_id = ?1
+          ORDER BY caller_file, caller_name, caller_line, callee_file, callee_name
+          LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![graph_revision_id, (MAX_GRAPH_ROWS + 1) as i64],
+        |row| {
+            Ok(StoredCall {
+                caller_path: row.get(0)?,
+                caller_name: row.get(1)?,
+                caller_line: row.get::<_, i64>(2)? as usize,
+                callee_path: row.get(3)?,
+                callee_name: row.get(4)?,
+                confidence: row.get(5)?,
+            })
+        },
+    )?;
+    for row in rows {
+        calls.push(row?);
+    }
+    if calls.len() > MAX_GRAPH_ROWS {
+        calls.truncate(MAX_GRAPH_ROWS);
+        truncated.push("resolved_calls");
+    }
+    let mut unresolved = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT file, name, line FROM unresolved_call_sites
+          WHERE graph_revision_id = ?1
+          ORDER BY file, name, line
+          LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![graph_revision_id, (MAX_GRAPH_ROWS + 1) as i64],
+        |row| {
+            Ok(StoredCallSite {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                line: row.get::<_, i64>(2)? as usize,
+            })
+        },
+    )?;
+    for row in rows {
+        unresolved.push(row?);
+    }
+    if unresolved.len() > MAX_GRAPH_ROWS {
+        unresolved.truncate(MAX_GRAPH_ROWS);
+        truncated.push("unresolved_call_sites");
+    }
+    Ok(Some(StoredGraph {
+        commit: commit.to_owned(),
+        definitions,
+        calls,
+        unresolved,
+        truncated,
+    }))
+}
+
+/// A connection that cannot write the database file it reads.
+///
+/// The flag is the read-only one SQLite offers, so no statement this build sends through it can
+/// change a row, the journal mode or the schema. A write-ahead-log store is read through its
+/// `-shm` index, which SQLite creates beside a writable directory even for a read-only handle;
+/// the database file itself is never written.
+fn open_read_only(path: &Path) -> Result<Connection, Error> {
+    Ok(Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
 /// Whether this repository's store holds `candidate`, read without opening it for writing.
 ///
 /// A command that is going to refuse must not change the store it refuses against, and
@@ -11845,8 +12063,7 @@ pub fn candidate_exists(repo: &Path, candidate: &str) -> Result<Option<bool>, Er
         return Ok(Some(false));
     }
     let read = (|| -> Result<Option<bool>, Error> {
-        let connection =
-            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = open_read_only(&path)?;
         // A store this build does not read at its version is one the ordinary path has to
         // refuse or migrate, so nothing is established here.
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;

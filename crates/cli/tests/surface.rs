@@ -1263,3 +1263,798 @@ fn a_refused_candidate_leaves_an_existing_store_byte_identical() {
         "a successful read still opens the store for writing"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// T2: FR-24's edge set over the persisted structural graph, its inferred edges, its explicit
+// unknowns and its bounded traversal. One test per rule (a) to (h) of the task.
+// ---------------------------------------------------------------------------------------
+
+/// A repository whose committed tree is a call corridor: an exported handler calls a helper,
+/// the helper declares a boundary and calls a sink that matches a catalog rule, the corridor
+/// reaches a two-file call cycle, and one definition makes no call at all.
+///
+/// ```text
+/// src/entry.ts#GET  --calls--> src/mid.ts#helper --calls--> src/db.ts#query (holds the sink)
+/// src/mid.ts#helper --calls--> src/cycle/a.ts#loopA --calls--> src/cycle/b.ts#loopB
+/// src/cycle/b.ts#loopB --calls--> src/cycle/a.ts#loopA      (a cycle)
+/// src/db.ts#idle                                             (no outgoing call)
+/// ```
+struct GraphFixture {
+    dir: tempfile::TempDir,
+    candidate: String,
+    /// The commit the candidate pins, which is the commit whose structural graph is stored.
+    head: String,
+}
+
+fn graph_fixture() -> GraphFixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/base.ts", "export const base = 1;\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "src/entry.ts",
+        "import { helper } from \"./mid\";\n\
+         \n\
+         export function GET(request: any) {\n\
+         \x20 requireAuth(request);\n\
+         \x20 return helper(request.body);\n\
+         }\n",
+    );
+    write(
+        repo,
+        "src/mid.ts",
+        "import { query } from \"./db\";\n\
+         import { loopA } from \"./cycle/a\";\n\
+         \n\
+         export function helper(input: any) {\n\
+         \x20 app.use(guard);\n\
+         \x20 external(input);\n\
+         \x20 loopA();\n\
+         \x20 return query(input);\n\
+         }\n",
+    );
+    write(
+        repo,
+        "src/db.ts",
+        "export function query(value: any) {\n\
+         \x20 return exec(`ls ${value}`);\n\
+         }\n\
+         \n\
+         export function idle() {\n\
+         \x20 return 1;\n\
+         }\n",
+    );
+    write(
+        repo,
+        "src/cycle/a.ts",
+        "import { loopB } from \"./b\";\n\
+         \n\
+         export function loopA() {\n\
+         \x20 return loopB();\n\
+         }\n",
+    );
+    write(
+        repo,
+        "src/cycle/b.ts",
+        "import { loopA } from \"./a\";\n\
+         \n\
+         export function loopB() {\n\
+         \x20 return loopA();\n\
+         }\n",
+    );
+    let head = commit(repo, "the corridor");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    store_graph(repo, &head);
+    let analyzed = run(
+        repo,
+        &["analysis", "run", "--candidate", &candidate, "--json"],
+    );
+    assert_eq!(analyzed.status.code(), Some(0), "{}", stderr(&analyzed));
+    GraphFixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+/// Store the structural graph of one commit, as an indexed repository has it.
+///
+/// The surface command reads the persisted graph and never builds one: a tree whose graph was
+/// never stored reports that, and a test that wants edges stores them the way the index does.
+fn store_graph(repo: &Path, commit: &str) {
+    let sources = reviewgraph_core::read_committed_sources(repo, commit, &["ts"])
+        .expect("read the committed sources");
+    let graph = reviewgraph_core::StructuralGraph::from_sources(&sources).expect("index the tree");
+    let mut database = reviewgraph_storage::Database::open(repo).expect("open the store");
+    database
+        .store_graph(repo, &graph)
+        .expect("store the graph revision");
+}
+
+/// Every edge of both provenance kinds, as one list.
+fn edges(data: &Value) -> Vec<&Value> {
+    let graph = &data["graph"];
+    let mut all: Vec<&Value> = graph["edges"]
+        .as_array()
+        .expect("the graph reports its exact edges")
+        .iter()
+        .collect();
+    all.extend(
+        graph["inferred"]
+            .as_array()
+            .expect("the graph reports its inferred edges")
+            .iter(),
+    );
+    all
+}
+
+/// The edges of one kind, from both provenance lists.
+fn edges_of<'a>(data: &'a Value, kind: &str) -> Vec<&'a Value> {
+    edges(data)
+        .into_iter()
+        .filter(|edge| edge["kind"] == kind)
+        .collect()
+}
+
+/// The one edge of `kind` from `from` to `to`.
+fn edge<'a>(data: &'a Value, kind: &str, from: &str, to: &str) -> &'a Value {
+    edges_of(data, kind)
+        .into_iter()
+        .find(|edge| edge["from"] == from && edge["to"] == to)
+        .unwrap_or_else(|| {
+            panic!(
+                "the graph holds a `{kind}` edge from `{from}` to `{to}`: {}",
+                data["graph"]
+            )
+        })
+}
+
+/// The trace that starts at `start` with the given direction.
+fn trace<'a>(data: &'a Value, direction: &str, start: &str) -> &'a Value {
+    data["graph"]["traversal"]["traces"]
+        .as_array()
+        .expect("the graph reports its traces")
+        .iter()
+        .find(|trace| trace["direction"] == direction && trace["start"] == start)
+        .unwrap_or_else(|| {
+            panic!(
+                "the graph holds a `{direction}` trace from `{start}`: {}",
+                data["graph"]["traversal"]
+            )
+        })
+}
+
+/// Whether a trace reached `node`.
+fn reached(trace: &Value, node: &str) -> bool {
+    trace["steps"]
+        .as_array()
+        .expect("a trace reports its steps")
+        .iter()
+        .any(|step| step["node"] == node)
+}
+
+/// A `surface` run of the graph fixture with `--json`.
+fn graph_surface(fixture: &GraphFixture, args: &[&str]) -> Value {
+    surface(
+        fixture.dir.path(),
+        &[&["--ref", "HEAD", "--candidate", &fixture.candidate], args].concat(),
+    )
+}
+
+/// Rule (a), one edge per stored fact: a `calls` edge with its endpoints, from a resolved call
+/// in the stored graph, and no outgoing call from a definition that makes none.
+#[test]
+fn a_calls_edge_comes_from_a_resolved_call_and_a_silent_node_has_none() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+    let graph = &data["graph"];
+    assert_eq!(
+        graph["stored"], true,
+        "the fixture stored the graph: {graph}"
+    );
+    assert_eq!(graph["commit"], json!(fixture.head));
+
+    let call = edge(&data, "calls", "src/entry.ts#GET", "src/mid.ts#helper");
+    assert_eq!(
+        call["derivation"], "exact",
+        "a resolved call is the graph's own fact: {call}"
+    );
+    assert_eq!(call["source"], "resolved_calls", "{call}");
+    // The store records the calling definition's line, not the call site's, so that is the
+    // line the evidence can name: a report that invented the call site's line would print a
+    // place it never read.
+    assert!(
+        call["evidence"]
+            .as_str()
+            .expect("evidence")
+            .contains("src/entry.ts:3"),
+        "the evidence names the caller's definition line: {call}"
+    );
+
+    // The path continues, and the sink's own definition is a node.
+    edge(&data, "calls", "src/mid.ts#helper", "src/db.ts#query");
+    edge(&data, "calls", "src/mid.ts#helper", "src/cycle/a.ts#loopA");
+
+    // A definition that calls nothing has no outgoing call edge, and that is not an error.
+    assert!(
+        edges_of(&data, "calls")
+            .into_iter()
+            .all(|edge| edge["from"] != "src/db.ts#idle"),
+        "no stored call has this caller: {graph}"
+    );
+
+    // The other stored rows the edge set reuses: the check that applies to the sink's unit and
+    // the finding the analysis attached to it.
+    let checked = edge(
+        &data,
+        "checked_by",
+        "src/db.ts#query",
+        "check:security/command_injection",
+    );
+    assert_eq!(checked["source"], "coverage_units", "{checked}");
+    let found = edges_of(&data, "has_finding")
+        .into_iter()
+        .find(|edge| edge["from"] == "src/db.ts#query")
+        .expect("the sink's definition carries the finding the analysis made");
+    assert_eq!(found["source"], "findings", "{found}");
+
+    // The report states which edge comes from where.
+    let sources = graph["sources"]
+        .as_array()
+        .expect("the graph reports the source of every edge kind")
+        .iter()
+        .map(|source| {
+            (
+                source["edge"].as_str().expect("edge name").to_owned(),
+                source["source"].as_str().map(str::to_owned),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        sources["calls"].as_deref(),
+        Some("resolved_calls"),
+        "{sources:?}"
+    );
+    assert_eq!(
+        sources["has_finding"].as_deref(),
+        Some("findings"),
+        "{sources:?}"
+    );
+    assert_eq!(
+        sources["checked_by"].as_deref(),
+        Some("coverage_units"),
+        "{sources:?}"
+    );
+}
+
+/// Rule (b): an unresolved call site is an explicit unknown at its node, not a missing edge,
+/// and the kinds the stored graph does not record are unknown too rather than absent.
+#[test]
+fn an_unresolved_call_is_an_unknown_at_its_node() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+    let unknowns = data["graph"]["unknowns"]
+        .as_array()
+        .expect("the graph reports its unknowns");
+
+    let unresolved = unknowns
+        .iter()
+        .find(|unknown| unknown["kind"] == "unresolved_call" && unknown["name"] == "external")
+        .unwrap_or_else(|| panic!("`external` is an explicit unknown: {unknowns:?}"));
+    assert_eq!(unresolved["path"], "src/mid.ts");
+    assert_eq!(unresolved["line"], json!(6));
+    assert_eq!(
+        unresolved["node"], "src/mid.ts#helper",
+        "the unknown sits at the definition the call site is in"
+    );
+    assert!(
+        unresolved["note"]
+            .as_str()
+            .expect("note")
+            .contains("no resolved call edge"),
+        "{unresolved}"
+    );
+
+    // The five kinds FR-24 names as explicit unknowns: the four the stored graph does not
+    // record are stated as such, never dropped and never invented as edges.
+    let standing = data["graph"]["standing_unknowns"]
+        .as_array()
+        .expect("the graph states the unknowns no stored row records")
+        .iter()
+        .map(|unknown| unknown["kind"].as_str().expect("kind"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        standing,
+        [
+            "reflection",
+            "generated_code",
+            "dynamic_dispatch",
+            "external_contract"
+        ],
+        "{standing:?}"
+    );
+
+    // The human report says the same, and says why the absence of an edge is not evidence.
+    let human = run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("unresolved_call src/mid.ts:6 `external`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("not recorded by the persisted graph"),
+        "{text}"
+    );
+    assert!(
+        text.contains("no edge here is not evidence that none exists"),
+        "{text}"
+    );
+}
+
+/// Rule (c): `guarded_by` is drawn only where a declared control shape is in the same committed
+/// path, and its condition is an explicit unknown rather than a proven guard.
+#[test]
+fn guarded_by_needs_a_declared_control_on_the_same_path() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    let guarded = edges_of(&data, "guarded_by");
+    assert!(
+        guarded.iter().any(|edge| {
+            edge["from"] == "src/entry.ts#GET" && edge["to"] == "control:src/entry.ts:4"
+        }),
+        "the control declared in src/entry.ts guards its definition: {guarded:?}"
+    );
+    assert!(
+        guarded.iter().all(|edge| edge["from"] != "src/db.ts#query"),
+        "src/db.ts declares no control shape, so nothing guards its definition: {guarded:?}"
+    );
+
+    let edge = edge(
+        &data,
+        "guarded_by",
+        "src/entry.ts#GET",
+        "control:src/entry.ts:4",
+    );
+    assert_eq!(edge["derivation"], "exact", "{edge}");
+    assert!(
+        edge["evidence"]
+            .as_str()
+            .expect("evidence")
+            .contains("requireAuth("),
+        "the evidence names the declared shape: {edge}"
+    );
+    assert!(
+        data["graph"]["unknowns"]
+            .as_array()
+            .expect("unknowns")
+            .iter()
+            .any(|unknown| unknown["kind"] == "control_conditions"),
+        "the condition a control applies under is an explicit unknown: {}",
+        data["graph"]["unknowns"]
+    );
+
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    ));
+    assert!(text.contains("guarded_by src/entry.ts#GET"), "{text}");
+    assert!(
+        text.contains("condition it applies under is not recorded"),
+        "{text}"
+    );
+}
+
+/// Rule (d): `may_flow_to` and `crosses_boundary` are inferred, in the data and in both
+/// renderings, and neither is stated as data flow.
+#[test]
+fn the_inferred_edges_are_marked_inferred_and_never_data_flow() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    for kind in ["may_flow_to", "crosses_boundary"] {
+        let found = edges_of(&data, kind);
+        assert!(
+            !found.is_empty(),
+            "the corridor yields a `{kind}` edge: {}",
+            data["graph"]
+        );
+        for edge in found {
+            assert_eq!(edge["derivation"], "inferred", "{edge}");
+            assert_eq!(edge["exact"], false, "{edge}");
+            let basis = edge["basis"]
+                .as_str()
+                .expect("an inferred edge states its basis");
+            assert!(
+                basis.contains("not data flow"),
+                "the basis refuses the data-flow reading: {basis}"
+            );
+        }
+    }
+
+    let flow = edge(&data, "may_flow_to", "src/entry.ts#GET", "src/db.ts#query");
+    assert!(
+        flow["basis"]
+            .as_str()
+            .expect("basis")
+            .contains("no value analysis"),
+        "{flow}"
+    );
+    let crossing = edge(
+        &data,
+        "crosses_boundary",
+        "src/entry.ts#GET",
+        "src/db.ts#query",
+    );
+    assert!(
+        crossing["basis"]
+            .as_str()
+            .expect("basis")
+            .contains("src/mid.ts:5"),
+        "the crossing names the declared boundary on the path: {crossing}"
+    );
+
+    // No inferred edge sits in the exact list, and the exact list never carries one.
+    for edge in data["graph"]["edges"]
+        .as_array()
+        .expect("exact edges")
+        .iter()
+    {
+        assert!(
+            edge["kind"] != "may_flow_to" && edge["kind"] != "crosses_boundary",
+            "an inferred edge is never reported as exact: {edge}"
+        );
+    }
+
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    ));
+    assert!(text.contains("inferred"), "{text}");
+    assert!(
+        text.contains("call reachability is not data flow"),
+        "the human report refuses the data-flow reading too: {text}"
+    );
+    assert!(
+        text.contains("not a data crossing"),
+        "a boundary crossing is a declared shape, not a data crossing: {text}"
+    );
+}
+
+/// Rule (e): forward entry-to-sink tracing and reverse sink-to-entry analysis reach the same
+/// pairs over the same graph.
+#[test]
+fn forward_and_reverse_traversal_reach_the_same_pairs() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    let forward = trace(&data, "forward", "src/entry.ts#GET");
+    assert!(
+        reached(forward, "src/db.ts#query"),
+        "the forward trace from the handler reaches the sink's definition: {forward}"
+    );
+    let reverse = trace(&data, "reverse", "src/db.ts#query");
+    assert!(
+        reached(reverse, "src/entry.ts#GET"),
+        "the reverse trace from the sink reaches the handler: {reverse}"
+    );
+    assert_eq!(forward["partial"], false, "{forward}");
+    assert_eq!(reverse["partial"], false, "{reverse}");
+
+    // The two directions agree on the pair, which is the one inferred edge between them.
+    let pairs = edges_of(&data, "may_flow_to")
+        .into_iter()
+        .map(|edge| {
+            (
+                edge["from"].as_str().map(str::to_owned),
+                edge["to"].as_str().map(str::to_owned),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        pairs.contains(&(
+            Some("src/entry.ts#GET".to_owned()),
+            Some("src/db.ts#query".to_owned())
+        )),
+        "{pairs:?}"
+    );
+
+    // Both directions are in the human report.
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    ));
+    assert!(text.contains("traversal forward"), "{text}");
+    assert!(text.contains("traversal reverse"), "{text}");
+}
+
+/// Rule (f): a cycle terminates, is detected, and the report summarises the component instead
+/// of enumerating it.
+#[test]
+fn a_call_cycle_terminates_and_is_summarised() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    // The traversal terminates: each node appears once, though the cycle is reachable.
+    let forward = trace(&data, "forward", "src/entry.ts#GET");
+    let steps = forward["steps"].as_array().expect("steps");
+    let mut seen = std::collections::BTreeSet::new();
+    for step in steps {
+        let node = step["node"].as_str().expect("node");
+        assert!(
+            seen.insert(node.to_owned()),
+            "`{node}` is reported twice: {forward}"
+        );
+    }
+    assert!(reached(forward, "src/cycle/a.ts#loopA"), "{forward}");
+    assert!(reached(forward, "src/cycle/b.ts#loopB"), "{forward}");
+
+    // The component is summarised, with its members and its size.
+    let components = data["graph"]["components"]
+        .as_array()
+        .expect("the graph reports its strongly connected components");
+    assert_eq!(components.len(), 1, "{components:?}");
+    assert_eq!(components[0]["size"], json!(2));
+    assert_eq!(
+        components[0]["nodes"],
+        json!(["src/cycle/a.ts#loopA", "src/cycle/b.ts#loopB"])
+    );
+    assert!(
+        components[0]["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("cycle"),
+        "{components:?}"
+    );
+
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    ));
+    assert!(text.contains("cycle src/cycle/a.ts#loopA"), "{text}");
+    assert!(
+        text.contains("no path enumeration"),
+        "the report never claims exhaustive paths: {text}"
+    );
+}
+
+/// Rule (g): at the bound the result is partial and the truncation is named, and a pair the
+/// bound cut short is not reported as an edge that does not exist.
+#[test]
+fn the_traversal_bound_is_named_and_a_cut_pair_is_unestablished() {
+    let fixture = graph_fixture();
+    let bounded = graph_surface(&fixture, &["--depth", "1"]);
+
+    let forward = trace(&bounded, "forward", "src/entry.ts#GET");
+    assert_eq!(forward["partial"], true, "{forward}");
+    assert!(
+        forward["stopped_at"]
+            .as_str()
+            .expect("the truncation is named")
+            .contains("depth 1"),
+        "{forward}"
+    );
+    assert!(
+        reached(forward, "src/mid.ts#helper"),
+        "one edge is inside the bound: {forward}"
+    );
+    assert!(
+        !reached(forward, "src/db.ts#query"),
+        "the sink is two edges away and outside the bound: {forward}"
+    );
+
+    // The pair is not reported as established, and the report says it was cut, not absent.
+    assert!(
+        edges_of(&bounded, "may_flow_to")
+            .into_iter()
+            .all(|edge| edge["to"] != "src/db.ts#query"),
+        "a cut pair is not an edge: {}",
+        bounded["graph"]["inferred"]
+    );
+    let cut = bounded["graph"]["unknowns"]
+        .as_array()
+        .expect("unknowns")
+        .iter()
+        .find(|unknown| unknown["kind"] == "trace_bound")
+        .unwrap_or_else(|| panic!("the bound is an explicit unknown: {}", bounded["graph"]));
+    assert!(
+        cut["note"]
+            .as_str()
+            .expect("note")
+            .contains("not established"),
+        "{cut}"
+    );
+
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+            "--depth",
+            "1",
+        ],
+    ));
+    assert!(text.contains("partial"), "{text}");
+    assert!(text.contains("depth 1"), "{text}");
+
+    // A depth of zero is not a bound a caller can ask for.
+    let refused = run(
+        fixture.dir.path(),
+        &["surface", "--ref", "HEAD", "--depth", "0", "--json"],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert_eq!(envelope(&refused)["error"]["kind"], "invalid_usage");
+}
+
+/// Rule (h): an edge type with no derivable source in this fixture is absent and named, never
+/// invented from a plausible neighbour.
+#[test]
+fn an_edge_with_no_stored_source_is_absent_and_named() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    for kind in ["reads", "writes", "depends_on", "exposes"] {
+        assert!(
+            edges_of(&data, kind).is_empty(),
+            "no stored row derives a `{kind}` edge: {}",
+            data["graph"]
+        );
+    }
+    let not_drawn = data["graph"]["not_drawn"]
+        .as_array()
+        .expect("the graph names the edges it does not draw")
+        .iter()
+        .map(|entry| {
+            (
+                entry["edge"].as_str().expect("edge name").to_owned(),
+                entry["reason"].as_str().expect("reason").to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for kind in ["reads", "writes", "depends_on", "exposes"] {
+        assert!(
+            not_drawn[kind].contains("no stored source"),
+            "`{kind}` states why it is not drawn: {not_drawn:?}"
+        );
+    }
+
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    ));
+    assert!(text.contains("not drawn reads"), "{text}");
+}
+
+/// The graph read is a read: a repository that never had a store keeps none, and the report
+/// states that no graph is stored instead of drawing an edge set of its own.
+#[test]
+fn a_graph_read_does_not_create_a_store() {
+    let dir = inventory_repository();
+    let data = surface(dir.path(), &["--ref", "HEAD"]);
+    assert_eq!(data["graph"]["stored"], false, "{}", data["graph"]);
+    assert!(
+        data["graph"]["edges"]
+            .as_array()
+            .expect("exact edges")
+            .is_empty(),
+        "no stored graph means no edge: {}",
+        data["graph"]
+    );
+    assert!(
+        !dir.path().join(".git/reviewgraph").exists(),
+        "reading the graph created a store the repository never had"
+    );
+
+    let human = run(dir.path(), &["surface", "--ref", "HEAD"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("not stored"),
+        "the human report says no graph is stored: {}",
+        stdout(&human)
+    );
+}
+
+/// A revision row is the store's identity for a commit, not a graph: pinning a commit writes
+/// one, and a report must not read that as "the graph was read and holds nothing".
+#[test]
+fn a_revision_row_without_rows_is_not_a_stored_graph() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/api/route.ts",
+        "export function GET(request: Request) {\n  return new Response(\"ok\");\n}\n",
+    );
+    let commit = commit(repo, "base");
+    // The candidate pins this very commit as its base, which is what writes the revision row:
+    // nothing extracts a graph behind it.
+    let opened = run(repo, &["candidate", "open", "--base", &commit, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+
+    let data = surface(repo, &["--ref", &commit, "--candidate", &candidate]);
+    assert_eq!(
+        data["graph"]["revision"], true,
+        "pinning the commit wrote the revision row: {}",
+        data["graph"]
+    );
+    assert_eq!(
+        data["graph"]["stored"], false,
+        "a revision row with no definitions and no calls is not a stored graph: {}",
+        data["graph"]
+    );
+    assert!(
+        data["graph"]["unknowns"]
+            .as_array()
+            .expect("unknowns")
+            .iter()
+            .any(|unknown| unknown["kind"] == "graph_empty"),
+        "the report names the empty revision for what it is: {}",
+        data["graph"]["unknowns"]
+    );
+
+    let human = run(
+        repo,
+        &["surface", "--ref", &commit, "--candidate", &candidate],
+    );
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("revision only, no definitions or calls stored"),
+        "{}",
+        stdout(&human)
+    );
+}

@@ -264,6 +264,76 @@ Five deliveries.
   lines that begin in code, because the map must not disagree with the module that mints the
   finding.
 
+- D14 — The edge set is a projection of the persisted structural graph, and every edge names the
+  row it comes from or says it is not drawn (S3, S5). The edges are read from the graph revision
+  the store keeps for the inventory's commit — `definitions`, `resolved_calls` and
+  `unresolved_call_sites` — plus the two tables the inventory already projects. This is the table
+  the report prints, and it is the whole of the edge set:
+
+  | edge | source | provenance |
+  | --- | --- | --- |
+  | `calls` | a `resolved_calls` row of the stored revision, gated by the shared resolved-confidence rule, with both endpoints resolved against `definitions` | exact |
+  | `guarded_by` | a declared control shape from the access-control lane, in the same committed path as the definition | exact declaration, **condition unknown** |
+  | `checked_by` | `coverage_units`, through the applicability derivation that gives a unit its checks | exact |
+  | `has_finding` | `findings`, through the attachment rule D7 states | exact |
+  | `may_flow_to` | the bounded traversal over `calls` edges | inferred |
+  | `crosses_boundary` | a declared trust-boundary shape on the traversal's shortest call path | inferred |
+  | `reads`, `writes`, `depends_on`, `exposes` | no stored source in this build | **not drawn**, named with the reason |
+
+  Nothing infers an edge from a plausible neighbour: a call row whose endpoint no stored
+  definition holds is a `missing_definition` unknown, one whose identity two definitions share is
+  an `ambiguous_definition` unknown, and a row whose endpoint is outside the inventory's scope is
+  an `out_of_scope` unknown the traversal does not follow — so `--scope` narrows the graph the
+  same way it narrows the inventory (D12). The read is bounded at 20 000 rows per table and the
+  report names the tables it cut, which makes the edge set partial and never silently smaller.
+  The read is read-only for D9's reason: a report never changes the store it reads.
+  A revision row is not a graph: pinning a commit writes the store's identity row for it, and
+  nothing extracts definitions or calls behind that row in this build (only the store's own
+  `store_graph`, which the tests call). The report therefore keeps three states apart — `not
+  stored` (no revision row), `revision only` (a row with no definitions and no calls, an explicit
+  `graph_empty` unknown) and `stored` — because an empty edge set read as "the graph holds
+  nothing" is the same absence-versus-emptiness mistake D4 refuses for files.
+  **A limit carried openly:** no shipped command extracts a graph, so a real repository reports
+  `revision only` or `not stored` until an indexing path calls `store_graph`. T2 ships the
+  projection and proves it against stored rows; it does not ship the writer, which is not its
+  task.
+- D15 — An inferred edge is a different statement, not a weaker exact one (S4, S5). Exactly two
+  edges are inferred, and each carries its basis wherever it is printed:
+  - `may_flow_to(entry, sink)` — the sink is call-reachable from the entry in N resolved call
+    edges within the bound. The basis says what that is: **call reachability is not data flow and
+    no value analysis was performed**.
+  - `crosses_boundary(entry, sink)` — the shortest traced call path passes a definition whose
+    committed line carries a declared trust-boundary shape. The basis names that `path:line` and
+    says a declared shape records a boundary line, **not that data crossed it**.
+  What would make either exact is a value-provenance analysis this daemon does not have and must
+  not imitate; a mapper annotation (T3) would still be `mapper` provenance and still not exact
+  data flow, which is precisely S4's rule. In the data an inferred edge is
+  `derivation: inferred` with `exact: false` and a `basis`; in the human report it is printed
+  under `inferred` with that basis, and the exact list never holds one.
+- D16 — The traversal is bounded, detects cycles, summarises components and runs both ways (S5,
+  S6). Forward traces start at each entry unit's node and walk the `calls` edges; reverse traces
+  start at each sink unit's node and walk the same edges backwards. The bounds are `--depth`
+  (default 24, a depth of 0 refused as invalid usage), 2 000 nodes per trace and 64 traces per
+  report; the bound is printed with the report and every trace states whether it is partial, what
+  stopped it and how many edges it did not expand. A pair beyond the bound is **not established**
+  — a `trace_bound` unknown says so — and a partial trace draws no inferred edge, because a
+  truncated reach is not an absence. Each node is visited once at its shortest distance, so a
+  cycle terminates; the strongly connected components are computed iteratively (recursion would
+  be bounded by the stack) and every cycle is summarised by its size and members rather than
+  enumerated, and the report's bound line states that it makes no exhaustive path enumeration
+  claim anywhere.
+- D17 — The unknowns are stated, never silent (S6). The exact ones come from rows: an
+  `unresolved_call` per stored unresolved call site, at the definition that encloses it (or with
+  no node when none does), plus the structural gaps `missing_definition`, `ambiguous_definition`,
+  `no_stored_definition`, `out_of_scope`, `unreadable_definition_file`, `graph_truncated`,
+  `graph_not_stored`, `trace_bound` and `control_conditions`. The four kinds the store cannot
+  decide — `reflection`, `generated_code`, `dynamic_dispatch`, `external_contract` — are
+  **standing unknowns in every report**: the persisted graph keeps the calls that resolved and
+  the call sites that did not, but no reason for a failure and no marker for these kinds, so T2
+  states that it cannot establish them and never guesses a classifier that would. This is the
+  part of S6 that cannot be delivered as per-site detection, and saying so is the honest
+  maximum: the absence of an edge here is never evidence that none exists.
+
 ## Tasks
 
 - T1 — S1, S2, S3, S7, S8, S9, S10, S13, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11 — Writer:
@@ -272,11 +342,13 @@ Five deliveries.
   the coverage projection with the four labels and their precedence, evaluated and clean-current
   totals, and `reviewgraph surface` on the existing envelope with human output. No new table, no
   column, no schema move.
-- T2 — S5, S6, D7 — Writer: the FR-24 edge set over the persisted structural graph
-  (`calls`, `reads`, `writes`, `depends_on`, `exposes`, `has_finding`, and `guarded_by` only where a
-  declared control shape is on the same path), with `may_flow_to` and `crosses_boundary` recorded as
-  inferred and never as exact data flow, and unresolved calls, reflection, generated code and
-  external contracts recorded as explicit unknowns.
+- T2 — S5, S6, D7, D14, D15, D16, D17 — Writer: the FR-24 edge set over the persisted structural
+  graph (`calls`, `guarded_by` only where a declared control shape is in the same path,
+  `checked_by`, `has_finding`, and `may_flow_to`/`crosses_boundary` recorded as inferred and never
+  as exact data flow), the four edge names no stored row derives left out and named, unresolved
+  calls as explicit unknowns at their definition and reflection, generated code, dynamic dispatch
+  and external contracts as standing unknowns, bounded forward and reverse traversal with cycle
+  detection and summarised components, in the report and in `reviewgraph surface --depth`.
 - T3 — S4 — Writer: the mapper submission contract (`rg_map_submit`) and the annotation store:
   scope, nodes, edges, check candidates, evidence ids, confidence and gaps, with `mapper` provenance
   kept apart from `native`, and the engine — not the mapper — validating and committing an edge.
@@ -298,8 +370,9 @@ Five deliveries.
   would be a new table, so it belongs to T4 with the parent's decision on a schema version.
 - Non-security lenses (S13). The inventory's lanes and applicability are the security lens's; a
   quality audit over the same shapes needs the lens registry's scope and is later work.
-- Whole-repository reachability or exhaustive path enumeration (S6). The lanes carry nodes; the
-  edges and their inferred status are T2's.
+- Whole-repository reachability or exhaustive path enumeration (S6). T2 draws the edge set and
+  traverses it in both directions inside a stated bound; it never claims to have enumerated the
+  paths through a graph, and a pair beyond the bound is reported as not established.
 - Any change to the five analysis modules, the coverage gate, `FailedSupport` or schema 17.
 
 ## Progress
@@ -358,21 +431,64 @@ Five deliveries.
   `-wal`) beside a write-ahead-log store even for a read-only handle; the database file is what a
   refusal owes, and it is byte-identical.
 
+- T2 — the edge set over the persisted structural graph. Eight rule tests were written first and
+  each RED was observed against the T1 build: the `graph` key was absent from the envelope and
+  `--depth` was an unknown argument, so every row failed on its own missing statement rather than
+  on a compile error.
+  (a) a `calls` edge carries its endpoints from a resolved call row of the stored graph and says
+      its source, a definition that calls nothing has no outgoing call edge, and `checked_by` and
+      `has_finding` come from the rows T1 already projects;
+  (b) an unresolved call site is an `unresolved_call` unknown at the definition that encloses it,
+      and the four kinds the store does not record are standing unknowns in every report;
+  (c) `guarded_by` is drawn only where a declared control shape is in the same committed path,
+      with the condition it applies under an explicit `control_conditions` unknown;
+  (d) `may_flow_to` and `crosses_boundary` carry `derivation: inferred`, `exact: false` and a
+      basis that refuses the data-flow reading, in the envelope and in the human report, and the
+      exact list never holds one;
+  (e) forward entry-to-sink and reverse sink-to-entry traces reach the same pair over the same
+      graph, and both are printed;
+  (f) a reachable two-file call cycle terminates with every node reported once, is detected, and
+      the report summarises the component instead of enumerating it;
+  (g) `--depth 1` cuts the corridor: the trace is partial, names `depth 1`, counts the edges it
+      did not expand, draws no inferred edge for the cut pair and records a `trace_bound` unknown
+      that says the pair is not established; `--depth 0` is refused as invalid usage;
+  (h) `reads`, `writes`, `depends_on` and `exposes` are absent from both edge lists and named in
+      `not_drawn` with the reason, never invented from a plausible neighbour.
+  A ninth test guards the read itself: `surface` without a candidate on a repository that never
+  had a store prints the inventory, reports `graph_not_stored` and creates no store, and a tenth
+  pins the absence-versus-emptiness rule: a revision row written by pinning a commit is not a
+  stored graph, so it reads `revision only` with a `graph_empty` unknown rather than "stored".
+  GREEN: 27 focused tests, the workspace at 846 passing (836 before, plus eight rule tests and the
+  two read tests), clippy exit 0 with no new warning, `cargo fmt --check` clean.
+  Two limits found while building it, both recorded rather than papered over (D14, D17): the
+  persisted graph has no shipped producer in this build, so a real repository reports
+  `graph_not_stored` until an indexing path calls `Database::store_graph`; and reflection,
+  generated code, dynamic dispatch and external service contracts cannot be decided from a
+  stored row, so they are standing unknowns instead of per-site detections.
+
 ## Verification
 
-- Focused: `cargo test --test surface` — 17 passed, 0 failed: one test per rule (a) to (g), one per
-  defect of round 1, and round 2's byte-identity repro, each with its RED observed against the build
-  before its fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 836 passed, 0 failed (818 on the base, seven
-  for T1, nine for round 1 and two for round 2); the known daemon flake did not fire.
+- Focused: `cargo test --test surface` — 27 passed, 0 failed: one test per rule (a) to (g) of T1,
+  one per defect of round 1, round 2's byte-identity repro, one per rule (a) to (h) of T2 and T2's
+  two read tests, each with its RED observed against the build before its fix.
+- Workspace: `cargo test --workspace --no-fail-fast` — 846 passed, 0 failed (818 on the base, seven
+  for T1, nine for round 1, two for round 2, eight for T2 and two for its read tests); the known
+  daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
-  `Database::findings` and the projection, `reviewgraph surface`). No existing command, option,
-  parser or helper was changed, so no differential re-check was owed.
+  `native::edges`, `Database::findings`, `stored_graph` and the projections, `reviewgraph surface`
+  with `--depth`). No existing command, option, parser or helper was changed, so no differential
+  re-check was owed; the one new warning T2 introduced (an elidable lifetime in a test helper) was
+  removed rather than counted.
 - `cargo fmt --check` — exit 0.
 - Manual read of the report against a scratch fixture outside the worktree: a worktree-only route
   stays out of the inventory, an empty lane keeps its reason in JSON and in the human report, and a
-  scoped pass reports `partial_scan` with its scope named.
+  scoped pass reports `partial_scan` with its scope named. T2's manual read stored a graph revision
+  with the three tables directly in the fixture's store: the human report printed the five `calls`
+  edges, the `guarded_by` edge with its condition unknown, eight `checked_by` edges, both inferred
+  edges with their bases, the summarised cycle, the unresolved call at its node, the four standing
+  unknowns, the bound and both traces — and reported `graph_not_stored` on the same fixture before
+  the rows were there.
 
 ## Log
 
