@@ -5748,8 +5748,10 @@ pub mod documentation {
 /// at runtime associates only when some declared name appears literally in the test's
 /// text. Re-exports, generated tests and snapshot data are read as text like anything
 /// else. A test file the head commit carries but this build cannot read as UTF-8 text
-/// may name any declaration, so no gap is established while one exists and a pass is not
-/// established either. A production file whose declarations this build does not read (a
+/// may name any declaration, so no gap of either kind is established while one exists —
+/// not a production file no test names, and not a deleted production file a test is
+/// associated with — and a pass is not established either. A production file whose
+/// declarations this build does not read (a
 /// language outside [`rules::Language`], a declaration shape the reader misses, a file
 /// of only statements) produces no gap, and the reason names it. A `#[cfg(all(test, …))]`
 /// attribute and a `#[test]` function in a file without `#[cfg(test)]` are not read as an
@@ -6128,6 +6130,29 @@ pub mod tests {
             &self.production_readable
         }
 
+        /// How many distinct changed paths the scan read.
+        ///
+        /// A path is one file. A Rust source file that carries its own `#[cfg(test)]`
+        /// module is read both as a test file and as production code, and it is counted once
+        /// here; [`Self::test_files`] and [`Self::production_readable`] state the roles that
+        /// one path plays, so their lengths can sum to more than this number and the reason
+        /// says so in words.
+        pub fn files_read(&self) -> usize {
+            self.test_files
+                .iter()
+                .chain(self.production_readable.iter())
+                .collect::<BTreeSet<&String>>()
+                .len()
+        }
+
+        /// How many read paths play both roles: a changed test file and production code.
+        pub fn both_roles(&self) -> usize {
+            self.test_files
+                .iter()
+                .filter(|path| self.production_readable.contains(path))
+                .count()
+        }
+
         /// The changed production files the head commit carries no readable text for.
         pub fn production_unreadable(&self) -> &[String] {
             &self.production_unreadable
@@ -6160,6 +6185,10 @@ pub mod tests {
         }
 
         /// The deleted-production associations the scan established.
+        ///
+        /// Empty while any changed test is unreadable: such a test may name a declaration of
+        /// a deleted production file too, so it blocks this gap kind exactly as it blocks an
+        /// absence-based one.
         pub fn deleted(&self) -> &[DeletedAssociation] {
             &self.deleted
         }
@@ -6196,7 +6225,7 @@ pub mod tests {
             if !self.test_unreadable.is_empty() {
                 blocked.push(format!(
                     "{} changed test file(s) carry no readable text at the head commit and may \
-                     name any declaration: {}",
+                     name any declaration, so no gap of either kind is established: {}",
                     self.test_unreadable.len(),
                     self.test_unreadable.join(", "),
                 ));
@@ -6254,12 +6283,14 @@ pub mod tests {
         /// each shape it could not read.
         pub fn summary(&self, new_findings: usize) -> String {
             let mut summary = format!(
-                "read {} changed test file(s) and {} changed production source file(s) of a \
-                 change holding {} file(s): {} association(s), {} gap finding(s) ({new_findings} \
-                 new), {} deleted-production association(s); {ASSOCIATION_NOTE}",
+                "read {} changed file(s) of a change holding {} file(s): {} in a test role, {} \
+                 in a production role, {} of them in both; {} association(s), {} gap finding(s) \
+                 ({new_findings} new), {} deleted-production association(s); {ASSOCIATION_NOTE}",
+                self.files_read(),
+                self.files,
                 self.test_files.len(),
                 self.production_readable.len(),
-                self.files,
+                self.both_roles(),
                 self.associations.len(),
                 self.gaps.len(),
                 self.deleted.len(),
@@ -6808,6 +6839,11 @@ pub mod tests {
                     continue;
                 };
                 let found = declarations_of(path, language, text);
+                // A changed test this build cannot read may name a declaration of a deleted
+                // production file, so no association with one is established either (S9).
+                if !test_unreadable.is_empty() {
+                    continue;
+                }
                 for test in &test_files {
                     let Some(test_text) = committed.files().get(test) else {
                         continue;

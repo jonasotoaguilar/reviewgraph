@@ -6008,8 +6008,9 @@ impl Database {
             }
         };
         // Every file this module reads is source, so the shared scan shape reports the same
-        // number twice and a zero in the other two.
-        let files_read = scan.test_files().len() + scan.production_readable().len();
+        // number twice and a zero in the other two. The number is distinct paths: a file that
+        // carries its own test module is read in both roles and counted once.
+        let files_read = scan.files_read();
         let scan_report = |findings: usize, new_findings: usize| NativeScan {
             files_read,
             source_files: files_read,

@@ -7125,7 +7125,8 @@ fn a_changed_test_naming_a_changed_declaration_is_one_association_and_no_finding
         .as_deref()
         .expect("a completed run states what it did");
     for expected in [
-        "read 1 changed test file(s) and 1 changed production source file(s)",
+        "read 2 changed file(s) of a change holding 2 file(s): 1 in a test role, 1 in a \
+         production role, 0 of them in both",
         "1 association(s)",
         "0 gap finding(s)",
         "`src/render.ts` is named by `tests/smoke.test.ts` (`render`)",
@@ -7257,7 +7258,7 @@ fn a_changed_test_naming_nothing_from_the_change_yields_nothing() {
         .expect("a completed run states what it did");
     assert!(reason.contains("0 association(s)"), "{reason}");
     assert!(
-        reason.contains("0 changed production source file(s)"),
+        reason.contains("0 in a production role"),
         "the change holds no production file to associate: {reason}"
     );
     assert!(
@@ -7658,5 +7659,198 @@ fn a_changed_test_whose_production_file_the_change_deletes_is_one_proposed_findi
     assert_eq!(
         judged_outcome(&database, &fixture, REGRESSION_TESTS),
         Some(("failed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn an_inline_test_file_is_one_read_path_and_plays_both_roles_in_words() {
+    // One changed blob: a Rust source file whose change adds its own `#[cfg(test)]`
+    // module. The file is read as a test and as production code, and that is one file.
+    let fixture = repository(
+        &[("src/render.rs", "pub fn render() -> u32 { 1 }\n")],
+        &[(
+            "src/render.rs",
+            "pub fn render() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn renders() {\n        assert_eq!(super::render(), 2);\n    }\n}\n",
+        )],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert!(
+        tests.findings.is_empty(),
+        "the file carries its own test, so no gap is reported: {:?}",
+        tests.findings
+    );
+    let scan = tests.scan.expect("a completed run states what it read");
+    assert_eq!(
+        (
+            scan.files_read,
+            scan.source_files,
+            scan.config_files,
+            scan.artifact_files
+        ),
+        (1, 1, 0, 0),
+        "one changed path is one file read, however many roles it plays"
+    );
+    assert_eq!((scan.findings, scan.new_findings), (0, 0));
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains(
+            "read 1 changed file(s) of a change holding 1 file(s): 1 in a test role, 1 in a \
+             production role, 1 of them in both"
+        ),
+        "the reason counts paths and states the two roles in words: {reason}"
+    );
+    assert!(
+        reason.contains(
+            "`src/render.rs` carries its own test module, so the changed test is \
+                         the file itself"
+        ),
+        "{reason}"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        Some(("passed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn a_mixed_change_counts_each_path_once_though_one_file_plays_both_roles() {
+    let fixture = repository(
+        &[
+            ("src/render.rs", "pub fn render() -> u32 { 1 }\n"),
+            (
+                "src/parser.ts",
+                "export function parse(input) { return input; }\n",
+            ),
+        ],
+        &[
+            (
+                "src/render.rs",
+                "pub fn render() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn renders() { assert_eq!(super::render(), 2); }\n}\n",
+            ),
+            (
+                "src/parser.ts",
+                "export function parse(input, label) { return input ?? label; }\n",
+            ),
+            (
+                "tests/smoke.test.ts",
+                "import { parse } from '../src/parser';\nparse(null, 'x');\n",
+            ),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("run the analysis");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert!(
+        tests.findings.is_empty(),
+        "every changed production file is associated: {:?}",
+        tests.findings
+    );
+    let scan = tests.scan.expect("a completed run states what it read");
+    assert_eq!(
+        (
+            scan.files_read,
+            scan.source_files,
+            scan.config_files,
+            scan.artifact_files
+        ),
+        (3, 3, 0, 0),
+        "the inline-test file, the production file it is not, and the test file: three paths"
+    );
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains(
+            "read 3 changed file(s) of a change holding 3 file(s): 2 in a test role, 2 in a \
+             production role, 1 of them in both"
+        ),
+        "the roles are stated beside the path count: {reason}"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        Some(("passed".to_owned(), CoverageState::Current))
+    );
+}
+
+#[test]
+fn an_unreadable_changed_test_suppresses_every_gap_kind_and_the_judgement() {
+    // A deleted production file the changed test names, beside an unreadable changed
+    // test: the unreadable test may name a declaration of any deleted file too, so
+    // neither gap is established and the reason states what blocked the judgement.
+    let fixture = repository_of(
+        &[
+            ("src/thing.ts", "export function thing() { return 1; }\n"),
+            (
+                "src/thing.test.ts",
+                "import { thing } from './thing';\nthing();\n",
+            ),
+            ("lib.ts", "export function value() { return 1; }\n"),
+        ],
+        &[
+            Change::Deleted("src/thing.ts"),
+            Change::Text(
+                "src/thing.test.ts",
+                "import { thing } from './thing';\nthing();\n// still named\n",
+            ),
+            Change::Bytes("tests/broken.test.js", NOT_TEXT),
+        ],
+    );
+    let mut database = Database::open(fixture.repo()).expect("open store");
+    let path = database.path().to_path_buf();
+    enable_tests(&mut database);
+
+    let runs = database
+        .run_analysis(&fixture.candidate.id)
+        .expect("an unreadable test file is reported, not a runtime failure");
+    let tests = run_of(&runs, ModuleId::Tests);
+    assert_eq!(tests.module.status, ModuleStatus::Completed);
+    assert!(
+        tests.findings.is_empty(),
+        "an unreadable changed test blocks every gap, including the deleted-production one: {:?}",
+        tests.findings
+    );
+    assert!(
+        finding_rows(&path).is_empty(),
+        "no finding of either kind is stored"
+    );
+    let reason = tests
+        .module
+        .reason
+        .as_deref()
+        .expect("a completed run states what it did");
+    assert!(
+        reason.contains("tests/broken.test.js") && reason.contains("carry no readable text"),
+        "the unreadable test is named: {reason}"
+    );
+    assert!(
+        reason.contains("the change deletes 1 production source file(s): src/thing.ts"),
+        "the deletion stays visible without a finding: {reason}"
+    );
+    assert!(
+        reason.contains("judges nothing"),
+        "the reason states that the unreadable test blocked the judgement: {reason}"
+    );
+    assert_eq!(
+        judged_outcome(&database, &fixture, REGRESSION_TESTS),
+        None,
+        "an unreadable test is not a clean pass"
     );
 }
