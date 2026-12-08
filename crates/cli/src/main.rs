@@ -6544,6 +6544,12 @@ fn map_submit(args: &MapSubmitArgs) -> Result<MapSubmitReport, Failure> {
     let mut submission = submission;
     submission.commit.clone_from(&commit);
     submission.tree.clone_from(&tree);
+    // Both halves of the commit rule now compare against the identity the engine resolved: the
+    // ref was compared above, and every citation is classified here against that same id, by the
+    // same `reconcile::same_commit`. A citation may spell it with more or fewer digits than
+    // `ref` did and still name it.
+    let pinned = submission.commit.clone();
+    reviewgraph_core::mapper::classify_evidence(&mut submission, &pinned);
     let canonical = document.canonical_json();
 
     worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
@@ -7127,8 +7133,9 @@ fn percent(part: usize, whole: usize) -> String {
 mod tests {
     use super::same_commit;
 
-    /// The rule `checked_by` applies to a judgement's commit: the same tree, by full id or an
-    /// abbreviation of it, and nothing else.
+    /// The rule `checked_by` applies to a judgement's commit, and the one rule for every
+    /// spelling of a commit in the build: the same tree, by full id or an abbreviation of it, in
+    /// either direction of length.
     #[test]
     fn a_judgement_is_of_this_commit_by_full_id_or_abbreviation() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
@@ -7154,8 +7161,16 @@ mod tests {
             "only hex digits name a commit"
         );
         assert!(
-            !same_commit(&format!("{commit}0"), commit),
-            "a value longer than the commit is not one of its abbreviations"
+            same_commit(commit, "0123456"),
+            "neither side has to be the longer spelling"
+        );
+        assert!(
+            same_commit(&format!("{commit}0"), commit),
+            "one is a prefix of the other, so a longer spelling is one spelling of one commit"
+        );
+        assert!(
+            !same_commit(&"0".repeat(65), commit),
+            "past the reference length a string is not a reference at all"
         );
     }
 }

@@ -482,7 +482,20 @@ tables, added and never altered (S4). The
   one command's behaviour. The consequence for FR-27's evidence grammar is deliberate:
   `commit_path` is the same function the finding path uses, so a finding may cite
   `<abbreviation>:<path>` too, and `a_path_evidence_names_a_plain_repository_relative_path` was
-  updated with the rule rather than left pinning the old one.
+  updated with the rule rather than left pinning the old one. **The rule covers both halves, and
+  it is symmetric.** The two comparisons are the `ref.commit` agreement check and the evidence
+  citation, and both call `same_commit` against the **resolved** commit — never against the
+  document's own spelling, because a document may abbreviate the pin while a citation spells it in
+  full, or the reverse. `same_commit` therefore takes neither side as the longer one: two
+  references are the same commit when each is a hexadecimal reference of at least seven digits and
+  one is a prefix of the other, in either case. Round 1's version required the first argument to
+  be no longer than the second, which refused a full-length citation under a seven-digit `ref` —
+  a second comparison wearing the rule's name. A second comparison of the same question is the
+  defect this decision names: a reader that wants to ask whether two spellings are one commit
+  calls this function, and one that needs to know what a spelling *names* — an object that exists,
+  and exactly one — asks the store, as `bound_to_pin` and `cited_commit` do on the FR-27 finding
+  and coverage paths with `git` object resolution. Those are not a second spelling rule: they
+  answer a stronger question about an ambiguous prefix, and they are deliberately left alone.
 
 ## Tasks
 
@@ -527,6 +540,20 @@ tables, added and never altered (S4). The
   traverses it in both directions inside a stated bound; it never claims to have enumerated the
   paths through a graph, and a pair beyond the bound is reported as not established.
 - Any change to the five analysis modules, the coverage gate, `FailedSupport` or schema 17.
+
+## Known limits
+
+- **A successful `map show` and a candidate-scoped `surface` are not read-only behaviour.** Both
+  open the store read-write, so `Database::open` sets `journal_mode = WAL` and a store left in
+  DELETE mode is converted by a command that only reads. Refusals and duplicates are decided
+  before the store is opened (D18) and leave the file byte-identical; this is the successful-read
+  case that remains. The decision is to accept it for now: both commands need read-write for the
+  projection they compute (`surface` loads the coverage and finding rows into a projection; `map
+  show` reads through `Database`). The follow-up shape, when it is taken: a read-only projection
+  path — every read these two perform expressed against a read-only connection, with the store
+  left in the journal mode it was found in — which is a change to both commands at once, not a
+  flag on one of them. The verifier's wording is the honest one: this is **not read-only
+  behavior**.
 
 ## Progress
 
@@ -829,8 +856,42 @@ tables, added and never altered (S4). The
   and two core rule pins); clippy exit 0 with 27 warnings, the baseline set and no new location;
   `cargo fmt --check` clean. No commit.
 
+- T3 round 2 — one blocker left, the same rule as round 1's defect 2 applied to the other half.
+  **RED:** `one_rule_decides_the_ref_and_its_evidence_in_both_directions_of_length` failed on its
+  first case — a seven-digit `ref.commit` with a full-length citation — with exit 2 and
+  "`…:src/api/routes.ts`, whose commit is not this submission's commit a8061d5". The citation was
+  compared with the document's spelling through a `same_commit` that required its first argument
+  to be no longer than its second, so a longer spelling of the same commit was refused.
+  **Fix:** `same_commit` is now symmetric — both sides must be hexadecimal references of at least
+  seven digits and one must prefix the other — and the citation's commit half is decided in one
+  place, `mapper::classify_evidence`, called by `map submit` with the **resolved** commit after the
+  ref agreement check, which also compares against the resolved commit. There is no separate
+  prefix comparison left on either half. A citation naming another commit, or a non-hexadecimal
+  spelling, is still refused and named; both travel to `unusable_evidence` and are refused in the
+  same `AnnotationEvidenceUnresolved` as the store's own unresolved ids.
+  The one test carries all five cases so the rule cannot drift again: short ref with full
+  citation, full ref with short citation, equal spellings (each stored as a `path` evidence id),
+  another commit refused, and a non-hex spelling refused, with the refused documents leaving
+  nothing behind. Pinning the rule's own cases flipped one assertion in the CLI unit test
+  (`a value longer than the commit is not one of its abbreviations`), which was the same
+  asymmetry written down; it now pins that one prefix of the other is the rule and that past the
+  reference length nothing is a reference.
+  GREEN: `cargo test -p reviewgraph --test map` 15 passed; `cargo test -p reviewgraph-storage
+  --test annotations` 8 passed; `cargo test -p reviewgraph-core --test mapper` 2 passed;
+  `cargo test -p reviewgraph --bin reviewgraph` 1 passed; `cargo test --workspace --no-fail-fast`
+  885 passed, 0 failed (884 before, plus the one rule test); clippy exit 0 with 27 warnings, the
+  baseline set and no new location; `cargo fmt --check` clean. No commit.
+  Also recorded, not fixed: a successful `map show` and a candidate-scoped `surface` still convert
+  a DELETE-mode store to WAL. The decision is to accept it for now and it is written in
+  `## Known limits` with the follow-up shape (a read-only projection path) and the verifier's
+  wording that it is not read-only behaviour.
+
 ## Verification
 
+- T3 round 2 focused: `cargo test -p reviewgraph --test map` — 15 passed, 0 failed (round 1's
+  four defect tests and the one rule test carrying all five spelling cases),
+  `cargo test -p reviewgraph-core --test mapper` — 2 passed, `cargo test -p reviewgraph --bin
+  reviewgraph` — 1 passed, and `cargo test -p reviewgraph-storage --test annotations` — 8 passed.
 - T3 round 1 focused: `cargo test -p reviewgraph --test map` — 14 passed, 0 failed (the four
   defects' tests included), `cargo test -p reviewgraph-storage --test annotations` — 8 passed, and
   `cargo test -p reviewgraph-core --test mapper` — 2 passed (the one commit rule and the citation
@@ -849,10 +910,10 @@ tables, added and never altered (S4). The
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 884 passed, 0 failed (818 on the base, seven
+- Workspace: `cargo test --workspace --no-fail-fast` — 885 passed, 0 failed (818 on the base, seven
   for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six for T2
-  round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3 and six for T3
-  round 1); the known daemon flake did not fire.
+  round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3, six for T3
+  round 1 and one for round 2); the known daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings after T3 as well (the four T3
   introduced — a `manual_contains`, a complex tuple type, an elidable lifetime in a test helper and
   two boolean `assert_eq!`s — were removed rather than counted), every one of them pre-existing and

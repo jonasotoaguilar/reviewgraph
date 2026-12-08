@@ -543,17 +543,29 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
     reason.strip_prefix(DUPLICATE_OF_PREFIX)
 }
 
-/// Whether two commit references name the same commit: the same id, or a hexadecimal
-/// abbreviation of at least seven digits that the full id starts with, in either case.
+/// Whether two commit references are two spellings of one commit.
 ///
-/// One rule for every reader that compares a supplied reference with a pinned commit, so an
-/// abbreviation is accepted or refused the same way wherever it appears.
+/// Two references are the same commit when each is a hexadecimal reference of at least seven
+/// digits and one is a prefix of the other, in either case. **Neither side has to be the longer
+/// one**: a document may name the pin by an abbreviation while a citation names it in full, and
+/// the citation may equally be the shorter of the two. A rule that required one side to be no
+/// longer than the other was a second comparison wearing this one's name, and it refused a
+/// citation that named the pin perfectly well.
+///
+/// One rule for every reader that compares a supplied reference with a pinned commit, so a
+/// spelling is accepted or refused the same way wherever it appears. What a spelling *names* — an
+/// object that exists, and exactly one — is the store's question, not this function's.
 pub fn same_commit(given: &str, commit: &str) -> bool {
-    commit_reference(given)
-        && given.len() <= commit.len()
-        && commit
+    let (short, long) = if given.len() <= commit.len() {
+        (given, commit)
+    } else {
+        (commit, given)
+    };
+    commit_reference(short)
+        && commit_reference(long)
+        && long
             .to_ascii_lowercase()
-            .starts_with(&given.to_ascii_lowercase())
+            .starts_with(&short.to_ascii_lowercase())
 }
 
 /// Whether one evidence identifier names a commit by (possibly abbreviated) id.

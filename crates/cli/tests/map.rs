@@ -1204,3 +1204,115 @@ fn every_unusable_evidence_id_appears_in_one_refusal() {
         "a refused submission stores nothing"
     );
 }
+
+/// Round 2 blocker: the commit rule governs the ref and the citation, in both directions.
+///
+/// Two spellings of one identity are one identity: the citation may use more or fewer digits than
+/// `ref` did, as long as one is a prefix of the other and both name the commit the engine
+/// resolved. The repro — a seven-digit `ref.commit` and a full-length citation — was refused
+/// because the citation was compared with the document's spelling and required to be no longer
+/// than it. Each case below is one document, so the rule cannot drift again without this failing.
+#[test]
+fn one_rule_decides_the_ref_and_its_evidence_in_both_directions_of_length() {
+    let (dir, head) = repository();
+    let repo = dir.path();
+    let short = head[..7].to_owned();
+    let other = "0".repeat(40);
+
+    struct Case {
+        name: &'static str,
+        reference: String,
+        citation: String,
+        expected: i32,
+    }
+    let cases = [
+        // The repro: a seven-digit ref with a longer citation of the same commit.
+        Case {
+            name: "a short ref with a full citation",
+            reference: short.clone(),
+            citation: format!("{head}:src/api/routes.ts"),
+            expected: 0,
+        },
+        // The mirror: the full ref with a short citation.
+        Case {
+            name: "a full ref with a short citation",
+            reference: head.clone(),
+            citation: format!("{short}:src/api/routes.ts"),
+            expected: 0,
+        },
+        // Equal spellings, as the ordinary case.
+        Case {
+            name: "equal spellings",
+            reference: head.clone(),
+            citation: format!("{head}:src/api/routes.ts"),
+            expected: 0,
+        },
+        // A genuinely different commit is still refused, and named.
+        Case {
+            name: "another commit",
+            reference: head.clone(),
+            citation: format!("{other}:src/api/routes.ts"),
+            expected: 2,
+        },
+        // A non-hexadecimal spelling is not a reference at all.
+        Case {
+            name: "a non-hex spelling",
+            reference: head.clone(),
+            citation: "zzzzzzz:src/api/routes.ts".to_owned(),
+            expected: 2,
+        },
+    ];
+
+    let mut stored = 0;
+    for case in &cases {
+        let mut document = submission(repo, &head);
+        document["ref"]["commit"] = json!(case.reference);
+        document["evidence"] = json!([case.citation, "identity-paths"]);
+        let output = submit(repo, &head, &document);
+        assert_eq!(
+            output.status.code(),
+            Some(case.expected),
+            "{}: {}",
+            case.name,
+            stderr(&output)
+        );
+        if case.expected == 0 {
+            stored += 1;
+            let shown = show(repo, &head);
+            let stored_annotation = shown["annotations"]
+                .as_array()
+                .expect("annotations")
+                .last()
+                .expect("the submission is stored");
+            let evidence = stored_annotation["evidence"]
+                .as_array()
+                .expect("evidence is an array");
+            assert_eq!(
+                evidence[0]["id"], case.citation,
+                "{}: the citation is stored as it was written",
+                case.name
+            );
+            assert_eq!(
+                evidence[0]["source"], "path",
+                "{}: the citation resolves as a committed path: {evidence:?}",
+                case.name
+            );
+        } else {
+            let err = stderr(&output);
+            assert!(
+                err.contains(&case.citation),
+                "{}: the refusal names the citation: {err}",
+                case.name
+            );
+        }
+    }
+    assert_eq!(stored, 3, "three documents named this commit");
+    assert_eq!(
+        show(repo, &head)["annotations"]
+            .as_array()
+            .expect("annotations")
+            .len(),
+        3,
+        "the two refused documents stored nothing"
+    );
+}

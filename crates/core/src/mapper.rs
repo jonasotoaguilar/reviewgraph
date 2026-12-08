@@ -322,29 +322,10 @@ pub fn submission(document: &Document<'_>) -> Result<Submission, Error> {
         });
     }
 
-    let cited = texts(fields, "evidence");
-    // An id that cannot be used as written is kept apart with its reason instead of refusing the
-    // document here: the store has ids of its own it cannot resolve, and one refusal naming every
-    // offending id is what stops a mapper learning by probing.
-    let mut evidence = Vec::new();
-    let mut unusable_evidence = Vec::new();
-    for id in cited {
-        if reconcile::commit_path_shape(&id).is_none() {
-            evidence.push(id);
-            continue;
-        }
-        match reconcile::commit_path(&id, &commit) {
-            None => unusable_evidence.push((
-                id,
-                format!("whose commit is not this submission's commit {commit}"),
-            )),
-            Some(path) if !reconcile::plain_path(path) => unusable_evidence.push((
-                id,
-                "whose path is not a plain repository-relative path".to_owned(),
-            )),
-            Some(_) => evidence.push(id),
-        }
-    }
+    // Whether a citation names the pinned commit is decided by [`classify_evidence`], against the
+    // commit the engine resolved: the document's own spelling of the ref is a claim, and a
+    // citation may spell the same commit with more or fewer digits than it does.
+    let evidence = texts(fields, "evidence");
 
     let mut gaps = Vec::new();
     for gap in objects(fields, "gaps") {
@@ -366,9 +347,39 @@ pub fn submission(document: &Document<'_>) -> Result<Submission, Error> {
         edges,
         checks,
         evidence,
-        unusable_evidence,
+        unusable_evidence: Vec::new(),
         gaps,
     })
+}
+
+/// Decide which of the submission's evidence citations name the commit the engine resolved.
+///
+/// This is the one place a citation's commit half is compared, and it calls
+/// [`reconcile::same_commit`] against `pinned` — the **resolved** commit, never the document's
+/// spelling, so two spellings of one identity are one identity in both directions of length. An
+/// id whose commit half names another commit, or is not a reference at all, cannot be used as
+/// written: it moves to [`Submission::unusable_evidence`] with its reason, where the store refuses
+/// it beside the ids it cannot resolve, in one refusal naming every offending id.
+pub fn classify_evidence(submission: &mut Submission, pinned: &str) {
+    let mut usable = Vec::new();
+    for id in std::mem::take(&mut submission.evidence) {
+        if reconcile::commit_path_shape(&id).is_none() {
+            usable.push(id);
+            continue;
+        }
+        match reconcile::commit_path(&id, pinned) {
+            None => submission.unusable_evidence.push((
+                id,
+                format!("whose commit is not this submission's commit {pinned}"),
+            )),
+            Some(path) if !reconcile::plain_path(path) => submission.unusable_evidence.push((
+                id,
+                "whose path is not a plain repository-relative path".to_owned(),
+            )),
+            Some(_) => usable.push(id),
+        }
+    }
+    submission.evidence = usable;
 }
 
 /// A refusal about this submission, with the field already named in the reason.

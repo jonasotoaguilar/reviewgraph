@@ -36,12 +36,27 @@ fn one_rule_decides_whether_a_reference_names_the_pinned_commit() {
         PIN
     ));
 
-    // An id longer than the pin is never the pin, and neither is one past the reference length.
-    assert!(!same_commit(&format!("{PIN}0"), PIN));
+    // Neither side has to be the longer spelling: the citation may name the pin in full while
+    // `ref` abbreviated it, and the other way round.
+    assert!(same_commit(PIN, "4a42ca7"));
+    assert!(same_commit(PIN, "4A42CA7BCE"));
+    assert!(!same_commit(PIN, "4a4"));
+    assert!(!same_commit(PIN, "4a42ca7x"));
+    assert!(!same_commit(PIN, "deadbeef"));
+
+    // A longer spelling of the same commit is one spelling of one identity, which is the rule:
+    // the prefix decides, and what the spelling *names* is the store's question, not this one's.
+    assert!(same_commit(&format!("{PIN}0"), PIN));
+    // Past the reference length, however, a string is not a reference at all.
     assert!(!same_commit(&"4".repeat(65), PIN));
+    assert!(!same_commit(PIN, &"4".repeat(65)));
+    assert!(
+        !same_commit(&"4".repeat(64), PIN),
+        "the pin does not prefix it"
+    );
 }
 
-/// The evidence citation follows that rule and no other.
+/// The evidence citation follows that rule and no other, in either direction of length.
 #[test]
 fn a_cited_path_is_resolved_by_the_same_rule() {
     assert_eq!(
@@ -53,6 +68,11 @@ fn a_cited_path_is_resolved_by_the_same_rule() {
         commit_path("4a42ca7:src/a.ts", PIN),
         Some("src/a.ts"),
         "an abbreviation names the pin here as it does in `ref`"
+    );
+    assert_eq!(
+        commit_path(&format!("{PIN}:src/a.ts"), "4a42ca7"),
+        Some("src/a.ts"),
+        "a citation may name the pin in full while the pin is spelled short"
     );
     assert_eq!(
         commit_path("deadbeef:src/a.ts", PIN),
