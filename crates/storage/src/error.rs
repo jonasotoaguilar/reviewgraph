@@ -338,10 +338,12 @@ pub enum Error {
     },
     /// A mapper annotation cites evidence ids this store cannot resolve.
     ///
-    /// Every unresolved id is named, in submission order, so the refusal is actionable in one
-    /// round rather than one id per attempt.
+    /// Every unresolved id is named with the reason it could not resolve, in submission order, so
+    /// the refusal is actionable in one round rather than one id per attempt. Ids the document
+    /// could not support as written travel here beside the store's own, because one refusal is
+    /// what stops an author learning by probing.
     AnnotationEvidenceUnresolved {
-        /// Every id that resolved from no source.
+        /// Every offending id with its reason.
         ids: Vec<String>,
     },
     /// A stored annotation vanished between its insert and its selection.
@@ -588,11 +590,11 @@ impl fmt::Display for Error {
             ),
             Self::AnnotationEvidenceUnresolved { ids } => write!(
                 formatter,
-                "the submission cites evidence this store does not hold: {}; each id must be a \
-                 coverage or finding evidence id recorded for the candidate at this commit, a \
-                 declared evidence name from the check catalog, or `<commit>:<path>` naming a \
-                 committed path of the pinned revision",
-                ids.join(", ")
+                "the submission cites evidence it cannot be used as it stands: {}; each id must \
+                 be a coverage or finding evidence id recorded for the candidate at this commit, \
+                 a declared evidence name from the check catalog, or `<pinned commit>:<path>` \
+                 naming a committed path of the revision",
+                ids.join("; ")
             ),
             Self::AnnotationNotFound { commit } => write!(
                 formatter,

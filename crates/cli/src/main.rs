@@ -31,9 +31,9 @@ use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
     Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
-    Job, OpenCandidate, PromotionReport, RecordedEvent, ResultOutcome, RetentionPreview,
-    RouteObservation, RouteRefusal, Staleness, SurfaceProjection, SurfaceRow, Transition,
-    VerificationError, VerificationStatus,
+    Job, OpenCandidate, PromotionReport, RecordedAnnotation, RecordedEvent, ResultOutcome,
+    RetentionPreview, RouteObservation, RouteRefusal, Staleness, SurfaceProjection, SurfaceRow,
+    Transition, VerificationError, VerificationStatus,
 };
 use serde::Serialize;
 
@@ -1099,9 +1099,6 @@ struct MapShowReport {
     commit: String,
     candidate: Option<String>,
     annotations: Vec<MapAnnotationReport>,
-    /// Per source: whether a submission about this scope could resolve an id from it, and how
-    /// many of these annotations' evidence ids did.
-    sources: BTreeMap<String, MapEvidenceSourceReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1123,6 +1120,9 @@ struct MapAnnotationReport {
     checks: Vec<MapCheckReport>,
     evidence: Vec<MapEvidenceReport>,
     gaps: Vec<MapGapReport>,
+    /// Per source, for this submission: whether it could resolve an id from there, and how many
+    /// of its ids did. The two come from one pass, so a block never contradicts itself.
+    sources: BTreeMap<String, MapEvidenceSourceReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -6537,29 +6537,63 @@ fn map_submit(args: &MapSubmitArgs) -> Result<MapSubmitReport, Failure> {
             submission.tree
         )));
     }
-    // The candidate is looked up through a read-only connection first, so a refusal cannot
-    // create a store or rewrite one left in another journal mode (`surface` does the same).
-    if let Some(id) = &args.candidate
-        && reviewgraph_storage::candidate_exists(&args.target.repo, id).map_err(Failure::runtime)?
-            == Some(false)
-    {
-        return Err(Failure::invalid_usage(format!(
-            "no candidate `{id}` in this repository"
-        )));
-    }
+    // From here on the engine's own identity is what gets stored, looked up and resolved: the
+    // document's spelling was only a claim, compared above. Substituting it also makes one rule
+    // enough — an abbreviated commit in `ref` names the same revision the store holds, and an
+    // evidence citation of it resolves against that same id.
+    let mut submission = submission;
+    submission.commit.clone_from(&commit);
+    submission.tree.clone_from(&tree);
+    let canonical = document.canonical_json();
+
     worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    // A refusal and a duplicate must both leave the store exactly as it was found. `Database::open`
+    // sets `journal_mode = WAL`, which rewrites a store left in another mode, so both are decided
+    // first through a read-only connection — the shape `surface --candidate` uses (D9), with an
+    // `Unknown` answer falling back to the ordinary path rather than refusing something real.
+    match reviewgraph_storage::annotation_admission(
+        &args.target.repo,
+        &submission.commit,
+        args.candidate.as_deref(),
+        &submission,
+        &canonical,
+    )
+    .map_err(Failure::runtime)?
+    {
+        reviewgraph_storage::AnnotationAdmission::Refused(error) => {
+            return Err(annotation_failure(error));
+        }
+        reviewgraph_storage::AnnotationAdmission::Duplicate(recorded) => {
+            return Ok(map_submit_report(&args.target.repo, recorded));
+        }
+        reviewgraph_storage::AnnotationAdmission::Ready
+        | reviewgraph_storage::AnnotationAdmission::Unknown => {}
+    }
+
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let recorded = database
         .record_annotation(
             &args.target.repo,
             args.candidate.as_deref(),
             &submission,
-            &document.canonical_json(),
+            &canonical,
         )
         .map_err(annotation_failure)?;
-    Ok(MapSubmitReport {
-        repository: path_text(database.repository().common_dir()),
-        database: path_text(database.path()),
+    Ok(map_submit_report(&args.target.repo, recorded))
+}
+
+/// One accepted submission's report, whether it was written or already stored.
+///
+/// The repository and the store are named without the store being open, so a duplicate's report
+/// reads the same as a written one without opening anything.
+fn map_submit_report(repo: &Path, recorded: RecordedAnnotation) -> MapSubmitReport {
+    MapSubmitReport {
+        repository: reviewgraph_storage::common_dir(repo)
+            .map(|dir| path_text(&dir))
+            .unwrap_or_default(),
+        database: reviewgraph_storage::database_path(repo)
+            .map(|path| path_text(&path))
+            .unwrap_or_default(),
         annotation_id: recorded.id,
         commit: recorded.commit,
         tree: recorded.tree,
@@ -6574,7 +6608,7 @@ fn map_submit(args: &MapSubmitArgs) -> Result<MapSubmitReport, Failure> {
         gaps: recorded.gaps,
         duplicate: recorded.duplicate,
         submitted_at: recorded.submitted_at,
-    })
+    }
 }
 
 /// Report the annotations one revision carries, with the evidence sources that could resolve.
@@ -6594,23 +6628,6 @@ fn map_show(args: &MapShowArgs) -> Result<MapShowReport, Failure> {
     let annotations = database
         .annotations(&commit, args.candidate.as_deref())
         .map_err(Failure::runtime)?;
-    let mut sources: BTreeMap<String, MapEvidenceSourceReport> = BTreeMap::new();
-    for source in database.evidence_sources(args.candidate.as_deref()) {
-        sources.insert(
-            source.source.to_owned(),
-            MapEvidenceSourceReport {
-                available: source.available,
-                ids: 0,
-            },
-        );
-    }
-    for annotation in &annotations {
-        for evidence in &annotation.evidence {
-            if let Some(entry) = sources.get_mut(&evidence.source) {
-                entry.ids += 1;
-            }
-        }
-    }
     let annotations = annotations
         .iter()
         .map(|annotation| MapAnnotationReport {
@@ -6676,6 +6693,19 @@ fn map_show(args: &MapShowArgs) -> Result<MapShowReport, Failure> {
                     note: gap.note.clone(),
                 })
                 .collect(),
+            sources: annotation
+                .sources()
+                .iter()
+                .map(|source| {
+                    (
+                        source.source.to_owned(),
+                        MapEvidenceSourceReport {
+                            available: source.available,
+                            ids: source.ids,
+                        },
+                    )
+                })
+                .collect(),
         })
         .collect();
     Ok(MapShowReport {
@@ -6684,7 +6714,6 @@ fn map_show(args: &MapShowArgs) -> Result<MapShowReport, Failure> {
         commit,
         candidate: args.candidate.clone(),
         annotations,
-        sources,
     })
 }
 
@@ -6798,23 +6827,26 @@ fn print_map_show_human(report: &MapShowReport) {
                 .unwrap_or_default();
             println!("    {} — {}{}", gap.kind, place, gap.note);
         }
+        // The submission's own sources, with the ids each one supplied: one statement, so a
+        // source is never printed as unavailable beside a count of what came from it. They are
+        // printed in the order the store consults them, which is the order a reader follows.
+        let sources: Vec<String> = reviewgraph_core::mapper::EVIDENCE_SOURCES
+            .iter()
+            .filter_map(|name| annotation.sources.get(*name).map(|source| (*name, source)))
+            .map(|(name, source)| {
+                format!(
+                    "{name} {} ({})",
+                    if source.available {
+                        "available"
+                    } else {
+                        "unavailable"
+                    },
+                    source.ids
+                )
+            })
+            .collect();
+        println!("  evidence sources: {}", sources.join(", "));
     }
-    let sources: Vec<String> = report
-        .sources
-        .iter()
-        .map(|(name, source)| {
-            format!(
-                "{name} {} ({})",
-                if source.available {
-                    "available"
-                } else {
-                    "unavailable"
-                },
-                source.ids
-            )
-        })
-        .collect();
-    println!("evidence sources: {}", sources.join(", "));
 }
 
 fn surface_failure(error: reviewgraph_core::Error) -> Failure {

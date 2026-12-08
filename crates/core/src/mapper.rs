@@ -163,14 +163,20 @@ pub struct Submission {
     pub edges: Vec<Edge>,
     /// The checks it wants applied.
     pub checks: Vec<Check>,
-    /// The evidence ids it cites.
+    /// The evidence ids it cites and the engine can use.
     pub evidence: Vec<String>,
+    /// The evidence ids it cites that cannot be used as they are written, each with the reason.
+    ///
+    /// They stay here rather than failing the read on their own: the store also has ids it cannot
+    /// resolve, and one refusal naming every offending id is what stops a mapper learning by
+    /// probing. The reason travels with the id so the refusal can say why.
+    pub unusable_evidence: Vec<(String, String)>,
     /// The gaps it reports.
     pub gaps: Vec<Gap>,
 }
 
 impl Submission {
-    /// Every evidence id the submission cites, once each, in submission order.
+    /// Every evidence id the submission cites that the engine can use, once each, in order.
     pub fn evidence_ids(&self) -> Vec<&str> {
         let mut ids: Vec<&str> = Vec::new();
         for id in &self.evidence {
@@ -316,21 +322,27 @@ pub fn submission(document: &Document<'_>) -> Result<Submission, Error> {
         });
     }
 
-    let evidence = texts(fields, "evidence");
-    for id in &evidence {
-        if reconcile::commit_path_shape(id).is_some() {
-            let Some(path) = reconcile::commit_path(id, &commit) else {
-                return Err(invalid(&format!(
-                    "field `evidence` cites `{id}`, whose commit is not this submission's commit \
-                     {commit}; evidence about another tree is not evidence about this one"
-                )));
-            };
-            if !reconcile::plain_path(path) {
-                return Err(invalid(&format!(
-                    "field `evidence` cites `{id}`, whose path is not a plain \
-                     repository-relative path"
-                )));
-            }
+    let cited = texts(fields, "evidence");
+    // An id that cannot be used as written is kept apart with its reason instead of refusing the
+    // document here: the store has ids of its own it cannot resolve, and one refusal naming every
+    // offending id is what stops a mapper learning by probing.
+    let mut evidence = Vec::new();
+    let mut unusable_evidence = Vec::new();
+    for id in cited {
+        if reconcile::commit_path_shape(&id).is_none() {
+            evidence.push(id);
+            continue;
+        }
+        match reconcile::commit_path(&id, &commit) {
+            None => unusable_evidence.push((
+                id,
+                format!("whose commit is not this submission's commit {commit}"),
+            )),
+            Some(path) if !reconcile::plain_path(path) => unusable_evidence.push((
+                id,
+                "whose path is not a plain repository-relative path".to_owned(),
+            )),
+            Some(_) => evidence.push(id),
         }
     }
 
@@ -354,6 +366,7 @@ pub fn submission(document: &Document<'_>) -> Result<Submission, Error> {
         edges,
         checks,
         evidence,
+        unusable_evidence,
         gaps,
     })
 }

@@ -394,7 +394,18 @@ tables, added and never altered (S4). The
   resolve, a candidate this repository does not hold), `3` for a commit the store has not indexed,
   `5` for a Git or store failure including a directory that is not a repository. The `3` is
   deliberate and the message says the revision is **not indexed** — the commit is real, and saying
-  "does not exist" would send a reader to `git fsck` for a store-shaped problem.
+  "does not exist" would send a reader to `git fsck` for a store-shaped problem. A refusal and a
+  duplicate are both decided **before the store is opened**, through a read-only connection
+  (`annotation_admission`): `Database::open` sets `journal_mode = WAL`, which rewrites a store left
+  in another mode, so a command that exits 2 — or exits 0 because the document is already stored —
+  must leave the main database file byte-identical and add no sidecar. The shape is the one
+  `candidate_exists` proved for `surface --candidate` (D9), with the same three kinds of answer: a
+  definite refusal, a definite duplicate, and `Unknown` for a read that cannot establish anything
+  (no store, another build's version, an unreadable file, no repository row), where the caller
+  keeps its ordinary path rather than refusing something real. The pre-check asks the writer's own
+  questions in the writer's own order — revision indexed, candidate present, every evidence id
+  resolvable, document already stored — so the same refusal wins either way, and a refusal that
+  reaches the writer instead is still correct, one journal-mode conversion later.
 - D19 — Provenance separation and engine validation are three mechanical layers, not a convention
   (S4). **The contract** (`crates/core/src/contract.rs`, the `MAP` entry) declares the shape and
   refuses at read time: an unknown or missing field, a wrong type or an empty string by name;
@@ -441,7 +452,37 @@ tables, added and never altered (S4). The
   edge and nothing native, the surface report holds the native edge and no mapper edge.
   Impersonation is impossible rather than detected. The limit this leaves: nothing promotes a
   mapper annotation to a native fact, and nothing should — an exact edge is what the engine
-  derived from stored rows, and a reading stays a reading.
+  derived from stored rows, and a reading stays a reading. **Evidence sources are stated per
+  submission, not per query.** The availability of a source and the number of ids it supplied are
+  one statement computed in one pass (`Annotation::sources`), so a report cannot call coverage
+  unavailable while counting the coverage ids an earlier candidate-scoped submission resolved — the
+  contradiction a mixed-scope `map show` had. A source is available when the submission could
+  consult it (recorded coverage and finding evidence need a candidate; a declared catalog name and
+  a committed path do not) or when it supplied an id, which makes "unavailable" and "counted ids"
+  mutually exclusive by construction. And an offending evidence id never travels alone: the ids a
+  document cannot support as written (another commit, a path that is not plain) and the ids the
+  store cannot resolve are refused in **one** refusal naming every one of them with its reason, so
+  an author cannot learn the document's problems one attempt at a time.
+
+- D20 — One rule decides whether a reference names the pinned commit, and the engine's resolved
+  identity is what gets stored (S4). `reconcile::same_commit` is that rule: the same id, or a
+  hexadecimal abbreviation of at least seven digits the full id starts with, in either case — and
+  every reader compares with it. T3 shipped with a bypass: `ref.commit` was compared through the
+  rule, while the store looked the revision up by the document's own spelling — so an abbreviated
+  ref was refused as "not indexed" — and `commit_path`, which decides whether an evidence id
+  `<sha>:<path>` cites this revision, demanded the full id with `eq_ignore_ascii_case`. Two
+  comparisons of one question, disagreeing. The fix has two halves: `commit_path` now calls
+  `same_commit`, so an abbreviation names the pin in a citation exactly as it does in `ref`; and
+  the command substitutes the **resolved** commit and tree into the submission before the store
+  sees it, so the stored row, the revision lookup and the evidence resolution all name one
+  identity the engine established, while the document's spelling was only a claim compared for
+  agreement. The rule's cases are pinned once in `crates/core/tests/mapper.rs` — full id,
+  abbreviation, upper case, non-prefix, another commit, non-hexadecimal, shorter than a reference
+  and longer than the pin — so a reader that invents a second comparison fails there instead of in
+  one command's behaviour. The consequence for FR-27's evidence grammar is deliberate:
+  `commit_path` is the same function the finding path uses, so a finding may cite
+  `<abbreviation>:<path>` too, and `a_path_evidence_names_a_plain_repository_relative_path` was
+  updated with the rule rather than left pinning the old one.
 
 ## Tasks
 
@@ -744,8 +785,56 @@ tables, added and never altered (S4). The
   clippy exit 0 with 27 warnings, the baseline set and no new location; `cargo fmt --check` clean.
   No commit.
 
+- T3 round 1 — the verification found four defects; each was fixed with its test written first and
+  its RED observed:
+  1. **A refused or duplicate submission rewrote a DELETE-mode store.** RED:
+     `a_refused_or_duplicate_submission_leaves_the_store_as_it_found_it` panicked at
+     "`unresolvable evidence` changed the store's bytes": `Database::open` set
+     `journal_mode = WAL` before the refusal path ran. It is the class
+     `surface --candidate <missing>` had in T1 and it takes that fix's shape:
+     `annotation_admission` opens the store **read-only**, asks the writer's four questions in the
+     writer's order, and answers with a definite refusal, a definite duplicate or `Unknown` — the
+     last falling back to the ordinary path so an unanswerable read never refuses something real.
+     The test drives three refusals (evidence, candidate, unindexed revision) and one duplicate
+     through a store forced into DELETE mode and asserts, after each, byte-identical contents, the
+     mode still `delete`, and no `-wal`/`-shm`.
+  2. **Revision abbreviations were handled inconsistently.** RED:
+     `one_abbreviated_commit_names_the_ref_and_its_evidence` exited 3 with "revision
+     `4A42CA7BCE` is not indexed in this store" — the ref was compared through
+     `reconcile::same_commit` while the store looked the revision up by the document's own spelling,
+     and `commit_path` demanded the full id. Fixed by D20: `commit_path` now calls `same_commit`,
+     and the command substitutes the resolved commit and tree before the store sees the
+     submission. The rule itself is pinned once, in `crates/core/tests/mapper.rs` (full id,
+     abbreviation, upper case, non-prefix, another commit, non-hex, shorter than a reference,
+     longer than the pin), and the FR-27 test that pinned the old full-id demand was updated with
+     the rule.
+  3. **A mixed-scope report contradicted itself**, printing `coverage unavailable (2)` while
+     listing two resolved coverage ids. RED:
+     `a_mixed_scope_report_keeps_each_submissions_sources_with_its_ids` failed at "each annotation
+     states its own sources". The statement moved from the query to the submission
+     (`Annotation::sources`), where availability and the count are one pass: a source is available
+     when the submission could consult it or when it supplied an id, so "unavailable" beside a
+     non-zero count is impossible by construction. The sentence is pinned for both submissions of
+     the mixed fixture, and the report is asserted to contain no `unavailable (1)` or
+     `unavailable (2)`.
+  4. **A submission with several unusable evidence ids named only some.** RED:
+     `every_unusable_evidence_id_appears_in_one_refusal` failed with only the first id named. The
+     ids a document cannot support (another commit, a non-plain path) are no longer refused one at
+     a time: `mapper::submission` keeps them in `unusable_evidence` with their reasons, and the
+     store refuses them in the same `AnnotationEvidenceUnresolved` as its own unresolved ids, so
+     one refusal names every offending id with why.
+  GREEN: `cargo test -p reviewgraph --test map` 14 passed; `cargo test -p reviewgraph-storage
+  --test annotations` 8 passed; `cargo test -p reviewgraph-core --test mapper` 2 passed;
+  `cargo test --workspace --no-fail-fast` 884 passed, 0 failed (878 before, plus four rule tests
+  and two core rule pins); clippy exit 0 with 27 warnings, the baseline set and no new location;
+  `cargo fmt --check` clean. No commit.
+
 ## Verification
 
+- T3 round 1 focused: `cargo test -p reviewgraph --test map` — 14 passed, 0 failed (the four
+  defects' tests included), `cargo test -p reviewgraph-storage --test annotations` — 8 passed, and
+  `cargo test -p reviewgraph-core --test mapper` — 2 passed (the one commit rule and the citation
+  that follows it). Each defect's RED is recorded in its Progress entry.
 - T3 focused: `cargo test -p reviewgraph --test map` — 10 passed, 0 failed (one per rule (a) to (h),
   one for the restated rule (c), plus the empty-revision read and D3's candidate-scoped evidence
   test), and `cargo test -p reviewgraph-storage --test annotations` — 8 passed (the schema, the
@@ -760,10 +849,10 @@ tables, added and never altered (S4). The
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 878 passed, 0 failed (818 on the base, seven
+- Workspace: `cargo test --workspace --no-fail-fast` — 884 passed, 0 failed (818 on the base, seven
   for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six for T2
-  round 1, four for T2 round 2, one for round 3, three for round 4 and eighteen for T3); the known
-  daemon flake did not fire.
+  round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3 and six for T3
+  round 1); the known daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings after T3 as well (the four T3
   introduced — a `manual_contains`, a complex tuple type, an elidable lifetime in a test helper and
   two boolean `assert_eq!`s — were removed rather than counted), every one of them pre-existing and

@@ -293,8 +293,9 @@ fn a_submission_is_stored_with_mapper_provenance_and_its_evidence() {
         "the submission's evidence ids are stored as given"
     );
     // D3: the report states which evidence sources were available for this submission, so a
-    // bare-ref submission's narrower reach is visible rather than inferred.
-    let sources = shown["sources"]
+    // bare-ref submission's narrower reach is visible rather than inferred. The statement lives
+    // with the submission it is about, beside the ids it counted.
+    let sources = annotation(&shown)["sources"]
         .as_object()
         .expect("the report states its evidence sources");
     assert_eq!(
@@ -880,7 +881,9 @@ fn candidate_scoped_evidence_resolves_from_coverage_and_the_report_says_so() {
         evidence[0]["source"], "coverage",
         "a recorded judgement of this commit is the first source to resolve from"
     );
-    let sources = shown["sources"].as_object().expect("the sources");
+    let sources = annotation(&shown)["sources"]
+        .as_object()
+        .expect("the sources");
     assert_eq!(
         sources["coverage"]["available"], true,
         "with a candidate, recorded coverage evidence can resolve"
@@ -892,8 +895,312 @@ fn candidate_scoped_evidence_resolves_from_coverage_and_the_report_says_so() {
     assert_eq!(sources["path"]["ids"], 0);
     let human = map(repo, &["show", "--ref", &head, "--candidate", &candidate]);
     assert!(
-        stdout(&human).contains("coverage available (1)"),
+        stdout(&human).contains("evidence sources: coverage available (1)"),
         "the human report states the sources too: {}",
         stdout(&human)
+    );
+}
+
+/// Force the store into DELETE journal mode and report the database file's bytes.
+///
+/// The mode matters: `Database::open` sets `journal_mode = WAL`, which rewrites a store left in
+/// another mode, so a store in DELETE mode is what shows whether a command that refused or
+/// answered a duplicate touched it.
+fn as_delete_mode(store: &Path) -> Vec<u8> {
+    {
+        let connection = rusqlite::Connection::open(store).expect("open the store directly");
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .expect("force DELETE journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+    }
+    fs::read(store).expect("read the store")
+}
+
+/// The store's bytes, its journal mode, and whether either sidecar exists.
+fn store_state(store: &Path) -> (Vec<u8>, String, Vec<String>) {
+    let connection = rusqlite::Connection::open(store).expect("open the store directly");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    drop(connection);
+    let sidecars: Vec<String> = ["-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| format!("{}{suffix}", store.display()))
+        .filter(|path| Path::new(path).exists())
+        .collect();
+    (
+        fs::read(store).expect("read the store"),
+        mode.to_ascii_lowercase(),
+        sidecars,
+    )
+}
+
+/// Defect: a refused or duplicate submission rewrote a DELETE-mode store.
+///
+/// The class is the one `surface --candidate <missing>` had in T1: `Database::open` sets
+/// `journal_mode = WAL` before the refusal path runs, so the refusal itself changed the file. The
+/// shape that fixed it then is the shape here — a read-only pre-check with three answers, so an
+/// unanswerable read falls back to the ordinary path instead of refusing something real.
+#[test]
+fn a_refused_or_duplicate_submission_leaves_the_store_as_it_found_it() {
+    let (dir, head) = repository();
+    let repo = dir.path();
+    let store = reviewgraph_storage::database_path(repo).expect("resolve the store");
+    assert!(store.exists(), "the fixture stored a graph");
+
+    let mut refusals: Vec<(&str, Value, Option<i32>)> = Vec::new();
+    // A refusal from the evidence rule, one from the candidate rule and one from the revision
+    // rule: each exits on its own path before anything is written.
+    let mut unresolved = submission(repo, &head);
+    unresolved["evidence"] = json!(["no-such-evidence"]);
+    refusals.push(("unresolvable evidence", unresolved, Some(2)));
+    let mut candidate = submission(repo, &head);
+    candidate["evidence"] = json!([]);
+    refusals.push(("unknown candidate", candidate, Some(2)));
+    let mut unindexed = submission(repo, &head);
+    unindexed["evidence"] = json!([]);
+    refusals.push(("unindexed revision", unindexed, Some(3)));
+
+    for (name, document, expected) in &refusals {
+        let before = as_delete_mode(&store);
+        let output = match *name {
+            "unknown candidate" => submit_for(repo, &head, Some("no-such-candidate"), document),
+            "unindexed revision" => {
+                // A commit the store has not indexed: the revision rule refuses it, not the
+                // evidence or candidate rules.
+                write(repo, "src/api/later.ts", "export const later = 1;\n");
+                let later = commit(repo, "a commit the store has not indexed");
+                let mut document = document.clone();
+                document["ref"] = json!({
+                    "commit": later,
+                    "tree": tree_of(repo, &later),
+                });
+                submit_for(repo, &later, None, &document)
+            }
+            _ => submit(repo, &head, document),
+        };
+        assert_eq!(
+            output.status.code(),
+            *expected,
+            "{name} is refused: {}",
+            stderr(&output)
+        );
+        let (after, mode, sidecars) = store_state(&store);
+        assert_eq!(after, before, "`{name}` changed the store's bytes");
+        assert_eq!(mode, "delete", "`{name}` changed the journal mode");
+        assert!(
+            sidecars.is_empty(),
+            "`{name}` left sidecars behind: {sidecars:?}"
+        );
+    }
+
+    // And a duplicate: the submission is accepted, nothing is written, and the store is exactly
+    // as it was found.
+    let document = submission(repo, &head);
+    let first = submit(repo, &head, &document);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let before = as_delete_mode(&store);
+    let again = submit(repo, &head, &document);
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert_eq!(
+        envelope(&again)["data"]["duplicate"],
+        true,
+        "the second submission of one document is a duplicate"
+    );
+    let (after, mode, sidecars) = store_state(&store);
+    assert_eq!(after, before, "a duplicate rewrote the store");
+    assert_eq!(mode, "delete", "a duplicate changed the journal mode");
+    assert!(
+        sidecars.is_empty(),
+        "a duplicate left sidecars behind: {sidecars:?}"
+    );
+}
+
+/// Defect: one path accepted a hex abbreviation and another demanded the full id.
+///
+/// `reconcile::same_commit` is the single rule; the evidence citation is what bypassed it. The
+/// abbreviated id here is also upper case, so the case rule is pinned with it.
+#[test]
+fn one_abbreviated_commit_names_the_ref_and_its_evidence() {
+    let (dir, head) = repository();
+    let repo = dir.path();
+    let abbreviated = head[..10].to_uppercase();
+    assert!(
+        head.to_ascii_uppercase().starts_with(&abbreviated),
+        "the fixture's abbreviation is a real prefix of its head"
+    );
+
+    let mut document = submission(repo, &head);
+    document["ref"]["commit"] = json!(abbreviated);
+    document["evidence"] = json!([format!("{abbreviated}:src/api/routes.ts"), "identity-paths"]);
+    // The ref and its evidence both name the commit by the same abbreviation; the tree is still
+    // the full id because the document states the tree it read.
+    let output = submit(repo, &head, &document);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let shown = show(repo, &head);
+    let stored = annotation(&shown);
+    let evidence = stored["evidence"].as_array().expect("evidence is an array");
+    assert_eq!(evidence.len(), 2);
+    assert_eq!(
+        evidence[0]["source"], "path",
+        "an abbreviated citation resolves like a full one: {evidence:?}"
+    );
+    assert_eq!(evidence[1]["source"], "declared");
+}
+
+/// Defect: a mixed-scope report said `coverage unavailable (2)` while listing two coverage ids.
+///
+/// The availability statement and the count now come from one predicate over the same annotation,
+/// so a block can never contradict itself.
+#[test]
+fn a_mixed_scope_report_keeps_each_submissions_sources_with_its_ids() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/base.ts", "export const base = 1;\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "src/api/routes.ts",
+        "import { load } from \"../db/query\";\nexport const app = express();\nrouter.get(\"/orders\", (request, response) => {\n  response.send(load(request.query.id));\n});\n",
+    );
+    write(
+        repo,
+        "src/db/query.ts",
+        "export function load(id: string) {\n  return client.query(`select * from orders where id = ${id}`);\n}\n",
+    );
+    let head = commit(repo, "the route");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    store_graph(repo, &head);
+    let recorded = run(
+        repo,
+        &[
+            "coverage",
+            "record",
+            "--candidate",
+            &candidate,
+            "--check",
+            "security/authentication",
+            "--outcome",
+            "passed",
+            "--commit",
+            &head,
+            "--evidence",
+            "identity-paths",
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    // One submission under the candidate, whose evidence resolves from recorded coverage, and one
+    // bare submission at the same commit that cannot.
+    let mut scoped = submission(repo, &head);
+    scoped["evidence"] = json!(["identity-paths"]);
+    let output = submit_for(repo, &head, Some(&candidate), &scoped);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let mut bare = submission(repo, &head);
+    bare["evidence"] = json!(["identity-paths"]);
+    let output = submit(repo, &head, &bare);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    // One report over both: each annotation states the sources its own submission could consult,
+    // and the ids it resolved from each. The two are one statement, so a source is never
+    // unavailable beside a count of the ids that came from it.
+    let shown = show(repo, &head);
+    let annotations = shown["annotations"]
+        .as_array()
+        .expect("annotations are an array");
+    assert_eq!(annotations.len(), 2, "the report covers both submissions");
+    let mut saw_scoped = false;
+    let mut saw_bare = false;
+    for stored in annotations {
+        let sources = stored["sources"]
+            .as_object()
+            .expect("each annotation states its own sources");
+        let coverage = &sources["coverage"];
+        let ids = coverage["ids"].as_u64().unwrap_or(0);
+        match (coverage["available"].as_bool().unwrap_or(false), ids) {
+            (true, 1) => saw_scoped = true,
+            (false, 0) => saw_bare = true,
+            (available, count) => panic!(
+                "a source's statement and its count disagree: available {available}, ids {count}"
+            ),
+        }
+        for (name, source) in sources {
+            let available = source["available"].as_bool().expect("a statement");
+            let count = source["ids"].as_u64().expect("a count");
+            assert!(
+                available || count == 0,
+                "`{name}` is unavailable and counts {count} ids in the same block"
+            );
+        }
+        assert_eq!(sources["declared"]["available"], true);
+        assert_eq!(sources["path"]["available"], true);
+    }
+    assert!(
+        saw_scoped,
+        "the candidate-scoped submission says coverage was available"
+    );
+    assert!(saw_bare, "the bare submission says it was not");
+
+    // The sentence is pinned, per annotation, in the human report.
+    let human = stdout(&map(repo, &["show", "--ref", &head]));
+    assert!(
+        human.contains("evidence sources: coverage available (1), finding available (0), declared available (0), path available (0)")
+            && human.contains("evidence sources: coverage unavailable (0), finding unavailable (0), declared available (1), path available (0)"),
+        "the human report states each submission's sources and counts together: {human}"
+    );
+    assert!(
+        !human.contains("unavailable (1)") && !human.contains("unavailable (2)"),
+        "no source is called unavailable while counting its ids: {human}"
+    );
+}
+
+/// Defect: a submission with several unusable evidence ids named only some of them.
+///
+/// A partial list lets a mapper learn by probing, one id per attempt.
+#[test]
+fn every_unusable_evidence_id_appears_in_one_refusal() {
+    let (dir, head) = repository();
+    let repo = dir.path();
+    let other_commit = "0".repeat(40);
+    let elsewhere = format!("{other_commit}:src/api/routes.ts");
+    let escaping = format!("{head}:../outside.ts");
+    let mut document = submission(repo, &head);
+    document["evidence"] = json!([elsewhere, escaping, "no-such-evidence"]);
+    let path = document_file(repo, &document);
+
+    let output = map(
+        repo,
+        &[
+            "submit",
+            "--ref",
+            &head,
+            "--file",
+            path.to_str().expect("document path is UTF-8"),
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let err = stderr(&output);
+    for id in [elsewhere.as_str(), escaping.as_str(), "no-such-evidence"] {
+        assert!(
+            err.contains(id),
+            "the refusal names `{id}` rather than one id per attempt: {err}"
+        );
+    }
+    assert_eq!(
+        show(repo, &head)["annotations"]
+            .as_array()
+            .expect("an array")
+            .len(),
+        0,
+        "a refused submission stores nothing"
     );
 }

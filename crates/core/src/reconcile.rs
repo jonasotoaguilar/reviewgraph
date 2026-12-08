@@ -567,9 +567,10 @@ pub fn same_commit(given: &str, commit: &str) -> bool {
 ///   second commit also matches is ambiguous in the repository and names no single
 ///   object, however many of its matches happen to be commits. A full-length id is
 ///   compared with the pin directly, in either case.
-/// - **`<full pinned sha>:<path>`**: a plain repository-relative path that the
+/// - **`<pinned sha>:<path>`**: a plain repository-relative path that the
 ///   pinned commit's tree really carries, which is the only other form that binds
-///   evidence to that commit.
+///   evidence to that commit. The sha half is compared with [`same_commit`], so a
+///   hexadecimal abbreviation names the pin exactly as a full id does.
 /// - **any other identifier**: an opaque engine identifier. It is accepted only
 ///   beside a non-empty reason, because nothing about it binds it to a commit.
 ///
@@ -611,7 +612,10 @@ pub fn commit_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
     // as it was written, empty included: an empty path is a citation that names no
     // file, which the caller refuses as such instead of reading it as opaque text.
     let (sha, path) = commit_path_shape(evidence_id)?;
-    (commit_reference(sha) && sha.eq_ignore_ascii_case(commit)).then_some(path)
+    // The same rule the ref comparison uses, so an abbreviation names the commit here too: one
+    // reader that accepted a prefix while another demanded the full id was the inconsistency this
+    // call site had.
+    (commit_reference(sha) && same_commit(sha, commit)).then_some(path)
 }
 
 /// The two halves of the `<commit>:<path>` shape: any id that contains a colon.

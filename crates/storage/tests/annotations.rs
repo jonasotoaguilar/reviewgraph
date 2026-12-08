@@ -284,6 +284,7 @@ fn submission(commit: &str, evidence: &[&str]) -> reviewgraph_core::mapper::Subm
         }],
         checks: Vec::new(),
         evidence: evidence.iter().map(|id| (*id).to_owned()).collect(),
+        unusable_evidence: Vec::new(),
         gaps: Vec::new(),
     }
 }
@@ -383,12 +384,16 @@ fn evidence_resolves_from_its_source_or_is_refused_by_name() {
         "a declared name and a committed path are what a bare-ref submission can cite"
     );
     // Without a candidate there is no recorded coverage or finding evidence to cite, and the
-    // store says so rather than pretending the id might exist.
-    let sources = database.evidence_sources(None);
+    // statement and its counts are one thing: an unavailable source counts nothing.
+    let sources = stored[0].sources();
     assert!(!sources[0].available);
+    assert_eq!(sources[0].ids, 0);
     assert!(!sources[1].available);
+    assert_eq!(sources[1].ids, 0);
     assert!(sources[2].available);
+    assert_eq!(sources[2].ids, 1, "the declared name is what resolved");
     assert!(sources[3].available);
+    assert_eq!(sources[3].ids, 1, "the committed path resolved too");
 
     let missing = submission(&head, &["no-such-evidence", "also-missing"]);
     let error = database
@@ -397,10 +402,14 @@ fn evidence_resolves_from_its_source_or_is_refused_by_name() {
     let Error::AnnotationEvidenceUnresolved { ids } = &error else {
         panic!("the refusal names the ids, not {error:?}");
     };
-    assert_eq!(
-        ids,
-        &vec!["no-such-evidence".to_owned(), "also-missing".to_owned()]
-    );
+    assert_eq!(ids.len(), 2, "every offending id is named: {ids:?}");
+    for (index, id) in ["no-such-evidence", "also-missing"].into_iter().enumerate() {
+        assert!(
+            ids[index].contains(id),
+            "the refusal names `{id}` with its reason: {}",
+            ids[index]
+        );
+    }
     assert_eq!(
         database.annotations(&head, None).expect("read them").len(),
         1,

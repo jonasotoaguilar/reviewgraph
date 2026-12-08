@@ -1158,17 +1158,55 @@ pub struct RecordedAnnotation {
     pub submitted_at: String,
 }
 
-/// One evidence source a submission could consult, and whether it could.
+/// One evidence source of one annotation: whether that submission could consult it, and how many
+/// of the annotation's ids resolved from it.
 ///
-/// The report states this so a mapper's narrower reach is visible rather than inferred: without a
-/// candidate scope no coverage or finding evidence exists to resolve, and only declared names and
-/// committed paths remain.
+/// The two are computed together by [`Annotation::sources`], so a report can never call a source
+/// unavailable while counting the ids that came from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EvidenceSource {
+pub struct AnnotationSource {
     /// `coverage`, `finding`, `declared` or `path`.
     pub source: &'static str,
-    /// Whether a submission about this revision could resolve an id from it.
+    /// Whether this submission could resolve an id from this source.
     pub available: bool,
+    /// How many of this annotation's evidence ids resolved from it.
+    pub ids: usize,
+}
+
+impl Annotation {
+    /// The evidence sources this submission could consult, with what it resolved from each.
+    ///
+    /// Availability is a property of the submission, not of the query that reads it: recorded
+    /// coverage and finding evidence hangs off a candidate, so an annotation bound to one could
+    /// cite it and one bound to a bare revision could not. A declared catalog name and a committed
+    /// path need no candidate. The count comes from the same pass, so `available` is false only
+    /// when the count is zero — the contradiction a report had when a mixed-scope query stated
+    /// availability from the query while counting ids from the submissions.
+    pub fn sources(&self) -> [AnnotationSource; 4] {
+        let scoped = self.candidate.is_some();
+        let mut sources = [AnnotationSource {
+            source: reviewgraph_core::mapper::EVIDENCE_SOURCES[0],
+            available: false,
+            ids: 0,
+        }; 4];
+        for (index, name) in reviewgraph_core::mapper::EVIDENCE_SOURCES
+            .iter()
+            .enumerate()
+        {
+            let ids = self
+                .evidence
+                .iter()
+                .filter(|evidence| evidence.source == *name)
+                .count();
+            let could = scoped || matches!(*name, "declared" | "path");
+            sources[index] = AnnotationSource {
+                source: name,
+                available: could || ids > 0,
+                ids,
+            };
+        }
+        sources
+    }
 }
 
 /// A repository as keyed by its canonical common Git directory.
@@ -12343,6 +12381,134 @@ pub fn candidate_exists(repo: &Path, candidate: &str) -> Result<Option<bool>, Er
     }
 }
 
+/// What the store already says about one submission, asked without changing the store.
+#[derive(Debug)]
+pub enum AnnotationAdmission {
+    /// The read could not answer, so the caller takes its ordinary path.
+    Unknown,
+    /// A definite refusal, carrying the store's own error and therefore its own message.
+    Refused(Error),
+    /// This exact submission is already stored, so nothing has to be written.
+    Duplicate(RecordedAnnotation),
+    /// Nothing decides it yet: the ordinary path writes the annotation.
+    Ready,
+}
+
+/// Ask the store what it already says about `submission`, through a read-only connection.
+///
+/// This is the shape `candidate_exists` uses for `surface --candidate` (D9), applied to the same
+/// problem one command over: `Database::open` sets `journal_mode = WAL`, which rewrites a store
+/// left in another mode, so a command that **refuses** a submission or answers one that is
+/// **already stored** must decide that before opening the store. The answers are three kinds for
+/// the same reason as there: a definite refusal, a definite duplicate, and [`Unknown`] when the
+/// read cannot establish anything — no store, a store from another build, an unreadable file — in
+/// which case the caller keeps its ordinary path and refuses or writes there, rather than
+/// refusing something real because this read could not answer.
+///
+/// The questions are the ones the writer asks, in the writer's order, so the same refusal wins
+/// either way: is the revision indexed, does the candidate exist, does every evidence id resolve,
+/// and is this document already stored. A refusal that reaches the writer instead is still
+/// correct; it simply costs one journal-mode conversion.
+pub fn annotation_admission(
+    repo: &Path,
+    commit: &str,
+    candidate: Option<&str>,
+    submission: &reviewgraph_core::mapper::Submission,
+    document: &str,
+) -> Result<AnnotationAdmission, Error> {
+    let path = database_path(repo)?;
+    if !path.exists() {
+        return Ok(AnnotationAdmission::Unknown);
+    }
+    let read = (|| -> Result<AnnotationAdmission, Error> {
+        let connection = open_read_only(&path)?;
+        // A store this build does not read at its version is one the ordinary path has to
+        // refuse or migrate, so nothing is established here.
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(AnnotationAdmission::Unknown);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let Some(key) = common_dir.to_str() else {
+            return Ok(AnnotationAdmission::Unknown);
+        };
+        let repository_id: Option<i64> = connection
+            .query_row(
+                "SELECT id FROM repositories WHERE common_dir = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repository_id) = repository_id else {
+            // A store that knows no row for this repository is not one this read can reason
+            // about: the ordinary path answers, and it answers with a refusal rather than a
+            // wrong admission.
+            return Ok(AnnotationAdmission::Unknown);
+        };
+        let indexed: bool = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2
+             )",
+            params![repository_id, commit],
+            |row| row.get(0),
+        )?;
+        if !indexed {
+            return Ok(AnnotationAdmission::Refused(
+                Error::AnnotationRevisionNotIndexed {
+                    commit: commit.to_owned(),
+                },
+            ));
+        }
+        if let Some(candidate) = candidate {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM candidates WHERE repository_id = ?1 AND id = ?2
+                 )",
+                params![repository_id, candidate],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(AnnotationAdmission::Refused(Error::CandidateNotFound {
+                    id: candidate.to_owned(),
+                }));
+            }
+        }
+        match resolve_evidence(&connection, repo, repository_id, candidate, submission) {
+            Ok(_) => {}
+            Err(error @ Error::AnnotationEvidenceUnresolved { .. }) => {
+                return Ok(AnnotationAdmission::Refused(error));
+            }
+            Err(error) => return Err(error),
+        }
+        match select_annotation_by_document(
+            &connection,
+            repository_id,
+            commit,
+            candidate,
+            document,
+        )? {
+            Some(recorded) => Ok(AnnotationAdmission::Duplicate(RecordedAnnotation {
+                duplicate: true,
+                ..recorded
+            })),
+            None => Ok(AnnotationAdmission::Ready),
+        }
+    })();
+    match read {
+        // A read that cannot answer is not a refusal: the caller keeps its ordinary path.
+        Err(_) => Ok(AnnotationAdmission::Unknown),
+        Ok(admission) => Ok(admission),
+    }
+}
+
+/// The canonical common Git directory of `repo`, which is the key the store is filed under.
+///
+/// A command that decided not to open the store still names the repository and the store it did
+/// not open, so the report reads the same whether it was written or answered as a duplicate.
+pub fn common_dir(repo: &Path) -> Result<PathBuf, Error> {
+    git::common_dir(repo)
+}
+
 /// A cutoff rendered the way the store records timestamps.
 pub fn cutoff_text_for(cutoff: SystemTime) -> String {
     let seconds: i64 = match cutoff.duration_since(UNIX_EPOCH) {
@@ -12617,32 +12783,6 @@ impl Database {
         }
         Ok(annotations)
     }
-
-    /// The evidence sources a submission about this scope could consult.
-    pub fn evidence_sources(&self, candidate: Option<&str>) -> [EvidenceSource; 4] {
-        // Recorded coverage and finding evidence hang off a candidate, so without one there is
-        // no such row a mapper could be citing. Declared catalog names and committed paths are
-        // available either way.
-        let scoped = candidate.is_some();
-        [
-            EvidenceSource {
-                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[0],
-                available: scoped,
-            },
-            EvidenceSource {
-                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[1],
-                available: scoped,
-            },
-            EvidenceSource {
-                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[2],
-                available: true,
-            },
-            EvidenceSource {
-                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[3],
-                available: true,
-            },
-        ]
-    }
 }
 
 /// What each cited evidence id resolved to, or every id that resolved from nowhere.
@@ -12653,17 +12793,23 @@ impl Database {
 /// belongs to the candidate. A declared name is one the catalog defines. A path citation names
 /// `<commit>:<path>`, and the pinned commit's tree must really carry that regular file.
 fn resolve_evidence(
-    transaction: &rusqlite::Transaction<'_>,
+    connection: &Connection,
     repo: &Path,
     repository_id: i64,
     candidate: Option<&str>,
     submission: &reviewgraph_core::mapper::Submission,
 ) -> Result<Vec<&'static str>, Error> {
     let mut resolved = Vec::new();
-    let mut unresolved = Vec::new();
+    // An id the document cannot support as written is refused beside the store's own unresolved
+    // ids, so one refusal names every offending id rather than the first one found.
+    let mut unresolved: Vec<String> = submission
+        .unusable_evidence
+        .iter()
+        .map(|(id, reason)| format!("`{id}`, {reason}"))
+        .collect();
     for id in submission.evidence_ids() {
         let source = match evidence_source(
-            transaction,
+            connection,
             repo,
             repository_id,
             candidate,
@@ -12672,7 +12818,10 @@ fn resolve_evidence(
         )? {
             Some(source) => source,
             None => {
-                unresolved.push(id.to_owned());
+                unresolved.push(format!(
+                    "`{id}`, which no recorded judgement of this commit, declared catalog name \
+                     or committed path of this revision answers"
+                ));
                 continue;
             }
         };
@@ -12686,7 +12835,7 @@ fn resolve_evidence(
 
 /// Which of the four sources one evidence id resolves from, if any.
 fn evidence_source(
-    transaction: &rusqlite::Transaction<'_>,
+    connection: &Connection,
     repo: &Path,
     repository_id: i64,
     candidate: Option<&str>,
@@ -12694,7 +12843,7 @@ fn evidence_source(
     id: &str,
 ) -> Result<Option<&'static str>, Error> {
     if let Some(candidate) = candidate {
-        let recorded: bool = transaction.query_row(
+        let recorded: bool = connection.query_row(
             "SELECT EXISTS (
                  SELECT 1
                    FROM coverage_evidence AS evidence
@@ -12708,7 +12857,7 @@ fn evidence_source(
         if recorded {
             return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[0]));
         }
-        let held: bool = transaction.query_row(
+        let held: bool = connection.query_row(
             "SELECT EXISTS (
                  SELECT 1
                    FROM finding_evidence AS evidence
@@ -12749,13 +12898,13 @@ type StoredAnnotationRow = (
 
 /// One stored annotation selected by the identity a duplicate submission repeats.
 fn select_annotation_by_document(
-    transaction: &rusqlite::Transaction<'_>,
+    connection: &Connection,
     repository_id: i64,
     commit: &str,
     candidate: Option<&str>,
     document: &str,
 ) -> Result<Option<RecordedAnnotation>, Error> {
-    let row: Option<StoredAnnotationRow> = transaction
+    let row: Option<StoredAnnotationRow> = connection
         .query_row(
             "SELECT id, commit_sha, tree_sha, candidate_id, provenance, confidence, scope,
                         submitted_at
@@ -12787,7 +12936,7 @@ fn select_annotation_by_document(
     else {
         return Ok(None);
     };
-    let (nodes, edges, checks, evidence, gaps) = annotation_counts(transaction, id)?;
+    let (nodes, edges, checks, evidence, gaps) = annotation_counts(connection, id)?;
     Ok(Some(RecordedAnnotation {
         id,
         commit,
@@ -12808,11 +12957,11 @@ fn select_annotation_by_document(
 
 /// How many child rows one annotation holds, per kind.
 fn annotation_counts(
-    transaction: &rusqlite::Transaction<'_>,
+    connection: &Connection,
     id: i64,
 ) -> Result<(usize, usize, usize, usize, usize), Error> {
     let count = |table: &str| -> Result<usize, Error> {
-        let count: i64 = transaction.query_row(
+        let count: i64 = connection.query_row(
             &format!("SELECT COUNT(*) FROM {table} WHERE annotation_id = ?1"),
             [id],
             |row| row.get(0),

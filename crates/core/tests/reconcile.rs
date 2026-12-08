@@ -105,7 +105,14 @@ fn a_path_evidence_names_a_plain_repository_relative_path() {
         Some(""),
         "an empty path is still a path citation, refused later as naming no file"
     );
-    assert_eq!(commit_path("0123456:src/api.ts", pin), None);
+    // An abbreviation names the pin here as it does in `ref`: one rule decides both, so this
+    // form used to be refused by a second comparison that demanded the full id (D20).
+    assert_eq!(commit_path("0123456:src/api.ts", pin), Some("src/api.ts"));
+    assert_eq!(
+        commit_path("fedcba9:src/api.ts", pin),
+        None,
+        "another commit's abbreviation names another commit"
+    );
 
     // `<hex>:<rest>` is a commit-path shape whatever the rest is, so a mistyped or
     // stale commit id can never fall through to opaque engine text.
