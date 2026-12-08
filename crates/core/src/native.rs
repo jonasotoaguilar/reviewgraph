@@ -8179,7 +8179,12 @@ pub mod surface {
         pub unverified_rows: usize,
         /// Of the unverified rows, the ones a current judgement concluded `inconclusive` about.
         pub inconclusive_rows: usize,
-        /// Open findings attached to some unit.
+        /// Findings attached to a discovered unit, each counted once whatever its state.
+        ///
+        /// [`Totals::add`] does not touch it: a per-unit sum counts attachments, and one finding
+        /// that attaches to two units is still one finding. The projection fills it from the
+        /// distinct set it built while attaching, so this number and the unattached list describe
+        /// the same population — the candidate's findings.
         pub attached_findings: usize,
     }
 
@@ -8205,7 +8210,6 @@ pub mod surface {
             self.stale_rows += counts.stale_checks;
             self.unverified_rows += counts.unverified_checks;
             self.inconclusive_rows += counts.inconclusive_checks;
-            self.attached_findings += counts.findings;
         }
     }
 

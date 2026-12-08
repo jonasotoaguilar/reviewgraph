@@ -5515,15 +5515,25 @@ struct SurfaceGraphReport {
 
 #[derive(Serialize, Default)]
 struct SurfaceCheckedByReport {
-    /// Edges drawn: a judgement of this commit that covers the unit.
+    /// Every considered `(unit, check)` pair, by what the store held for it. The five fields
+    /// partition the pairs: sum them and you have the number of pairs the report considered.
+    pairs: SurfaceCheckedByPairs,
+    /// The distinct graph edges the drawn pairs produced. Two pairs can share one edge — one node,
+    /// one check, two units — so this is at most `pairs.drawn` and never the pair count.
     edges: usize,
-    /// Review units with no judgement of that check at all.
+}
+
+#[derive(Serialize, Default)]
+struct SurfaceCheckedByPairs {
+    /// Pairs drawn: a judgement of this commit that covers the unit, on a node to start from.
+    drawn: usize,
+    /// Pairs with no judgement of that check at all.
     unrecorded: usize,
-    /// Review units whose check was judged, of another commit.
+    /// Pairs whose check was judged, of another commit.
     other_tree: usize,
-    /// Review units whose check was judged of this commit for other units.
+    /// Pairs whose check was judged of this commit for other units.
     unscoped: usize,
-    /// Review units that sit on no stored definition, so no node starts an edge at them.
+    /// Pairs that sit on no stored definition, so no node starts an edge at them.
     unplaced: usize,
 }
 
@@ -5791,10 +5801,6 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
         .map_err(surface_failure)?;
     let mut totals = surface::Totals::default();
     let mut attached: BTreeSet<String> = BTreeSet::new();
-    // The report's attached count is of findings, not of attachments: one finding that
-    // attaches to two units of one line is one finding, and a count that grew with the
-    // attachments would overstate how many the store holds.
-    let mut attached_open = 0;
     let mut lanes = Vec::with_capacity(inventory.lanes.len());
     for lane in &inventory.lanes {
         let mut units = Vec::with_capacity(lane.units.len());
@@ -5869,12 +5875,9 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     unit.line_end.unwrap_or(0),
                     unit.symbol.as_deref(),
                 ) {
-                    let first = attached.insert(finding.id.clone());
+                    attached.insert(finding.id.clone());
                     if finding.state == "open" {
                         counts.findings += 1;
-                        if first {
-                            attached_open += 1;
-                        }
                     }
                     if finding.state != "resolved" && finding.state != "obsolete" {
                         counts.unresolved_findings += 1;
@@ -5926,7 +5929,10 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             reason: lane.reason.clone(),
         });
     }
-    totals.attached_findings = attached_open;
+    // The attached count and the unattached list are the two halves of one population — the
+    // candidate's findings — so both count findings of any state. `attached_open` stays separate
+    // because a unit's own count is of its open findings.
+    totals.attached_findings = attached.len();
     // The two edge kinds the report adds from the rows the inventory already projects: a unit
     // is a review unit for a check the store judged of **this** tree, and a finding that attached
     // to it is an edge from the node it sits on. Without a stored graph there are no nodes, so no
@@ -5955,28 +5961,32 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 // No judgement of this check exists at all for the candidate: this is the only
                 // category whose row says "nothing was assessed", and it is counted as such.
                 let Some(recorded) = row.recorded_commit.as_deref() else {
-                    checked.unrecorded += 1;
+                    checked.pairs.unrecorded += 1;
                     continue;
                 };
                 // A judgement of another tree says nothing about this one, so it draws no edge:
                 // its row is the store's account of a judgement made of a different commit.
                 if !same_commit(recorded, &inventory.commit) {
-                    checked.other_tree += 1;
+                    checked.pairs.other_tree += 1;
                     recorded_at.insert(recorded.to_owned());
                     continue;
                 }
                 // A judgement of this commit whose recorded scope does not include this unit.
                 if row.judged_commit.is_none() {
-                    checked.unscoped += 1;
+                    checked.pairs.unscoped += 1;
                     continue;
                 }
                 let Some(node) = graph.node_of(&unit.evidence).map(str::to_owned) else {
                     // The unit sits on no stored definition, so there is no node to start an
                     // edge at; the graph already reports that as `no_stored_definition`.
-                    checked.unplaced += 1;
+                    checked.pairs.unplaced += 1;
                     continue;
                 };
                 let target = format!("check:{}", row.check);
+                // The pair is drawn whether or not it needs a new edge: two units of one node
+                // reviewed by one check share an edge, and counting only the edges would drop the
+                // second pair from the accounting.
+                checked.pairs.drawn += 1;
                 if !seen.insert((
                     surface_edges::EdgeKind::CheckedBy,
                     node.clone(),
@@ -5995,7 +6005,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     // holds, `stale` one of this tree that was invalidated. Both are judgements
                     // of this commit; neither is a pass.
                     evidence: format!(
-                        "the unit at {place} is a review unit for `{}`, and the store holds a                          judgement of this commit, which it reports as {}",
+                        "the unit at {place} is a review unit for `{}`, and the store holds a judgement of this commit, which it reports as {}",
                         row.check, row.state
                     ),
                 });
@@ -6029,7 +6039,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             .then(left.from.cmp(&right.from))
             .then(left.to.cmp(&right.to))
     });
-    if checked.unrecorded > 0 {
+    if checked.pairs.unrecorded > 0 {
         graph.unknowns.push(surface_edges::GraphUnknown {
             kind: CHECKED_BY_UNRECORDED,
             node: None,
@@ -6041,11 +6051,11 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                  and the store holds no judgement of those checks for this candidate: nothing \
                  was recorded for them, so no `checked_by` edge is drawn and nothing here says \
                  the checks passed",
-                checked.unrecorded
+                checked.pairs.unrecorded
             ),
         });
     }
-    if checked.other_tree > 0 {
+    if checked.pairs.other_tree > 0 {
         graph.unknowns.push(surface_edges::GraphUnknown {
             kind: CHECKED_BY_OTHER_TREE,
             node: None,
@@ -6056,13 +6066,13 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 "{} (unit, check) pair(s) hold a judgement recorded at {}, not at this \
                  inventory's commit {}: no `checked_by` edge is drawn, because a judgement of \
                  another tree says nothing about this one",
-                checked.other_tree,
+                checked.pairs.other_tree,
                 recorded_at.iter().cloned().collect::<Vec<_>>().join(", "),
                 inventory.commit
             ),
         });
     }
-    if checked.unscoped > 0 {
+    if checked.pairs.unscoped > 0 {
         graph.unknowns.push(surface_edges::GraphUnknown {
             kind: CHECKED_BY_UNSCOPED,
             node: None,
@@ -6073,7 +6083,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 "{} (unit, check) pair(s) hold a judgement of this commit whose recorded scope \
                  does not include the unit: no `checked_by` edge is drawn, and each row names \
                  the scopes the judgement did record",
-                checked.unscoped
+                checked.pairs.unscoped
             ),
         });
     }

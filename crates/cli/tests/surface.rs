@@ -2306,12 +2306,24 @@ fn checked_by_needs_a_stored_coverage_unit() {
         "the fixture names review units with no judgement: {data}"
     );
     assert_eq!(
-        data["graph"]["checked_by"]["unrecorded"],
+        data["graph"]["checked_by"]["pairs"]["unrecorded"],
         json!(nothing_recorded),
         "the count is the number of rows that say nothing was recorded: {}",
         data["graph"]["checked_by"]
     );
     assert_eq!(data["graph"]["checked_by"]["edges"], json!(0));
+    assert_eq!(
+        accounted_pairs(&data),
+        considered_pairs(&data) as i64,
+        "every considered pair lands in exactly one category: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        pair_category(&data, "unrecorded"),
+        considered_pairs(&data) as i64,
+        "no judgement of any of those checks exists: {}",
+        data["graph"]["checked_by"]
+    );
     let unrecorded = data["graph"]["unknowns"]
         .as_array()
         .expect("unknowns")
@@ -2459,11 +2471,15 @@ fn checked_by_needs_a_judgement_of_the_inventorys_commit() {
         data["graph"]["edges"]
     );
     assert_eq!(data["graph"]["checked_by"]["edges"], json!(0));
+    assert_eq!(
+        accounted_pairs(&data),
+        considered_pairs(&data) as i64,
+        "every considered pair lands in exactly one category: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(pair_category(&data, "drawn"), 0, "no edge is drawn");
     assert!(
-        data["graph"]["checked_by"]["other_tree"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 1,
+        pair_category(&data, "other_tree") >= 1,
         "the pair is counted as a judgement of another tree: {}",
         data["graph"]["checked_by"]
     );
@@ -2505,11 +2521,17 @@ fn a_judgement_of_the_inventorys_commit_keeps_its_edge() {
     assert_eq!(
         data["graph"]["checked_by"]["edges"],
         json!(1),
-        "one pair is drawable: {}",
+        "one pair is drawable, on one edge: {}",
         data["graph"]["checked_by"]
     );
     assert_eq!(
-        data["graph"]["checked_by"]["other_tree"],
+        data["graph"]["checked_by"]["pairs"]["drawn"],
+        json!(1),
+        "one unit has the judged check: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        data["graph"]["checked_by"]["pairs"]["other_tree"],
         json!(0),
         "nothing was judged at another commit: {}",
         data["graph"]["checked_by"]
@@ -2594,11 +2616,14 @@ fn a_stale_judgement_of_this_commit_keeps_its_edge_and_is_never_clean() {
     assert_eq!(
         data["graph"]["checked_by"],
         json!({
+            "pairs": {
+                "drawn": 1,
+                "unrecorded": 0,
+                "other_tree": 0,
+                "unscoped": 0,
+                "unplaced": 0,
+            },
             "edges": 1,
-            "unrecorded": 0,
-            "other_tree": 0,
-            "unscoped": 0,
-            "unplaced": 0,
         }),
         "the pair is a judgement of this commit, not of another tree"
     );
@@ -2626,5 +2651,327 @@ fn a_stale_judgement_of_this_commit_keeps_its_edge_and_is_never_clean() {
     assert!(
         text.contains("clean-current 0 (0%)"),
         "nothing is reported clean: {text}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// T2 round 4: the accounting is per (unit, check) pair; the edge count is per graph edge.
+// ---------------------------------------------------------------------------------------
+
+/// The `(unit, check)` pairs the report considered: every row that is not excluded scope.
+fn considered_pairs(data: &Value) -> usize {
+    data["lanes"]
+        .as_array()
+        .expect("lanes")
+        .iter()
+        .flat_map(|lane| lane["units"].as_array().expect("units"))
+        .flat_map(|unit| unit["coverage"]["rows"].as_array().expect("rows"))
+        .filter(|row| row["label"] != "not_applicable")
+        .count()
+}
+
+/// The five pair categories summed: every considered pair must land in exactly one of them, and
+/// the drawn-edge count is deliberately outside this sum (two pairs can share one edge).
+fn accounted_pairs(data: &Value) -> i64 {
+    fn sum(value: &Value) -> i64 {
+        match value {
+            Value::Number(number) => number.as_i64().unwrap_or_default(),
+            Value::Object(fields) => fields.values().map(sum).sum(),
+            _ => 0,
+        }
+    }
+    sum(&data["graph"]["checked_by"]["pairs"])
+}
+
+/// One `checked_by` pair category, as a number a test can compare.
+fn pair_category(data: &Value, category: &str) -> i64 {
+    data["graph"]["checked_by"]["pairs"][category]
+        .as_i64()
+        .unwrap_or_else(|| {
+            panic!(
+                "`{category}` is a pair category: {}",
+                data["graph"]["checked_by"]
+            )
+        })
+}
+
+/// A repository whose committed tree puts an exported handler and two declared control shapes in
+/// one definition, with one judgement of this commit covering all three: three `(unit, check)`
+/// pairs share one node, and the graph holds one edge for them.
+fn shared_edge_fixture() -> GraphFixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/base.ts", "export const base = 1;\n");
+    let base = commit(repo, "base");
+    write(
+        repo,
+        "src/x.ts",
+        "export function GET() {\n  requireAuth();\n  hasPermission();\n}\n",
+    );
+    let head = commit(repo, "the guarded handler");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    store_graph(repo, &head);
+    // One judgement of this commit, citing the file: it covers every unit of that path, so all
+    // three pairs are drawn — and all three sit on the same node for the same check.
+    let recorded = run(
+        repo,
+        &[
+            "coverage",
+            "record",
+            "--candidate",
+            &candidate,
+            "--check",
+            "security/authorization",
+            "--outcome",
+            "passed",
+            "--commit",
+            &head,
+            "--evidence",
+            "identity-paths",
+            "--evidence",
+            &format!("{head}:src/x.ts"),
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+    GraphFixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+/// Rule: every considered `(unit, check)` pair lands in exactly one accounting category, while
+/// the number of drawn edges is stated separately because pairs can share one.
+#[test]
+fn a_shared_graph_edge_keeps_every_pair_in_the_accounting() {
+    let fixture = shared_edge_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    let considered = considered_pairs(&data);
+    assert!(
+        considered >= 3,
+        "the fixture considers several pairs: {data}"
+    );
+    assert_eq!(
+        accounted_pairs(&data),
+        considered as i64,
+        "every considered pair lands in exactly one category: {}",
+        data["graph"]["checked_by"]
+    );
+
+    // Three pairs are drawn on one node for one check: the accounting says three pairs, the graph
+    // says one edge, and both numbers are in the report.
+    assert_eq!(
+        data["graph"]["checked_by"]["pairs"]["drawn"],
+        json!(3),
+        "{}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        data["graph"]["checked_by"]["edges"],
+        json!(1),
+        "the graph holds one edge for the three pairs: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        edges_of(&data, "checked_by").len(),
+        1,
+        "the report draws one edge: {}",
+        data["graph"]["edges"]
+    );
+}
+
+/// The number of `(unit, check)` pairs the report considered for one check.
+fn pairs_of_check(data: &Value, check: &str) -> i64 {
+    data["lanes"]
+        .as_array()
+        .expect("lanes")
+        .iter()
+        .flat_map(|lane| lane["units"].as_array().expect("units"))
+        .flat_map(|unit| unit["coverage"]["rows"].as_array().expect("rows"))
+        .filter(|row| row["check"] == check && row["label"] != "not_applicable")
+        .count() as i64
+}
+
+/// Rule: a judgement of this commit whose recorded scope covers other units draws no edge for
+/// these, and every one of their pairs is accounted as `unscoped` rather than dropped.
+///
+/// The store records a judgement's symbol dependencies from the reviewed change, so the change
+/// here touches a file no unit sits on: the judgement is of this commit and covers nothing the
+/// inventory discovered.
+#[test]
+fn a_judgement_of_this_commit_that_covers_other_units_accounts_every_pair() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/x.ts",
+        "export function GET() {\n  requireAuth();\n}\n",
+    );
+    let base = commit(repo, "the guarded handler");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    // The reviewed change adds a file whose symbol no unit sits on, and the judgement cites no
+    // path: it is of this commit and covers none of the discovered units.
+    write(repo, "src/h.ts", "export function aside() {}\n");
+    let head = commit(repo, "an unrelated helper");
+    store_graph(repo, &head);
+    let recorded = run(
+        repo,
+        &[
+            "coverage",
+            "record",
+            "--candidate",
+            &candidate,
+            "--check",
+            "security/authentication",
+            "--outcome",
+            "passed",
+            "--commit",
+            &head,
+            "--evidence",
+            "identity-paths",
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &candidate]);
+    let considered = considered_pairs(&data) as i64;
+    assert!(considered > 0, "{data}");
+    assert_eq!(
+        accounted_pairs(&data),
+        considered,
+        "every considered pair lands in exactly one category: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        pair_category(&data, "unscoped"),
+        pairs_of_check(&data, "security/authentication"),
+        "the judged check was scoped elsewhere for every unit: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        pair_category(&data, "drawn"),
+        0,
+        "nothing was covered: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        data["graph"]["checked_by"]["edges"],
+        json!(0),
+        "{}",
+        data["graph"]["checked_by"]
+    );
+    assert!(
+        edges_of(&data, "checked_by").is_empty(),
+        "no edge is drawn: {}",
+        data["graph"]["edges"]
+    );
+    assert!(
+        data["graph"]["unknowns"]
+            .as_array()
+            .expect("unknowns")
+            .iter()
+            .any(|unknown| unknown["kind"] == "checked_by_unscoped"),
+        "the absence is stated: {}",
+        data["graph"]["unknowns"]
+    );
+}
+
+/// Rule: a covered pair whose unit sits on no stored definition is accounted as `unplaced`, not
+/// drawn and not silently missing.
+#[test]
+fn a_covered_pair_with_no_node_is_accounted_unplaced() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "src/base.ts", "export const base = 1;\n");
+    let base = commit(repo, "base");
+    write(repo, "src/x.ts", "requireAuth();\n");
+    write(repo, "src/other.ts", "export const other = 1;\n");
+    let head = commit(repo, "the control");
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    // The stored graph holds definitions of another file only, so the control unit's line sits on
+    // no node: a pair that is covered and cannot be drawn.
+    store_rows(
+        repo,
+        &head,
+        &[
+            ("src/other.ts", "other", "module", 1, 0, 20),
+            ("src/other.ts", "value", "function", 1, 0, 20),
+        ],
+        &[],
+        &[],
+    );
+    let recorded = run(
+        repo,
+        &[
+            "coverage",
+            "record",
+            "--candidate",
+            &candidate,
+            "--check",
+            "security/authentication",
+            "--outcome",
+            "passed",
+            "--commit",
+            &head,
+            "--evidence",
+            "identity-paths",
+            "--evidence",
+            &format!("{head}:src/x.ts"),
+            "--json",
+        ],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &candidate]);
+    let considered = considered_pairs(&data) as i64;
+    assert!(considered > 0, "{data}");
+    assert_eq!(
+        accounted_pairs(&data),
+        considered,
+        "every considered pair lands in exactly one category: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        pair_category(&data, "unplaced"),
+        1,
+        "the covered pair has no node: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        pair_category(&data, "drawn"),
+        0,
+        "{}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(data["graph"]["checked_by"]["edges"], json!(0));
+    assert!(
+        data["graph"]["unknowns"]
+            .as_array()
+            .expect("unknowns")
+            .iter()
+            .any(|unknown| unknown["kind"] == "no_stored_definition"),
+        "the graph already states the unit sits on no definition: {}",
+        data["graph"]["unknowns"]
     );
 }

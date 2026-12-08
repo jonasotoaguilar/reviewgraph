@@ -285,6 +285,14 @@ Five deliveries.
   public command — `analysis disable <module>` writes the invalidation marker on the candidate's own
   judgement — so the classification is pinned by a test that produces the state, not argued from the
   predicate alone.
+  **Pairs and edges are different counts.** `checked_by.pairs` counts `(unit, check)` pairs —
+  `drawn`, `unrecorded`, `other_tree`, `unscoped`, `unplaced` — and `checked_by.edges` counts the
+  distinct graph edges those drawn pairs produced. The invariant a reader can check from the report
+  alone is: **summing the five pair fields gives the number of pairs the report considered, every
+  pair in exactly one of them, and `edges` is at most `pairs.drawn` because two units of one node
+  reviewed by one check share one edge.** Counting edges as if they were pairs dropped the second
+  pair from the accounting; counting pairs as edges would inflate the graph, which is why the two
+  numbers are stated separately instead of one being derived from the other.
   Nothing infers an edge from a plausible neighbour: a call row whose endpoint no stored
   definition holds is a `missing_definition` unknown, one whose identity two definitions share is
   an `ambiguous_definition` unknown, and a row whose endpoint is outside the inventory's scope is
@@ -583,17 +591,49 @@ Five deliveries.
   RED was round 2's `a_judgement_of_the_inventorys_commit_keeps_its_edge`, which failed on the
   evidence wording before the state was named.
 
+- T2 round 4 — the accounting counted edges where it should have counted pairs. Two covered
+  `(unit, check)` pairs on one node for one check share a graph edge; the edge was drawn once and
+  counted once, and the second pair was counted nowhere. RED:
+  `a_shared_graph_edge_keeps_every_pair_in_the_accounting` sums `checked_by` against the rows the
+  report considered and fails with `{"edges":1,"unrecorded":9,…}` summing to 10 against 12 pairs —
+  the assertion names the invariant: every considered pair lands in exactly one category.
+  The shape now separates the two objects: `checked_by.pairs` carries `drawn`, `unrecorded`,
+  `other_tree`, `unscoped` and `unplaced` — one field per considered pair, so the five sum to the
+  pair count — and `checked_by.edges` carries the distinct graph edges the drawn pairs produced,
+  `≤ pairs.drawn`. A pair is counted `drawn` whether or not it needed a new edge. The invariant a
+  reader checks from the report alone is stated in D14 and asserted in five tests: the shared-edge
+  fixture (`pairs.drawn 3`, `edges 1`), the ordinary case (`pairs.drawn 1`, `edges 1`), and one
+  fixture per non-drawn reason — `unrecorded` (no judgement of the check), `other_tree` (judged at
+  another commit), `unscoped` (a judgement of this commit whose recorded change touches no
+  discovered unit) and `unplaced` (a covered unit on no stored definition).
+  Two siblings of the same class were found while auditing, and both are fixed:
+  - `coverage.attached_findings` counted attached findings **in state `open`** while
+    `unattached_findings` counted unattached findings of **any** state, so a resolved attached
+    finding was in neither number and the two did not partition the candidate's findings. Both now
+    count findings of any state, each counted once; a unit's own `open_findings` stays about its open
+    findings, which is what its name says. The sibling one layer down: `Totals::add` was still
+    summing per-unit **attachments** into the same field the report overwrote with the **distinct
+    finding** count — two meanings for one name. The accumulation is gone and the field's doc says
+    where its value comes from, so the name has one meaning.
+  - The `checked_by` edge's evidence string carried a run of 26 spaces where a line continuation
+    had been flattened into the literal — a cosmetic sibling of the same "text and claim drifted"
+    class, repaired while the string was in hand.
+  GREEN: 39 CLI tests, the binary unit test and the core edge test, the workspace at 860 passing
+  (857 before, plus three), clippy exit 0 with no new warning, `cargo fmt --check` clean.
+
 ## Verification
 
-- Focused: `cargo test --test surface` — 36 passed, 0 failed, plus `cargo test -p reviewgraph
+- Focused: `cargo test --test surface` — 39 passed, 0 failed, plus `cargo test -p reviewgraph
   --bin reviewgraph` — 1 passed, and `cargo test -p reviewgraph-core --test edges` — 1 passed: one
   test per rule (a) to (g) of T1, one per defect of round 1, round 2's byte-identity repro, one per
-  rule (a) to (h) of T2, T2's two read tests, T2 round 1's six defect tests, round 2's three items
-  and round 3's state pin (green on its first run, shown to fail under a loosened predicate), each
-  other with its RED observed against the build before its fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 857 passed, 0 failed (818 on the base, seven
+  rule (a) to (h) of T2, T2's two read tests, T2 round 1's six defect tests, round 2's three items,
+  round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
+  4's pair-and-edge accounting tests, each other with its RED observed against the build before its
+  fix.
+- Workspace: `cargo test --workspace --no-fail-fast` — 860 passed, 0 failed (818 on the base, seven
   for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six for T2
-  round 1, four for T2 round 2 and one for round 3); the known daemon flake did not fire.
+  round 1, four for T2 round 2, one for round 3 and three for round 4); the known daemon flake did
+  not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
   `native::edges`, `Database::findings`, `stored_graph` and the projections, `reviewgraph surface`
