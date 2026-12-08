@@ -508,7 +508,7 @@ fn a_delta_scan_without_a_baseline_is_refused_and_never_reports_as_full() {
         delta["mode"], "delta",
         "a delta never reports as a full scan"
     );
-    assert_eq!(delta["baseline"], baseline);
+    assert_eq!(delta["baseline"]["scan"], baseline.as_str());
     assert_eq!(delta["commit"], full["commit"]);
 }
 
@@ -793,7 +793,8 @@ fn an_ai_disabled_run_reports_semantic_tasks_not_attempted() {
     let started = start(repo, "HEAD");
     let id = started["scan"].as_str().expect("a scan id").to_owned();
     assert_eq!(started["semantic_tasks"], "not_attempted");
-    assert_eq!(started["findings"], "not_attempted");
+    assert_eq!(started["findings"]["attempted"], false);
+    assert_eq!(started["findings"]["by_severity"], "not_attempted");
     assert_eq!(started["cost"], "unmeasured");
     assert_eq!(started["complete"], false, "nothing was judged yet");
     assert!(
@@ -1078,7 +1079,7 @@ fn an_incomplete_delta_does_not_describe_its_progress_as_a_baseline() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let delta = envelope(&output)["data"].clone();
     assert_eq!(delta["mode"], "delta", "{delta}");
-    assert_eq!(delta["baseline"], baseline.as_str(), "{delta}");
+    assert_eq!(delta["baseline"]["scan"], baseline.as_str(), "{delta}");
     assert!(
         delta["units"]["incomplete"].as_u64().expect("incomplete") > 0,
         "the delta has judged nothing: {delta}"
@@ -1249,4 +1250,454 @@ fn cap_reached_with_unjudged_units_still_reports_exhaustion() {
         reason.contains("budget"),
         "the reason names the budget: {reason}"
     );
+}
+
+/// A repository whose committed tree holds `count` source files, one of them a route.
+///
+/// The inventory's read is bounded, so a tree past that bound is how a bounded read is observed.
+fn large_fixture(count: usize) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    for index in 0..count {
+        write(
+            repo,
+            &format!("src/many/file{index}.ts"),
+            &format!("export const value{index} = {index};\n"),
+        );
+    }
+    let head = commit(repo, "a large tree");
+    reviewgraph_storage::Database::open(repo).expect("open the store");
+    (dir, head)
+}
+
+/// Print one scan's report and return its data.
+fn report(repo: &Path, id: &str) -> Value {
+    let output = scan(repo, &["report", id, "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    envelope(&output)["data"].clone()
+}
+
+/// Rule: a report names every incomplete item with its reason, and never rounds it to complete.
+///
+/// S18 asks for planned, completed and incomplete counts. A failed task is incomplete whatever its
+/// worker did, so the report carries it, names why, and keeps the scan incomplete — a report that
+/// rounded it away would read as a baseline that is done.
+#[test]
+fn a_report_names_an_incomplete_item_and_never_rounds_it_to_complete() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let task = started["tasks"]["items"][0]["id"]
+        .as_str()
+        .expect("a task id")
+        .to_owned();
+    let failure = "the worker ran out of time before reading the guard";
+    task_state(repo, &id, &task, "failed", &["--reason", failure]);
+
+    let data = report(repo, &id);
+    assert_eq!(data["complete"], false, "{data}");
+    assert_eq!(data["tasks"]["completed"].as_u64(), Some(0));
+    assert!(
+        data["tasks"]["incomplete"].as_u64().expect("incomplete") >= 1,
+        "the failed task is incomplete: {data}"
+    );
+    let item = data["tasks"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == task.as_str())
+        .expect("the failed task");
+    assert_eq!(item["state"], "failed");
+    assert_eq!(item["reason"], failure, "the reason is carried: {item}");
+    assert_eq!(
+        item["incomplete_reason"], failure,
+        "the item states why it is incomplete: {item}"
+    );
+
+    let human = scan(repo, &["report", &id]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains(failure),
+        "the human report names the failed task's reason: {text}"
+    );
+    assert!(
+        text.contains("complete false"),
+        "and never rounds it to complete: {text}"
+    );
+}
+
+/// Rule: the uncertainty block is empty when the inventory read the whole tree.
+#[test]
+fn the_uncertainty_block_is_empty_when_the_inventory_was_whole() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let data = report(repo, &id);
+    let uncertainty = &data["uncertainty"];
+    assert_eq!(uncertainty["truncated"], false, "{uncertainty}");
+    assert_eq!(
+        uncertainty["unknown_count"].as_i64(),
+        Some(0),
+        "{uncertainty}"
+    );
+    assert_eq!(uncertainty["limit"], Value::Null, "{uncertainty}");
+    assert!(
+        !uncertainty["inventory_provenance"]
+            .as_str()
+            .expect("a provenance")
+            .is_empty(),
+        "the block still states what the read was: {uncertainty}"
+    );
+    assert!(
+        !uncertainty["reason"].as_str().expect("a reason").is_empty(),
+        "and why it is what it is: {uncertainty}"
+    );
+}
+
+/// Rule: the uncertainty block states truncation when the bounded read stopped.
+///
+/// The bound is the inventory's, and the plan carries the fact and the bound it read under: the
+/// report never recomputes the inventory, so what it says is what the scan planned against.
+#[test]
+fn the_uncertainty_block_states_truncation_when_the_bounded_read_stopped() {
+    let (dir, head) = large_fixture(2005);
+    let repo = dir.path();
+    let output = scan(
+        repo,
+        &["start", "--ref", &head, "--max-tokens", "1000", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let started = envelope(&output)["data"].clone();
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let data = report(repo, &id);
+    let uncertainty = &data["uncertainty"];
+    assert_eq!(uncertainty["truncated"], true, "{uncertainty}");
+    assert_eq!(
+        uncertainty["limit"].as_i64(),
+        Some(2000),
+        "the bound the plan read under is carried: {uncertainty}"
+    );
+    assert!(
+        uncertainty["unknown_count"].as_i64().expect("a count") >= 1,
+        "the paths left over are counted: {uncertainty}"
+    );
+    assert_eq!(
+        uncertainty["inventory_provenance"], "partial_scan",
+        "a bounded read is a partial scan: {uncertainty}"
+    );
+}
+
+/// Rule: a delta report names its baseline and never presents its counts as the whole tree.
+#[test]
+fn a_delta_report_names_its_baseline_and_never_counts_the_whole_tree() {
+    let (dir, head) = fixture();
+    let repo = dir.path();
+    let full = start(repo, &head);
+    let baseline = full["scan"].as_str().expect("a scan id").to_owned();
+
+    // Judge the baseline through, so the report can compare the two without guessing.
+    let mut judged = full.clone();
+    for (path, name, check, evidence) in planned_units(&full) {
+        let mut arguments = vec![
+            "unit",
+            "--scan",
+            &baseline,
+            "--path",
+            &path,
+            "--check",
+            &check,
+            "--fingerprint",
+            &evidence,
+            "--outcome",
+            "passed",
+            "--json",
+        ];
+        if let Some(name) = &name {
+            arguments.insert(5, name);
+            arguments.insert(5, "--name");
+        }
+        let output = scan(repo, &arguments);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        judged = envelope(&output)["data"].clone();
+    }
+    let tasks: Vec<String> = judged["tasks"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|task| task["id"].as_str().expect("a task id").to_owned())
+        .collect();
+    for task in &tasks {
+        task_state(repo, &baseline, task, "finished", &[]);
+    }
+    let baseline_report = report(repo, &baseline);
+    assert_eq!(baseline_report["complete"], true, "{baseline_report}");
+    assert_eq!(
+        baseline_report["baseline"],
+        Value::Null,
+        "a full scan has none"
+    );
+
+    write(
+        repo,
+        "src/api/routes.ts",
+        "import { load } from \"../db/query\";\nexport const app = express();\nrouter.get(\"/orders\", (request, response) => {\n  requireAuth(request);\n  response.send(load(request.query.id));\n});\nrouter.get(\"/orders/:id\", (request, response) => response.send(\"x\"));\n",
+    );
+    let moved = commit(repo, "another route");
+    let output = scan(
+        repo,
+        &[
+            "start",
+            "--ref",
+            &moved,
+            "--mode",
+            "delta",
+            "--baseline",
+            &baseline,
+            "--max-tokens",
+            "1000",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let id = envelope(&output)["data"]["scan"]
+        .as_str()
+        .expect("a scan id")
+        .to_owned();
+    let data = report(repo, &id);
+    assert_eq!(
+        data["baseline"]["scan"],
+        baseline.as_str(),
+        "the delta names the scan it measures against: {data}"
+    );
+    assert_eq!(
+        data["baseline"]["commit"],
+        head.as_str(),
+        "and that scan's commit: {data}"
+    );
+    assert_eq!(data["baseline"]["complete"], true, "{data}");
+    let statement = data["scope_statement"].as_str().expect("a statement");
+    assert!(
+        statement.contains("delta") && statement.contains("not the whole tree"),
+        "the report says its counts are the delta's: {statement}"
+    );
+    assert!(
+        data["plan"]["paths"]
+            .as_array()
+            .expect("the delta's paths")
+            .len()
+            < baseline_report["plan"]["paths"]
+                .as_array()
+                .expect("the baseline's paths")
+                .len(),
+        "a delta covers fewer paths than the whole tree: {data}"
+    );
+}
+
+/// Rule: cost is a value, never a zero this cut did not measure.
+#[test]
+fn a_report_never_prints_cost_as_zero() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let data = report(repo, &id);
+    assert_eq!(data["cost"], "unmeasured", "{data}");
+    let human = scan(repo, &["report", &id]);
+    let text = stdout(&human);
+    assert!(
+        text.contains("cost unmeasured"),
+        "the human report says the cost was not measured: {text}"
+    );
+    assert!(!text.contains("cost 0"), "and never prints a zero: {text}");
+}
+
+/// Rule: the coverage counts are one partition of the planned units, checkable from the report.
+#[test]
+fn the_coverage_counts_reconcile_with_the_units() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let planned = planned_units(&started);
+    assert!(planned.len() >= 4, "the fixture plans several units");
+
+    // One of each outcome the catalog names.
+    for (index, (path, name, check, evidence)) in planned.iter().enumerate() {
+        let outcome = match index % 4 {
+            0 => "passed",
+            1 => "failed",
+            2 => "not_applicable",
+            _ => "inconclusive",
+        };
+        let mut arguments = vec![
+            "unit",
+            "--scan",
+            &id,
+            "--path",
+            path.as_str(),
+            "--check",
+            check.as_str(),
+            "--fingerprint",
+            evidence.as_str(),
+            "--outcome",
+            outcome,
+        ];
+        if index % 4 == 2 {
+            arguments.push("--reason");
+            arguments.push("the file declares no control");
+        }
+        if index % 4 == 3 {
+            arguments.push("--missing");
+            arguments.push("the guard is ambiguous");
+        }
+        arguments.push("--json");
+        if let Some(name) = name {
+            arguments.insert(5, name.as_str());
+            arguments.insert(5, "--name");
+        }
+        let output = scan(repo, &arguments);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+    let data = report(repo, &id);
+    let coverage = &data["coverage"];
+    let number = |key: &str| coverage[key].as_u64().expect("a count");
+    assert_eq!(
+        number("planned"),
+        number("unjudged") + number("stale") + number("excluded") + number("evaluated"),
+        "every planned unit is in exactly one of these: {coverage}"
+    );
+    assert_eq!(
+        number("evaluated"),
+        number("clean") + number("failed") + number("inconclusive"),
+        "and every evaluated unit is exactly one of these: {coverage}"
+    );
+    assert_eq!(
+        data["exclusions"].as_array().expect("exclusions").len() as u64,
+        number("excluded"),
+        "the exclusions are the excluded units, with their rationales: {data}"
+    );
+    assert_eq!(
+        data["unknowns"]["inconclusive"]
+            .as_array()
+            .expect("unknowns")
+            .len() as u64,
+        number("inconclusive"),
+        "an inconclusive judgement is stated as an unknown, with what it lacked: {data}"
+    );
+    assert!(
+        data["coverage"]["stale"].as_u64().expect("stale") == 0,
+        "no check definition moved in this fixture: {coverage}"
+    );
+}
+
+/// Rule: a scan row says which scan its evidence came from, so two scans never blur into one.
+#[test]
+fn a_scan_row_names_the_scan_that_produced_it() {
+    let (dir, head) = fixture();
+    let repo = dir.path();
+    let opened = run(repo, &["candidate", "open", "--base", &head, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let full = start(repo, &head);
+    let id = full["scan"].as_str().expect("a scan id").to_owned();
+    let plan = planned_units(&full);
+    let (path, _, check, evidence) = plan[0].clone();
+    let judged = scan(
+        repo,
+        &[
+            "unit",
+            "--scan",
+            &id,
+            "--path",
+            &path,
+            "--check",
+            &check,
+            "--fingerprint",
+            &evidence,
+            "--outcome",
+            "passed",
+            "--json",
+        ],
+    );
+    assert_eq!(judged.status.code(), Some(0), "{}", stderr(&judged));
+    let promoted = scan(
+        repo,
+        &[
+            "promote",
+            "--scan",
+            &id,
+            "--candidate",
+            &candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(promoted.status.code(), Some(0), "{}", stderr(&promoted));
+
+    let surface = run(repo, &["surface", "--candidate", &candidate, "--json"]);
+    assert_eq!(surface.status.code(), Some(0), "{}", stderr(&surface));
+    let data = envelope(&surface)["data"].clone();
+    let mut attributed = 0;
+    let mut native = 0;
+    for lane in data["lanes"].as_array().expect("lanes") {
+        for unit in lane["units"].as_array().expect("units") {
+            for row in unit["coverage"]["rows"].as_array().expect("rows") {
+                if row["provenance"] == "scan" {
+                    assert_eq!(
+                        row["scan"],
+                        id.as_str(),
+                        "the row names the scan it came from: {row}"
+                    );
+                    attributed += 1;
+                } else {
+                    assert_eq!(row["scan"], Value::Null, "a native row has no scan: {row}");
+                    native += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(attributed, 1, "one promoted unit carries a scan id: {data}");
+    assert!(native > 0, "and the native rows carry none: {data}");
+}
+
+/// Rule: findings are not attempted, with the reason, and severity and verification say so too.
+#[test]
+fn a_report_says_findings_are_not_attempted_and_why() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let data = report(repo, &id);
+    let findings = &data["findings"];
+    assert_eq!(findings["attempted"], false, "{findings}");
+    assert_eq!(findings["by_severity"], "not_attempted", "{findings}");
+    assert_eq!(findings["by_verification"], "not_attempted", "{findings}");
+    let reason = findings["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("hunter") || reason.contains("candidate"),
+        "the reason says what a finding would have needed: {reason}"
+    );
+}
+
+/// The plan's units as `(path, name, check, evidence)`.
+fn planned_units(view: &Value) -> Vec<(String, Option<String>, String, String)> {
+    view["units"]["items"]
+        .as_array()
+        .expect("the plan's units")
+        .iter()
+        .map(|unit| {
+            (
+                unit["path"].as_str().expect("a path").to_owned(),
+                unit["name"].as_str().map(|name| name.to_owned()),
+                unit["check"].as_str().expect("a check").to_owned(),
+                unit["evidence"].as_str().expect("a fingerprint").to_owned(),
+            )
+        })
+        .collect()
 }

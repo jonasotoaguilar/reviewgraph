@@ -84,7 +84,7 @@ fn the_store_reaches_the_scan_schema() {
         let database = Database::open(dir.path()).expect("open the store");
         database.path().to_path_buf()
     };
-    assert_eq!(SCHEMA_VERSION, 19);
+    assert_eq!(SCHEMA_VERSION, 20);
     let connection = rusqlite::Connection::open(&path).expect("open the store directly");
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -178,6 +178,9 @@ fn new_scan(commit: &str, tree: &str) -> NewScan {
         stop_reason: Some("no worker runs in this build".to_owned()),
         inventory_provenance: "repository_mapping".to_owned(),
         inventory_unknowns: 0,
+        inventory_reason: "the pass read every in-scope source file".to_owned(),
+        inventory_truncated: false,
+        inventory_limit: None,
         tasks: vec![("src".to_owned(), "map".to_owned())],
         units: vec![NewScanUnit {
             path: "src/query.ts".to_owned(),
@@ -626,4 +629,112 @@ fn a_resume_cannot_add_a_wall_clock_cap() {
         .expect("the token budget widens");
     assert_eq!(widened.budget_tokens, 5_000);
     assert_eq!(widened.budget_seconds, None);
+}
+
+/// The store reaches the scan-report schema, and the three uncertainty columns are part of it.
+///
+/// The inventory's uncertainty is carried, not recomputed: a report reads what the plan read,
+/// including the bound it stopped at, so a later build with another bound cannot rewrite it.
+#[test]
+fn the_store_reaches_the_scan_report_schema() {
+    let (dir, _) = repository();
+    let path = {
+        let database = Database::open(dir.path()).expect("open the store");
+        database.path().to_path_buf()
+    };
+    assert_eq!(SCHEMA_VERSION, 20);
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("read the schema version");
+    assert_eq!(version, i64::from(SCHEMA_VERSION));
+    let mut statement = connection
+        .prepare("SELECT name FROM pragma_table_info('scans') ORDER BY name")
+        .expect("read the columns");
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("query the columns")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect the columns");
+    for column in ["inventory_reason", "inventory_truncated", "inventory_limit"] {
+        assert!(
+            columns.iter().any(|name| name == column),
+            "`{column}` is part of schema {SCHEMA_VERSION}: {columns:?}"
+        );
+    }
+}
+
+/// A store at 19 upgrades in place, keeps every scan, and defaults the new columns.
+#[test]
+fn an_upgrade_from_nineteen_keeps_every_scan() {
+    let (dir, head) = repository();
+    let tree = git(dir.path(), &["rev-parse", &format!("{head}^{{tree}}")])
+        .trim()
+        .to_owned();
+    let (id, path) = {
+        let mut database = Database::open(dir.path()).expect("open the store");
+        let (scan, _) = database
+            .create_scan(&new_scan(&head, &tree))
+            .expect("create the scan");
+        (scan.id, database.path().to_path_buf())
+    };
+    let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+    // The store a schema-19 build left behind: the three columns did not exist yet.
+    connection
+        .execute_batch(
+            "ALTER TABLE scans DROP COLUMN inventory_reason;
+             ALTER TABLE scans DROP COLUMN inventory_truncated;
+             ALTER TABLE scans DROP COLUMN inventory_limit;
+             PRAGMA user_version = 19;",
+        )
+        .expect("claim nineteen without the uncertainty columns");
+    drop(connection);
+
+    let database = Database::open(dir.path()).expect("the store upgrades");
+    let scan = database
+        .scan(&id)
+        .expect("read the scan")
+        .expect("the scan is kept");
+    assert_eq!(scan.budget_tokens, 1_000, "the scan keeps its limits");
+    assert!(
+        !scan.inventory_truncated,
+        "the column defaults to false rather than claiming a whole-tree read"
+    );
+    assert_eq!(scan.inventory_limit, None);
+    assert_eq!(
+        scan.inventory_reason, "",
+        "a store that never recorded the reason reads empty, not invented"
+    );
+}
+
+/// Rule: the plan's uncertainty is stored with the scan, not recomputed on read.
+#[test]
+fn the_writer_carries_the_inventory_uncertainty_the_plan_read() {
+    let (dir, head) = repository();
+    let tree = git(dir.path(), &["rev-parse", &format!("{head}^{{tree}}")])
+        .trim()
+        .to_owned();
+    let mut database = Database::open(dir.path()).expect("open the store");
+    let mut planned = new_scan(&head, &tree);
+    planned.inventory_provenance = "partial_scan".to_owned();
+    planned.inventory_reason =
+        "the pass left 3 committed source files unread at its 2000-file bound".to_owned();
+    planned.inventory_truncated = true;
+    planned.inventory_limit = Some(2_000);
+    planned.inventory_unknowns = 3;
+    let (scan, _) = database.create_scan(&planned).expect("create the scan");
+
+    let stored = database
+        .scan(&scan.id)
+        .expect("read the scan")
+        .expect("the scan");
+    assert_eq!(stored.inventory_provenance, "partial_scan");
+    assert!(stored.inventory_truncated);
+    assert_eq!(stored.inventory_limit, Some(2_000));
+    assert_eq!(stored.inventory_unknowns, 3);
+    assert!(
+        stored.inventory_reason.contains("2000-file bound"),
+        "the reason names the bound it read under: {}",
+        stored.inventory_reason
+    );
 }

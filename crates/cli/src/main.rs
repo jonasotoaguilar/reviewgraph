@@ -32,8 +32,8 @@ use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
     Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
     Job, NewScan, NewScanUnit, OpenCandidate, PromotionReport, RecordedAnnotation, RecordedEvent,
-    ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, ScanView, Staleness,
-    SurfaceProjection, SurfaceRow, Transition, VerificationError, VerificationStatus,
+    ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, Scan, ScanTask, ScanView,
+    Staleness, SurfaceProjection, SurfaceRow, Transition, VerificationError, VerificationStatus,
 };
 use serde::Serialize;
 
@@ -1198,6 +1198,16 @@ enum ScanAction {
     Start(ScanStartArgs),
     /// Report one scan's pin, plan, progress, budget and completion.
     Status(ScanStatusArgs),
+    /// Report one scan in full, as S18 spells it out.
+    ///
+    /// The same stored rows the other commands write, read once: planned, completed and incomplete
+    /// tasks with the reason each incomplete one is incomplete; current evaluated and clean
+    /// coverage at the pin; the inventory's uncertainty as the plan recorded it; findings by
+    /// severity and verification — `not_attempted`, with the reason, because no hunter runs and a
+    /// finding requires a candidate; the exclusions and their rationales; the unknowns the run
+    /// could not settle; cost, which is `unmeasured` and never `0`; the elapsed time from the
+    /// stored timestamps; and the checkpoint a resume would continue from.
+    Report(ScanStatusArgs),
     /// Advance one plan task, as a fleet reports it.
     Task(ScanTaskArgs),
     /// Record one unit judgement, as a fleet reports it.
@@ -1403,12 +1413,15 @@ struct ScanReport {
     rules_version: String,
     catalog_version: i64,
     scope: Option<String>,
+    /// What this scan's plan covers, in one sentence: a delta's counts are the delta's, and a
+    /// scoped pass's are the scope's, so neither is ever read as the whole tree.
+    scope_statement: String,
     /// `full` or `delta`: what this scan's own work is.
     mode: String,
     /// The scan this one measures against, absent for a full scan. This field is the only place
     /// the word "baseline" names an object, so a reader never has to decide which of two meanings
     /// a sentence has.
-    baseline: Option<String>,
+    baseline: Option<ScanBaselineReport>,
     budget: ScanBudgetReport,
     state: String,
     stop_reason: Option<String>,
@@ -1418,14 +1431,21 @@ struct ScanReport {
     plan: ScanPlanReport,
     tasks: ScanTasksReport,
     units: ScanUnitsReport,
+    /// Coverage and cleanliness at the pin, as one partition of the planned units.
+    coverage: ScanCoverageReport,
+    /// Every `not_applicable` unit with the rationale that excluded it.
+    exclusions: Vec<ScanExclusionItem>,
+    /// What the run could not establish, stated rather than omitted.
+    unknowns: ScanUnknownsReport,
+    /// Findings are not attempted by a scan in this build, and severity and verification say so.
+    findings: ScanFindingsReport,
+    /// The inventory's own uncertainty, carried from the plan.
+    uncertainty: ScanUncertaintyReport,
     /// Derived from the units and the plan, never from the tasks alone.
     complete: bool,
     /// Why the scan is not complete, in the words of the rule it breaks; absent when it is.
     incomplete_reason: Option<String>,
-    /// Scan findings are not attempted in this build: no hunter runs, and a finding needs a
-    /// candidate. An empty list would read as "none found".
-    findings: &'static str,
-    /// `unmeasured`: nothing in this build measures tokens or money.
+    /// `unmeasured`: nothing in this build measures tokens or money. A value, never a zero.
     cost: &'static str,
     elapsed_seconds: i64,
     checkpoint: ScanCheckpointReport,
@@ -1454,6 +1474,12 @@ struct ScanPlanReport {
 
 #[derive(Debug, Serialize)]
 struct ScanTasksReport {
+    /// Every task of the plan.
+    total: usize,
+    /// Tasks a worker finished.
+    completed: usize,
+    /// Tasks that are not completed, whatever their state.
+    incomplete: usize,
     planned: usize,
     claimed: usize,
     finished: usize,
@@ -1472,6 +1498,107 @@ struct ScanTaskItem {
     reason: Option<String>,
     tokens: Option<i64>,
     attempts: i64,
+    /// Why this task is not completed; absent only when it is.
+    incomplete_reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanBaselineReport {
+    /// The scan this one measures against.
+    scan: String,
+    /// That scan's commit.
+    commit: String,
+    /// Whether that scan is complete, derived by the same rule as this one.
+    complete: bool,
+    /// Why it is not, when it is not.
+    incomplete_reason: Option<String>,
+}
+
+/// Coverage at the pin as one partition of the planned units.
+///
+/// The counts are additive on purpose: `planned = unjudged + stale + excluded + evaluated` and
+/// `evaluated = clean + failed + inconclusive`, so a reader can check the report against itself
+/// instead of trusting a number that may have drifted from the rows.
+#[derive(Debug, Serialize)]
+struct ScanCoverageReport {
+    planned: usize,
+    /// Planned units that are not excluded: the denominator coverage is read against.
+    denominator: usize,
+    unjudged: usize,
+    /// Judged under a check definition that has since moved: historical, never current.
+    stale: usize,
+    /// `not_applicable` with its rationale: excluded from the denominator, never a pass.
+    excluded: usize,
+    /// Judged, current and not excluded.
+    evaluated: usize,
+    /// Evaluated with no failed and no inconclusive check: what "clean" means at a pin.
+    clean: usize,
+    failed: usize,
+    inconclusive: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanExclusionItem {
+    path: String,
+    name: Option<String>,
+    check: String,
+    evidence: String,
+    /// The rationale that excluded the unit; `not_applicable` is refused without one.
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanUnknownsReport {
+    /// Judgements that could not establish their question, with what they lacked.
+    inconclusive: Vec<ScanInconclusiveItem>,
+    /// Tasks that failed or stopped, with the reason their worker gave.
+    failed_tasks: Vec<ScanUnknownTaskItem>,
+    /// `not_carried`: the map's standing unknowns are the inventory's, not a scan's.
+    map: &'static str,
+    map_reason: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanInconclusiveItem {
+    path: String,
+    name: Option<String>,
+    check: String,
+    evidence: String,
+    missing: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanUnknownTaskItem {
+    id: String,
+    partition: String,
+    kind: String,
+    state: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanFindingsReport {
+    /// False in this build: no hunter runs, and a finding requires a candidate.
+    attempted: bool,
+    reason: String,
+    /// The severity and verification of the findings the scan would have produced.
+    by_severity: &'static str,
+    by_verification: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanUncertaintyReport {
+    /// How much of the repository the inventory read, in FR-24's words.
+    inventory_provenance: String,
+    /// Why the provenance is what it is, carried from the plan.
+    reason: String,
+    /// Whether the bounded read stopped before the tree was exhausted.
+    truncated: bool,
+    /// The bound it stopped at, present exactly when it stopped.
+    limit: Option<i64>,
+    /// The committed paths the inventory could not establish.
+    unknown_count: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -1957,6 +2084,15 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
                     print_json(&report, &[]);
                 } else {
                     print_scan_human(&report);
+                }
+                Ok(())
+            }
+            ScanAction::Report(args) => {
+                let report = scan_status(&args.target, &args.scan)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_report_human(&report);
                 }
                 Ok(())
             }
@@ -6287,6 +6423,8 @@ struct SurfaceRowReport {
     note: Option<String>,
     /// `native` for a row the candidate's coverage supplies, `scan` for one a promotion admitted.
     provenance: &'static str,
+    /// The scan whose promotion admitted the row, absent for a native row.
+    scan: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -6445,6 +6583,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                                 .to_owned(),
                         ),
                         provenance: reviewgraph_storage::PROVENANCE_NATIVE,
+                        scan: None,
                     },
                 };
                 let label = row.label();
@@ -6464,6 +6603,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 }
                 rows.push(SurfaceRowReport {
                     provenance: row.provenance,
+                    scan: row.scan,
                     check: row.check,
                     lens_version: row.lens_version,
                     evidence: unit.evidence.clone(),
@@ -7026,6 +7166,9 @@ fn scan_start(args: &ScanStartArgs) -> Result<ScanReport, Failure> {
         stop_reason: Some(SCAN_SEMANTIC_NOT_ATTEMPTED.to_owned()),
         inventory_provenance: plan.inventory_provenance.to_owned(),
         inventory_unknowns: plan.unknowns as i64,
+        inventory_reason: plan.inventory_reason.clone(),
+        inventory_truncated: plan.inventory_truncated,
+        inventory_limit: plan.inventory_limit.map(|limit| limit as i64),
         tasks: plan
             .tasks
             .iter()
@@ -7048,7 +7191,7 @@ fn scan_start(args: &ScanStartArgs) -> Result<ScanReport, Failure> {
         .scan_view(&scan.id)
         .map_err(Failure::runtime)?
         .ok_or_else(|| Failure::runtime(format!("no scan `{}` in this repository", scan.id)))?;
-    Ok(scan_report(&database, &view, duplicate))
+    scan_report(&database, &view, duplicate)
 }
 
 /// Every path a delta scan of `baseline`'s commit up to `commit` must plan.
@@ -7103,7 +7246,7 @@ fn scan_status(target: &JobTargetArgs, id: &str) -> Result<ScanReport, Failure> 
         .scan_view(id)
         .map_err(Failure::runtime)?
         .ok_or_else(|| Failure::invalid_usage(format!("no scan `{id}` in this repository")))?;
-    Ok(scan_report(&database, &view, false))
+    scan_report(&database, &view, false)
 }
 
 fn scan_task(args: &ScanTaskArgs) -> Result<ScanReport, Failure> {
@@ -7118,7 +7261,7 @@ fn scan_task(args: &ScanTaskArgs) -> Result<ScanReport, Failure> {
             args.tokens,
         )
         .map_err(scan_storage_failure)?;
-    Ok(scan_report(&database, &view, false))
+    scan_report(&database, &view, false)
 }
 
 fn scan_unit(args: &ScanUnitArgs) -> Result<ScanReport, Failure> {
@@ -7204,7 +7347,7 @@ fn scan_unit(args: &ScanUnitArgs) -> Result<ScanReport, Failure> {
         .ok_or_else(|| {
             Failure::invalid_usage(format!("no scan `{}` in this repository", args.scan))
         })?;
-    Ok(scan_report(&database, &view, false))
+    scan_report(&database, &view, false)
 }
 
 fn scan_resume(args: &ScanResumeArgs) -> Result<ScanReport, Failure> {
@@ -7225,7 +7368,7 @@ fn scan_resume(args: &ScanResumeArgs) -> Result<ScanReport, Failure> {
         .ok_or_else(|| {
             Failure::invalid_usage(format!("no scan `{}` in this repository", args.scan))
         })?;
-    Ok(scan_report(&database, &view, false))
+    scan_report(&database, &view, false)
 }
 
 fn scan_cancel(args: &ScanCancelArgs) -> Result<ScanReport, Failure> {
@@ -7240,7 +7383,7 @@ fn scan_cancel(args: &ScanCancelArgs) -> Result<ScanReport, Failure> {
         .ok_or_else(|| {
             Failure::invalid_usage(format!("no scan `{}` in this repository", args.scan))
         })?;
-    Ok(scan_report(&database, &view, false))
+    scan_report(&database, &view, false)
 }
 
 /// The promotion report: one decision, recorded either way.
@@ -7276,31 +7419,67 @@ fn scan_promote(args: &ScanPromoteArgs) -> Result<ScanPromoteReport, Failure> {
     })
 }
 
-/// One scan's report, with completion derived from the units and the plan.
+/// The distinct paths a scan's plan reads, in path order.
+fn plan_paths(view: &ScanView) -> Vec<String> {
+    let mut paths: Vec<String> = view.units.iter().map(|unit| unit.path.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Why one task is not completed; absent only when it is.
+fn task_incomplete_reason(task: &ScanTask) -> Option<String> {
+    match task.state.as_str() {
+        "finished" => None,
+        "failed" => Some(
+            task.failure_reason
+                .clone()
+                .unwrap_or_else(|| "the task failed without a reason".to_owned()),
+        ),
+        "stopped" => Some(
+            task.failure_reason
+                .clone()
+                .unwrap_or_else(|| "the task was stopped".to_owned()),
+        ),
+        "claimed" => Some("the task is still claimed by a worker".to_owned()),
+        _ => Some("the task never started".to_owned()),
+    }
+}
+
+/// Why the report says findings are not attempted, in the report's own words.
+const SCAN_FINDINGS_NOT_ATTEMPTED: &str = "no hunter is launched by this build, and a finding \
+requires a candidate: a scan has none, so this report states not_attempted rather than an empty \
+list, which would read as none found";
+
+/// Why the map's standing unknowns are not part of a scan's report.
+const SCAN_MAP_UNKNOWNS_NOT_CARRIED: &str = "the map's standing unknowns belong to the inventory \
+at a commit and are read by `surface --ref`, which re-reads the tree; a scan does not carry them, \
+so this report names none rather than zero";
+
+/// Whether one scan is complete, and why not when it is not: the one derivation.
 ///
-/// The derivation never reads the tasks' terminal state as completion: a `finished` task says a
-/// worker submitted something (S17's sentence), so a scan is complete only when every planned
-/// unit has a judgement, no task failed, nothing is still planned or claimed, and neither the
-/// budget nor a cancellation stopped it.
-fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanReport {
-    let scan = &view.scan;
-    let count = |state: &str| view.tasks.iter().filter(|task| task.state == state).count();
-    let units = &view.units;
-    let judged = units.iter().filter(|unit| unit.outcome.is_some()).count();
-    let outcome_count = |outcome: &str| {
-        units
-            .iter()
-            .filter(|unit| unit.outcome.as_deref() == Some(outcome))
-            .count()
-    };
-    let reported_tokens = view
+/// Completion never reads a task's terminal state as a judgement: a `finished` task says a worker
+/// submitted something (S17's sentence), so a scan is complete only when every planned unit has a
+/// judgement, no task failed, nothing is still planned or claimed, and neither the budget nor a
+/// cancellation stopped it.
+fn scan_completeness(scan: &Scan, view: &ScanView) -> (bool, Option<String>) {
+    let planned_tasks = view
         .tasks
         .iter()
-        .filter_map(|task| task.tokens_used)
-        .reduce(|left, right| left + right);
-    let planned_tasks = count("planned");
-    let claimed = count("claimed");
-    let failed = count("failed");
+        .filter(|task| task.state == "planned")
+        .count();
+    let claimed = view
+        .tasks
+        .iter()
+        .filter(|task| task.state == "claimed")
+        .count();
+    let failed = view
+        .tasks
+        .iter()
+        .filter(|task| task.state == "failed")
+        .count();
+    let units = &view.units;
+    let judged = units.iter().filter(|unit| unit.outcome.is_some()).count();
     let incomplete = units.len().saturating_sub(judged);
     let mut causes: Vec<String> = Vec::new();
     if units.is_empty() {
@@ -7336,6 +7515,135 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
         causes.push("the scan was cancelled".to_owned());
     }
     let complete = causes.is_empty() && !units.is_empty();
+    (complete, (!complete).then(|| causes.join("; ")))
+}
+
+/// Coverage at the pin: one partition of the planned units, and of the evaluated ones.
+///
+/// A unit judged under a check definition that has since moved is `stale` whatever its outcome, so
+/// the four fields partition the plan exactly; the evaluated three then partition `evaluated`.
+fn scan_coverage(view: &ScanView) -> ScanCoverageReport {
+    let version = |check: &str| {
+        reviewgraph_core::catalog::get(check)
+            .map(reviewgraph_core::catalog::CheckRecord::version)
+            .unwrap_or_default()
+    };
+    let mut coverage = ScanCoverageReport {
+        planned: view.units.len(),
+        denominator: 0,
+        unjudged: 0,
+        stale: 0,
+        excluded: 0,
+        evaluated: 0,
+        clean: 0,
+        failed: 0,
+        inconclusive: 0,
+    };
+    for unit in &view.units {
+        let Some(outcome) = unit.outcome.as_deref() else {
+            coverage.unjudged += 1;
+            continue;
+        };
+        if version(&unit.check) != unit.check_version {
+            coverage.stale += 1;
+            continue;
+        }
+        match outcome {
+            "not_applicable" => coverage.excluded += 1,
+            "failed" => {
+                coverage.evaluated += 1;
+                coverage.failed += 1;
+            }
+            "inconclusive" => {
+                coverage.evaluated += 1;
+                coverage.inconclusive += 1;
+            }
+            _ => {
+                coverage.evaluated += 1;
+                coverage.clean += 1;
+            }
+        }
+    }
+    coverage.denominator = coverage.planned - coverage.excluded;
+    coverage
+}
+
+/// The sentence that says what this scan's counts describe.
+fn scan_scope_statement(scan: &Scan, paths: usize, baseline: Option<&Scan>) -> String {
+    match (scan.mode.as_str(), &scan.scope) {
+        ("delta", _) => format!(
+            "this scan is a delta against the scan `{}` at {}: its {} planned path(s) are the ones \
+             that changed or were left unsettled since that baseline, so its counts describe the \
+             delta, not the whole tree",
+            scan.baseline_scan_id.as_deref().unwrap_or("unknown"),
+            baseline
+                .map(|scan| scan.commit.as_str())
+                .unwrap_or("an unknown commit"),
+            paths
+        ),
+        (_, Some(scope)) => format!(
+            "this scan is a full pass limited to `{scope}` at {}: its {paths} planned path(s) are \
+             that scope's, so its counts describe the scope, not the whole tree",
+            scan.commit
+        ),
+        _ => format!(
+            "this scan is a full pass over every in-scope unit of the repository at {}: its \
+             {paths} planned path(s) are the whole tree's",
+            scan.commit
+        ),
+    }
+}
+
+/// One scan's report: the pin, the plan, S18's counts, and nothing a stored row does not say.
+///
+/// Every number here comes from a stored row or is derived from one in this function or
+/// [`scan_completeness`], [`scan_coverage`] and [`scan_scope_statement`]; nobody else recomputes
+/// one, so a report cannot drift from the ledger it reports.
+fn scan_report(
+    database: &Database,
+    view: &ScanView,
+    duplicate: bool,
+) -> Result<ScanReport, Failure> {
+    let scan = &view.scan;
+    let count = |state: &str| view.tasks.iter().filter(|task| task.state == state).count();
+    let units = &view.units;
+    let judged = units.iter().filter(|unit| unit.outcome.is_some()).count();
+    let outcome_count = |outcome: &str| {
+        units
+            .iter()
+            .filter(|unit| unit.outcome.as_deref() == Some(outcome))
+            .count()
+    };
+    let reported_tokens = view
+        .tasks
+        .iter()
+        .filter_map(|task| task.tokens_used)
+        .reduce(|left, right| left + right);
+    let planned_tasks = count("planned");
+    let claimed = count("claimed");
+    let failed = count("failed");
+    let (complete, incomplete_reason) = scan_completeness(scan, view);
+    let baseline_scan = match &scan.baseline_scan_id {
+        Some(id) => database.scan(id).map_err(Failure::runtime)?,
+        None => None,
+    };
+    let baseline = match (&scan.baseline_scan_id, baseline_scan.clone()) {
+        (Some(id), Some(baseline)) => {
+            let base_view = database
+                .scan_view(id)
+                .map_err(Failure::runtime)?
+                .ok_or_else(|| Failure::runtime(format!("no scan `{id}` in this repository")))?;
+            let (base_complete, base_reason) = scan_completeness(&baseline, &base_view);
+            Some(ScanBaselineReport {
+                scan: baseline.id.clone(),
+                commit: baseline.commit.clone(),
+                complete: base_complete,
+                incomplete_reason: base_reason,
+            })
+        }
+        _ => None,
+    };
+    let incomplete = units.len().saturating_sub(judged);
     let checkpoint = ScanCheckpointReport {
         not_started: view
             .tasks
@@ -7360,7 +7668,7 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
             paths
         },
     };
-    ScanReport {
+    Ok(ScanReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
         scan: scan.id.clone(),
@@ -7373,8 +7681,9 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
         rules_version: scan.rules_version.clone(),
         catalog_version: scan.catalog_version,
         scope: scan.scope.clone(),
+        scope_statement: scan_scope_statement(scan, plan_paths(view).len(), baseline_scan.as_ref()),
         mode: scan.mode.clone(),
-        baseline: scan.baseline_scan_id.clone(),
+        baseline,
         budget: ScanBudgetReport {
             tokens: scan.budget_tokens,
             seconds: scan.budget_seconds,
@@ -7402,6 +7711,9 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
             inventory_provenance: scan.inventory_provenance.clone(),
         },
         tasks: ScanTasksReport {
+            total: view.tasks.len(),
+            completed: count("finished"),
+            incomplete: view.tasks.len() - count("finished"),
             planned: planned_tasks,
             claimed,
             finished: count("finished"),
@@ -7418,6 +7730,7 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
                     reason: task.failure_reason.clone(),
                     tokens: task.tokens_used,
                     attempts: task.attempts,
+                    incomplete_reason: task_incomplete_reason(task),
                 })
                 .collect(),
         },
@@ -7443,19 +7756,73 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
                 })
                 .collect(),
         },
-        complete,
-        incomplete_reason: if complete {
-            None
-        } else {
-            Some(causes.join("; "))
+        coverage: scan_coverage(view),
+        exclusions: units
+            .iter()
+            .filter(|unit| unit.outcome.as_deref() == Some("not_applicable"))
+            .map(|unit| ScanExclusionItem {
+                path: unit.path.clone(),
+                name: unit.name.clone(),
+                check: unit.check.clone(),
+                evidence: unit.evidence.clone(),
+                reason: unit.reason.clone(),
+            })
+            .collect(),
+        unknowns: ScanUnknownsReport {
+            inconclusive: units
+                .iter()
+                .filter(|unit| unit.outcome.as_deref() == Some("inconclusive"))
+                .map(|unit| ScanInconclusiveItem {
+                    path: unit.path.clone(),
+                    name: unit.name.clone(),
+                    check: unit.check.clone(),
+                    evidence: unit.evidence.clone(),
+                    missing: unit.missing.clone(),
+                    reason: unit.reason.clone(),
+                })
+                .collect(),
+            failed_tasks: view
+                .tasks
+                .iter()
+                .filter(|task| matches!(task.state.as_str(), "failed" | "stopped"))
+                .map(|task| ScanUnknownTaskItem {
+                    id: task.id.clone(),
+                    partition: task.partition.clone(),
+                    kind: task.kind.clone(),
+                    state: task.state.clone(),
+                    reason: task.failure_reason.clone(),
+                })
+                .collect(),
+            map: "not_carried",
+            map_reason: SCAN_MAP_UNKNOWNS_NOT_CARRIED.to_owned(),
         },
-        findings: "not_attempted",
+        findings: ScanFindingsReport {
+            attempted: false,
+            reason: SCAN_FINDINGS_NOT_ATTEMPTED.to_owned(),
+            by_severity: "not_attempted",
+            by_verification: "not_attempted",
+        },
+        uncertainty: ScanUncertaintyReport {
+            inventory_provenance: scan.inventory_provenance.clone(),
+            reason: if scan.inventory_reason.is_empty() {
+                "this scan predates the record of the inventory's reason: its plan recorded the \
+                 provenance but not the bound or scope that decided it"
+                    .to_owned()
+            } else {
+                scan.inventory_reason.clone()
+            },
+            truncated: scan.inventory_truncated,
+            limit: scan.inventory_limit,
+            unknown_count: scan.inventory_unknowns,
+        },
+        complete,
+        incomplete_reason,
         cost: "unmeasured",
         elapsed_seconds: scan.elapsed_seconds,
         checkpoint,
         created_at: scan.created_at.clone(),
         updated_at: scan.updated_at.clone(),
-    }
+    })
 }
 
 /// The human form of one scan: its pin, plan, progress and completion.
@@ -7531,7 +7898,16 @@ fn print_scan_human(report: &ScanReport) {
         "semantic tasks {}: {}",
         report.semantic_tasks, report.semantic_reason
     );
-    println!("findings {}", report.findings);
+    println!(
+        "findings {} (severity {}, verification {})",
+        if report.findings.attempted {
+            "attempted"
+        } else {
+            "not_attempted"
+        },
+        report.findings.by_severity,
+        report.findings.by_verification
+    );
     println!("cost {} (elapsed {}s)", report.cost, report.elapsed_seconds);
     if !report.checkpoint.not_started.is_empty() {
         println!(
@@ -7545,6 +7921,175 @@ fn print_scan_human(report: &ScanReport) {
             report.checkpoint.in_flight.join(", ")
         );
     }
+}
+
+/// The full human form of one scan: S18's list, section by section.
+fn print_scan_report_human(report: &ScanReport) {
+    println!("repository {}", report.repository);
+    println!("scan {} ({})", report.scan, report.mode);
+    println!("commit {}", report.commit);
+    println!("tree {}", report.tree);
+    println!("reference {}", report.reference);
+    if let Some(scope) = &report.scope {
+        println!("scope {scope}");
+    }
+    if let Some(baseline) = &report.baseline {
+        println!(
+            "baseline {} at {} (complete {}{})",
+            baseline.scan,
+            baseline.commit,
+            baseline.complete,
+            baseline
+                .incomplete_reason
+                .as_deref()
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default()
+        );
+    }
+    println!("{}", report.scope_statement);
+    println!(
+        "lens {} (lens version {}, rules version {}, catalog {})",
+        report.lens, report.lens_version, report.rules_version, report.catalog_version
+    );
+    println!(
+        "budget {} tokens, {} seconds, concurrency {}{}",
+        report.budget.tokens,
+        report
+            .budget
+            .seconds
+            .map(|seconds| seconds.to_string())
+            .unwrap_or_else(|| "none".to_owned()),
+        report.budget.concurrency,
+        match report.budget.reported_tokens {
+            Some(tokens) => format!(" ({tokens} reported used)"),
+            None => String::new(),
+        }
+    );
+    println!("state {}", report.state);
+    if let Some(reason) = &report.stop_reason {
+        println!("stop reason {reason}");
+    }
+    println!(
+        "tasks {} planned, {} completed, {} incomplete",
+        report.tasks.total, report.tasks.completed, report.tasks.incomplete
+    );
+    for task in &report.tasks.items {
+        match &task.incomplete_reason {
+            Some(reason) => println!(
+                "  task {} {} {}: {}",
+                task.id, task.partition, task.kind, reason
+            ),
+            None => println!(
+                "  task {} {} {}: completed",
+                task.id, task.partition, task.kind
+            ),
+        }
+    }
+    let coverage = &report.coverage;
+    println!(
+        "units {} planned, {} unjudged, {} stale, {} excluded, {} evaluated ({} clean, {} failed, {} inconclusive)",
+        coverage.planned,
+        coverage.unjudged,
+        coverage.stale,
+        coverage.excluded,
+        coverage.evaluated,
+        coverage.clean,
+        coverage.failed,
+        coverage.inconclusive
+    );
+    println!(
+        "coverage {} of {} planned unit(s) evaluated, {} clean, {} excluded from the denominator",
+        coverage.evaluated, coverage.denominator, coverage.clean, coverage.excluded
+    );
+    if report.complete {
+        println!("complete true: every planned unit is judged");
+    } else {
+        println!(
+            "complete false: {}",
+            report
+                .incomplete_reason
+                .as_deref()
+                .unwrap_or("not established")
+        );
+    }
+    let uncertainty = &report.uncertainty;
+    println!(
+        "inventory {} (truncated {}, bound {}, {} unknown path(s)): {}",
+        uncertainty.inventory_provenance,
+        uncertainty.truncated,
+        uncertainty
+            .limit
+            .map(|limit| limit.to_string())
+            .unwrap_or_else(|| "none".to_owned()),
+        uncertainty.unknown_count,
+        uncertainty.reason
+    );
+    println!(
+        "findings attempted {}, severity {}, verification {}: {}",
+        report.findings.attempted,
+        report.findings.by_severity,
+        report.findings.by_verification,
+        report.findings.reason
+    );
+    println!("exclusions {}", report.exclusions.len());
+    for exclusion in &report.exclusions {
+        println!(
+            "  excluded {} {}: {}",
+            exclusion.path,
+            exclusion.check,
+            exclusion
+                .reason
+                .as_deref()
+                .unwrap_or("no rationale recorded")
+        );
+    }
+    println!(
+        "unknowns {} inconclusive judgement(s), {} failed or stopped task(s); map {}: {}",
+        report.unknowns.inconclusive.len(),
+        report.unknowns.failed_tasks.len(),
+        report.unknowns.map,
+        report.unknowns.map_reason
+    );
+    for unknown in &report.unknowns.inconclusive {
+        println!(
+            "  inconclusive {} {}: {}",
+            unknown.path,
+            unknown.check,
+            unknown
+                .missing
+                .as_deref()
+                .or(unknown.reason.as_deref())
+                .unwrap_or("no reason recorded")
+        );
+    }
+    println!(
+        "semantic tasks {}: {}",
+        report.semantic_tasks, report.semantic_reason
+    );
+    println!("cost {} (elapsed {}s)", report.cost, report.elapsed_seconds);
+    if !report.checkpoint.not_started.is_empty() {
+        println!(
+            "checkpoint: not started {}",
+            report.checkpoint.not_started.join(", ")
+        );
+    }
+    if !report.checkpoint.in_flight.is_empty() {
+        println!(
+            "checkpoint: in flight {}",
+            report.checkpoint.in_flight.join(", ")
+        );
+    }
+    if !report.checkpoint.unjudged_paths.is_empty() {
+        println!(
+            "checkpoint: {} unjudged path(s) {}",
+            report.checkpoint.unjudged_paths.len(),
+            report.checkpoint.unjudged_paths.join(", ")
+        );
+    }
+    println!(
+        "created {} updated {} ({}s)",
+        report.created_at, report.updated_at, report.elapsed_seconds
+    );
 }
 
 fn print_scan_promote_human(report: &ScanPromoteReport) {

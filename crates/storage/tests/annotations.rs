@@ -81,7 +81,7 @@ fn the_store_reaches_the_annotation_schema() {
         let database = Database::open(dir.path()).expect("open the store");
         database.path().to_path_buf()
     };
-    assert_eq!(SCHEMA_VERSION, 19);
+    assert_eq!(SCHEMA_VERSION, 20);
     let connection = rusqlite::Connection::open(&path).expect("open the store directly");
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))

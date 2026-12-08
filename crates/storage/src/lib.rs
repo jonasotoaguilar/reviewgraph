@@ -124,7 +124,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 
 /// The default number of findings one verify job is handed (FR-23 S7).
 ///
@@ -1099,6 +1099,20 @@ CREATE TABLE scan_promotions (
 );
 ";
 
+/// The inventory's own uncertainty, carried with the scan that planned under it.
+///
+/// A report must state what the scan read, not what a later build's bound would read, so the
+/// reason the provenance is what it is, whether the bounded read stopped, and the bound it stopped
+/// at are all stored with the scan. Additive only: a store from schema 19 keeps every scan and
+/// reads an empty reason and `false`/`NULL` for the two facts it never recorded — which is the
+/// honest value, since that plan did not record them, and the report says so instead of inventing
+/// a whole-tree read.
+const MIGRATION_20: &str = "
+ALTER TABLE scans ADD COLUMN inventory_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE scans ADD COLUMN inventory_truncated INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scans ADD COLUMN inventory_limit INTEGER;
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -1120,6 +1134,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_17,
     MIGRATION_18,
     MIGRATION_19,
+    MIGRATION_20,
 ];
 
 /// The columns this build reads and writes at [`SCHEMA_VERSION`].
@@ -2293,6 +2308,9 @@ pub struct SurfaceRow {
     /// `scan` for a unit a promotion admitted from a scan. The two are never merged into one
     /// number, so a reader can always tell which standing a row has.
     pub provenance: &'static str,
+    /// The scan whose promotion admitted this row, absent for a native row. Two scans can promote
+    /// evidence for one candidate, so a scan row that named no scan would be unattributable.
+    pub scan: Option<String>,
 }
 
 /// The stored coverage and findings of one candidate, projected onto a surface inventory.
@@ -2397,6 +2415,7 @@ impl SurfaceProjection {
                         .to_owned(),
                 ),
                 provenance: PROVENANCE_NATIVE,
+                scan: None,
             };
         };
         let judgement = &unit.judgement;
@@ -2449,6 +2468,7 @@ impl SurfaceProjection {
                 covers: false,
                 note,
                 provenance: PROVENANCE_NATIVE,
+                scan: None,
             };
         }
         SurfaceRow {
@@ -2464,6 +2484,7 @@ impl SurfaceProjection {
             covers: true,
             note: None,
             provenance: PROVENANCE_NATIVE,
+            scan: None,
         }
     }
 
@@ -2533,6 +2554,7 @@ impl SurfaceProjection {
             covers: true,
             note: None,
             provenance: PROVENANCE_SCAN,
+            scan: Some(unit.scan.clone()),
         })
     }
 
@@ -12843,6 +12865,13 @@ pub struct Scan {
     pub inventory_provenance: String,
     /// How many paths the inventory could not establish when the plan was made.
     pub inventory_unknowns: i64,
+    /// Why the inventory's provenance is what it is, in the inventory's own words: it names the
+    /// bound or the scope that decided it, and it is carried rather than recomputed.
+    pub inventory_reason: String,
+    /// Whether the bounded read stopped before the tree was exhausted.
+    pub inventory_truncated: bool,
+    /// The bound it stopped at, present exactly when it stopped.
+    pub inventory_limit: Option<i64>,
     /// When the scan was created.
     pub created_at: String,
     /// When it last changed.
@@ -12886,6 +12915,12 @@ pub struct NewScan {
     pub inventory_provenance: String,
     /// How many paths the inventory could not establish.
     pub inventory_unknowns: i64,
+    /// Why the inventory's provenance is what it is.
+    pub inventory_reason: String,
+    /// Whether the bounded read stopped before the tree was exhausted.
+    pub inventory_truncated: bool,
+    /// The bound it stopped at, present exactly when it stopped.
+    pub inventory_limit: Option<i64>,
     /// The plan's tasks: one `(partition, kind)` per task, in plan order.
     pub tasks: Vec<(String, String)>,
     /// The plan's units, unjudged: one per `(surface unit, check, evidence fingerprint)`.
@@ -13109,9 +13144,10 @@ impl Database {
                 (id, repository_id, reference, commit_sha, tree_sha, lens, lens_version,
                  rules_version, catalog_version, scope, mode, baseline_scan_id, budget_tokens,
                  budget_seconds, concurrency, state, stop_reason, inventory_provenance,
-                 inventory_unknowns, created_at, updated_at)
+                 inventory_unknowns, inventory_reason, inventory_truncated, inventory_limit,
+                 created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, datetime('now'), datetime('now'))",
+                     ?17, ?18, ?19, ?20, ?21, ?22, datetime('now'), datetime('now'))",
             params![
                 id,
                 repository_id,
@@ -13135,7 +13171,10 @@ impl Database {
                 },
                 new.stop_reason,
                 new.inventory_provenance,
-                new.inventory_unknowns
+                new.inventory_unknowns,
+                new.inventory_reason,
+                new.inventory_truncated,
+                new.inventory_limit
             ],
         )?;
         for (partition, kind) in &new.tasks {
@@ -13625,7 +13664,8 @@ fn select_scan(
             "SELECT id, reference, commit_sha, tree_sha, lens, lens_version, rules_version,
                     catalog_version, scope, mode, baseline_scan_id, budget_tokens,
                     budget_seconds, concurrency, state, stop_reason, inventory_provenance,
-                    inventory_unknowns, created_at, updated_at,
+                    inventory_unknowns, inventory_reason, inventory_truncated, inventory_limit,
+                    created_at, updated_at,
                     CAST(strftime('%s', updated_at) - strftime('%s', created_at) AS INTEGER)
                FROM scans WHERE repository_id = ?1 AND id = ?2",
             params![repository_id, id],
@@ -13649,9 +13689,12 @@ fn select_scan(
                     stop_reason: row.get(15)?,
                     inventory_provenance: row.get(16)?,
                     inventory_unknowns: row.get(17)?,
-                    created_at: row.get(18)?,
-                    updated_at: row.get(19)?,
-                    elapsed_seconds: row.get(20)?,
+                    inventory_reason: row.get(18)?,
+                    inventory_truncated: row.get(19)?,
+                    inventory_limit: row.get(20)?,
+                    created_at: row.get(21)?,
+                    updated_at: row.get(22)?,
+                    elapsed_seconds: row.get(23)?,
                 })
             },
         )

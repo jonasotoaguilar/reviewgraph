@@ -83,6 +83,13 @@ pub struct Plan {
     pub inventory_reason: String,
     /// How many paths the inventory could not establish.
     pub unknowns: usize,
+    /// Whether the inventory's bounded read stopped before the tree was exhausted.
+    ///
+    /// The plan carries this rather than recomputing it: a report of a scan must state what that
+    /// scan read, not what a later build's bound would read.
+    pub inventory_truncated: bool,
+    /// The bound the read stopped at, present exactly when it stopped.
+    pub inventory_limit: Option<usize>,
 }
 
 /// The lens `lens` names, refusing one the registry does not declare.
@@ -207,6 +214,12 @@ pub fn plan(
     paths.sort();
     paths.dedup();
 
+    // Truncation is the inventory's own statement that it left committed source files unread at
+    // its bound; it is read from the unknowns the inventory recorded, never inferred from a count.
+    let truncated = inventory
+        .unknowns
+        .iter()
+        .any(|unknown| unknown.kind == surface::UNREAD_BUDGET);
     Ok(Plan {
         commit: inventory.commit,
         lens: lens.to_owned(),
@@ -220,6 +233,8 @@ pub fn plan(
         inventory_provenance: inventory.provenance.name(),
         inventory_reason: inventory.provenance_reason,
         unknowns: inventory.unknowns.len(),
+        inventory_truncated: truncated,
+        inventory_limit: truncated.then_some(surface::MAX_SOURCE_FILES),
     })
 }
 

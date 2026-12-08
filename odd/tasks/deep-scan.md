@@ -13,7 +13,7 @@ Five deliveries.
 | T2 | Follow the inventory's relations: the FR-24 edge set over the persisted structural graph, with unresolved calls and dynamic dispatch recorded as explicit unknowns | T2 |
 | T3 | Let a mapper propose evidence-backed annotations, and see them kept apart from what the engine established natively | T3 |
 | T4 | Start a scan that pins ref, lens/rule versions, scope and budget, run baseline and delta, and let its results enter a candidate overlay through the same reconciliation a commit review uses | T4 |
-| T5 | Read the scan's report and inspect the surface in CLI and Pi: planned/completed/incomplete counts, evaluated and clean coverage, inventory uncertainty, findings by severity and verification, exclusions, unknowns, cost and checkpoint | T5 |
+| T5 | Read the scan's report in the CLI: planned/completed/incomplete counts with a reason per incomplete item, evaluated and clean coverage at the pin, the inventory's carried uncertainty, findings by severity and verification (`not_attempted`, with the reason), exclusions, unknowns, cost (`unmeasured`) and the checkpoint — and see which overlay rows are `scan`, which are `native` and which are `stale`, and which scan each came from (the Pi tool is named by FR-17 but this repository has no Pi package; D29) | T5 |
 
 ## Starting point (main `6f579b2`, schema 17)
 
@@ -552,7 +552,9 @@ tables, added and never altered (S4). The
   baseline": an incomplete delta says which of *its own* units are unjudged, because its baseline
   may be complete while it is not. **`scan_findings` is not
   part of this cut.** `findings` requires a candidate, and this cut launches no hunter; the report
-  says `findings: not_attempted` and names why, because an empty list would read as "none found".
+  answers with a `findings` section whose `attempted` is `false`, whose severity and verification
+  are each `not_attempted`, and whose reason says why (D28), because an empty list would read as
+  "none found".
 - D22 — The scan's ref is named or configured, and never defaulted to `HEAD` (S16). `scan start`
   takes `--ref`; without it the base comes from `git config reviewgraph.scan.base`, and without
   **that** the command is refused with exit 2, naming the key, the flag and the reason: a scan
@@ -630,6 +632,64 @@ tables, added and never altered (S4). The
   operator's decision is undone by nothing in this cut — there is no `scan uncancel`, and inventing
   one would be the "resume that changes the pin" this decision refuses one field over.
 
+- D27 — The inventory's uncertainty is **carried**, so schema 20 adds three columns to `scans`
+  (S18). A report of a scan must state what that scan read, not what a later build's bound would
+  read; recomputing the inventory would answer a different question and would also make a report
+  depend on the worktree, the catalog of the day and the reader's own machine. Added, additive
+  only: `inventory_reason` (the inventory's own `provenance_reason`, naming the bound or the scope
+  that decided the provenance), `inventory_truncated` (whether the bounded read stopped before the
+  tree was exhausted, read from the inventory's `unread_budget` unknowns) and `inventory_limit`
+  (the bound it stopped at, present exactly when it stopped). The count `inventory_unknowns`
+  already existed and is written from the same plan. A schema-19 store upgrades in place and its
+  scans read an empty reason with `false`/`NULL`: the report then says the plan **predates the
+  record** rather than inventing a whole-tree read, which is the same absence-versus-unreadability
+  rule the rest of this document applies. Truncation is never inferred from a count — a count
+  cannot tell a truncated read from a scope — so it is the inventory's own statement, carried.
+- D28 — The report is **one derivation over stored rows**, and it states values rather than
+  omissions (S18). `scan_report` is the only builder: `scan_completeness` decides completion (and
+  is the same rule the baseline section applies to the referenced scan), `scan_coverage` decides
+  coverage, `scan_scope_statement` decides what the counts describe, and `task_incomplete_reason`
+  decides why one task is not completed. `scan status` and `scan report` return that one shape, so
+  a number cannot drift between two commands, and no count is recomputed in the human renderer.
+  Coverage is a **partition** of the planned units and the report says so in its own numbers:
+  `planned = unjudged + stale + excluded + evaluated` and
+  `evaluated = clean + failed + inconclusive`, with `denominator = planned - excluded` because a
+  `not_applicable` is excluded scope and never a pass. A unit judged under a check definition that
+  has since moved is `stale` whatever its outcome, so the four fields really do partition the plan
+  (`the_coverage_counts_reconcile_with_the_units` checks both sums and that the exclusion and
+  inconclusive lists have the counts the coverage block reports). Tasks carry S18's own triple —
+  `total`, `completed`, `incomplete` — beside the per-state counts, and every incomplete item
+  states why: a failed task's reason, a stopped one's, "still claimed by a worker" or "never
+  started". `findings` is `{attempted: false, reason, by_severity: not_attempted,
+  by_verification: not_attempted}`: a finding needs a candidate and this cut launches no hunter, so
+  severity and verification are answered with the same not_attempted rather than an empty map that
+  would read as "none". `unknowns` carries the inconclusive judgements with what they lacked and
+  the failed or stopped tasks, and states `map: not_carried` with its reason rather than a zero,
+  because the map's standing unknowns belong to the inventory and are read by `surface --ref`.
+  `cost` is `unmeasured` in JSON and in the human line, never `0`; `elapsed_seconds` is the
+  store's own `updated_at - created_at`, not a clock the report reads. A delta names its baseline
+  as an object (`scan`, `commit`, `complete`, `incomplete_reason`), the same completeness rule
+  applied to that scan's own rows, and `scope_statement` says in words that a delta's counts are
+  the delta's and a scoped pass's are the scope's, so neither can be read as the whole tree.
+- D29 — The report is a CLI command, and the Pi-facing tool the PRD names is **not** delivered
+  here. FR-17 lists `rg_deep_scan`, `rg_scan_status` and `rg_scan_report` among the developer's
+  tools and FR-16 describes the package layout, but this repository has no `integrations/pi`
+  directory: the Pi extension is not part of this cut, so writing one would be inventing a
+  surface nothing in this repository builds, versions or tests. The command the tool would call
+  is `reviewgraph scan report <ID> --json`, which is what the plan's `| T5 |` row promises in the
+  CLI half and what a Pi tool would wrap. Recorded rather than silently skipped, so an empty
+  `integrations/` is not read as an omission by accident.
+- D30 — The surface inspection T5 owes is the **attribution** of an existing projection, not a
+  second command (S18). `reviewgraph surface --candidate <ID>` already renders each row with its
+  `provenance` (`native` or `scan`), its `state` and its `stale_reason`, which is the overlay T5
+  asks a reader to inspect; what it could not say is *which* scan a `scan` row came from, so a
+  candidate with two promoted scans had unattributable evidence. Every row therefore carries
+  `scan: Option<String>` — the scan whose promotion admitted it, `None` for a native row — and a
+  test pins one attributed row beside native rows that carry none. No `surface --scan` filter was
+  added: filtering an existing projection is a query the reader can make from the field, while a
+  second command that rebuilt the overlay would be a second copy of the derivation this cut keeps
+  in one place.
+
 ## Tasks
 
 - T1 — S1, S2, S3, S7, S8, S9, S10, S13, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11 — Writer:
@@ -662,7 +722,14 @@ tables, added and never altered (S4). The
   rule D22, the overlay D23, the budget D24, the four outcomes D25 and the resume D26.
 - T5 — S18 — Writer: the scan report and surface inspection in CLI and Pi: planned, completed and
   incomplete tasks, evaluated and clean coverage, inventory uncertainty, findings by severity and
-  verification, exclusions, unknowns, cost, elapsed time and checkpoint.
+  verification, exclusions, unknowns, cost, elapsed time and checkpoint. Shipped:
+  `reviewgraph scan report <ID>` rendering S18's list from stored rows in one derivation
+  (`scan_completeness`, `scan_coverage`, `scan_scope_statement`, `task_incomplete_reason`), the
+  inventory's uncertainty carried by schema 20's three added columns, and a `scan` field on every
+  surface row so the overlay's scan evidence is attributable. `scan status` returns the same report
+  shape; the human forms differ only in how much they print. The Pi tool `rg_scan_report` is
+  **not** part of this cut: the repository holds no `integrations/pi` package, and a TypeScript
+  extension was not invented to stand in for one (D29).
 
 ## Out of scope
 
@@ -716,6 +783,27 @@ tables, added and never altered (S4). The
   which is correct and means a long-lived candidate re-promotes a scan per head; and nothing turns
   scan evidence into a native judgement, because a native judgement is a check the candidate's own
   pipeline recorded, not a statement about a commit that a scan can supply on its behalf.
+- **A scan's report cannot show findings, and it says so.** S18 asks for findings by severity and
+  verification; a finding requires a candidate (FR-23's lifecycle is candidate-scoped) and this cut
+  launches no hunter, so `findings` is `attempted: false` with both dimensions `not_attempted` and
+  a reason. The honest alternative — an empty severity map — would read as "none found", which is
+  a stronger and false statement about a scan that never looked.
+- **The map's standing unknowns are not part of a scan.** `reflection`, `generated_code`,
+  `dynamic_dispatch` and `external_contract` belong to the inventory at a commit and are read by
+  `surface --ref`, which re-reads the tree; a scan does not carry them, so its report states
+  `map: not_carried` with that reason instead of `0`.
+- **A scan's `stale` count is zero unless a check definition moved after the scan.** Staleness is
+  read from the installed check version against the version recorded with each judged unit, so a
+  report of a scan whose checks have not changed reports `stale: 0` — a true zero, not a
+  placeholder. A fixture cannot move a catalog version, so the stale path is pinned on the surface
+  overlay (T1/T4) rather than here.
+- **A scan planned by a schema-19 build cannot state its inventory's reason.** The three columns
+  D27 adds arrive with schema 20; a scan from before them reads an empty reason and the report says
+  the plan predates the record. It does not guess a whole-tree read from a `false`.
+- **The Pi-facing tool is not in this cut.** FR-17 names `rg_scan_report` (and `rg_deep_scan`,
+  `rg_scan_status`) and FR-16 the package layout, but this repository holds no `integrations/pi`
+  package, so no extension was written to stand in for one (D29). The CLI command it would call is
+  shipped and tested.
 - **Schema 19 is additive only, and two of the scan ledger's guarantees live in the writer**
   (D21). A direct `INSERT` through a raw connection can store a `judged_commit` other than the
   scan's commit, and a hand-written `promoted` row need not have matched a head. Those two are
@@ -1139,8 +1227,47 @@ tables, added and never altered (S4). The
   locations and no new one (two `assert_eq!`-with-literal-bool warnings the new writer test
   introduced were rewritten rather than counted); `cargo fmt --check` clean. No commit.
 
+- T5 — the scan report and the surface attribution (S18, D27–D30). `reviewgraph scan report <ID>`
+  renders S18's list from stored rows in one derivation; schema 20 adds the three carried
+  uncertainty columns; every surface row carries the scan whose promotion admitted it. The Pi tool
+  the PRD names is not part of this cut (D29) and the doc says so rather than leaving an empty
+  directory to be read as an oversight.
+  **RED:** the eight CLI rows were written before the command existed and each failed on
+  `error: unrecognized subcommand 'report'` — the construction RED for a new command — while
+  `a_scan_row_names_the_scan_that_produced_it` failed on `row["scan"]` being `Null` where the scan
+  id was expected, and the three storage rows failed to compile on
+  `no field `inventory_truncated` on type `Scan`` and
+  `missing fields `inventory_limit`, `inventory_reason` and `inventory_truncated` in initializer of
+  `NewScan``, which is the API those rows require. Every overclaim row then passed on its first
+  run against the completed code, so the RED recorded here is the construction RED plus the
+  compile-time one — not a behavioural failure caught after the fact. Two of the new assertions
+  were wrong about the fixture and were corrected in the test, not worked around in the code: the
+  delta row first compared *unit* counts ("a delta plans fewer units than the whole tree"), which is
+  false when the changed file grew — it carried 12 units against the baseline's 9 — so it compares
+  **paths** (one against two), which is what "the delta's counts are the delta's" claims; and the
+  coverage row built its `scan unit` arguments by inserting into the middle of them, which put a
+  reason where a flag belonged.
+  **Corrections to existing assertions**, each because the shape it pinned changed for a reason the
+  document decided: `findings` is a section rather than the bare string `not_attempted` (two
+  assertions), and `baseline` is an object rather than an id (two assertions, both still asserting
+  that a delta names its baseline).
+  GREEN: `cargo test -p reviewgraph --test scan` 26 passed; `cargo test -p reviewgraph-storage
+  --test scan` 15 passed; `cargo test --workspace --no-fail-fast` 926 passed, 0 failed (915 before,
+  plus the eight CLI rows and three storage rows); clippy exit 0 with the baseline's fifteen
+  warning locations and no new one (three warnings the new rows introduced — a `len() > 0`, two
+  `assert_eq!`-with-literal-bool — were rewritten rather than counted); `cargo fmt --check` clean.
+  Migration-ladder fixtures moved to 20, and one deliberate rewind to 19 (`an_upgrade_from_nineteen_keeps_every_scan`)
+  drops the three columns so the upgrade is observed rather than assumed. No commit.
+
 ## Verification
 
+- T5 focused: `cargo test -p reviewgraph --test scan` — 26 passed, 0 failed (the eight S18 rows:
+  an incomplete item named with its reason, an empty uncertainty block for a whole read, truncation
+  stated when the bounded read stopped, a delta naming its baseline and its own counts, cost never
+  `0`, the coverage partition reconciling with the units, the scan id on an overlay row, and
+  findings not attempted with their reason); `cargo test -p reviewgraph-storage --test scan` — 15
+  passed (the report schema, the upgrade from nineteen keeping every scan and defaulting the new
+  columns, and the writer carrying the plan's uncertainty).
 - T4 round 1 focused: `cargo test -p reviewgraph --test scan` — 18 passed, 0 failed (the six
   verifier-authored regression rows — cancellation, duplicate limits, a zero-second resume, a
   delta's own progress, one fingerprint against its sibling, and exhaustion with unjudged units —
@@ -1181,8 +1308,8 @@ tables, added and never altered (S4). The
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 915 passed, 0 failed after T4 round 1
-  (nine new rows, the same build otherwise); 906 before it. Earlier: 906 passed, 0 failed after T4 (818 on the
+- Workspace: `cargo test --workspace --no-fail-fast` — 926 passed, 0 failed after T5 (eleven new
+  rows); 915 after T4 round 1 (nine new rows); 906 before it. Earlier: 906 passed, 0 failed after T4 (818 on the
   base, seven for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six
   for T2 round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3, six for
   T3 round 1, one for round 2 and twenty-one for T4); the known daemon flake did not fire. The
