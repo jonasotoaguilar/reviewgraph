@@ -1403,9 +1403,11 @@ struct ScanReport {
     rules_version: String,
     catalog_version: i64,
     scope: Option<String>,
+    /// `full` or `delta`: what this scan's own work is.
     mode: String,
-    /// `baseline` for a full scan, `delta` for one measured against another scan.
-    origin: &'static str,
+    /// The scan this one measures against, absent for a full scan. This field is the only place
+    /// the word "baseline" names an object, so a reader never has to decide which of two meanings
+    /// a sentence has.
     baseline: Option<String>,
     budget: ScanBudgetReport,
     state: String,
@@ -6421,6 +6423,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                         check,
                         &unit.path,
                         unit.symbol.as_deref(),
+                        &unit.evidence,
                         &unit.path_kinds,
                     ),
                     None => SurfaceRow {
@@ -7301,10 +7304,7 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
     let incomplete = units.len().saturating_sub(judged);
     let mut causes: Vec<String> = Vec::new();
     if units.is_empty() {
-        causes.push(
-            "the plan selected no unit, so there is nothing a baseline could have covered"
-                .to_owned(),
-        );
+        causes.push("the plan selected no unit, so this scan had nothing to judge".to_owned());
     }
     if failed > 0 {
         causes.push(format!(
@@ -7314,7 +7314,7 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
     if incomplete > 0 {
         causes.push(format!(
             "{incomplete} of {} planned unit(s) were never judged, so finishing every started \
-             task did not complete the baseline",
+             task did not complete this scan's own plan",
             units.len()
         ));
     }
@@ -7325,9 +7325,12 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
         causes.push(format!("{claimed} task(s) are still claimed"));
     }
     if scan.state == "exhausted" {
-        causes.push(
-            "reported usage reached the declared budget with planned work remaining".to_owned(),
-        );
+        // Stated once, from the report's own numbers: the budget, and both kinds of remaining work.
+        causes.push(format!(
+            "reported usage reached the declared budget of {} tokens with work remaining: \
+             {planned_tasks} planned task(s) and {incomplete} unjudged unit(s)",
+            scan.budget_tokens
+        ));
     }
     if scan.state == "cancelled" {
         causes.push("the scan was cancelled".to_owned());
@@ -7371,11 +7374,6 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
         catalog_version: scan.catalog_version,
         scope: scan.scope.clone(),
         mode: scan.mode.clone(),
-        origin: if scan.mode == "delta" {
-            "delta"
-        } else {
-            "baseline"
-        },
         baseline: scan.baseline_scan_id.clone(),
         budget: ScanBudgetReport {
             tokens: scan.budget_tokens,
@@ -7463,7 +7461,7 @@ fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanRep
 /// The human form of one scan: its pin, plan, progress and completion.
 fn print_scan_human(report: &ScanReport) {
     println!("repository {}", report.repository);
-    println!("scan {} ({})", report.scan, report.origin);
+    println!("scan {} ({})", report.scan, report.mode);
     println!("commit {}", report.commit);
     println!("tree {}", report.tree);
     println!("reference {}", report.reference);
@@ -7584,6 +7582,8 @@ fn scan_storage_failure(error: reviewgraph_storage::Error) -> Failure {
         | reviewgraph_storage::Error::ScanTaskState { .. }
         | reviewgraph_storage::Error::ScanBudget { .. }
         | reviewgraph_storage::Error::ScanSeconds { .. }
+        | reviewgraph_storage::Error::ScanLimitsDiffer { .. }
+        | reviewgraph_storage::Error::ScanSecondsUnbounded { .. }
         | reviewgraph_storage::Error::ScanConcurrency { .. }
         | reviewgraph_storage::Error::ScanBudgetNotWidened { .. }
         | reviewgraph_storage::Error::ScanUnknownCheck { .. }

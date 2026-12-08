@@ -252,8 +252,15 @@ fn a_scan_pins_the_committed_tree() {
     );
     assert_eq!(data["reference"], "HEAD");
     assert_eq!(data["mode"], "full");
-    assert_eq!(data["origin"], "baseline");
-    assert_eq!(data["baseline"], Value::Null);
+    assert_eq!(
+        data["baseline"],
+        Value::Null,
+        "a full scan measures against nothing"
+    );
+    assert!(
+        data.get("origin").is_none(),
+        "there is no second field restating the mode: {data}"
+    );
     assert!(
         data["plan"]["units"].as_u64().expect("a unit count") > 0,
         "the plan selects units from the committed tree: {data}"
@@ -422,8 +429,8 @@ fn an_exhausted_budget_leaves_the_remainder_planned() {
     );
     let reason = data["incomplete_reason"].as_str().expect("a reason");
     assert!(
-        reason.contains("budget") && reason.contains("planned work remaining"),
-        "the reason names the budget: {reason}"
+        reason.contains("budget") && reason.contains("work remaining"),
+        "the reason names the budget and the work left: {reason}"
     );
     assert_eq!(
         data["cost"], "unmeasured",
@@ -460,7 +467,7 @@ fn a_delta_scan_without_a_baseline_is_refused_and_never_reports_as_full() {
 
     let full = start(repo, "HEAD");
     let baseline = full["scan"].as_str().expect("a scan id").to_owned();
-    assert_eq!(full["origin"], "baseline");
+    assert_eq!(full["mode"], "full");
     assert_eq!(full["baseline"], Value::Null);
 
     // A full scan may not carry a baseline either.
@@ -498,8 +505,8 @@ fn a_delta_scan_without_a_baseline_is_refused_and_never_reports_as_full() {
     let delta = envelope(&output)["data"].clone();
     assert_eq!(delta["mode"], "delta");
     assert_eq!(
-        delta["origin"], "delta",
-        "a delta never reports as a baseline"
+        delta["mode"], "delta",
+        "a delta never reports as a full scan"
     );
     assert_eq!(delta["baseline"], baseline);
     assert_eq!(delta["commit"], full["commit"]);
@@ -656,6 +663,7 @@ fn a_promoted_scan_unit_is_overlay_evidence() {
     let scan_id = full["scan"].as_str().expect("a scan id").to_owned();
     let path = "src/api/routes.ts";
     let check = "security/authentication";
+    let judged = fingerprints(&full, path, check)[0].clone();
     judge(repo, &scan_id, &full, path, check, "passed");
     let output = scan(
         repo,
@@ -688,11 +696,18 @@ fn a_promoted_scan_unit_is_overlay_evidence() {
     for lane in data["lanes"].as_array().expect("lanes") {
         for unit in lane["units"].as_array().expect("units") {
             for row in unit["coverage"]["rows"].as_array().expect("rows") {
-                if row["check"] == check {
+                if row["check"] != check {
+                    continue;
+                }
+                if row["evidence"] == judged.as_str() {
                     assert_eq!(row["provenance"], "scan", "the row is scan evidence: {row}");
                     assert_eq!(row["state"], "current");
                     assert_eq!(row["outcome"], "passed");
                     found += 1;
+                } else {
+                    // A sibling unit of the same path and check is a different unit.
+                    assert_eq!(row["provenance"], "native", "{row}");
+                    assert_eq!(row["label"], "unverified", "{row}");
                 }
             }
         }
@@ -848,4 +863,390 @@ fn an_ai_disabled_run_reports_semantic_tasks_not_attempted() {
         "a fully judged plan is complete even though no semantic task ran: {data}"
     );
     assert_eq!(data["semantic_tasks"], "not_attempted");
+}
+
+/// Rule: a late task result records the task and never reopens a cancelled scan.
+///
+/// Cancelling is an operator's decision: a worker that reports afterwards is reporting work it
+/// already held, and the scan it belongs to stays cancelled with the reason the operator gave.
+/// Completion is therefore never derived for a cancelled scan, whatever its tasks and units say.
+#[test]
+fn a_late_task_result_does_not_clear_cancellation() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let task = started["tasks"]["items"][0]["id"]
+        .as_str()
+        .expect("a task id")
+        .to_owned();
+
+    let cancelled = scan(
+        repo,
+        &["cancel", &id, "--reason", "operator-stop", "--json"],
+    );
+    assert_eq!(cancelled.status.code(), Some(0), "{}", stderr(&cancelled));
+    let data = envelope(&cancelled)["data"].clone();
+    assert_eq!(data["state"], "cancelled");
+    assert_eq!(data["stop_reason"], "operator-stop");
+
+    // The worker reports its task after the operator stopped the scan.
+    let late = task_state(repo, &id, &task, "finished", &[]);
+    assert_eq!(
+        late["tasks"]["finished"].as_u64(),
+        Some(1),
+        "the task is recorded"
+    );
+    let data = status(repo, &id);
+    assert_eq!(
+        data["state"], "cancelled",
+        "the scan stays cancelled: {data}"
+    );
+    assert_eq!(data["stop_reason"], "operator-stop", "{data}");
+    assert_eq!(
+        data["complete"], false,
+        "a cancelled scan is never complete: {data}"
+    );
+}
+
+/// Rule: a duplicate start that names different limits is refused, naming the difference.
+///
+/// The scan identity is the tree, the lens, the scope, the mode and the baseline — not the
+/// budget. A second `start` therefore finds the recorded scan, and a request whose explicit
+/// limits are not the recorded ones is a different request about the same scan: reusing it
+/// silently would report limits the caller never had, so it is refused instead.
+#[test]
+fn duplicate_start_cannot_silently_ignore_explicit_limits() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let first = start(repo, "HEAD");
+    assert_eq!(first["duplicate"], false);
+    assert_eq!(first["budget"]["tokens"].as_i64(), Some(1000));
+
+    let output = scan(
+        repo,
+        &[
+            "start",
+            "--ref",
+            "HEAD",
+            "--max-tokens",
+            "1100",
+            "--max-seconds",
+            "8",
+            "--concurrency",
+            "3",
+            "--json",
+        ],
+    );
+    match output.status.code() {
+        Some(0) => {
+            let data = envelope(&output)["data"].clone();
+            assert_eq!(
+                data["budget"]["tokens"].as_i64(),
+                Some(1100),
+                "a success reports the limits it was given: {data}"
+            );
+            assert_eq!(data["budget"]["seconds"].as_i64(), Some(8), "{data}");
+            assert_eq!(data["budget"]["concurrency"].as_i64(), Some(3), "{data}");
+        }
+        Some(2) => {
+            let err = stderr(&output);
+            assert!(
+                err.contains("1100") && err.contains("1000"),
+                "the refusal names both the offered and the recorded limit: {err}"
+            );
+        }
+        other => panic!("unexpected exit {other:?}: {}", stderr(&output)),
+    }
+}
+
+/// Rule: a resume widens a budget; it never adds a wall-clock cap where the scan has none.
+///
+/// A scan that declares no wall-clock cap is unbounded there, so adding one narrows the budget,
+/// and a zero-second cap is not a bound at all. Both are refused, and the stored cap stays absent.
+#[test]
+fn resume_cannot_add_a_zero_seconds_limit() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    assert_eq!(started["budget"]["seconds"], Value::Null);
+
+    let refused = scan(repo, &["resume", &id, "--max-seconds", "0", "--json"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    let err = stderr(&refused);
+    assert!(
+        err.contains("wall-clock") && err.contains("token"),
+        "the refusal says only the token budget can be widened: {err}"
+    );
+    let data = status(repo, &id);
+    assert_eq!(
+        data["budget"]["seconds"],
+        Value::Null,
+        "the stored cap stays absent: {data}"
+    );
+    assert_eq!(data["budget"]["tokens"].as_i64(), Some(1000), "{data}");
+}
+
+/// Rule: a delta's baseline is the scan it references, and its own plan is delta work.
+///
+/// One word, one object: an incomplete delta says which of its own units are unjudged, and never
+/// describes its progress as "the baseline" — that is the scan it measures against, which may be
+/// complete while the delta is not.
+#[test]
+fn an_incomplete_delta_does_not_describe_its_progress_as_a_baseline() {
+    let (dir, head) = fixture();
+    let repo = dir.path();
+    let full = start(repo, &head);
+    let baseline = full["scan"].as_str().expect("a scan id").to_owned();
+
+    // The baseline is judged through, so it is complete while the delta is not.
+    let mut judged = start(repo, &head);
+    let planned: Vec<(String, Option<String>, String, String)> = judged["units"]["items"]
+        .as_array()
+        .expect("the plan's units")
+        .iter()
+        .map(|unit| {
+            (
+                unit["path"].as_str().expect("a path").to_owned(),
+                unit["name"].as_str().map(|name| name.to_owned()),
+                unit["check"].as_str().expect("a check").to_owned(),
+                unit["evidence"].as_str().expect("a fingerprint").to_owned(),
+            )
+        })
+        .collect();
+    for (path, name, check, evidence) in &planned {
+        let mut arguments = vec![
+            "unit",
+            "--scan",
+            &baseline,
+            "--path",
+            path,
+            "--check",
+            check,
+            "--fingerprint",
+            evidence,
+            "--outcome",
+            "passed",
+            "--json",
+        ];
+        if let Some(name) = name {
+            arguments.insert(5, name);
+            arguments.insert(5, "--name");
+        }
+        let output = scan(repo, &arguments);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        judged = envelope(&output)["data"].clone();
+    }
+    let tasks: Vec<String> = judged["tasks"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|task| task["id"].as_str().expect("a task id").to_owned())
+        .collect();
+    let mut done = judged.clone();
+    for task in &tasks {
+        done = task_state(repo, &baseline, task, "finished", &[]);
+    }
+    assert_eq!(
+        done["complete"], true,
+        "the baseline scan is complete: {done}"
+    );
+
+    // A change the delta must plan, which the delta has not judged.
+    write(
+        repo,
+        "src/api/routes.ts",
+        "import { load } from \"../db/query\";\nexport const app = express();\nrouter.get(\"/orders\", (request, response) => {\n  requireAuth(request);\n  response.send(load(request.query.id));\n});\nrouter.get(\"/orders/:id\", (request, response) => response.send(\"x\"));\n",
+    );
+    let moved = commit(repo, "another route");
+    let output = scan(
+        repo,
+        &[
+            "start",
+            "--ref",
+            &moved,
+            "--mode",
+            "delta",
+            "--baseline",
+            &baseline,
+            "--max-tokens",
+            "1000",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let delta = envelope(&output)["data"].clone();
+    assert_eq!(delta["mode"], "delta", "{delta}");
+    assert_eq!(delta["baseline"], baseline.as_str(), "{delta}");
+    assert!(
+        delta["units"]["incomplete"].as_u64().expect("incomplete") > 0,
+        "the delta has judged nothing: {delta}"
+    );
+    assert_eq!(delta["complete"], false);
+    let reason = delta["incomplete_reason"]
+        .as_str()
+        .expect("an incomplete delta says why");
+    assert!(
+        !reason.contains("the baseline"),
+        "a delta's own progress is not its baseline's: {reason}"
+    );
+}
+
+/// Rule: a judgement is about the fingerprint it names, so it never covers a sibling unit.
+///
+/// Two shapes at one path under one check are two units with two fingerprints. Judging one and
+/// promoting the scan admits that unit alone: the sibling reads unverified, because nothing was
+/// judged about it.
+#[test]
+fn evidence_of_one_fingerprint_does_not_cover_a_sibling_route() {
+    let (dir, head) = fixture();
+    let repo = dir.path();
+    let opened = run(repo, &["candidate", "open", "--base", &head, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+
+    let path = "src/api/routes.ts";
+    let check = "security/authentication";
+    let full = start(repo, &head);
+    let id = full["scan"].as_str().expect("a scan id").to_owned();
+    let siblings = fingerprints(&full, path, check);
+    assert_eq!(
+        siblings.len(),
+        2,
+        "the fixture holds two shapes at one path under one check: {full}"
+    );
+    let judged = siblings[0].clone();
+    let output = scan(
+        repo,
+        &[
+            "unit",
+            "--scan",
+            &id,
+            "--path",
+            path,
+            "--check",
+            check,
+            "--fingerprint",
+            &judged,
+            "--outcome",
+            "passed",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    let promoted = scan(
+        repo,
+        &[
+            "promote",
+            "--scan",
+            &id,
+            "--candidate",
+            &candidate,
+            "--json",
+        ],
+    );
+    assert_eq!(promoted.status.code(), Some(0), "{}", stderr(&promoted));
+    let promotion = envelope(&promoted)["data"].clone();
+    assert_eq!(
+        promotion["units"].as_u64(),
+        Some(1),
+        "one fingerprinted unit is admitted, not the file: {promotion}"
+    );
+
+    let surface = run(repo, &["surface", "--candidate", &candidate, "--json"]);
+    assert_eq!(surface.status.code(), Some(0), "{}", stderr(&surface));
+    let data = envelope(&surface)["data"].clone();
+    let mut current = 0;
+    let mut unverified = 0;
+    for lane in data["lanes"].as_array().expect("lanes") {
+        for unit in lane["units"].as_array().expect("units") {
+            if unit["path"] != path {
+                continue;
+            }
+            for row in unit["coverage"]["rows"].as_array().expect("rows") {
+                if row["check"] != check {
+                    continue;
+                }
+                if row["provenance"] == "scan" {
+                    assert_eq!(row["state"], "current", "{row}");
+                    assert_eq!(
+                        row["evidence"].as_str(),
+                        Some(judged.as_str()),
+                        "the scan row is the unit that was judged: {row}"
+                    );
+                    current += 1;
+                } else {
+                    assert_eq!(
+                        row["label"], "unverified",
+                        "the sibling was not judged: {row}"
+                    );
+                    unverified += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(current, 1, "exactly one unit is scan evidence: {data}");
+    assert_eq!(unverified, 1, "its sibling stays unverified: {data}");
+}
+
+/// Rule: a spent budget with work left is `exhausted`, even when no task is left to run.
+///
+/// A task that finished having spent the declared budget says the run cannot continue under that
+/// budget. Unjudged units are work the plan still owes, so the scan is exhausted and names it —
+/// never merely incomplete by default.
+#[test]
+fn cap_reached_with_unjudged_units_still_reports_exhaustion() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    // One subsystem, so the plan holds one task: finishing it leaves no task to run while the
+    // plan's units are still unjudged.
+    let output = scan(
+        repo,
+        &[
+            "start",
+            "--ref",
+            "HEAD",
+            "--scope",
+            "src/db",
+            "--max-tokens",
+            "10",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let started = envelope(&output)["data"].clone();
+    let id = started["scan"].as_str().expect("a scan id").to_owned();
+    let tasks: Vec<String> = started["tasks"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|task| task["id"].as_str().expect("a task id").to_owned())
+        .collect();
+    assert_eq!(tasks.len(), 1, "the scoped plan holds one task: {started}");
+    assert!(
+        started["units"]["incomplete"].as_u64().expect("incomplete") > 0,
+        "the scoped plan holds units to judge: {started}"
+    );
+
+    // The one task finishes, reporting the whole declared budget.
+    let data = task_state(repo, &id, &tasks[0], "finished", &["--tokens", "10"]);
+    assert!(
+        data["units"]["incomplete"].as_u64().expect("incomplete") > 0,
+        "the plan still owes units: {data}"
+    );
+    assert_eq!(data["complete"], false, "{data}");
+    assert_eq!(
+        data["state"], "exhausted",
+        "a spent budget with work left is exhaustion, not a silent default: {data}"
+    );
+    let reason = data["incomplete_reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("budget"),
+        "the reason names the budget: {reason}"
+    );
 }

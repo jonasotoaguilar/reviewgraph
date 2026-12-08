@@ -2369,6 +2369,7 @@ impl SurfaceProjection {
         check: &str,
         path: &str,
         symbol: Option<&str>,
+        evidence: &str,
         path_kinds: &[&str],
     ) -> SurfaceRow {
         let installed = catalog::get(check).map(catalog::CheckRecord::version);
@@ -2376,7 +2377,7 @@ impl SurfaceProjection {
             // Nothing native covers this check at all. A promoted scan unit may still be
             // evidence about this unit, and it is reported as scan evidence, not as a native
             // pass — and never when the row's tree is not the tree it judged.
-            if let Some(row) = self.scan_row(ref_commit, check, path, symbol) {
+            if let Some(row) = self.scan_row(ref_commit, check, path, symbol, evidence) {
                 return row;
             }
             return SurfaceRow {
@@ -2430,7 +2431,7 @@ impl SurfaceProjection {
             // A promoted scan unit about this exact surface unit is evidence of its own; it is
             // reported beside the judgement that does not cover the unit, never as that
             // judgement's outcome.
-            if let Some(row) = self.scan_row(ref_commit, check, path, symbol) {
+            if let Some(row) = self.scan_row(ref_commit, check, path, symbol, evidence) {
                 return row;
             }
             // The judgement is not about this unit, so none of its facts may be reported as
@@ -2468,22 +2469,29 @@ impl SurfaceProjection {
 
     /// The row a promoted scan unit supplies about this unit, when one does.
     ///
-    /// The unit is matched by its identity — path, symbol name and check — because both sides
-    /// were derived from the same surface inventory. The row is current only when the scan judged
-    /// this very commit and the check's definition has not moved since: either difference makes it
-    /// evidence about another tree or another rule set, which reads `stale` and never `verified`.
+    /// The unit is matched by its **full identity** — path, symbol name, check and the inventory's
+    /// evidence fingerprint — because the fingerprint is what tells two shapes at one path apart.
+    /// A judgement about one shape is not evidence about its sibling, so matching on path and
+    /// check alone would let one fingerprinted judgement cover a unit nothing was judged about.
+    /// The row is current only when the scan judged this very commit and the check's definition
+    /// has not moved since: either difference makes it evidence about another tree or another rule
+    /// set, which reads `stale` and never `verified`.
     fn scan_row(
         &self,
         ref_commit: &str,
         check: &str,
         path: &str,
         symbol: Option<&str>,
+        evidence: &str,
     ) -> Option<SurfaceRow> {
         let name = symbol
             .and_then(|symbol| symbol.split_once('#'))
             .map(|(_, name)| name);
         let unit = self.promoted.iter().find(|unit| {
-            unit.check == check && unit.path == path && unit.name.as_deref() == name
+            unit.check == check
+                && unit.path == path
+                && unit.name.as_deref() == name
+                && unit.evidence == evidence
         })?;
         let outcome = Outcome::from_name(&unit.outcome)?;
         let installed = catalog::get(check).map(catalog::CheckRecord::version);
@@ -13075,6 +13083,23 @@ impl Database {
         if let Some(id) = existing {
             let scan = select_scan(&transaction, repository_id, &id)?
                 .ok_or(Error::ScanNotFound { id: id.clone() })?;
+            // The identity does not include the budget, so the same tree can be requested twice
+            // with different limits. Reporting the recorded scan while the caller asked for other
+            // limits would describe a run nobody started, so the difference is refused by name.
+            if scan.budget_tokens != new.budget_tokens
+                || scan.budget_seconds != new.budget_seconds
+                || scan.concurrency != new.concurrency
+            {
+                return Err(Error::ScanLimitsDiffer {
+                    scan: scan.id,
+                    recorded: scan_limits(
+                        scan.budget_tokens,
+                        scan.budget_seconds,
+                        scan.concurrency,
+                    ),
+                    offered: scan_limits(new.budget_tokens, new.budget_seconds, new.concurrency),
+                });
+            }
             transaction.commit()?;
             return Ok((scan, true));
         }
@@ -13314,32 +13339,46 @@ impl Database {
               WHERE id = ?4",
             params![state, reason, tokens, task_id],
         )?;
-        // Exhaustion is declared usage against the declared budget, with work still planned.
+        // Exhaustion is declared usage against the declared budget, with work still owed. Work is
+        // both tasks left to run and units left unjudged: a run whose tasks all finished having
+        // spent the budget cannot judge the units it planned, so it is exhausted rather than
+        // merely incomplete by default.
         let used: i64 = transaction.query_row(
             "SELECT coalesce(sum(tokens_used), 0) FROM scan_tasks WHERE scan_id = ?1",
             [scan_id],
             |row| row.get(0),
         )?;
-        let remaining: i64 = transaction.query_row(
+        let remaining_tasks: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM scan_tasks WHERE scan_id = ?1 AND state IN ('planned', 'claimed')",
             [scan_id],
             |row| row.get(0),
         )?;
-        let (next_state, stop_reason): (String, Option<String>) =
-            if used >= scan.budget_tokens && remaining > 0 {
-                (
-                    "exhausted".to_owned(),
-                    Some(format!(
-                        "reported usage of {used} tokens reached the declared budget of {} with \
-                         {remaining} planned task(s) remaining",
-                        scan.budget_tokens
-                    )),
-                )
-            } else if scan.state == "exhausted" || scan.state == "stopped" {
-                (scan.state.clone(), scan.stop_reason.clone())
-            } else {
-                ("running".to_owned(), None)
-            };
+        let unjudged: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM scan_units WHERE scan_id = ?1 AND outcome IS NULL",
+            [scan_id],
+            |row| row.get(0),
+        )?;
+        // A cancelled scan is a decision a task result may not reverse: the only path out of it
+        // is a resume, which moves a budget and nothing else. A `stopped` scan is different — this
+        // build records one because no worker runs — so exhaustion can still be established for
+        // it, which is what a spent budget with work left is.
+        let (next_state, stop_reason): (String, Option<String>) = if scan.state == "cancelled" {
+            (scan.state.clone(), scan.stop_reason.clone())
+        } else if used >= scan.budget_tokens && remaining_tasks + unjudged > 0 {
+            (
+                "exhausted".to_owned(),
+                Some(format!(
+                    "reported usage of {used} tokens reached the declared budget of {} with \
+                         {remaining_tasks} planned task(s) and {unjudged} unjudged unit(s) \
+                         remaining",
+                    scan.budget_tokens
+                )),
+            )
+        } else if scan.state == "exhausted" || scan.state == "stopped" {
+            (scan.state.clone(), scan.stop_reason.clone())
+        } else {
+            ("running".to_owned(), None)
+        };
         transaction.execute(
             "UPDATE scans SET state = ?1, stop_reason = ?2, updated_at = datetime('now')
               WHERE repository_id = ?3 AND id = ?4",
@@ -13389,15 +13428,18 @@ impl Database {
                 offered: tokens,
             });
         }
-        if let Some(seconds) = seconds
-            && scan
-                .budget_seconds
-                .is_some_and(|current| seconds <= current)
-        {
-            return Err(Error::ScanBudgetNotWidened {
-                declared: scan.budget_seconds.unwrap_or_default(),
-                offered: seconds,
-            });
+        if let Some(seconds) = seconds {
+            // No recorded cap is an unbounded budget, so writing one narrows it; and a cap that is
+            // not above zero is not a bound at all. Either way only the token budget can move.
+            let Some(current) = scan.budget_seconds else {
+                return Err(Error::ScanSecondsUnbounded { seconds });
+            };
+            if seconds <= current {
+                return Err(Error::ScanBudgetNotWidened {
+                    declared: current,
+                    offered: seconds,
+                });
+            }
         }
         self.connection.execute(
             "UPDATE scans
@@ -13561,6 +13603,15 @@ impl Database {
         paths.dedup();
         Ok(paths)
     }
+}
+
+/// The explicit limits a scan declared, as one sentence a refusal can compare with another.
+fn scan_limits(tokens: i64, seconds: Option<i64>, concurrency: i64) -> String {
+    let seconds = match seconds {
+        Some(seconds) => format!("a wall-clock cap of {seconds} seconds"),
+        None => "no wall-clock cap".to_owned(),
+    };
+    format!("a token budget of {tokens}, {seconds} and concurrency {concurrency}")
 }
 
 /// One scan selected by its identifier, when this repository holds it.

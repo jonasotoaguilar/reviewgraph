@@ -539,7 +539,18 @@ tables, added and never altered (S4). The
   one the scan planned). The two identity uniquenesses are `CREATE UNIQUE INDEX` statements
   rather than table-level `UNIQUE` clauses because SQLite forbids an expression — `ifnull(scope,
   '')`, `ifnull(name, '')` — inside a `UNIQUE` constraint, and a NULL scope must still collide
-  with itself: two full scans of one tree are one scan, not one per NULL. **`scan_findings` is not
+  with itself: two full scans of one tree are one scan, not one per NULL. **The identity does not
+  include the budget, so the duplicate branch compares it.** Reusing the recorded scan while the
+  caller named other limits would report a run that was never started, so `create_scan` refuses a
+  duplicate whose explicit limits differ from the recorded ones (`ScanLimitsDiffer`, naming the
+  recorded scan and both limit sets) and returns the stored scan only when they match — round 1's
+  defect 5, which silently ignored them. **One word, one object, in the report as well.** `mode`
+  (`full` or `delta`) is the single statement of what a scan's own work is, and `baseline` is the
+  only field where the word "baseline" names an object — the scan a delta measures against. The
+  report therefore has no second field restating the mode (the shipped `origin:
+  "baseline"|"delta"` is gone, round 1's defect 3), and no sentence calls the scan's own plan "the
+  baseline": an incomplete delta says which of *its own* units are unjudged, because its baseline
+  may be complete while it is not. **`scan_findings` is not
   part of this cut.** `findings` requires a candidate, and this cut launches no hunter; the report
   says `findings: not_attempted` and names why, because an empty list would read as "none found".
 - D22 — The scan's ref is named or configured, and never defaulted to `HEAD` (S16). `scan start`
@@ -557,7 +568,13 @@ tables, added and never altered (S4). The
   only where the native projection has no judgement covering the unit — a native judgement that
   covers a unit is what that unit's standing is, and a scan of the same commit is not allowed to
   replace it — and where it is offered it is **substitute evidence, not a merge**: one row, one
-  provenance. Three rules decide whether it is `current`, and any of them failing makes it
+  provenance. **The unit it is offered about is identified by its full fingerprint.** A surface
+  unit is one shape at one place, so one path can hold two shapes under one check, each with its
+  own evidence fingerprint; matching on path, symbol and check alone let a judgement of one shape
+  cover a sibling nothing was judged about — the same overclaim the copy into `coverage_units`
+  would have made one level up. `SurfaceProjection::row` therefore takes the inventory's
+  fingerprint and a promoted unit must equal it (round 1's defect 4; the fixture pins one judged
+  fingerprint and one `unverified` sibling). Three rules decide whether it is `current`, and any of them failing makes it
   `stale`, never `verified`: the unit was judged at this inventory's commit; the check's
   definition version has not moved since; and the promotion that admitted it exists (a unit with no
   promoted promotion is not projected at all). A `not_applicable` from a scan is excluded scope
@@ -573,10 +590,18 @@ tables, added and never altered (S4). The
   reported with the run. There is deliberately **no `--max-cost`**: nothing in this build
   measures money, so a money budget would be a number with no measurement behind it. For the same
   reason `tokens_used` is nullable and never defaulted to zero, the report's `cost` is
-  `unmeasured` rather than `0`, and exhaustion is **reported usage ≥ declared budget with planned
-  work remaining** — a statement about what a worker said, never about what the engine measured.
-  The engine measures nothing: it compares a number a worker submitted against a number the
-  caller declared, and the report says so.
+  `unmeasured` rather than `0`, and exhaustion is **reported usage ≥ declared budget with work
+  remaining** — a statement about what a worker said, never about what the engine measured.
+  **Work remaining means both kinds of work**: tasks still planned or claimed *and* planned units
+  with no outcome. A run whose tasks all finished having spent the budget cannot judge the units it
+  planned, so it is `exhausted` with that reason rather than merely incomplete by default (round
+  1's defect 2, which counted tasks alone and reported `stopped`). The engine measures nothing: it
+  compares a number a worker submitted against a number the caller declared, and the report says
+  so. **A resume cannot add a wall-clock cap where the scan declares none.** No cap is an
+  unbounded budget, so writing one narrows it, and a zero-second cap is not a bound at all: both
+  are refused (`ScanSecondsUnbounded`) with a message that says the scan can widen its **token
+  budget only**, instead of reporting a no-op success (round 1's defect 5, second half — a resume
+  that wrote `budget_seconds = 0` where the column was NULL).
 - D25 — Four outcomes, no fifth state, and a worker can only judge a row the plan selected
   (S10, S17). `scan_units.outcome` admits `passed`, `failed`, `not_applicable` and
   `inconclusive` — the catalog's own vocabulary — and `not_applicable` requires a non-empty
@@ -587,12 +612,22 @@ tables, added and never altered (S4). The
   plan, never supplied by the worker, and an unplanned triple is refused (`ScanUnitNotPlanned`), so
   a worker cannot invent a unit the plan did not select. When the plan holds more than one row for
   a triple — two shapes of one path under one check — the command refuses and names each
-  fingerprint instead of choosing one.
+  fingerprint instead of choosing one. **A task result never moves a cancelled scan, and completion
+  is never derived for one.** Cancelling is an operator's decision, so a worker that reports
+  afterwards records its own task and leaves the scan `cancelled` with the reason the operator
+  gave (`scan_task` returns the stored state unchanged when the scan is `cancelled`; round 1's
+  defect 1, where a late `finished` reset it to `running` and the report then derived completion); the only path out of `cancelled` is a resume,
+  which moves a budget and nothing else. A `stopped` scan is deliberately not in that set — this
+  build records one because no worker runs — so a spent budget there still reads `exhausted`.
 - D26 — `scan resume` widens the budget only (S17). It never narrows a budget and never changes
   the pin: `widen_scan_budget` refuses a smaller token or second budget
-  (`ScanBudgetNotWidened`), touches no commit, tree, scope, lens or version, and lifts an
+  (`ScanBudgetNotWidened`), refuses a wall-clock cap where the scan declares none
+  (`ScanSecondsUnbounded`, D24), touches no commit, tree, scope, lens or version, and lifts an
   `exhausted` scan back to `running` because the reason it stopped no longer holds. A resume that
-  states no budget at all is an invalid request, not a silent no-op.
+  states no budget at all is an invalid request, not a silent no-op. Cancellation is not a budget,
+  so a resume does not clear it: `widen_scan_budget` leaves a `cancelled` scan cancelled, and the
+  operator's decision is undone by nothing in this cut — there is no `scan uncancel`, and inventing
+  one would be the "resume that changes the pin" this decision refuses one field over.
 
 ## Tasks
 
@@ -1065,8 +1100,54 @@ tables, added and never altered (S4). The
   which still expects `SchemaShape { version: 17 }` because `migrate` reports the version recorded
   *before* the open and rolls back.
 
+- T4 round 1 — five defects, each RED observed against the shipped build before its fix.
+  **(1) A late task cleared a cancellation.** RED: `a_late_task_result_does_not_clear_cancellation`
+  reported `state: running` and `stop_reason: null` after a `finished` result on a scan cancelled
+  with `operator-stop`, and `complete` was then derived from a scan nobody was running. Fix: a
+  `cancelled` scan is held — the task is recorded and the scan's state and reason are preserved; a
+  `stopped` scan is not in that set, because this build records that state for "no worker runs" and
+  a spent budget there must still read `exhausted`. Pinned at the writer too
+  (`a_late_task_never_moves_a_cancelled_scan`).
+  **(2) A spent budget with only unjudged units reported no exhaustion.** RED:
+  `cap_reached_with_unjudged_units_still_reports_exhaustion` (scoped to one subsystem so the plan
+  holds one task) read `state: stopped` with a reason that never named the budget. Fix: work
+  remaining counts planned or claimed tasks **and** planned units with no outcome, and the scan's
+  `stop_reason` names both counts.
+  **(3) A delta called its own progress "the baseline".** RED:
+  `an_incomplete_delta_does_not_describe_its_progress_as_a_baseline` found "did not complete the
+  baseline" in a delta's `incomplete_reason` while the referenced baseline scan was complete. Fix:
+  the sentence says "this scan's own plan", and the redundant `origin` field is gone, so `mode` is
+  the one statement of what a scan is and `baseline` the only object the word names.
+  **(4) One fingerprint verified a sibling route.** RED:
+  `evidence_of_one_fingerprint_does_not_cover_a_sibling_route` counted two `provenance: scan`,
+  `state: current` rows where one unit had been judged. Fix: `SurfaceProjection::row` takes the
+  inventory's evidence fingerprint and `scan_row` matches the full identity, path + symbol + check +
+  fingerprint.
+  **(5) A duplicate start ignored explicit limits, and a resume added a cap that narrows.** RED:
+  `duplicate_start_cannot_silently_ignore_explicit_limits` got `duplicate: true` with the recorded
+  1000/no-cap/2 while asking for 1100/8/3, and `resume_cannot_add_a_zero_seconds_limit` got exit 0
+  with `budget_seconds: 0` written where the column was NULL, plus
+  `a_resume_cannot_add_a_wall_clock_cap` and `a_duplicate_start_with_different_limits_is_refused`
+  at the writer. Fix: the duplicate branch compares the explicit limits and refuses with
+  `ScanLimitsDiffer` naming the recorded scan and both limit sets; a wall-clock cap on a scan that
+  declares none is refused with `ScanSecondsUnbounded`, whose message says the scan can widen its
+  token budget only. Both are exit 2, and the stored scan is unchanged in either case.
+  GREEN: `cargo test -p reviewgraph --test scan` 18 passed; `cargo test -p reviewgraph-storage
+  --test scan` 12 passed; `cargo test --workspace --no-fail-fast` 915 passed, 0 failed (906 before,
+  plus the six CLI rows and three writer rows); clippy exit 0 with the baseline's fifteen warning
+  locations and no new one (two `assert_eq!`-with-literal-bool warnings the new writer test
+  introduced were rewritten rather than counted); `cargo fmt --check` clean. No commit.
+
 ## Verification
 
+- T4 round 1 focused: `cargo test -p reviewgraph --test scan` — 18 passed, 0 failed (the six
+  verifier-authored regression rows — cancellation, duplicate limits, a zero-second resume, a
+  delta's own progress, one fingerprint against its sibling, and exhaustion with unjudged units —
+  plus the twelve from the first cut, four of whose assertions were corrected: three asserted the
+  removed `origin` field, and one asserted that a single judgement covers *every* row of a check,
+  which is the overclaim defect 4 names); `cargo test -p reviewgraph-storage --test scan` — 12
+  passed (nine from the first cut plus the writer's cancellation hold, the duplicate-limits refusal
+  and the unbounded-cap refusal).
 - T4 focused: `cargo test -p reviewgraph --test scan` — 12 passed, 0 failed (the six named
   overclaim rows: hooks-and-reconcile starts no scan, a finished task judging nothing, a delta that
   is never full, a promotion on another tree refused and recorded, the overlay's `provenance: scan`
@@ -1099,7 +1180,8 @@ tables, added and never altered (S4). The
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 906 passed, 0 failed after T4 (818 on the
+- Workspace: `cargo test --workspace --no-fail-fast` — 915 passed, 0 failed after T4 round 1
+  (nine new rows, the same build otherwise); 906 before it. Earlier: 906 passed, 0 failed after T4 (818 on the
   base, seven for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six
   for T2 round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3, six for
   T3 round 1, one for round 2 and twenty-one for T4); the known daemon flake did not fire. The

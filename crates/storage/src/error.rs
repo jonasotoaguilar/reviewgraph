@@ -348,6 +348,20 @@ pub enum Error {
         /// The budget exactly as supplied.
         budget: i64,
     },
+    /// A scan for this tree already exists and was recorded with other explicit limits.
+    ScanLimitsDiffer {
+        /// The scan already recorded for this request's identity.
+        scan: String,
+        /// The limits the recorded scan declared.
+        recorded: String,
+        /// The limits this request asked for.
+        offered: String,
+    },
+    /// A wall-clock cap was offered for a scan that declares none.
+    ScanSecondsUnbounded {
+        /// The cap exactly as supplied.
+        seconds: i64,
+    },
     /// A wall-clock budget that is not a usable bound.
     ScanSeconds {
         /// The budget exactly as supplied.
@@ -655,6 +669,22 @@ impl fmt::Display for Error {
                 formatter,
                 "a token budget of {budget} is not a usable bound: an explicit budget above \
                  zero is required, because a scan without one has no stated limit"
+            ),
+            Self::ScanLimitsDiffer {
+                scan,
+                recorded,
+                offered,
+            } => write!(
+                formatter,
+                "scan `{scan}` already exists for this tree with {recorded}, and this request asks \
+                 for {offered}: the recorded limits are not silently replaced, so pass `scan \
+                 resume {scan}` to widen its budget or start the scan under another identity"
+            ),
+            Self::ScanSecondsUnbounded { seconds } => write!(
+                formatter,
+                "this scan declares no wall-clock cap, so a cap of {seconds} seconds would narrow \
+                 its budget rather than widen it: a resume only widens, so this scan can widen its \
+                 token budget only"
             ),
             Self::ScanSeconds { seconds } => write!(
                 formatter,

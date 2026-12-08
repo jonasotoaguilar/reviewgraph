@@ -496,3 +496,134 @@ fn a_resume_widens_the_budget_and_never_narrows_it() {
     assert_eq!(widened.commit, head, "the pin does not move");
     assert_eq!(widened.tree, tree, "the tree does not move");
 }
+
+/// Rule: a late task result records the task and never moves a cancelled scan.
+///
+/// Cancellation is a state a task may not leave: the only path out of it is a resume, which moves
+/// a budget and nothing else. Without this, a worker that reports after the operator stopped the
+/// scan would reopen it and completion could then be derived for a scan nobody is running.
+#[test]
+fn a_late_task_never_moves_a_cancelled_scan() {
+    let (dir, head) = repository();
+    let tree = git(dir.path(), &["rev-parse", &format!("{head}^{{tree}}")])
+        .trim()
+        .to_owned();
+    let mut database = Database::open(dir.path()).expect("open the store");
+    let (scan, _) = database
+        .create_scan(&new_scan(&head, &tree))
+        .expect("create the scan");
+    database
+        .cancel_scan(&scan.id, "operator-stop")
+        .expect("cancel the scan");
+    let task = database
+        .scan_view(&scan.id)
+        .expect("read the view")
+        .expect("the scan")
+        .tasks
+        .first()
+        .expect("a task")
+        .id
+        .clone();
+
+    let view = database
+        .scan_task(&scan.id, &task, "finished", None, Some(500))
+        .expect("a late result is recorded");
+    assert_eq!(
+        view.tasks[0].state, "finished",
+        "the task's own state is kept"
+    );
+    assert_eq!(view.scan.state, "cancelled", "the scan stays cancelled");
+    assert_eq!(view.scan.stop_reason.as_deref(), Some("operator-stop"));
+}
+
+/// Rule: a duplicate start whose explicit limits differ from the recorded scan is refused.
+///
+/// The scan identity does not include the budget, so a second request for the same tree finds the
+/// recorded scan. Reusing it while reporting the new limits would describe a run nobody started,
+/// so the difference is refused and the recorded scan is left exactly as it was.
+#[test]
+fn a_duplicate_start_with_different_limits_is_refused() {
+    let (dir, head) = repository();
+    let tree = git(dir.path(), &["rev-parse", &format!("{head}^{{tree}}")])
+        .trim()
+        .to_owned();
+    let mut database = Database::open(dir.path()).expect("open the store");
+    let (scan, duplicate) = database
+        .create_scan(&new_scan(&head, &tree))
+        .expect("create the scan");
+    assert!(!duplicate, "the fixture created a new scan");
+
+    // The same request is the same scan.
+    let (again, duplicate) = database
+        .create_scan(&new_scan(&head, &tree))
+        .expect("the identical request is reused");
+    assert!(duplicate, "the identical request reuses it");
+    assert_eq!(again.id, scan.id);
+
+    let mut offered = new_scan(&head, &tree);
+    offered.budget_tokens = 1_100;
+    offered.budget_seconds = Some(8);
+    offered.concurrency = 3;
+    let refused = database
+        .create_scan(&offered)
+        .expect_err("different limits are a different request");
+    match &refused {
+        Error::ScanLimitsDiffer {
+            scan: refused_id, ..
+        } => {
+            assert_eq!(refused_id, &scan.id, "the refusal names the recorded scan")
+        }
+        other => panic!("the refusal names the difference: {other}"),
+    }
+    let message = refused.to_string();
+    for named in ["1100", "1000", "8", "3"] {
+        assert!(
+            message.contains(named),
+            "the refusal names `{named}`: {message}"
+        );
+    }
+    let stored = database.scan(&scan.id).expect("read").expect("the scan");
+    assert_eq!(stored.budget_tokens, 1000, "the recorded scan is unchanged");
+    assert_eq!(stored.budget_seconds, None);
+    assert_eq!(stored.concurrency, 2);
+}
+
+/// Rule: a resume widens a budget and never narrows one — and no cap is unbounded.
+///
+/// A scan that declares no wall-clock cap is unbounded there, so writing one narrows the budget,
+/// and a zero-second cap is not a bound at all. Both are refused and the column stays absent; the
+/// token budget is the only limit such a scan can widen.
+#[test]
+fn a_resume_cannot_add_a_wall_clock_cap() {
+    let (dir, head) = repository();
+    let tree = git(dir.path(), &["rev-parse", &format!("{head}^{{tree}}")])
+        .trim()
+        .to_owned();
+    let mut database = Database::open(dir.path()).expect("open the store");
+    let (scan, _) = database
+        .create_scan(&new_scan(&head, &tree))
+        .expect("create the scan");
+    assert_eq!(scan.budget_seconds, None, "the fixture declares no cap");
+
+    for offered in [0, 8] {
+        let refused = database
+            .widen_scan_budget(&scan.id, None, Some(offered))
+            .expect_err("a cap on an unbounded budget is a narrowing");
+        assert!(
+            matches!(refused, Error::ScanSecondsUnbounded { .. }),
+            "the refusal names the rule: {refused}"
+        );
+        assert!(
+            refused.to_string().contains("token"),
+            "the refusal says what can be widened: {refused}"
+        );
+    }
+    let stored = database.scan(&scan.id).expect("read").expect("the scan");
+    assert_eq!(stored.budget_seconds, None, "no cap was written");
+
+    let widened = database
+        .widen_scan_budget(&scan.id, Some(5_000), None)
+        .expect("the token budget widens");
+    assert_eq!(widened.budget_tokens, 5_000);
+    assert_eq!(widened.budget_seconds, None);
+}
