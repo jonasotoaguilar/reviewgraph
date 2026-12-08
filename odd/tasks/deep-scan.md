@@ -675,11 +675,18 @@ tables, added and never altered (S4). The
   `covering(scan)` is that value: a full, unscoped, **untruncated** pass may say its plan is the
   whole tree's, and every other case says what its plan actually is — the delta's paths, the
   scope's, or what the bounded read reached — with the truncation clause, the bound and the number
-  of committed paths left unread taken from the same value, so the sentence cannot contradict the
-  uncertainty block beside it (round 1's defect 1, where a truncated scan reported five unread
-  paths and "are the whole tree's" in one report). The clause also names where those paths are
-  read: `surface --ref <commit>`, because D27 carries the count and the bound, not the paths
-  themselves. **Currency has one predicate too.** `unit_current(unit)` decides whether a judgement
+  of committed paths the read could not establish taken from the same value, so the sentence cannot
+  contradict the uncertainty block beside it (round 1's defect 1, where a truncated scan reported
+  five unread paths and "are the whole tree's" in one report). **The count and the pointer are the
+  same set.** The clause names the command that lists those paths — `surface --ref <commit>` for an
+  unscoped pass, `surface --ref <commit> --scope <scope>` for a scoped one — and that command string
+  is `Covering::unestablished_command`, produced from the same value as the number, so a scoped
+  report cannot count five paths and then point at an unscoped list of six (round 2's defect). The
+  number counts every kind of path the read could not establish — unread at the bound, in a language
+  this build does not read, or unreadable — which is exactly what that command prints, and the
+  clause says so in those words rather than calling them all "unread". D27 carries the count and the
+  bound on the `scans` row, not the paths themselves, which is why the report points at the reader
+  that lists them instead of reproducing them. **Currency has one predicate too.** `unit_current(unit)` decides whether a judgement
   was made under the check definition installed now; `scan_coverage`, the `exclusions` list, the
   `unknowns.inconclusive` list and each unit row's `stale` statement all read it, so a stale
   judgement appears in exactly one place — its own row, marked `stale` — and in
@@ -1297,8 +1304,29 @@ tables, added and never altered (S4). The
   rows); `cargo test --workspace --no-fail-fast` 928 passed, 0 failed; clippy exit 0 with the
   baseline's fifteen warning locations and no new one; `cargo fmt --check` clean. No commit.
 
+- T5 round 2 — one defect left, the same class as round 1 in the scoped case: the count and the
+  pointer were about different sets. **RED:**
+  `a_bounded_scoped_report_points_to_its_own_unread_paths` (2005 files in `src/many`, plus one in
+  `src/early` so an out-of-scope path sorts first, scanned with `--scope src/many`) read the
+  sentence's own backticked command, ran it, and compared what it lists with what the scope's
+  surface read lists: the sentence counted 5 committed paths while the unscoped pointer listed 6
+  (`left: ["src/many/file994.ts", …]`, `right: ["src/many/file995.ts", …]`). **Fix:** the scope moved
+  into `Covering` beside the truncation, and the clause's command is
+  `Covering::unestablished_command` — the same value that supplies the number, carrying the scan's
+  own scope whenever it has one. The clause now also says which set it counts: every path the read
+  could not establish (unread at the bound, in a language this build does not read, or unreadable),
+  which is exactly the rows that command prints; the number was already the inventory's whole
+  unknown count, so the wording and the pointer now agree with it instead of calling all of them
+  "unread".
+  GREEN: `cargo test -p reviewgraph --test scan` 29 passed (28 before, plus the scoped regression
+  row); `cargo test --workspace --no-fail-fast` 929 passed, 0 failed; clippy exit 0 with the
+  baseline's fifteen warning locations and no new one; `cargo fmt --check` clean. No commit.
+
 ## Verification
 
+- T5 round 2 focused: `cargo test -p reviewgraph --test scan` — 29 passed, 0 failed (the scoped
+  row above, which extracts the command from the sentence it is checking, runs it, and requires its
+  paths to equal the scope's, so the number and the pointer cannot drift apart again).
 - T5 round 1 focused: `cargo test -p reviewgraph --test scan` — 28 passed, 0 failed (the two
   verifier-authored regression rows: a bounded unscoped report that never claims the whole tree,
   and stale outcomes that stay out of the current-coverage lists, asserted with `report == status`
@@ -1350,8 +1378,9 @@ tables, added and never altered (S4). The
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 928 passed, 0 failed after T5 round 1 (two
-  new rows); 926 after T5 (eleven new rows); 915 after T4 round 1 (nine new rows); 906 before it. Earlier: 906 passed, 0 failed after T4 (818 on the
+- Workspace: `cargo test --workspace --no-fail-fast` — 929 passed, 0 failed after T5 round 2 (one
+  new row); 928 after T5 round 1 (two new rows); 926 after T5 (eleven new rows); 915 after T4
+  round 1 (nine new rows); 906 before it. Earlier: 906 passed, 0 failed after T4 (818 on the
   base, seven for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six
   for T2 round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3, six for
   T3 round 1, one for round 2 and twenty-one for T4); the known daemon flake did not fire. The

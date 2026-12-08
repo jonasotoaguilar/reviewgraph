@@ -7586,31 +7586,38 @@ fn scan_coverage(view: &ScanView) -> ScanCoverageReport {
 
 /// What a scan's plan covers, as the one value its sentence is written from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CoverKind<'a> {
+enum CoverKind {
     /// A delta: the paths that changed or were left unsettled since its baseline.
     Delta,
     /// A full pass limited to one scope.
-    Scope(&'a str),
+    Scope,
     /// A full pass over the repository.
     WholeTree,
 }
 
 /// What the read itself established, when it stopped before the tree was exhausted.
+///
+/// `unknowns` is the number of committed paths the read could not establish — the same rows the
+/// command below lists, of every kind: unread at the bound, in a language this build does not read,
+/// or unreadable.
 #[derive(Debug, Clone, Copy)]
 struct Truncation {
     limit: Option<i64>,
-    unread: i64,
+    unknowns: i64,
 }
 
 /// The one predicate the report's coverage claim is made from.
 ///
 /// A scan's plan is the whole tree's only when the pass was full, unscoped **and** the read it
 /// planned from was not bounded. A truncated scan's plan is what that read reached, so the same
-/// value that withholds "the whole tree" also supplies the bound it stopped at and the number of
-/// committed paths it left unread: one decision, stated once, instead of two tests that can
+/// value that withholds "the whole tree" also supplies the bound it stopped at, the number of
+/// committed paths the read could not establish and the scope the command that lists them reads:
+/// one decision, whose number and whose pointer are about one set, instead of two tests that can
 /// disagree inside one report.
 struct Covering<'a> {
-    kind: CoverKind<'a>,
+    kind: CoverKind,
+    /// The scope the plan was limited to, which the sentence and the pointer both read.
+    scope: Option<&'a str>,
     truncation: Option<Truncation>,
 }
 
@@ -7620,17 +7627,33 @@ impl Covering<'_> {
         matches!(self.kind, CoverKind::WholeTree) && self.truncation.is_none()
     }
 
+    /// The command that lists exactly the paths [`Self::truncation_clause`] counts.
+    ///
+    /// It reads the scope this scan planned under, so the list it prints is the set the number
+    /// describes: an unscoped pointer beside a scoped count would show a reader other paths than
+    /// the ones the sentence just counted.
+    fn unestablished_command(&self, commit: &str) -> String {
+        match self.scope {
+            Some(scope) => format!("surface --ref {commit} --scope {scope}"),
+            None => format!("surface --ref {commit}"),
+        }
+    }
+
     /// The clause that states the bound the read stopped at, when it stopped.
     fn truncation_clause(&self, commit: &str) -> String {
         match self.truncation {
-            Some(Truncation { limit, unread }) => format!(
-                ", and the read itself stopped at the inventory's bound of {} committed source \
-                 files, leaving {unread} committed path(s) unread; those paths are named by \
-                 `surface --ref {commit}`",
-                limit
-                    .map(|limit| limit.to_string())
-                    .unwrap_or_else(|| "an unrecorded".to_owned())
-            ),
+            Some(Truncation { limit, unknowns }) => {
+                let command = self.unestablished_command(commit);
+                format!(
+                    ", and the read itself stopped at the inventory's bound of {} committed \
+                     source files, leaving {unknowns} committed path(s) it could not establish — \
+                     unread at that bound, in a language this build does not read, or unreadable; \
+                     those paths are named by `{command}`",
+                    limit
+                        .map(|limit| limit.to_string())
+                        .unwrap_or_else(|| "an unrecorded".to_owned())
+                )
+            }
             None => String::new(),
         }
     }
@@ -7640,14 +7663,15 @@ impl Covering<'_> {
 fn covering(scan: &Scan) -> Covering<'_> {
     let kind = match (scan.mode.as_str(), scan.scope.as_deref()) {
         ("delta", _) => CoverKind::Delta,
-        (_, Some(scope)) => CoverKind::Scope(scope),
+        (_, Some(_)) => CoverKind::Scope,
         _ => CoverKind::WholeTree,
     };
     Covering {
         kind,
+        scope: scan.scope.as_deref(),
         truncation: scan.inventory_truncated.then_some(Truncation {
             limit: scan.inventory_limit,
-            unread: scan.inventory_unknowns,
+            unknowns: scan.inventory_unknowns,
         }),
     }
 }
@@ -7666,9 +7690,10 @@ fn scan_scope_statement(scan: &Scan, paths: usize, baseline: Option<&Scan>) -> S
                 .map(|scan| scan.commit.as_str())
                 .unwrap_or("an unknown commit"),
         ),
-        CoverKind::Scope(scope) => format!(
-            "this scan is a full pass limited to `{scope}` at {}: its {paths} planned path(s) are \
-             that scope's, so its counts describe the scope, not the whole tree{clause}",
+        CoverKind::Scope => format!(
+            "this scan is a full pass limited to `{}` at {}: its {paths} planned path(s) are that \
+             scope's, so its counts describe the scope, not the whole tree{clause}",
+            covering.scope.unwrap_or_default(),
             scan.commit
         ),
         CoverKind::WholeTree if covering.is_whole_tree() => format!(

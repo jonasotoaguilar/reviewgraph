@@ -1796,3 +1796,61 @@ fn stale_outcomes_do_not_populate_current_coverage_details() {
         "the place that names staleness is the unit row: {stale:?}"
     );
 }
+
+/// Rule: the count a truncated report states and the list it points at are the same set.
+///
+/// A scoped scan's unread paths are the ones its scope left over, not the repository's, so the
+/// command the sentence names must read the same scope. One value supplies both the number and the
+/// pointer, which is what makes the two statements about one set rather than two about two.
+#[test]
+fn a_bounded_scoped_report_points_to_its_own_unread_paths() {
+    let (dir, _) = large_fixture(2005);
+    let repo = dir.path();
+    write(repo, "src/early/first.ts", "export const first = 1;\n");
+    let head = commit(repo, "an out-of-scope file sorts first");
+    let start = scan(
+        repo,
+        &[
+            "start",
+            "--ref",
+            &head,
+            "--scope",
+            "src/many",
+            "--max-tokens",
+            "1000",
+            "--json",
+        ],
+    );
+    assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
+    let start = envelope(&start);
+    let data = report(repo, start["data"]["scan"].as_str().expect("a scan id"));
+    assert_eq!(data["uncertainty"]["unknown_count"], 5);
+    let statement = data["scope_statement"].as_str().expect("a statement");
+    let lookup = statement
+        .split('`')
+        .find(|part| part.starts_with("surface --ref "))
+        .expect("the sentence names the command that lists the paths");
+    let mut args: Vec<_> = lookup.split_whitespace().collect();
+    args.push("--json");
+    let linked = run(repo, &args);
+    let scoped = run(
+        repo,
+        &["surface", "--ref", &head, "--scope", "src/many", "--json"],
+    );
+    let unread = |output: &Output| {
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
+        let output = envelope(output);
+        let mut paths: Vec<_> = output["data"]["unknowns"]
+            .as_array()
+            .expect("unknowns")
+            .iter()
+            .filter(|unknown| unknown["kind"] == "unread_budget")
+            .map(|unknown| unknown["path"].as_str().expect("a path").to_owned())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let expected = unread(&scoped);
+    assert_eq!(expected.len(), 5);
+    assert_eq!(unread(&linked), expected, "{statement}");
+}
