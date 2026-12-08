@@ -616,8 +616,9 @@ tables, added and never altered (S4). The
   is never derived for one.** Cancelling is an operator's decision, so a worker that reports
   afterwards records its own task and leaves the scan `cancelled` with the reason the operator
   gave (`scan_task` returns the stored state unchanged when the scan is `cancelled`; round 1's
-  defect 1, where a late `finished` reset it to `running` and the report then derived completion); the only path out of `cancelled` is a resume,
-  which moves a budget and nothing else. A `stopped` scan is deliberately not in that set — this
+  defect 1, where a late `finished` reset it to `running` and the report then derived completion); no command leaves `cancelled`: a resume there widens a budget and
+  leaves the scan cancelled (D26 is the rule; the earlier wording that a resume clears it was
+  wrong). A `stopped` scan is deliberately not in that set — this
   build records one because no worker runs — so a spent budget there still reads `exhausted`.
 - D26 — `scan resume` widens the budget only (S17). It never narrows a budget and never changes
   the pin: `widen_scan_budget` refuses a smaller token or second budget
