@@ -497,6 +497,103 @@ tables, added and never altered (S4). The
   and coverage paths with `git` object resolution. Those are not a second spelling rule: they
   answer a stronger question about an ambiguous prefix, and they are deliberately left alone.
 
+- D21 — The scan ledger is schema 19, additive, and a scan's evidence reaches a candidate as an
+  **admission and a projection**, never as a copy into `coverage_units` (S11, S12). Five tables:
+  `scans` (one row per request: `reference`, `commit_sha`, `tree_sha`, `lens`, `lens_version`,
+  `rules_version`, `catalog_version`, `scope`, `mode` `full`/`delta`, `baseline_scan_id`, the
+  declared budget, `state`, `stop_reason`, and the inventory's own state at plan time),
+  `scan_tasks` (the plan's partitions, their lifecycle and the tokens a worker **reports**),
+  `scan_units` (one planned row per `(path, name, check, evidence fingerprint)`, its
+  `check_version`, `judged_commit`, nullable `outcome`, `reason` and `missing`), `scan_evidence`
+  (the evidence ids a judgement rested on) and `scan_promotions` (one decision per
+  `(scan, candidate, generation)`, stored whether it was admitted or refused). Nothing existing
+  changed: no column added, no row rewritten, and a schema-18 store upgrades with every row it
+  had. **The copy into `coverage_units` was rejected on the data model's own terms.**
+  `coverage_units` is keyed `(candidate, check)` and carries one standing per check for the whole
+  candidate; a scan's truth is per unit — `src/api/routes.ts#GET /orders` judged and
+  `src/api/routes.ts#POST /orders` not judged is the ordinary case. Copying a scan's judgements in
+  would collapse that: the row would claim the check was judged for the candidate when only some
+  of its units were, which is exactly the overclaim S7 forbids, and it would let a scan overwrite
+  a native judgement it never made. The overlay is therefore derived at read time —
+  `promoted_scan_units(candidate)` joins admitted promotions to judged units, and
+  `SurfaceProjection::row` reports a promoted unit **beside** the native coverage with
+  `provenance: scan` — so the two provenances are two objects in one report rather than one number
+  with two sources (D23). **Completion is derived, and the schema has no `complete` state.** A
+  `state` of `complete` would be a claim the writer could set while units were unjudged; instead
+  `state` holds only `running`, `stopped`, `cancelled` and `exhausted` (`CHECK`), and the report
+  computes completion from the units and the plan (D25). **Two guarantees are the writer's, not the
+  schema's, and the document says so where the schema is defined.**
+  `scan_units.judged_commit` must equal its scan's `commit_sha`, and a promotion may be stored as
+  `promoted` only after the candidate's pinned head was read equal to the scan's commit; SQLite
+  cannot express either, because both compare two rows (a `CHECK` sees one). The writer holds
+  both — `record_scan_unit` takes **no commit parameter at all**, so the value is the scan's, and
+  `promote_scan` reads the head itself — and each has its own test
+  (`the_writer_judges_a_unit_at_the_scan_commit`,
+  `the_writer_promotes_only_when_the_candidates_head_is_the_scan_commit`), each shown to fail when
+  the writer's half is removed. A reader who assumed the schema covered them would be reading a
+  guarantee that is not there. **Three departures from the shape proposed for approval**, each
+  because a report statement needed a home the proposal did not give it: `stop_reason` (S14's
+  "no worker runs in this build" is a reason, not an empty field), and
+  `inventory_provenance`/`inventory_unknowns` (S18 requires the report to state the inventory's
+  uncertainty, and recomputing it at report time would report today's inventory rather than the
+  one the scan planned). The two identity uniquenesses are `CREATE UNIQUE INDEX` statements
+  rather than table-level `UNIQUE` clauses because SQLite forbids an expression — `ifnull(scope,
+  '')`, `ifnull(name, '')` — inside a `UNIQUE` constraint, and a NULL scope must still collide
+  with itself: two full scans of one tree are one scan, not one per NULL. **`scan_findings` is not
+  part of this cut.** `findings` requires a candidate, and this cut launches no hunter; the report
+  says `findings: not_attempted` and names why, because an empty list would read as "none found".
+- D22 — The scan's ref is named or configured, and never defaulted to `HEAD` (S16). `scan start`
+  takes `--ref`; without it the base comes from `git config reviewgraph.scan.base`, and without
+  **that** the command is refused with exit 2, naming the key, the flag and the reason: a scan
+  that fell back to `HEAD` would make "scan this repository" mean "scan whatever is checked out",
+  which is the one thing the pin exists to prevent. The stored row keeps the reference **as it was
+  named** and the commit and tree it resolved to, so a reader can audit the claim against the
+  identity. `pinned_head`-style live resolution is deliberately not used anywhere in the run: the
+  scan is of a commit, and a branch that moves afterwards does not move the scan.
+- D23 — Scan evidence enters a candidate's overlay as a separate object with its own provenance
+  (S11). A promoted unit's row carries `provenance: scan`; a native row carries
+  `provenance: native`. Neither is merged into the other, and the report never sums them: the
+  coverage totals are the native ones, and a scan row is visible as a row. A scan row is offered
+  only where the native projection has no judgement covering the unit — a native judgement that
+  covers a unit is what that unit's standing is, and a scan of the same commit is not allowed to
+  replace it — and where it is offered it is **substitute evidence, not a merge**: one row, one
+  provenance. Three rules decide whether it is `current`, and any of them failing makes it
+  `stale`, never `verified`: the unit was judged at this inventory's commit; the check's
+  definition version has not moved since; and the promotion that admitted it exists (a unit with no
+  promoted promotion is not projected at all). A `not_applicable` from a scan is excluded scope
+  exactly as a native one is, and it still needs its rationale (D25). The two staleness reasons
+  are named in the row's `stale_reason` — `the scan judged this unit at <commit>, not at this
+  inventory's commit <commit>` or `the check's definition moved from <version> to <version>` — so
+  a reader sees which of the two moved, not merely that something did.
+- D24 — The budget is declared, stored and reported as declared, and cost is `unmeasured` (S17,
+  S18). `--max-tokens` is required and must exceed zero, `--max-seconds` is optional, and
+  `--concurrency` defaults to 2 with a `CHECK` between 1 and 8, and a stated `--max-seconds` must
+  be above zero (`ScanSeconds`, refused where the token rule is refused, because zero seconds is a
+  bound no run can honour rather than one it respects); all three are stored on the scan row and
+  reported with the run. There is deliberately **no `--max-cost`**: nothing in this build
+  measures money, so a money budget would be a number with no measurement behind it. For the same
+  reason `tokens_used` is nullable and never defaulted to zero, the report's `cost` is
+  `unmeasured` rather than `0`, and exhaustion is **reported usage ≥ declared budget with planned
+  work remaining** — a statement about what a worker said, never about what the engine measured.
+  The engine measures nothing: it compares a number a worker submitted against a number the
+  caller declared, and the report says so.
+- D25 — Four outcomes, no fifth state, and a worker can only judge a row the plan selected
+  (S10, S17). `scan_units.outcome` admits `passed`, `failed`, `not_applicable` and
+  `inconclusive` — the catalog's own vocabulary — and `not_applicable` requires a non-empty
+  rationale **by `CHECK`**, so excluded scope cannot be claimed without a reason. An unjudged unit
+  is the **absence of an outcome on a planned row**, not a value: there is no `not_judged` state to
+  count, and the report derives `incomplete` as planned minus judged. A judgement names a
+  path/symbol/check and the plan's own evidence fingerprint; the fingerprint is resolved from the
+  plan, never supplied by the worker, and an unplanned triple is refused (`ScanUnitNotPlanned`), so
+  a worker cannot invent a unit the plan did not select. When the plan holds more than one row for
+  a triple — two shapes of one path under one check — the command refuses and names each
+  fingerprint instead of choosing one.
+- D26 — `scan resume` widens the budget only (S17). It never narrows a budget and never changes
+  the pin: `widen_scan_budget` refuses a smaller token or second budget
+  (`ScanBudgetNotWidened`), touches no commit, tree, scope, lens or version, and lifts an
+  `exhausted` scan back to `running` because the reason it stopped no longer holds. A resume that
+  states no budget at all is an invalid request, not a silent no-op.
+
 ## Tasks
 
 - T1 — S1, S2, S3, S7, S8, S9, S10, S13, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11 — Writer:
@@ -522,7 +619,11 @@ tables, added and never altered (S4). The
   that pins ref, lens and rule versions, scope and budget; a baseline and a delta; persisted,
   revision-bound scan coverage that enters a candidate's overlay through the reconciliation the
   commit path uses; no automatic sweep, and an AI-disabled installation stops after the native
-  inventory and static analysis.
+  inventory and static analysis. Shipped: schema 19's five tables, `core::scan::plan` (the
+  inventory at the pin, narrowed by the lens, the scope and — for a delta — what changed since the
+  baseline), the derived completion, `reviewgraph scan start|status|task|unit|resume|cancel|promote`,
+  the configured base and the overlay projection with `provenance: scan`; the shape is D21, the ref
+  rule D22, the overlay D23, the budget D24, the four outcomes D25 and the resume D26.
 - T5 — S18 — Writer: the scan report and surface inspection in CLI and Pi: planned, completed and
   incomplete tasks, evaluated and clean coverage, inventory uncertainty, findings by severity and
   verification, exclusions, unknowns, cost, elapsed time and checkpoint.
@@ -554,6 +655,36 @@ tables, added and never altered (S4). The
   left in the journal mode it was found in — which is a change to both commands at once, not a
   flag on one of them. The verifier's wording is the honest one: this is **not read-only
   behavior**.
+- **A scan does not attempt its semantic tasks in this build, and nothing claims it does.** S14's
+  AI-disabled path is the one delivered: `scan start` plans the units and records the run, and
+  `scan task`/`scan unit` are where a fleet reports progress and judgements. The report's
+  `semantic_tasks` is `not_attempted` with the reason and `findings` is `not_attempted` with the
+  reason, and `stop_reason` records the same statement on the row. S17's "attempts all selected
+  in-scope checks" is therefore **not shown**: no worker runs, so no attempt exists to report, and
+  a `finished` task is not evidence of one (it is why completion is derived from units instead).
+  There is also no separate enablement flag to turn the semantic half on: the absence of a worker
+  *is* the AI-disabled installation, and a flag that nothing reads would be a second, weaker
+  statement of the same fact.
+- **The token budget is declared, not enforced.** Nothing in this build measures tokens; the engine
+  compares a number a worker reported against the number the caller declared and reports both. A
+  scan cannot spend more than its budget *because nothing here spends anything*, and once a worker
+  exists the comparison is all that stands between a run and an overspend. `cost` is `unmeasured`
+  for the same reason — never `0`, which would be a measurement nobody took.
+- **A delta plan rests on `read_commit_delta`, `affected_symbols` and the baseline's own ledger.**
+  Those are the shipped readers, so a change that no stored row and no symbol identity reaches is a
+  change the delta does not replan. The plan states its paths; it does not claim to have found
+  every consequence of a commit. The delta's "introduced commit" is likewise unknown unless a
+  reader established it, and this cut's plan does not.
+- **Promotion admits a scan's judgements into one candidate's overlay and never merges them into
+  its coverage.** Two consequences: a scan row is `stale` the moment the candidate's head moves,
+  which is correct and means a long-lived candidate re-promotes a scan per head; and nothing turns
+  scan evidence into a native judgement, because a native judgement is a check the candidate's own
+  pipeline recorded, not a statement about a commit that a scan can supply on its behalf.
+- **Schema 19 is additive only, and two of the scan ledger's guarantees live in the writer**
+  (D21). A direct `INSERT` through a raw connection can store a `judged_commit` other than the
+  scan's commit, and a hand-written `promoted` row need not have matched a head. Those two are
+  writer-enforced and tested there; a reader who assumes the schema covers them is wrong, and the
+  migration's own comment says so at the point the tables are created.
 
 ## Progress
 
@@ -886,8 +1017,66 @@ tables, added and never altered (S4). The
   `## Known limits` with the follow-up shape (a read-only projection path) and the verifier's
   wording that it is not read-only behaviour.
 
+- T4 — the scan run (S11, S12, S14, S15, S16, S17). Schema 19, additive: `scans`, `scan_tasks`,
+  `scan_units`, `scan_evidence`, `scan_promotions`, plus two `CREATE UNIQUE INDEX` statements
+  (SQLite forbids an expression inside a table-level `UNIQUE`, and a NULL scope must still collide
+  with itself); the shape, and why a copy into `coverage_units` was rejected, are D21. Two
+  guarantees are the writer's and say so at the migration: `scan_units.judged_commit` equals the
+  scan's `commit_sha` (`record_scan_unit` takes no commit parameter) and a `promoted` row could
+  only be written after the candidate's head was read equal to the scan's commit.
+  `core::scan::{plan, lens_version, rules_version, validate_lens, validate_concurrency}` read the
+  committed tree through the shipped inventory, narrow by lens and scope, and — for a delta —
+  by what changed since the baseline, what `affected_symbols` reaches and what the baseline left
+  unjudged or under a check version that has moved. `reviewgraph scan start|status|task|unit|resume|
+  cancel|promote` carry the run; the ref comes from `--ref` or `reviewgraph.scan.base` and is
+  refused with exit 2 when neither is set (D22); the report derives `complete` from the units, the
+  tasks, the state and the budget, never from a task's terminal state, and reports `semantic_tasks:
+  not_attempted`, `findings: not_attempted` and `cost: unmeasured` with their reasons. A promoted
+  unit enters `surface` as a row with `provenance: scan`, current only when the judgement is of this
+  commit and the check version has not moved (D23); budgets are declared, stored and reported
+  (D24); the four outcomes carry the catalog's names and an unjudged unit is the absence of an
+  outcome (D25); a resume widens only (D26).
+  **RED (by mutation, honestly labelled).** The implementation and its tests were written in one
+  pass in this round, so a test-first RED was not available for most rows; instead each rule's test
+  was shown to fail against a build with that rule removed, and restored byte-identically
+  afterwards (sha256-checked):
+  completion derived from tasks instead of units → `a_finished_task_that_judged_nothing_leaves_the_scan_incomplete`
+  failed at "a finished task is not a judged unit"; the promotion head comparison skipped →
+  `the_writer_promotes_only_when_the_candidates_head_is_the_scan_commit` failed on
+  `outcome == "promoted"`; an unset base falling back to `HEAD` →
+  `a_scan_without_a_ref_requires_a_configured_base` failed at exit `Some(101)`-free assertion on the
+  computed exit code; the `not_applicable` rationale `CHECK` dropped → the schema test's raw
+  `UPDATE` succeeded where it expects a refusal; scan evidence treated as current regardless of
+  the tree → `promoted_scan_evidence_of_another_tree_reads_stale` failed on `state == "stale"`.
+  The genuine construction REDs came from the fixtures themselves: every one of the twelve CLI rows
+  and nine storage rows failed first on the parts that did not exist yet (no `scan` subcommand; a
+  table-level `UNIQUE` with an expression rejected by SQLite; a table-level `CHECK` placed between
+  column definitions, which SQLite's grammar refuses; a plan that holds two rows for one
+  `(path, name, check)` triple, which is why `--fingerprint` exists), and each fix named its cause.
+  GREEN: `cargo test -p reviewgraph --test scan` 12 passed; `cargo test -p reviewgraph-storage
+  --test scan` 9 passed; `cargo test -p reviewgraph --test surface` 39 passed (unchanged);
+  `cargo test --workspace --no-fail-fast` 906 passed, 0 failed (885 before, plus the 21 new rule
+  rows); clippy exit 0 with the baseline's 15 warning locations and no new one (a dead test helper
+  was removed rather than counted); `cargo fmt --check` clean. No commit.
+  Migration-ladder fixtures moved to 19: `crates/storage/tests/{analysis,annotations,candidates,
+  reconciliation,transitions,verification}.rs` and `crates/cli/tests/analysis.rs` drop the five scan
+  tables and their two indexes when they rewind, and every assertion that pinned "eighteen" or the
+  version `18` reads nineteen or `19`, **except** `a_store_claiming_seventeen_without_the_network_column_is_refused_at_open`,
+  which still expects `SchemaShape { version: 17 }` because `migrate` reports the version recorded
+  *before* the open and rolls back.
+
 ## Verification
 
+- T4 focused: `cargo test -p reviewgraph --test scan` — 12 passed, 0 failed (the six named
+  overclaim rows: hooks-and-reconcile starts no scan, a finished task judging nothing, a delta that
+  is never full, a promotion on another tree refused and recorded, the overlay's `provenance: scan`
+  and its staleness, and the AI-disabled run's `not_attempted`; plus the pinned tree, the configured
+  base, a failed task, an exhausted budget, the delta plan's targets and `status` reading the same
+  ledger); `cargo test -p reviewgraph-storage --test scan` — 9 passed (the schema and its upgrade
+  from 18, the delta/baseline `CHECK`, the absent `complete` state, the `not_applicable` rationale
+  `CHECK`, and the two writer guarantees with their own tests plus the plan-membership and
+  resume-widening rules); `cargo test -p reviewgraph --test surface` — 39 passed, unchanged by the
+  new `provenance` field.
 - T3 round 2 focused: `cargo test -p reviewgraph --test map` — 15 passed, 0 failed (round 1's
   four defect tests and the one rule test carrying all five spelling cases),
   `cargo test -p reviewgraph-core --test mapper` — 2 passed, `cargo test -p reviewgraph --bin
@@ -910,11 +1099,17 @@ tables, added and never altered (S4). The
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 885 passed, 0 failed (818 on the base, seven
-  for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six for T2
-  round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3, six for T3
-  round 1 and one for round 2); the known daemon flake did not fire.
-- `cargo clippy --workspace --all-targets` — exit 0, 27 warnings after T3 as well (the four T3
+- Workspace: `cargo test --workspace --no-fail-fast` — 906 passed, 0 failed after T4 (818 on the
+  base, seven for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six
+  for T2 round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3, six for
+  T3 round 1, one for round 2 and twenty-one for T4); the known daemon flake did not fire. The
+  migration-ladder fixtures were rewritten for nineteen, and one transient failure
+  (`crates/storage/tests/transitions.rs::an_evidence_id_with_a_colon_is_always_a_commit_path_citation`,
+  seen once in a full run and passing alone twice afterwards) is recorded as a flake, not a defect.
+- `cargo clippy --workspace --all-targets` — exit 0 after T4 with the baseline's fifteen warning
+  locations and no new one; the one the new CLI test file introduced (an unused `status` helper,
+  before `status` was exercised) was removed by using it rather than counted. Earlier: exit 0,
+  27 warnings after T3 as well (the four T3
   introduced — a `manual_contains`, a complex tuple type, an elidable lifetime in a test helper and
   two boolean `assert_eq!`s — were removed rather than counted), every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,

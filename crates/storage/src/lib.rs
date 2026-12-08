@@ -124,7 +124,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 18;
+pub const SCHEMA_VERSION: u32 = 19;
 
 /// The default number of findings one verify job is handed (FR-23 S7).
 ///
@@ -990,6 +990,115 @@ CREATE TABLE annotation_gaps (
 );
 ";
 
+/// The Deep Scan ledger of FR-25, added in schema 19.
+///
+/// A scan is independent of every development candidate: it pins one committed tree, the lens and
+/// its versions, the scope and the budget. The PRD plans exactly these rows (`scan_runs`,
+/// `scan_partitions`, `scan_checkpoints`), split here into a scan, its tasks, its per-unit
+/// judgements, their evidence and the promotions that admit them into a candidate overlay.
+///
+/// Additive only: no earlier table is altered and no earlier column is reused. The CHECKs make
+/// the guarantees that SQL can hold into facts — a delta cannot exist without a baseline, a scan
+/// has no "complete" state to assert, a `not_applicable` needs a rationale. Two guarantees cannot
+/// be CHECKs, because they compare a row with another row, and they are enforced by the writer
+/// instead: a unit's `judged_commit` is the scan's own commit (`record_scan_unit` takes no commit
+/// from its caller), and a promotion is written as `promoted` only after the candidate's head was
+/// read and found equal to the scan's commit (`promote_scan`). A reader must not assume the schema
+/// covers those two.
+const MIGRATION_19: &str = "
+CREATE TABLE scans (
+    id TEXT PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    -- the ref exactly as it was named, for audit; the pin is the commit and tree below
+    reference TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    lens TEXT NOT NULL,
+    lens_version TEXT NOT NULL,
+    rules_version TEXT NOT NULL,
+    catalog_version INTEGER NOT NULL,
+    scope TEXT,
+    mode TEXT NOT NULL CHECK (mode IN ('full', 'delta')),
+    baseline_scan_id TEXT REFERENCES scans (id),
+    budget_tokens INTEGER NOT NULL CHECK (budget_tokens > 0),
+    budget_seconds INTEGER,
+    concurrency INTEGER NOT NULL CHECK (concurrency BETWEEN 1 AND 8),
+    -- completion is derived from units and the plan, so there is no 'complete' value to set
+    state TEXT NOT NULL CHECK (state IN ('running', 'stopped', 'cancelled', 'exhausted')),
+    stop_reason TEXT,
+    -- the inventory's own state when the plan was read: recomputing it later would report
+    -- today's inventory, not the one this scan planned
+    inventory_provenance TEXT NOT NULL,
+    inventory_unknowns INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    -- a delta cannot exist without a baseline, and a full scan cannot carry one
+    CHECK ((mode = 'delta') = (baseline_scan_id IS NOT NULL))
+);
+-- The same request names the same scan. The index is separate from the table because a UNIQUE
+-- constraint cannot hold an expression, and a NULL scope or baseline must still collide with
+-- itself: two full scans of one tree are one scan, not one per NULL.
+CREATE UNIQUE INDEX scans_identity ON scans (
+    repository_id, commit_sha, lens, ifnull(scope, ''), mode, ifnull(baseline_scan_id, '')
+);
+
+CREATE TABLE scan_tasks (
+    id TEXT PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans (id),
+    partition TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('map', 'hunt', 'verify')),
+    state TEXT NOT NULL CHECK (state IN ('planned', 'claimed', 'finished', 'failed', 'stopped')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failure_reason TEXT,
+    -- null until a worker reports its own usage: never defaulted to zero
+    tokens_used INTEGER,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE (scan_id, partition, kind)
+);
+
+CREATE TABLE scan_units (
+    id INTEGER PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans (id),
+    path TEXT NOT NULL,
+    name TEXT,
+    check_id TEXT NOT NULL,
+    check_version TEXT NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    lens_version TEXT NOT NULL,
+    outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
+    reason TEXT,
+    missing TEXT,
+    judged_commit TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    -- S10: a not_applicable is excluded scope only with a rationale
+    CHECK (outcome IS NULL OR outcome <> 'not_applicable'
+           OR (reason IS NOT NULL AND trim(reason) <> ''))
+);
+CREATE UNIQUE INDEX scan_units_identity ON scan_units (
+    scan_id, path, ifnull(name, ''), check_id, evidence_fingerprint
+);
+
+CREATE TABLE scan_evidence (
+    scan_unit_id INTEGER NOT NULL REFERENCES scan_units (id),
+    position INTEGER NOT NULL,
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (scan_unit_id, position)
+);
+
+CREATE TABLE scan_promotions (
+    id INTEGER PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans (id),
+    candidate_id TEXT NOT NULL REFERENCES candidates (id),
+    generation INTEGER NOT NULL,
+    validated_commit TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('promoted', 'refused')),
+    reason TEXT,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (scan_id, candidate_id, generation)
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -1010,6 +1119,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_16,
     MIGRATION_17,
     MIGRATION_18,
+    MIGRATION_19,
 ];
 
 /// The columns this build reads and writes at [`SCHEMA_VERSION`].
@@ -1840,6 +1950,19 @@ pub enum Staleness {
         /// The digest the installed check carries now.
         installed: String,
     },
+    /// A promoted scan unit's judgement belongs to another tree or another check definition.
+    ///
+    /// The scan's evidence is revision-bound: when the candidate's head is no longer the commit
+    /// the scan judged, or the check's definition has moved since, the unit is historical and
+    /// reads `stale`. It never reads `verified`, because it never becomes a native pass.
+    Scan {
+        /// The commit the scan judged the unit at, or the check version it recorded.
+        judged: String,
+        /// The commit the inventory was read at, or the check version installed now.
+        current: String,
+        /// What moved: `commit` or `check_version`.
+        moved: &'static str,
+    },
     /// The check the judgement was made under is no longer installed.
     Retired {
         /// The digest recorded with the judgement.
@@ -1924,6 +2047,20 @@ impl Staleness {
             Staleness::Retired { judged } => format!(
                 "the check is no longer installed; the judgement was made under version {judged}"
             ),
+            Staleness::Scan {
+                judged,
+                current,
+                moved,
+            } => match *moved {
+                "check_version" => format!(
+                    "the check's definition moved from {judged} to {current} since the scan judged \
+                     this unit"
+                ),
+                _ => format!(
+                    "the scan judged this unit at {judged}, not at this inventory's commit \
+                     {current}"
+                ),
+            },
             Staleness::Symbol { id } => format!("`{id}` changed after the judgement"),
             Staleness::PathKind { kind, files } => format!(
                 "files of kind `{}` changed after the judgement: {}",
@@ -2109,6 +2246,12 @@ pub struct CoverageUnit {
     pub staleness: Option<Staleness>,
 }
 
+/// The provenance of a row the candidate's own coverage supplies.
+pub const PROVENANCE_NATIVE: &str = "native";
+
+/// The provenance of a row a promoted scan unit supplies.
+pub const PROVENANCE_SCAN: &str = "scan";
+
 /// One stored judgement projected onto one attack surface unit's coverage row.
 ///
 /// The row is not a stored thing: it is what the store's own coverage row says about one
@@ -2146,6 +2289,10 @@ pub struct SurfaceRow {
     pub covers: bool,
     /// Why the judgement does not cover this unit, absent when it does not cover it.
     pub note: Option<String>,
+    /// What the row's evidence is: `native` for a judgement the candidate's own coverage holds,
+    /// `scan` for a unit a promotion admitted from a scan. The two are never merged into one
+    /// number, so a reader can always tell which standing a row has.
+    pub provenance: &'static str,
 }
 
 /// The stored coverage and findings of one candidate, projected onto a surface inventory.
@@ -2163,6 +2310,9 @@ pub struct SurfaceProjection {
     base: String,
     judged: BTreeMap<String, CoverageUnit>,
     findings: Vec<Finding>,
+    /// The scan units a promotion admitted for this candidate, projected beside the native
+    /// coverage rather than copied into it.
+    promoted: Vec<PromotedScanUnit>,
 }
 
 impl SurfaceProjection {
@@ -2184,6 +2334,7 @@ impl SurfaceProjection {
             base: stored.base_commit.clone(),
             judged,
             findings: database.findings(candidate)?,
+            promoted: database.promoted_scan_units(candidate)?,
         })
     }
 
@@ -2222,6 +2373,12 @@ impl SurfaceProjection {
     ) -> SurfaceRow {
         let installed = catalog::get(check).map(catalog::CheckRecord::version);
         let Some(unit) = self.judged.get(check) else {
+            // Nothing native covers this check at all. A promoted scan unit may still be
+            // evidence about this unit, and it is reported as scan evidence, not as a native
+            // pass — and never when the row's tree is not the tree it judged.
+            if let Some(row) = self.scan_row(ref_commit, check, path, symbol) {
+                return row;
+            }
             return SurfaceRow {
                 check: check.to_owned(),
                 lens_version: installed.unwrap_or_default(),
@@ -2238,6 +2395,7 @@ impl SurfaceProjection {
                      assessed"
                         .to_owned(),
                 ),
+                provenance: PROVENANCE_NATIVE,
             };
         };
         let judgement = &unit.judgement;
@@ -2269,6 +2427,12 @@ impl SurfaceProjection {
         };
         let lens_version = installed.unwrap_or_else(|| judgement.check_version.clone());
         if !covers {
+            // A promoted scan unit about this exact surface unit is evidence of its own; it is
+            // reported beside the judgement that does not cover the unit, never as that
+            // judgement's outcome.
+            if let Some(row) = self.scan_row(ref_commit, check, path, symbol) {
+                return row;
+            }
             // The judgement is not about this unit, so none of its facts may be reported as
             // this unit's: the row states that nothing covers it and the note says why.
             return SurfaceRow {
@@ -2283,6 +2447,7 @@ impl SurfaceProjection {
                 recorded_commit: Some(judgement.judged_commit.clone()),
                 covers: false,
                 note,
+                provenance: PROVENANCE_NATIVE,
             };
         }
         SurfaceRow {
@@ -2297,7 +2462,70 @@ impl SurfaceProjection {
             recorded_commit: Some(judgement.judged_commit.clone()),
             covers: true,
             note: None,
+            provenance: PROVENANCE_NATIVE,
         }
+    }
+
+    /// The row a promoted scan unit supplies about this unit, when one does.
+    ///
+    /// The unit is matched by its identity — path, symbol name and check — because both sides
+    /// were derived from the same surface inventory. The row is current only when the scan judged
+    /// this very commit and the check's definition has not moved since: either difference makes it
+    /// evidence about another tree or another rule set, which reads `stale` and never `verified`.
+    fn scan_row(
+        &self,
+        ref_commit: &str,
+        check: &str,
+        path: &str,
+        symbol: Option<&str>,
+    ) -> Option<SurfaceRow> {
+        let name = symbol
+            .and_then(|symbol| symbol.split_once('#'))
+            .map(|(_, name)| name);
+        let unit = self.promoted.iter().find(|unit| {
+            unit.check == check && unit.path == path && unit.name.as_deref() == name
+        })?;
+        let outcome = Outcome::from_name(&unit.outcome)?;
+        let installed = catalog::get(check).map(catalog::CheckRecord::version);
+        let current = unit.judged_commit == ref_commit
+            && installed.as_deref() == Some(unit.check_version.as_str());
+        let (state, staleness) = if current {
+            (CoverageState::Current, None)
+        } else if unit.judged_commit != ref_commit {
+            (
+                CoverageState::Stale,
+                Some(Staleness::Scan {
+                    judged: unit.judged_commit.clone(),
+                    current: ref_commit.to_owned(),
+                    moved: "commit",
+                }),
+            )
+        } else {
+            (
+                CoverageState::Stale,
+                Some(Staleness::Scan {
+                    judged: unit.check_version.clone(),
+                    current: installed.clone().unwrap_or_default(),
+                    moved: "check_version",
+                }),
+            )
+        };
+        Some(SurfaceRow {
+            check: check.to_owned(),
+            lens_version: installed.unwrap_or_else(|| unit.check_version.clone()),
+            outcome: Some(outcome),
+            state,
+            staleness,
+            reason: unit.reason.clone(),
+            // An inconclusive judgement's statement of what it lacked travels with it: the row is
+            // the whole of what the scan said about this unit.
+            missing: unit.missing.clone(),
+            judged_commit: Some(unit.judged_commit.clone()),
+            recorded_commit: Some(unit.judged_commit.clone()),
+            covers: true,
+            note: None,
+            provenance: PROVENANCE_SCAN,
+        })
     }
 
     /// The findings that attach to one unit, by the two rules the projection documents.
@@ -12501,6 +12729,16 @@ pub fn annotation_admission(
     }
 }
 
+/// The base a scan falls back to when no `--ref` is given: `reviewgraph.scan.base`.
+///
+/// The key is read through the same `git config` path the build already uses for its hooks. It is
+/// deliberately the only default: a scan that fell back to `HEAD` would make "scan this
+/// repository" mean "scan whatever is checked out", which is the confusion the pin exists to
+/// prevent.
+pub fn scan_base(repo: &Path) -> Result<Option<String>, Error> {
+    git::config_value(repo, "reviewgraph.scan.base")
+}
+
 /// The canonical common Git directory of `repo`, which is the key the store is filed under.
 ///
 /// A command that decided not to open the store still names the repository and the store it did
@@ -12556,6 +12794,875 @@ pub(crate) fn create_owner_only(directory: &Path) -> Result<(), Error> {
     // owner-only guarantee is enforced on every open, not only on creation.
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+/// One Deep Scan run: a pinned tree, a lens, a scope and a budget, independent of any candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    /// Stable identifier, minted once.
+    pub id: String,
+    /// The ref as it was named.
+    pub reference: String,
+    /// The exact committed tree the scan is about.
+    pub commit: String,
+    /// That commit's tree id.
+    pub tree: String,
+    /// The lens the scan reads under.
+    pub lens: String,
+    /// The lens manifest version that was current when the scan was created.
+    pub lens_version: String,
+    /// The lens's rules version at creation.
+    pub rules_version: String,
+    /// The catalog version at creation.
+    pub catalog_version: i64,
+    /// The repository-relative scope, absent for the whole tree.
+    pub scope: Option<String>,
+    /// `full` or `delta`.
+    pub mode: String,
+    /// The baseline a delta scan measures against.
+    pub baseline_scan_id: Option<String>,
+    /// The declared token budget.
+    pub budget_tokens: i64,
+    /// The declared wall-clock budget, when one was stated.
+    pub budget_seconds: Option<i64>,
+    /// How many workers the run may use.
+    pub concurrency: i64,
+    /// `running`, `stopped`, `cancelled` or `exhausted`; never `complete`.
+    pub state: String,
+    /// Why the run is not running, when it is not.
+    pub stop_reason: Option<String>,
+    /// How much of the repository the inventory read when the plan was made, in FR-24's words.
+    pub inventory_provenance: String,
+    /// How many paths the inventory could not establish when the plan was made.
+    pub inventory_unknowns: i64,
+    /// When the scan was created.
+    pub created_at: String,
+    /// When it last changed.
+    pub updated_at: String,
+    /// Whole seconds between creation and the last change, as the store's own clock reports them.
+    pub elapsed_seconds: i64,
+}
+
+/// One scan to create.
+#[derive(Debug, Clone, Default)]
+pub struct NewScan {
+    /// The ref as it was named.
+    pub reference: String,
+    /// The pinned commit.
+    pub commit: String,
+    /// The pinned tree.
+    pub tree: String,
+    /// The lens.
+    pub lens: String,
+    /// The lens manifest version.
+    pub lens_version: String,
+    /// The lens's rules version.
+    pub rules_version: String,
+    /// The catalog version.
+    pub catalog_version: i64,
+    /// The scope, absent for the whole tree.
+    pub scope: Option<String>,
+    /// `full` or `delta`.
+    pub mode: String,
+    /// The baseline a delta scan measures against.
+    pub baseline_scan_id: Option<String>,
+    /// The declared token budget.
+    pub budget_tokens: i64,
+    /// The declared wall-clock budget, when one was stated.
+    pub budget_seconds: Option<i64>,
+    /// How many workers the run may use.
+    pub concurrency: i64,
+    /// Why the run is recorded as stopped rather than running, when it is.
+    pub stop_reason: Option<String>,
+    /// How much of the repository the inventory read, in FR-24's words.
+    pub inventory_provenance: String,
+    /// How many paths the inventory could not establish.
+    pub inventory_unknowns: i64,
+    /// The plan's tasks: one `(partition, kind)` per task, in plan order.
+    pub tasks: Vec<(String, String)>,
+    /// The plan's units, unjudged: one per `(surface unit, check, evidence fingerprint)`.
+    pub units: Vec<NewScanUnit>,
+}
+
+/// One task of a scan's plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanTask {
+    /// Stable task identifier.
+    pub id: String,
+    /// The partition the task covers.
+    pub partition: String,
+    /// `map`, `hunt` or `verify`.
+    pub kind: String,
+    /// `planned`, `claimed`, `finished`, `failed` or `stopped`.
+    pub state: String,
+    /// How many times it was claimed.
+    pub attempts: i64,
+    /// Why it failed, when it did.
+    pub failure_reason: Option<String>,
+    /// The tokens the worker reported using; absent until it reports.
+    pub tokens_used: Option<i64>,
+    /// When it was first claimed.
+    pub started_at: Option<String>,
+    /// When it reached a terminal state.
+    pub finished_at: Option<String>,
+}
+
+/// One scan unit: one `(surface unit, check, evidence fingerprint, lens version)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanUnit {
+    /// The store's row id.
+    pub id: i64,
+    /// The file the unit sits in.
+    pub path: String,
+    /// The symbol's name, when the unit declares one.
+    pub name: Option<String>,
+    /// The catalog check.
+    pub check: String,
+    /// The check's version when the judgement was recorded.
+    pub check_version: String,
+    /// The inventory's evidence fingerprint for the surface unit.
+    pub evidence: String,
+    /// The lens version the judgement was recorded under.
+    pub lens_version: String,
+    /// The outcome, absent when the unit is planned but not judged.
+    pub outcome: Option<String>,
+    /// Why, for `not_applicable` and `inconclusive`.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement is missing.
+    pub missing: Option<String>,
+    /// The commit the judgement belongs to, which is the scan's own commit.
+    pub judged_commit: String,
+    /// The evidence ids the judgement cites.
+    pub evidence_ids: Vec<String>,
+}
+
+/// One unit judgement to record, as the fleet reports it.
+#[derive(Debug, Clone, Default)]
+pub struct NewScanUnit {
+    /// The file the unit sits in.
+    pub path: String,
+    /// The symbol's name, when the unit declares one.
+    pub name: Option<String>,
+    /// The catalog check.
+    pub check: String,
+    /// The inventory's evidence fingerprint.
+    pub evidence: String,
+    /// The outcome; absent when the unit is only planned.
+    pub outcome: Option<String>,
+    /// Why, for `not_applicable` and `inconclusive`.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement is missing.
+    pub missing: Option<String>,
+    /// The evidence ids the judgement cites.
+    pub evidence_ids: Vec<String>,
+}
+
+/// One promotion decision, promoted or refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanPromotion {
+    /// The scan whose units were offered.
+    pub scan_id: String,
+    /// The candidate they were offered to.
+    pub candidate_id: String,
+    /// The candidate generation the decision was made at.
+    pub generation: i64,
+    /// The candidate's pinned head when the decision was made.
+    pub validated_commit: String,
+    /// `promoted` or `refused`.
+    pub outcome: String,
+    /// Why it was refused, when it was.
+    pub reason: Option<String>,
+    /// When it was recorded.
+    pub recorded_at: String,
+    /// How many units the promotion admitted.
+    pub units: usize,
+}
+
+/// One scan unit a candidate overlay may project, with the scan it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedScanUnit {
+    /// The scan the unit belongs to.
+    pub scan: String,
+    /// The file the unit sits in.
+    pub path: String,
+    /// The symbol's name, when the unit declares one.
+    pub name: Option<String>,
+    /// The catalog check.
+    pub check: String,
+    /// The check's version when the judgement was recorded.
+    pub check_version: String,
+    /// The inventory's evidence fingerprint.
+    pub evidence: String,
+    /// The outcome the scan judged.
+    pub outcome: String,
+    /// Why, for `not_applicable` and `inconclusive`.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement lacked, when it said.
+    pub missing: Option<String>,
+    /// The evidence ids the judgement rested on.
+    pub evidence_ids: Vec<String>,
+    /// The commit the judgement was made at.
+    pub judged_commit: String,
+}
+
+/// Everything one scan's report needs: the scan, its tasks and its units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanView {
+    /// The scan itself.
+    pub scan: Scan,
+    /// Its plan's tasks, in plan order.
+    pub tasks: Vec<ScanTask>,
+    /// Its units, in path then check order.
+    pub units: Vec<ScanUnit>,
+}
+
+/// The Deep Scan ledger: the run, its plan, the units it judged, and the promotions that admit
+/// them into a candidate overlay.
+///
+/// A scan is not a candidate and never becomes one. Its units stay per-unit and bound to its own
+/// commit; a candidate overlay projects the units a promotion admitted, so the native coverage
+/// numbers and the scan's evidence stay apart instead of being merged into one number. The two
+/// guarantees SQL cannot express are enforced here, not by the schema: a unit's `judged_commit`
+/// is taken from the scan (`record_scan_unit` has no commit parameter, and a unit can only be
+/// updated in the plan row its scan created), and a promotion is written as `promoted` only after
+/// the candidate's pinned head was read and found equal to the scan's commit.
+impl Database {
+    /// Create one scan and its plan, or return the scan an identical request already created.
+    ///
+    /// The identity is `(repository, commit, lens, scope, mode, baseline)`; a second `scan start`
+    /// for the same tuple returns the stored scan rather than a second truth about one tree. The
+    /// plan's tasks and units are written in the transaction that creates the scan, so a scan
+    /// without a plan cannot exist.
+    pub fn create_scan(&mut self, new: &NewScan) -> Result<(Scan, bool), Error> {
+        if new.budget_tokens <= 0 {
+            return Err(Error::ScanBudget {
+                budget: new.budget_tokens,
+            });
+        }
+        // A declared wall-clock budget of zero or less is not a bound either: it would be read as
+        // "no time", which is a limit no run can honour rather than a limit it respects.
+        if new.budget_seconds.is_some_and(|seconds| seconds <= 0) {
+            return Err(Error::ScanSeconds {
+                seconds: new.budget_seconds.unwrap_or_default(),
+            });
+        }
+        if !(1..=8).contains(&new.concurrency) {
+            return Err(Error::ScanConcurrency {
+                concurrency: new.concurrency,
+            });
+        }
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM scans
+                  WHERE repository_id = ?1 AND commit_sha = ?2 AND lens = ?3
+                    AND ifnull(scope, '') = ifnull(?4, '') AND mode = ?5
+                    AND ifnull(baseline_scan_id, '') = ifnull(?6, '')",
+                params![
+                    repository_id,
+                    new.commit,
+                    new.lens,
+                    new.scope,
+                    new.mode,
+                    new.baseline_scan_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            let scan = select_scan(&transaction, repository_id, &id)?
+                .ok_or(Error::ScanNotFound { id: id.clone() })?;
+            transaction.commit()?;
+            return Ok((scan, true));
+        }
+        let id = mint_uuid(&transaction)?;
+        transaction.execute(
+            "INSERT INTO scans
+                (id, repository_id, reference, commit_sha, tree_sha, lens, lens_version,
+                 rules_version, catalog_version, scope, mode, baseline_scan_id, budget_tokens,
+                 budget_seconds, concurrency, state, stop_reason, inventory_provenance,
+                 inventory_unknowns, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18, ?19, datetime('now'), datetime('now'))",
+            params![
+                id,
+                repository_id,
+                new.reference,
+                new.commit,
+                new.tree,
+                new.lens,
+                new.lens_version,
+                new.rules_version,
+                new.catalog_version,
+                new.scope,
+                new.mode,
+                new.baseline_scan_id,
+                new.budget_tokens,
+                new.budget_seconds,
+                new.concurrency,
+                if new.stop_reason.is_some() {
+                    "stopped"
+                } else {
+                    "running"
+                },
+                new.stop_reason,
+                new.inventory_provenance,
+                new.inventory_unknowns
+            ],
+        )?;
+        for (partition, kind) in &new.tasks {
+            transaction.execute(
+                "INSERT INTO scan_tasks (id, scan_id, partition, kind, state)
+                 VALUES (?1, ?2, ?3, ?4, 'planned')",
+                params![mint_uuid(&transaction)?, id, partition, kind],
+            )?;
+        }
+        for unit in &new.units {
+            let Some(record) = catalog::get(&unit.check) else {
+                return Err(Error::ScanUnknownCheck {
+                    check: unit.check.clone(),
+                });
+            };
+            // A planned unit carries the scan's own commit from the start, so every unit row of
+            // one scan is about one tree whether or not it has been judged yet.
+            transaction.execute(
+                "INSERT INTO scan_units
+                    (scan_id, path, name, check_id, check_version, evidence_fingerprint,
+                     lens_version, outcome, reason, missing, judged_commit, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8, datetime('now'))",
+                params![
+                    id,
+                    unit.path,
+                    unit.name,
+                    unit.check,
+                    record.version(),
+                    unit.evidence,
+                    new.lens_version,
+                    new.commit
+                ],
+            )?;
+        }
+        let scan = select_scan(&transaction, repository_id, &id)?
+            .ok_or(Error::ScanNotFound { id: id.clone() })?;
+        transaction.commit()?;
+        Ok((scan, false))
+    }
+
+    /// One scan, when this repository holds it.
+    pub fn scan(&self, id: &str) -> Result<Option<Scan>, Error> {
+        select_scan(&self.connection, self.repository.id, id)
+    }
+
+    /// One scan with its tasks and units, when this repository holds it.
+    pub fn scan_view(&self, id: &str) -> Result<Option<ScanView>, Error> {
+        let Some(scan) = self.scan(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(ScanView {
+            tasks: select_scan_tasks(&self.connection, id)?,
+            units: select_scan_units(&self.connection, id)?,
+            scan,
+        }))
+    }
+
+    /// Record the outcome of one planned unit, which is the fleet's persist step.
+    ///
+    /// The unit must be one the plan created: `scan_unit` is an update of that row, never an
+    /// insert, so a worker cannot invent a `(path, check)` the plan did not select. The judged
+    /// commit is the scan's own commit and is not a parameter — the writer-enforced half of the
+    /// revision binding the schema cannot express.
+    pub fn record_scan_unit(
+        &mut self,
+        scan_id: &str,
+        unit: &NewScanUnit,
+    ) -> Result<ScanUnit, Error> {
+        let Some(scan) = self.scan(scan_id)? else {
+            return Err(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            });
+        };
+        let Some(record) = catalog::get(&unit.check) else {
+            return Err(Error::ScanUnknownCheck {
+                check: unit.check.clone(),
+            });
+        };
+        if unit.outcome.as_deref() == Some("not_applicable")
+            && unit
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .is_none()
+        {
+            return Err(Error::ScanReasonRequired {
+                check: unit.check.clone(),
+                outcome: "not_applicable".to_owned(),
+            });
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let planned: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM scan_units
+                  WHERE scan_id = ?1 AND path = ?2 AND ifnull(name, '') = ifnull(?3, '')
+                    AND check_id = ?4 AND evidence_fingerprint = ?5",
+                params![scan_id, unit.path, unit.name, unit.check, unit.evidence],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(unit_id) = planned else {
+            return Err(Error::ScanUnitNotPlanned {
+                path: unit.path.clone(),
+                check: unit.check.clone(),
+            });
+        };
+        transaction.execute(
+            "UPDATE scan_units
+                SET outcome = ?1, reason = ?2, missing = ?3, check_version = ?4,
+                    judged_commit = ?5, recorded_at = datetime('now')
+              WHERE id = ?6",
+            params![
+                unit.outcome,
+                unit.reason,
+                unit.missing,
+                record.version(),
+                scan.commit,
+                unit_id
+            ],
+        )?;
+        transaction.execute(
+            "DELETE FROM scan_evidence WHERE scan_unit_id = ?1",
+            [unit_id],
+        )?;
+        for (position, evidence) in unit.evidence_ids.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO scan_evidence (scan_unit_id, position, evidence_id)
+                 VALUES (?1, ?2, ?3)",
+                params![unit_id, position as i64, evidence],
+            )?;
+        }
+        let stored = select_scan_units(&transaction, scan_id)?
+            .into_iter()
+            .find(|unit_row| unit_row.id == unit_id)
+            .ok_or(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            })?;
+        transaction.commit()?;
+        Ok(stored)
+    }
+
+    /// Advance one plan task, as the fleet reports it, and record its reported token use.
+    ///
+    /// A task reaching `finished` says a worker submitted something; it says nothing about
+    /// whether a unit was judged, which is why completion is derived from units and never from
+    /// tasks. Reported usage is the worker's own claim: it is stored as given and the budget is
+    /// compared with it, so exhaustion is `reported usage >= declared budget` with planned work
+    /// remaining — never a measurement this store took.
+    pub fn scan_task(
+        &mut self,
+        scan_id: &str,
+        task_id: &str,
+        state: &str,
+        reason: Option<&str>,
+        tokens: Option<i64>,
+    ) -> Result<ScanView, Error> {
+        if !["claimed", "finished", "failed", "stopped"].contains(&state) {
+            return Err(Error::ScanTaskState {
+                task: task_id.to_owned(),
+                state: state.to_owned(),
+            });
+        }
+        let Some(scan) = self.scan(scan_id)? else {
+            return Err(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            });
+        };
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT id, state FROM scan_tasks WHERE scan_id = ?1 AND id = ?2",
+                params![scan_id, task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((_, current)) = stored else {
+            return Err(Error::ScanTaskNotFound {
+                task: task_id.to_owned(),
+            });
+        };
+        if ["finished", "failed", "stopped"].contains(&current.as_str()) {
+            return Err(Error::ScanTaskState {
+                task: task_id.to_owned(),
+                state: format!("{current} (terminal)"),
+            });
+        }
+        transaction.execute(
+            "UPDATE scan_tasks
+                SET state = ?1, failure_reason = ?2,
+                    tokens_used = coalesce(?3, tokens_used),
+                    attempts = attempts + CASE WHEN ?1 = 'claimed' THEN 1 ELSE 0 END,
+                    started_at = coalesce(started_at, CASE WHEN ?1 = 'claimed'
+                        THEN datetime('now') ELSE NULL END),
+                    finished_at = CASE WHEN ?1 IN ('finished', 'failed', 'stopped')
+                        THEN datetime('now') ELSE finished_at END
+              WHERE id = ?4",
+            params![state, reason, tokens, task_id],
+        )?;
+        // Exhaustion is declared usage against the declared budget, with work still planned.
+        let used: i64 = transaction.query_row(
+            "SELECT coalesce(sum(tokens_used), 0) FROM scan_tasks WHERE scan_id = ?1",
+            [scan_id],
+            |row| row.get(0),
+        )?;
+        let remaining: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM scan_tasks WHERE scan_id = ?1 AND state IN ('planned', 'claimed')",
+            [scan_id],
+            |row| row.get(0),
+        )?;
+        let (next_state, stop_reason): (String, Option<String>) =
+            if used >= scan.budget_tokens && remaining > 0 {
+                (
+                    "exhausted".to_owned(),
+                    Some(format!(
+                        "reported usage of {used} tokens reached the declared budget of {} with \
+                         {remaining} planned task(s) remaining",
+                        scan.budget_tokens
+                    )),
+                )
+            } else if scan.state == "exhausted" || scan.state == "stopped" {
+                (scan.state.clone(), scan.stop_reason.clone())
+            } else {
+                ("running".to_owned(), None)
+            };
+        transaction.execute(
+            "UPDATE scans SET state = ?1, stop_reason = ?2, updated_at = datetime('now')
+              WHERE repository_id = ?3 AND id = ?4",
+            params![next_state, stop_reason, self.repository.id, scan_id],
+        )?;
+        transaction.commit()?;
+        self.scan_view(scan_id)?.ok_or_else(|| Error::ScanNotFound {
+            id: scan_id.to_owned(),
+        })
+    }
+
+    /// Stop a scan from scheduling more work, keeping what it already recorded.
+    pub fn cancel_scan(&mut self, id: &str, reason: &str) -> Result<Scan, Error> {
+        let Some(scan) = self.scan(id)? else {
+            return Err(Error::ScanNotFound { id: id.to_owned() });
+        };
+        if ["cancelled", "exhausted"].contains(&scan.state.as_str()) {
+            return Ok(scan);
+        }
+        self.connection.execute(
+            "UPDATE scans SET state = 'cancelled', stop_reason = ?1, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![reason, self.repository.id, id],
+        )?;
+        self.scan(id)?
+            .ok_or(Error::ScanNotFound { id: id.to_owned() })
+    }
+
+    /// Widen a scan's budget, never shrink it and never change its pin.
+    ///
+    /// Resuming keeps the pinned tree, which is what makes a partial scan resumable on it: a new
+    /// tree is a new scan (S17), so a budget is the only thing a resume may move.
+    pub fn widen_scan_budget(
+        &mut self,
+        id: &str,
+        tokens: Option<i64>,
+        seconds: Option<i64>,
+    ) -> Result<Scan, Error> {
+        let Some(scan) = self.scan(id)? else {
+            return Err(Error::ScanNotFound { id: id.to_owned() });
+        };
+        if let Some(tokens) = tokens
+            && tokens <= scan.budget_tokens
+        {
+            return Err(Error::ScanBudgetNotWidened {
+                declared: scan.budget_tokens,
+                offered: tokens,
+            });
+        }
+        if let Some(seconds) = seconds
+            && scan
+                .budget_seconds
+                .is_some_and(|current| seconds <= current)
+        {
+            return Err(Error::ScanBudgetNotWidened {
+                declared: scan.budget_seconds.unwrap_or_default(),
+                offered: seconds,
+            });
+        }
+        self.connection.execute(
+            "UPDATE scans
+                SET budget_tokens = coalesce(?1, budget_tokens),
+                    budget_seconds = coalesce(?2, budget_seconds),
+                    state = CASE WHEN state = 'exhausted' THEN 'running' ELSE state END,
+                    stop_reason = CASE WHEN state = 'exhausted' THEN NULL ELSE stop_reason END,
+                    updated_at = datetime('now')
+              WHERE repository_id = ?3 AND id = ?4",
+            params![tokens, seconds, self.repository.id, id],
+        )?;
+        self.scan(id)?
+            .ok_or(Error::ScanNotFound { id: id.to_owned() })
+    }
+
+    /// Offer one scan's units to a candidate, recording the decision either way.
+    ///
+    /// The only way scan evidence enters a candidate overlay: the candidate's pinned head must be
+    /// the scan's commit, so a scan of another tree cannot be presented as evidence about this
+    /// candidate. A refusal is recorded with both commits named and admits nothing; it writes no
+    /// coverage row, because nothing in the native coverage was validated by this attempt.
+    pub fn promote_scan(
+        &mut self,
+        scan_id: &str,
+        candidate_id: &str,
+    ) -> Result<ScanPromotion, Error> {
+        let Some(scan) = self.scan(scan_id)? else {
+            return Err(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            });
+        };
+        let candidate = self
+            .candidate(candidate_id)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate_id.to_owned(),
+            })?;
+        let head = self.pinned_head(&candidate)?;
+        let judged = self
+            .scan_view(scan_id)?
+            .map(|view| {
+                view.units
+                    .iter()
+                    .filter(|unit| unit.outcome.is_some())
+                    .count()
+            })
+            .unwrap_or(0);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (outcome, reason) = if head != scan.commit {
+            (
+                "refused",
+                Some(format!(
+                    "the candidate's pinned head is {head}, not the scan's commit {}: evidence \
+                     about another tree is not evidence about this candidate, and nothing was \
+                     admitted",
+                    scan.commit
+                )),
+            )
+        } else if judged == 0 {
+            (
+                "refused",
+                Some("the scan judged no unit, so there is no scan evidence to admit".to_owned()),
+            )
+        } else {
+            ("promoted", None)
+        };
+        transaction.execute(
+            "INSERT INTO scan_promotions
+                (scan_id, candidate_id, generation, validated_commit, outcome, reason, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
+             ON CONFLICT (scan_id, candidate_id, generation) DO UPDATE
+                SET validated_commit = excluded.validated_commit,
+                    outcome = excluded.outcome, reason = excluded.reason,
+                    recorded_at = excluded.recorded_at",
+            params![
+                scan_id,
+                candidate_id,
+                candidate.generation,
+                head,
+                outcome,
+                reason
+            ],
+        )?;
+        let record: (String, Option<String>, String) = transaction.query_row(
+            "SELECT validated_commit, reason, recorded_at FROM scan_promotions
+              WHERE scan_id = ?1 AND candidate_id = ?2 AND generation = ?3",
+            params![scan_id, candidate_id, candidate.generation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        transaction.commit()?;
+        Ok(ScanPromotion {
+            scan_id: scan_id.to_owned(),
+            candidate_id: candidate_id.to_owned(),
+            generation: candidate.generation,
+            validated_commit: record.0,
+            outcome: outcome.to_owned(),
+            reason: record.1,
+            recorded_at: record.2,
+            units: if outcome == "promoted" { judged } else { 0 },
+        })
+    }
+
+    /// The scan units a candidate overlay may project: those a promotion admitted.
+    pub fn promoted_scan_units(&self, candidate_id: &str) -> Result<Vec<PromotedScanUnit>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT promotions.scan_id, units.path, units.name, units.check_id,
+                    units.check_version, units.evidence_fingerprint, units.outcome, units.reason,
+                    units.missing, units.judged_commit, units.id
+               FROM scan_promotions AS promotions
+               JOIN scan_units AS units ON units.scan_id = promotions.scan_id
+              WHERE promotions.candidate_id = ?1 AND promotions.outcome = 'promoted'
+                AND units.outcome IS NOT NULL
+              ORDER BY units.path, units.check_id, ifnull(units.name, '')",
+        )?;
+        let mut units = statement
+            .query_map([candidate_id], |row| {
+                Ok((
+                    PromotedScanUnit {
+                        scan: row.get(0)?,
+                        path: row.get(1)?,
+                        name: row.get(2)?,
+                        check: row.get(3)?,
+                        check_version: row.get(4)?,
+                        evidence: row.get(5)?,
+                        outcome: row.get(6)?,
+                        reason: row.get(7)?,
+                        missing: row.get(8)?,
+                        evidence_ids: Vec::new(),
+                        judged_commit: row.get(9)?,
+                    },
+                    row.get::<_, i64>(10)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The ids a judgement rested on travel with it, so a row in the overlay is the whole of
+        // what the scan said about this unit rather than a summary with the basis dropped.
+        let mut evidence = self.connection.prepare(
+            "SELECT evidence_id FROM scan_evidence WHERE scan_unit_id = ?1 ORDER BY position",
+        )?;
+        for (unit, id) in &mut units {
+            unit.evidence_ids = evidence
+                .query_map([*id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        Ok(units.into_iter().map(|(unit, _)| unit).collect())
+    }
+
+    /// The paths a delta scan of `scan_id` must re-read: units it left unjudged, and units whose
+    /// check version has moved since.
+    pub fn scan_paths_to_rejudge(&self, scan_id: &str) -> Result<Vec<String>, Error> {
+        let mut paths = Vec::new();
+        for unit in select_scan_units(&self.connection, scan_id)? {
+            let installed = catalog::get(&unit.check).map(|record| record.version().to_string());
+            let stale = installed.as_deref() != Some(unit.check_version.as_str());
+            if unit.outcome.is_none() || stale {
+                paths.push(unit.path);
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+/// One scan selected by its identifier, when this repository holds it.
+fn select_scan(
+    connection: &Connection,
+    repository_id: i64,
+    id: &str,
+) -> Result<Option<Scan>, Error> {
+    let row = connection
+        .query_row(
+            "SELECT id, reference, commit_sha, tree_sha, lens, lens_version, rules_version,
+                    catalog_version, scope, mode, baseline_scan_id, budget_tokens,
+                    budget_seconds, concurrency, state, stop_reason, inventory_provenance,
+                    inventory_unknowns, created_at, updated_at,
+                    CAST(strftime('%s', updated_at) - strftime('%s', created_at) AS INTEGER)
+               FROM scans WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, id],
+            |row| {
+                Ok(Scan {
+                    id: row.get(0)?,
+                    reference: row.get(1)?,
+                    commit: row.get(2)?,
+                    tree: row.get(3)?,
+                    lens: row.get(4)?,
+                    lens_version: row.get(5)?,
+                    rules_version: row.get(6)?,
+                    catalog_version: row.get(7)?,
+                    scope: row.get(8)?,
+                    mode: row.get(9)?,
+                    baseline_scan_id: row.get(10)?,
+                    budget_tokens: row.get(11)?,
+                    budget_seconds: row.get(12)?,
+                    concurrency: row.get(13)?,
+                    state: row.get(14)?,
+                    stop_reason: row.get(15)?,
+                    inventory_provenance: row.get(16)?,
+                    inventory_unknowns: row.get(17)?,
+                    created_at: row.get(18)?,
+                    updated_at: row.get(19)?,
+                    elapsed_seconds: row.get(20)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn select_scan_tasks(connection: &Connection, scan_id: &str) -> Result<Vec<ScanTask>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id, partition, kind, state, attempts, failure_reason, tokens_used, started_at,
+                finished_at
+           FROM scan_tasks WHERE scan_id = ?1 ORDER BY partition, kind",
+    )?;
+    let rows = statement.query_map([scan_id], |row| {
+        Ok(ScanTask {
+            id: row.get(0)?,
+            partition: row.get(1)?,
+            kind: row.get(2)?,
+            state: row.get(3)?,
+            attempts: row.get(4)?,
+            failure_reason: row.get(5)?,
+            tokens_used: row.get(6)?,
+            started_at: row.get(7)?,
+            finished_at: row.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_scan_units(connection: &Connection, scan_id: &str) -> Result<Vec<ScanUnit>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id, path, name, check_id, check_version, evidence_fingerprint, lens_version,
+                outcome, reason, missing, judged_commit
+           FROM scan_units WHERE scan_id = ?1
+          ORDER BY path, check_id, ifnull(name, '')",
+    )?;
+    let rows = statement.query_map([scan_id], |row| {
+        Ok(ScanUnit {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            name: row.get(2)?,
+            check: row.get(3)?,
+            check_version: row.get(4)?,
+            evidence: row.get(5)?,
+            lens_version: row.get(6)?,
+            outcome: row.get(7)?,
+            reason: row.get(8)?,
+            missing: row.get(9)?,
+            judged_commit: row.get(10)?,
+            evidence_ids: Vec::new(),
+        })
+    })?;
+    let mut units = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for unit in &mut units {
+        let mut statement = connection.prepare(
+            "SELECT evidence_id FROM scan_evidence WHERE scan_unit_id = ?1 ORDER BY position",
+        )?;
+        let rows = statement.query_map([unit.id], |row| row.get::<_, String>(0))?;
+        unit.evidence_ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    }
+    Ok(units)
 }
 
 /// The annotation store's read and write side: one validated `rg_map_submit` submission in,

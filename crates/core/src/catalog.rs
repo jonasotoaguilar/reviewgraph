@@ -803,6 +803,11 @@ impl CheckRecord {
     ///
     /// Text keeps a leading zero of the digest visible, so two versions are never
     /// equal by accident of formatting.
+    /// The lens this check belongs to, from FR-05's table.
+    pub fn lens(&self) -> &'static str {
+        self.lens
+    }
+
     pub fn version(&self) -> String {
         format!("{:016x}", self.digest())
     }

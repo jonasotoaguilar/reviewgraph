@@ -326,6 +326,67 @@ pub enum Error {
         /// The status exactly as supplied by the caller.
         status: String,
     },
+    /// A scan identifier this repository does not hold.
+    ScanNotFound {
+        /// The identifier exactly as supplied.
+        id: String,
+    },
+    /// A task a scan's plan does not hold.
+    ScanTaskNotFound {
+        /// The task identifier exactly as supplied.
+        task: String,
+    },
+    /// A task state transition the ledger does not allow.
+    ScanTaskState {
+        /// The task the transition was for.
+        task: String,
+        /// The state that was refused.
+        state: String,
+    },
+    /// A scan budget that is not a usable bound.
+    ScanBudget {
+        /// The budget exactly as supplied.
+        budget: i64,
+    },
+    /// A wall-clock budget that is not a usable bound.
+    ScanSeconds {
+        /// The budget exactly as supplied.
+        seconds: i64,
+    },
+    /// A concurrency bound outside the range the ledger allows.
+    ScanConcurrency {
+        /// The concurrency exactly as supplied.
+        concurrency: i64,
+    },
+    /// A resume that would narrow a budget instead of widening it.
+    ScanBudgetNotWidened {
+        /// The budget the scan already declares.
+        declared: i64,
+        /// The budget the resume offered.
+        offered: i64,
+    },
+    /// A unit judgement naming a check the catalog does not define.
+    ScanUnknownCheck {
+        /// The check exactly as supplied.
+        check: String,
+    },
+    /// A `not_applicable` judgement without the rationale S10 requires.
+    ScanReasonRequired {
+        /// The check the judgement was for.
+        check: String,
+        /// The outcome that requires a reason.
+        outcome: String,
+    },
+    /// A unit judgement for a `(path, check)` the plan never selected.
+    ///
+    /// The judgement is refused rather than inserted: a worker cannot widen a scan's plan by
+    /// reporting a unit the plan did not contain.
+    ScanUnitNotPlanned {
+        /// The unit's path.
+        path: String,
+        /// The check the judgement was for.
+        check: String,
+    },
     /// A mapper annotation names a revision this store has not indexed.
     ///
     /// The commit itself is real: the store simply holds no structural graph for it, so an
@@ -581,6 +642,47 @@ impl fmt::Display for Error {
                 formatter,
                 "status `{status}` is not a native analysis status for module `{module}`: {}",
                 reviewgraph_core::native::status_names().join(", ")
+            ),
+            Self::ScanNotFound { id } => write!(formatter, "no scan `{id}` in this repository"),
+            Self::ScanTaskNotFound { task } => {
+                write!(formatter, "no task `{task}` in this scan's plan")
+            }
+            Self::ScanTaskState { task, state } => write!(
+                formatter,
+                "task `{task}` cannot move to `{state}`: a terminal task stays terminal"
+            ),
+            Self::ScanBudget { budget } => write!(
+                formatter,
+                "a token budget of {budget} is not a usable bound: an explicit budget above \
+                 zero is required, because a scan without one has no stated limit"
+            ),
+            Self::ScanSeconds { seconds } => write!(
+                formatter,
+                "a wall-clock budget of {seconds} seconds is not a usable bound: a declared \
+                 budget must be above zero"
+            ),
+            Self::ScanConcurrency { concurrency } => write!(
+                formatter,
+                "a concurrency of {concurrency} is outside the range a scan allows (1 to 8)"
+            ),
+            Self::ScanBudgetNotWidened { declared, offered } => write!(
+                formatter,
+                "a resume may widen a budget and never narrow it: the scan declares {declared} \
+                 and the resume offered {offered}"
+            ),
+            Self::ScanUnknownCheck { check } => write!(
+                formatter,
+                "`{check}` is not a catalog check, so a scan unit cannot be judged against it"
+            ),
+            Self::ScanReasonRequired { check, outcome } => write!(
+                formatter,
+                "an `{outcome}` judgement of `{check}` requires a reason: excluded scope without \
+                 a rationale is not a judgement"
+            ),
+            Self::ScanUnitNotPlanned { path, check } => write!(
+                formatter,
+                "the plan selected no unit for `{path}` with check `{check}`, so this judgement \
+                 names a unit the scan did not plan"
             ),
             Self::AnnotationRevisionNotIndexed { commit } => write!(
                 formatter,

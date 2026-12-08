@@ -2491,7 +2491,7 @@ fn a_schema_eleven_store_migrates_with_every_row_intact() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
     assert_eq!(
         legacy_rows(&connection),
         previous,
@@ -2578,6 +2578,13 @@ fn rewind_to_schema_eleven(path: &Path) {
              DROP TABLE annotation_checks;
              DROP TABLE annotation_edges;
              DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
              DROP TABLE annotations;
              PRAGMA user_version = 11;",
         )

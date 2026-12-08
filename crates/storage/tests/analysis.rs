@@ -183,8 +183,8 @@ fn a_fresh_store_reaches_schema_sixteen_and_registers_the_modules_at_their_defau
     assert!(table_exists(&path, "analysis_modules"));
     assert_eq!(
         schema_version(&path),
-        18,
-        "a fresh store is schema eighteen"
+        19,
+        "a fresh store is schema nineteen"
     );
 
     let expected: Vec<(String, i64, i64)> = MODULES
@@ -293,6 +293,13 @@ fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
                  DROP TABLE annotation_checks;
                  DROP TABLE annotation_edges;
                  DROP TABLE annotation_nodes;
+                 DROP INDEX scans_identity;
+                 DROP INDEX scan_units_identity;
+                 DROP TABLE scan_promotions;
+                 DROP TABLE scan_evidence;
+                 DROP TABLE scan_units;
+                 DROP TABLE scan_tasks;
+                 DROP TABLE scans;
                  DROP TABLE annotations;
                  PRAGMA user_version = 15;",
             )
@@ -324,8 +331,8 @@ fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
     );
     assert_eq!(
         schema_version(&path),
-        18,
-        "the ladder reaches eighteen, so the opt-in column arrives with the rest"
+        19,
+        "the ladder reaches nineteen, so the opt-in column arrives with the rest"
     );
     assert_eq!(
         before
@@ -2266,6 +2273,13 @@ fn rewind_to_an_earlier_build_of_sixteen(path: &Path) {
              DROP TABLE annotation_checks;
              DROP TABLE annotation_edges;
              DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
              DROP TABLE annotations;
              PRAGMA user_version = 16;",
         )
@@ -2285,6 +2299,13 @@ fn rewind_to_schema_fifteen(path: &Path) {
              DROP TABLE annotation_checks;
              DROP TABLE annotation_edges;
              DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
              DROP TABLE annotations;
              PRAGMA user_version = 15;",
         )
@@ -2371,7 +2392,7 @@ fn a_store_from_an_earlier_build_of_sixteen_is_refused_at_open_with_the_remedy()
 fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
     let fresh = fixture();
     let database = Database::open(fresh.repo()).expect("a fresh store opens");
-    assert_eq!(schema_version(database.path()), 18);
+    assert_eq!(schema_version(database.path()), 19);
     assert!(
         database
             .coverage_state(&fresh.candidate.id)
@@ -2407,8 +2428,8 @@ fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
     let database = Database::open(fixture.repo()).expect("a schema fifteen store opens");
     assert_eq!(
         schema_version(&path),
-        18,
-        "the store is upgraded in place through eighteen"
+        19,
+        "the store is upgraded in place through nineteen"
     );
     let units = database
         .coverage_state(&fixture.candidate.id)
@@ -6248,6 +6269,13 @@ fn a_schema_sixteen_store_upgrades_to_seventeen_and_records_no_network_opt_in() 
              DROP TABLE annotation_checks;
              DROP TABLE annotation_edges;
              DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
              DROP TABLE annotations;
              PRAGMA user_version = 16;",
         )
@@ -6262,8 +6290,8 @@ fn a_schema_sixteen_store_upgrades_to_seventeen_and_records_no_network_opt_in() 
     let database = Database::open(fixture.repo()).expect("a schema sixteen store opens");
     assert_eq!(
         schema_version(&path),
-        18,
-        "the store is upgraded in place to eighteen"
+        19,
+        "the store is upgraded in place to nineteen"
     );
     let mut expected: Vec<(String, i64)> = MODULES
         .iter()
@@ -6325,6 +6353,13 @@ fn a_schema_sixteen_store_upgrades_to_seventeen_and_records_no_network_opt_in() 
              DROP TABLE annotation_checks;
              DROP TABLE annotation_edges;
              DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
              DROP TABLE annotations;
              PRAGMA user_version = 16;",
         )
@@ -6374,6 +6409,13 @@ fn a_store_claiming_seventeen_without_the_network_column_is_refused_at_open() {
              DROP TABLE annotation_checks;
              DROP TABLE annotation_edges;
              DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
              DROP TABLE annotations;
              PRAGMA user_version = 17;",
         )

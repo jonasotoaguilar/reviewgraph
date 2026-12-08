@@ -217,7 +217,7 @@ fn a_fresh_store_reaches_schema_seventeen_and_stores_the_three_additions() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('findings')")
         .expect("prepare the column query")
@@ -288,6 +288,13 @@ fn a_schema_fourteen_store_upgrades_in_place_and_proposes_its_legacy_findings() 
                  DROP TABLE annotation_checks;
                  DROP TABLE annotation_edges;
                  DROP TABLE annotation_nodes;
+                 DROP INDEX scans_identity;
+                 DROP INDEX scan_units_identity;
+                 DROP TABLE scan_promotions;
+                 DROP TABLE scan_evidence;
+                 DROP TABLE scan_units;
+                 DROP TABLE scan_tasks;
+                 DROP TABLE scans;
                  DROP TABLE annotations;
                  PRAGMA user_version = 14;",
             )

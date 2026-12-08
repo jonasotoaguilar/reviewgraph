@@ -81,7 +81,7 @@ fn the_store_reaches_the_annotation_schema() {
         let database = Database::open(dir.path()).expect("open the store");
         database.path().to_path_buf()
     };
-    assert_eq!(SCHEMA_VERSION, 18);
+    assert_eq!(SCHEMA_VERSION, 19);
     let connection = rusqlite::Connection::open(&path).expect("open the store directly");
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -134,6 +134,13 @@ fn an_upgrade_from_seventeen_keeps_every_row() {
              DROP TABLE annotation_checks;
              DROP TABLE annotation_edges;
              DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
              DROP TABLE annotations;
              PRAGMA user_version = 17;",
         )

@@ -31,9 +31,9 @@ use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
     Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
-    Job, OpenCandidate, PromotionReport, RecordedAnnotation, RecordedEvent, ResultOutcome,
-    RetentionPreview, RouteObservation, RouteRefusal, Staleness, SurfaceProjection, SurfaceRow,
-    Transition, VerificationError, VerificationStatus,
+    Job, NewScan, NewScanUnit, OpenCandidate, PromotionReport, RecordedAnnotation, RecordedEvent,
+    ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, ScanView, Staleness,
+    SurfaceProjection, SurfaceRow, Transition, VerificationError, VerificationStatus,
 };
 use serde::Serialize;
 
@@ -139,6 +139,19 @@ enum Command {
     /// excluded scope, never a pass, and evaluated and clean-current coverage are reported
     /// separately. Nothing here is stored: the map is a projection, not a second database.
     Surface(SurfaceArgs),
+    /// Start, inspect and promote a Deep Scan of one committed tree.
+    ///
+    /// A scan is an explicit run, never automatic: nothing installs, hooks or daemon work starts
+    /// one (S15). It pins one committed tree, the lens and its versions, the scope and an explicit
+    /// budget, and it is independent of every development candidate. Completion is **derived**
+    /// from the units it planned and judged — a scan whose tasks all finished but left units
+    /// unjudged is incomplete, because finishing a task is not judging a unit (S17).
+    ///
+    /// This build launches no worker, so a run records its plan and reports the semantic tasks as
+    /// not attempted (S14); `scan task` and `scan unit` are where a fleet reports its progress and
+    /// its judgements. Scan evidence enters a candidate's overlay only through `scan promote`,
+    /// which refuses a scan whose commit is not the candidate's pinned head.
+    Scan(ScanArgs),
     /// Submit and report the security annotations a mapper proposes about one revision.
     ///
     /// `map submit` reads an `rg_map_submit` document, checks it against the contract, and stores
@@ -1173,6 +1186,330 @@ struct MapGapReport {
     note: String,
 }
 
+#[derive(Debug, Args)]
+struct ScanArgs {
+    #[command(subcommand)]
+    action: ScanAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ScanAction {
+    /// Pin one committed tree, plan its units and record the run.
+    Start(ScanStartArgs),
+    /// Report one scan's pin, plan, progress, budget and completion.
+    Status(ScanStatusArgs),
+    /// Advance one plan task, as a fleet reports it.
+    Task(ScanTaskArgs),
+    /// Record one unit judgement, as a fleet reports it.
+    Unit(ScanUnitArgs),
+    /// Widen one scan's budget; the pin never changes and a budget never narrows.
+    Resume(ScanResumeArgs),
+    /// Stop a scan from scheduling more work, keeping what it recorded.
+    Cancel(ScanCancelArgs),
+    /// Offer a scan's evidence to a candidate's overlay.
+    Promote(ScanPromoteArgs),
+}
+
+#[derive(Debug, Args)]
+struct ScanStartArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Reference the scan pins; defaults to `reviewgraph.scan.base`.
+    ///
+    /// There is deliberately no `HEAD` fallback: "scan this repository" must never silently mean
+    /// "scan whatever is checked out". When the key is unset and no ref is given, the command is
+    /// refused and names both.
+    #[arg(long = "ref", value_name = "REV")]
+    reference: Option<String>,
+
+    /// Lens the scan reads under; security is the default.
+    #[arg(long, value_name = "ID", default_value = reviewgraph_core::scan::DEFAULT_LENS)]
+    lens: String,
+
+    /// Repository-relative path the scan is limited to.
+    #[arg(long, value_name = "PATH")]
+    scope: Option<String>,
+
+    /// `full` plans every in-scope unit; `delta` plans what changed since a baseline.
+    #[arg(long, value_name = "MODE", default_value = "full")]
+    mode: String,
+
+    /// The baseline a delta scan measures against; required for `--mode delta`.
+    #[arg(long, value_name = "ID")]
+    baseline: Option<String>,
+
+    /// The explicit token budget the scan declares.
+    ///
+    /// Nothing in this build measures tokens, so the budget is a declared limit and a worker's
+    /// reported usage is compared with it; the cost itself is reported as unmeasured, never zero.
+    #[arg(long = "max-tokens", value_name = "N")]
+    max_tokens: i64,
+
+    /// The wall-clock budget the scan declares.
+    #[arg(long = "max-seconds", value_name = "N")]
+    max_seconds: Option<i64>,
+
+    /// How many workers the run may use.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = reviewgraph_core::scan::DEFAULT_CONCURRENCY
+    )]
+    concurrency: usize,
+}
+
+#[derive(Debug, Args)]
+struct ScanStatusArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Scan to report.
+    #[arg(value_name = "ID")]
+    scan: String,
+}
+
+#[derive(Debug, Args)]
+struct ScanTaskArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Scan whose task is being advanced.
+    #[arg(long, value_name = "ID")]
+    scan: String,
+
+    /// The task identifier from the scan's plan.
+    #[arg(long, value_name = "ID")]
+    task: String,
+
+    /// The state the task reached.
+    #[arg(long, value_name = "STATE")]
+    state: String,
+
+    /// Why the task failed or stopped.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+
+    /// The tokens the worker reports using for this task.
+    #[arg(long, value_name = "N")]
+    tokens: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+struct ScanUnitArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Scan whose unit is being judged.
+    #[arg(long, value_name = "ID")]
+    scan: String,
+
+    /// The unit's repository-relative path.
+    #[arg(long, value_name = "PATH")]
+    path: String,
+
+    /// The unit's symbol name, when its line declares one.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
+    /// The catalog check the unit is judged against.
+    #[arg(long, value_name = "CHECK")]
+    check: String,
+
+    /// The planned row's evidence fingerprint.
+    ///
+    /// A surface unit is one shape at one place, so two shapes of one path can carry the same
+    /// check. The fingerprint is what tells those planned rows apart, and it is the plan's, never
+    /// the worker's: omitting it is only possible when the plan holds one row for the triple.
+    #[arg(long = "fingerprint", value_name = "FINGERPRINT")]
+    fingerprint: Option<String>,
+
+    /// `passed`, `failed`, `not_applicable` or `inconclusive`.
+    #[arg(long, value_name = "OUTCOME")]
+    outcome: String,
+
+    /// Why, required for `not_applicable`.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+
+    /// What an `inconclusive` judgement is missing.
+    #[arg(long, value_name = "TEXT")]
+    missing: Option<String>,
+
+    /// An evidence id the judgement rests on; repeatable.
+    #[arg(long = "evidence", value_name = "ID")]
+    evidence: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ScanResumeArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Scan to resume.
+    #[arg(value_name = "ID")]
+    scan: String,
+
+    /// The widened token budget; it may not be smaller than the declared one.
+    #[arg(long = "max-tokens", value_name = "N")]
+    max_tokens: Option<i64>,
+
+    /// The widened wall-clock budget.
+    #[arg(long = "max-seconds", value_name = "N")]
+    max_seconds: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+struct ScanCancelArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Scan to cancel.
+    #[arg(value_name = "ID")]
+    scan: String,
+
+    /// Why the scan was cancelled.
+    #[arg(long, value_name = "TEXT")]
+    reason: String,
+}
+
+#[derive(Debug, Args)]
+struct ScanPromoteArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Scan whose evidence is offered.
+    #[arg(long, value_name = "ID")]
+    scan: String,
+
+    /// Candidate whose overlay would receive it.
+    #[arg(long, value_name = "ID")]
+    candidate: String,
+}
+
+/// What a scan reports: its pin, its plan, its progress, its budget and whether it is complete.
+#[derive(Debug, Serialize)]
+struct ScanReport {
+    repository: String,
+    database: String,
+    scan: String,
+    /// True when an identical request already created this scan, so nothing was written.
+    duplicate: bool,
+    reference: String,
+    commit: String,
+    tree: String,
+    lens: String,
+    lens_version: String,
+    rules_version: String,
+    catalog_version: i64,
+    scope: Option<String>,
+    mode: String,
+    /// `baseline` for a full scan, `delta` for one measured against another scan.
+    origin: &'static str,
+    baseline: Option<String>,
+    budget: ScanBudgetReport,
+    state: String,
+    stop_reason: Option<String>,
+    /// Always `not_attempted` in this build, with the reason stated: no worker is launched.
+    semantic_tasks: &'static str,
+    semantic_reason: String,
+    plan: ScanPlanReport,
+    tasks: ScanTasksReport,
+    units: ScanUnitsReport,
+    /// Derived from the units and the plan, never from the tasks alone.
+    complete: bool,
+    /// Why the scan is not complete, in the words of the rule it breaks; absent when it is.
+    incomplete_reason: Option<String>,
+    /// Scan findings are not attempted in this build: no hunter runs, and a finding needs a
+    /// candidate. An empty list would read as "none found".
+    findings: &'static str,
+    /// `unmeasured`: nothing in this build measures tokens or money.
+    cost: &'static str,
+    elapsed_seconds: i64,
+    checkpoint: ScanCheckpointReport,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanBudgetReport {
+    tokens: i64,
+    seconds: Option<i64>,
+    concurrency: i64,
+    /// The tokens workers reported using; absent until one reports.
+    reported_tokens: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanPlanReport {
+    units: usize,
+    tasks: usize,
+    subsystems: Vec<String>,
+    paths: Vec<String>,
+    /// How much of the repository the inventory read, in FR-24's words.
+    inventory_provenance: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanTasksReport {
+    planned: usize,
+    claimed: usize,
+    finished: usize,
+    failed: usize,
+    stopped: usize,
+    /// Every task of the plan, so a caller can name the one it advances.
+    items: Vec<ScanTaskItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanTaskItem {
+    id: String,
+    partition: String,
+    kind: String,
+    state: String,
+    reason: Option<String>,
+    tokens: Option<i64>,
+    attempts: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanUnitsReport {
+    planned: usize,
+    judged: usize,
+    /// Planned units with no judgement: what "incomplete" counts, whatever the tasks say.
+    incomplete: usize,
+    passed: usize,
+    failed: usize,
+    not_applicable: usize,
+    inconclusive: usize,
+    /// Every planned unit, so a fleet can name the row it judged and a reader can see which rows
+    /// are still unjudged.
+    items: Vec<ScanUnitItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanUnitItem {
+    path: String,
+    name: Option<String>,
+    check: String,
+    /// The inventory's evidence fingerprint: the plan's own identity for the row.
+    evidence: String,
+    outcome: Option<String>,
+    reason: Option<String>,
+    missing: Option<String>,
+    evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanCheckpointReport {
+    /// Tasks a resume would start, by partition.
+    not_started: Vec<String>,
+    /// Tasks a worker holds now, by partition.
+    in_flight: Vec<String>,
+    /// Unjudged units, by path.
+    unjudged_paths: Vec<String>,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -1602,6 +1939,71 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
             }
             Ok(())
         }
+        Command::Scan(args) => match &args.action {
+            ScanAction::Start(args) => {
+                let report = scan_start(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_human(&report);
+                }
+                Ok(())
+            }
+            ScanAction::Status(args) => {
+                let report = scan_status(&args.target, &args.scan)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_human(&report);
+                }
+                Ok(())
+            }
+            ScanAction::Task(args) => {
+                let report = scan_task(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_human(&report);
+                }
+                Ok(())
+            }
+            ScanAction::Unit(args) => {
+                let report = scan_unit(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_human(&report);
+                }
+                Ok(())
+            }
+            ScanAction::Resume(args) => {
+                let report = scan_resume(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_human(&report);
+                }
+                Ok(())
+            }
+            ScanAction::Cancel(args) => {
+                let report = scan_cancel(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_human(&report);
+                }
+                Ok(())
+            }
+            ScanAction::Promote(args) => {
+                let report = scan_promote(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_scan_promote_human(&report);
+                }
+                Ok(())
+            }
+        },
         Command::Map(args) => match &args.action {
             MapAction::Submit(args) => {
                 let report = map_submit(args)?;
@@ -5881,6 +6283,8 @@ struct SurfaceRowReport {
     recorded_commit: Option<String>,
     /// Why the stored judgement does not cover this unit, absent when it does.
     note: Option<String>,
+    /// `native` for a row the candidate's coverage supplies, `scan` for one a promotion admitted.
+    provenance: &'static str,
 }
 
 #[derive(Serialize)]
@@ -6037,6 +6441,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                              inventory and nothing was assessed"
                                 .to_owned(),
                         ),
+                        provenance: reviewgraph_storage::PROVENANCE_NATIVE,
                     },
                 };
                 let label = row.label();
@@ -6055,6 +6460,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     surface::RowLabel::NotApplicable => counts.excluded_checks += 1,
                 }
                 rows.push(SurfaceRowReport {
+                    provenance: row.provenance,
                     check: row.check,
                     lens_version: row.lens_version,
                     evidence: unit.evidence.clone(),
@@ -6507,6 +6913,689 @@ impl From<&Finding> for SurfaceFindingReport {
 
 /// Classify an inventory refusal: a reference that does not resolve is a caller mistake, and
 /// a Git failure is this build's runtime failure.
+/// The statement every scan report carries about its semantic half.
+const SCAN_SEMANTIC_NOT_ATTEMPTED: &str = "no worker is launched by this build, so no semantic \
+task has run: the plan is recorded, `scan task` and `scan unit` are where a fleet reports progress \
+and judgements, and nothing here claims the scan attempted them (S14, S15)";
+
+/// Pin one committed tree, plan it, and record the run.
+///
+/// The ref falls back to `reviewgraph.scan.base` and to nothing else: a scan that defaulted to
+/// `HEAD` would make "scan this repository" mean "scan whatever is checked out", which is exactly
+/// what the pin exists to prevent. A delta scan names the baseline it measures against, and its
+/// plan is built from what changed since that baseline plus what the baseline left unjudged or
+/// whose check definition moved.
+fn scan_start(args: &ScanStartArgs) -> Result<ScanReport, Failure> {
+    let lens = reviewgraph_core::scan::validate_lens(&args.lens).map_err(scan_core_failure)?;
+    let concurrency = reviewgraph_core::scan::validate_concurrency(args.concurrency)
+        .map_err(scan_core_failure)?;
+    let mode = args.mode.as_str();
+    if !["full", "delta"].contains(&mode) {
+        return Err(Failure::invalid_usage(format!(
+            "`--mode {mode}` is not a scan mode: a scan is `full` or `delta`"
+        )));
+    }
+    if args.max_tokens <= 0 {
+        return Err(Failure::invalid_usage(
+            "a scan declares an explicit token budget above zero with `--max-tokens <N>`"
+                .to_owned(),
+        ));
+    }
+    if let Some(scope) = &args.scope
+        && !reviewgraph_core::reconcile::plain_path(scope)
+    {
+        return Err(Failure::invalid_usage(format!(
+            "`--scope {scope}` is not a plain repository-relative path"
+        )));
+    }
+    let reference = match &args.reference {
+        Some(reference) => reference.clone(),
+        None => reviewgraph_storage::scan_base(&args.target.repo)
+            .map_err(Failure::runtime)?
+            .ok_or_else(|| {
+                Failure::invalid_usage(
+                    "no scan base is configured: set `git config reviewgraph.scan.base <rev>` or \
+                     pass `--ref <REV>`; a scan never falls back to HEAD, because that would make \
+                     it mean whatever is checked out"
+                        .to_owned(),
+                )
+            })?,
+    };
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let baseline =
+        match (mode, &args.baseline) {
+            ("delta", None) => {
+                return Err(Failure::invalid_usage(
+                "a delta scan names the baseline it measures against with `--baseline <SCAN>`; \
+                 a full scan is where a baseline starts"
+                    .to_owned(),
+            ));
+            }
+            ("delta", Some(id)) => Some(database.scan(id).map_err(Failure::runtime)?.ok_or_else(
+                || Failure::invalid_usage(format!("no scan `{id}` in this repository")),
+            )?),
+            (_, Some(_)) => {
+                return Err(Failure::invalid_usage(
+                    "`--baseline` belongs to `--mode delta`: a full scan is its own baseline"
+                        .to_owned(),
+                ));
+            }
+            _ => None,
+        };
+    let commit = reviewgraph_core::resolve_commit(&args.target.repo, &reference)
+        .map_err(scan_core_failure)?;
+    let tree =
+        reviewgraph_core::commit_tree(&args.target.repo, &commit).map_err(scan_core_failure)?;
+    let include = match &baseline {
+        Some(baseline) => Some(delta_paths(
+            &args.target.repo,
+            &database,
+            baseline,
+            &commit,
+        )?),
+        None => None,
+    };
+    let plan = reviewgraph_core::scan::plan(
+        &args.target.repo,
+        &commit,
+        lens,
+        args.scope.as_deref(),
+        include.as_ref(),
+    )
+    .map_err(scan_core_failure)?;
+    let new = NewScan {
+        reference,
+        commit: plan.commit.clone(),
+        tree,
+        lens: lens.to_owned(),
+        lens_version: plan.lens_version.clone(),
+        rules_version: plan.rules_version.clone(),
+        catalog_version: i64::from(plan.catalog_version),
+        scope: args.scope.clone(),
+        mode: mode.to_owned(),
+        baseline_scan_id: baseline.as_ref().map(|baseline| baseline.id.clone()),
+        budget_tokens: args.max_tokens,
+        budget_seconds: args.max_seconds,
+        concurrency: concurrency as i64,
+        // This build launches no worker, so a new run is recorded and unstarted rather than
+        // claiming to be running.
+        stop_reason: Some(SCAN_SEMANTIC_NOT_ATTEMPTED.to_owned()),
+        inventory_provenance: plan.inventory_provenance.to_owned(),
+        inventory_unknowns: plan.unknowns as i64,
+        tasks: plan
+            .tasks
+            .iter()
+            .map(|task| (task.partition.clone(), task.kind.to_owned()))
+            .collect(),
+        units: plan
+            .units
+            .iter()
+            .map(|unit| NewScanUnit {
+                path: unit.path.clone(),
+                name: unit.name.clone(),
+                check: unit.check.to_owned(),
+                evidence: unit.evidence.clone(),
+                ..NewScanUnit::default()
+            })
+            .collect(),
+    };
+    let (scan, duplicate) = database.create_scan(&new).map_err(scan_storage_failure)?;
+    let view = database
+        .scan_view(&scan.id)
+        .map_err(Failure::runtime)?
+        .ok_or_else(|| Failure::runtime(format!("no scan `{}` in this repository", scan.id)))?;
+    Ok(scan_report(&database, &view, duplicate))
+}
+
+/// Every path a delta scan of `baseline`'s commit up to `commit` must plan.
+///
+/// Three sources, and each is a reason a unit is not settled: a path the change touched (both its
+/// head and its previous spelling, because a move changes both), a path an affected symbol sits
+/// on, and a path the baseline itself left unjudged or judged under a check version that has
+/// moved. Paths the pin does not carry are dropped: a deleted file holds no unit to plan.
+fn delta_paths(
+    repo: &Path,
+    database: &Database,
+    baseline: &reviewgraph_storage::Scan,
+    commit: &str,
+) -> Result<BTreeSet<String>, Failure> {
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    let delta = reviewgraph_core::read_commit_delta(repo, &baseline.commit, commit)
+        .map_err(scan_core_failure)?;
+    for file in delta.files() {
+        paths.insert(file.path().to_owned());
+        if let Some(previous) = file.previous_path() {
+            paths.insert(previous.to_owned());
+        }
+    }
+    for symbol in reviewgraph_core::reconcile::affected_symbols(repo, &baseline.commit, commit)
+        .map_err(scan_core_failure)?
+    {
+        if let Some((path, _)) = symbol.split_once('#') {
+            paths.insert(path.to_owned());
+        }
+    }
+    for path in database
+        .scan_paths_to_rejudge(&baseline.id)
+        .map_err(Failure::runtime)?
+    {
+        paths.insert(path);
+    }
+    let mut carried = BTreeSet::new();
+    for path in paths {
+        let present = reviewgraph_core::reconcile::commit_has_path(repo, commit, &path)
+            .map_err(scan_core_failure)?;
+        if present {
+            carried.insert(path);
+        }
+    }
+    Ok(carried)
+}
+
+fn scan_status(target: &JobTargetArgs, id: &str) -> Result<ScanReport, Failure> {
+    worker_run::require_store(&target.repo).map_err(Failure::runtime)?;
+    let database = Database::open(&target.repo).map_err(Failure::runtime)?;
+    let view = database
+        .scan_view(id)
+        .map_err(Failure::runtime)?
+        .ok_or_else(|| Failure::invalid_usage(format!("no scan `{id}` in this repository")))?;
+    Ok(scan_report(&database, &view, false))
+}
+
+fn scan_task(args: &ScanTaskArgs) -> Result<ScanReport, Failure> {
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let view = database
+        .scan_task(
+            &args.scan,
+            &args.task,
+            &args.state,
+            args.reason.as_deref(),
+            args.tokens,
+        )
+        .map_err(scan_storage_failure)?;
+    Ok(scan_report(&database, &view, false))
+}
+
+fn scan_unit(args: &ScanUnitArgs) -> Result<ScanReport, Failure> {
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    if !reviewgraph_core::catalog::Outcome::names().any(|name| name == args.outcome) {
+        return Err(Failure::invalid_usage(format!(
+            "`--outcome {}` is not one of: {}",
+            args.outcome,
+            reviewgraph_core::catalog::Outcome::names()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    // The plan owns the evidence fingerprint, so the fleet names a unit and the engine resolves
+    // which planned row it is: a worker cannot invent a unit the plan did not select.
+    let view = database
+        .scan_view(&args.scan)
+        .map_err(Failure::runtime)?
+        .ok_or_else(|| {
+            Failure::invalid_usage(format!("no scan `{}` in this repository", args.scan))
+        })?;
+    let mut matches: Vec<&reviewgraph_storage::ScanUnit> = view
+        .units
+        .iter()
+        .filter(|unit| {
+            unit.path == args.path
+                && unit.name.as_deref() == args.name.as_deref()
+                && unit.check == args.check
+                && args
+                    .fingerprint
+                    .as_deref()
+                    .is_none_or(|fingerprint| unit.evidence == fingerprint)
+        })
+        .collect();
+    matches.sort_by(|left, right| left.evidence.cmp(&right.evidence));
+    let planned = match matches.as_slice() {
+        [unit] => *unit,
+        [] => {
+            return Err(Failure::invalid_usage(match &args.fingerprint {
+                Some(fingerprint) => format!(
+                    "the scan's plan selected no unit for `{}` with check `{}` and evidence \
+                     `{fingerprint}`",
+                    args.path, args.check
+                ),
+                None => format!(
+                    "the scan's plan selected no unit for `{}` with check `{}`",
+                    args.path, args.check
+                ),
+            }));
+        }
+        several => {
+            return Err(Failure::invalid_usage(format!(
+                "the plan holds {} units for `{}` with check `{}`; pass `--fingerprint` with one \
+                 of them: {}",
+                several.len(),
+                args.path,
+                args.check,
+                several
+                    .iter()
+                    .map(|unit| unit.evidence.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    };
+    let unit = NewScanUnit {
+        path: args.path.clone(),
+        name: args.name.clone(),
+        check: args.check.clone(),
+        evidence: planned.evidence.clone(),
+        outcome: Some(args.outcome.clone()),
+        reason: args.reason.clone(),
+        missing: args.missing.clone(),
+        evidence_ids: args.evidence.clone(),
+    };
+    database
+        .record_scan_unit(&args.scan, &unit)
+        .map_err(scan_storage_failure)?;
+    let view = database
+        .scan_view(&args.scan)
+        .map_err(Failure::runtime)?
+        .ok_or_else(|| {
+            Failure::invalid_usage(format!("no scan `{}` in this repository", args.scan))
+        })?;
+    Ok(scan_report(&database, &view, false))
+}
+
+fn scan_resume(args: &ScanResumeArgs) -> Result<ScanReport, Failure> {
+    if args.max_tokens.is_none() && args.max_seconds.is_none() {
+        return Err(Failure::invalid_usage(
+            "a resume states the budget it widens: pass `--max-tokens <N>` or `--max-seconds <N>`"
+                .to_owned(),
+        ));
+    }
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    database
+        .widen_scan_budget(&args.scan, args.max_tokens, args.max_seconds)
+        .map_err(scan_storage_failure)?;
+    let view = database
+        .scan_view(&args.scan)
+        .map_err(Failure::runtime)?
+        .ok_or_else(|| {
+            Failure::invalid_usage(format!("no scan `{}` in this repository", args.scan))
+        })?;
+    Ok(scan_report(&database, &view, false))
+}
+
+fn scan_cancel(args: &ScanCancelArgs) -> Result<ScanReport, Failure> {
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    database
+        .cancel_scan(&args.scan, &args.reason)
+        .map_err(scan_storage_failure)?;
+    let view = database
+        .scan_view(&args.scan)
+        .map_err(Failure::runtime)?
+        .ok_or_else(|| {
+            Failure::invalid_usage(format!("no scan `{}` in this repository", args.scan))
+        })?;
+    Ok(scan_report(&database, &view, false))
+}
+
+/// The promotion report: one decision, recorded either way.
+#[derive(Debug, Serialize)]
+struct ScanPromoteReport {
+    repository: String,
+    database: String,
+    scan: String,
+    candidate: String,
+    generation: i64,
+    validated_commit: String,
+    outcome: String,
+    reason: Option<String>,
+    units: usize,
+}
+
+fn scan_promote(args: &ScanPromoteArgs) -> Result<ScanPromoteReport, Failure> {
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let promotion = database
+        .promote_scan(&args.scan, &args.candidate)
+        .map_err(scan_storage_failure)?;
+    Ok(ScanPromoteReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        scan: promotion.scan_id,
+        candidate: promotion.candidate_id,
+        generation: promotion.generation,
+        validated_commit: promotion.validated_commit,
+        outcome: promotion.outcome,
+        reason: promotion.reason,
+        units: promotion.units,
+    })
+}
+
+/// One scan's report, with completion derived from the units and the plan.
+///
+/// The derivation never reads the tasks' terminal state as completion: a `finished` task says a
+/// worker submitted something (S17's sentence), so a scan is complete only when every planned
+/// unit has a judgement, no task failed, nothing is still planned or claimed, and neither the
+/// budget nor a cancellation stopped it.
+fn scan_report(database: &Database, view: &ScanView, duplicate: bool) -> ScanReport {
+    let scan = &view.scan;
+    let count = |state: &str| view.tasks.iter().filter(|task| task.state == state).count();
+    let units = &view.units;
+    let judged = units.iter().filter(|unit| unit.outcome.is_some()).count();
+    let outcome_count = |outcome: &str| {
+        units
+            .iter()
+            .filter(|unit| unit.outcome.as_deref() == Some(outcome))
+            .count()
+    };
+    let reported_tokens = view
+        .tasks
+        .iter()
+        .filter_map(|task| task.tokens_used)
+        .reduce(|left, right| left + right);
+    let planned_tasks = count("planned");
+    let claimed = count("claimed");
+    let failed = count("failed");
+    let incomplete = units.len().saturating_sub(judged);
+    let mut causes: Vec<String> = Vec::new();
+    if units.is_empty() {
+        causes.push(
+            "the plan selected no unit, so there is nothing a baseline could have covered"
+                .to_owned(),
+        );
+    }
+    if failed > 0 {
+        causes.push(format!(
+            "{failed} task(s) failed, and a failed task is not a judged unit"
+        ));
+    }
+    if incomplete > 0 {
+        causes.push(format!(
+            "{incomplete} of {} planned unit(s) were never judged, so finishing every started \
+             task did not complete the baseline",
+            units.len()
+        ));
+    }
+    if planned_tasks > 0 {
+        causes.push(format!("{planned_tasks} planned task(s) were not started"));
+    }
+    if claimed > 0 {
+        causes.push(format!("{claimed} task(s) are still claimed"));
+    }
+    if scan.state == "exhausted" {
+        causes.push(
+            "reported usage reached the declared budget with planned work remaining".to_owned(),
+        );
+    }
+    if scan.state == "cancelled" {
+        causes.push("the scan was cancelled".to_owned());
+    }
+    let complete = causes.is_empty() && !units.is_empty();
+    let checkpoint = ScanCheckpointReport {
+        not_started: view
+            .tasks
+            .iter()
+            .filter(|task| task.state == "planned")
+            .map(|task| task.partition.clone())
+            .collect(),
+        in_flight: view
+            .tasks
+            .iter()
+            .filter(|task| task.state == "claimed")
+            .map(|task| task.partition.clone())
+            .collect(),
+        unjudged_paths: {
+            let mut paths: Vec<String> = units
+                .iter()
+                .filter(|unit| unit.outcome.is_none())
+                .map(|unit| unit.path.clone())
+                .collect();
+            paths.sort();
+            paths.dedup();
+            paths
+        },
+    };
+    ScanReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        scan: scan.id.clone(),
+        duplicate,
+        reference: scan.reference.clone(),
+        commit: scan.commit.clone(),
+        tree: scan.tree.clone(),
+        lens: scan.lens.clone(),
+        lens_version: scan.lens_version.clone(),
+        rules_version: scan.rules_version.clone(),
+        catalog_version: scan.catalog_version,
+        scope: scan.scope.clone(),
+        mode: scan.mode.clone(),
+        origin: if scan.mode == "delta" {
+            "delta"
+        } else {
+            "baseline"
+        },
+        baseline: scan.baseline_scan_id.clone(),
+        budget: ScanBudgetReport {
+            tokens: scan.budget_tokens,
+            seconds: scan.budget_seconds,
+            concurrency: scan.concurrency,
+            reported_tokens,
+        },
+        state: scan.state.clone(),
+        stop_reason: scan.stop_reason.clone(),
+        semantic_tasks: "not_attempted",
+        semantic_reason: SCAN_SEMANTIC_NOT_ATTEMPTED.to_owned(),
+        plan: ScanPlanReport {
+            units: units.len(),
+            tasks: view.tasks.len(),
+            subsystems: view
+                .tasks
+                .iter()
+                .map(|task| task.partition.clone())
+                .collect(),
+            paths: {
+                let mut paths: Vec<String> = units.iter().map(|unit| unit.path.clone()).collect();
+                paths.sort();
+                paths.dedup();
+                paths
+            },
+            inventory_provenance: scan.inventory_provenance.clone(),
+        },
+        tasks: ScanTasksReport {
+            planned: planned_tasks,
+            claimed,
+            finished: count("finished"),
+            failed,
+            stopped: count("stopped"),
+            items: view
+                .tasks
+                .iter()
+                .map(|task| ScanTaskItem {
+                    id: task.id.clone(),
+                    partition: task.partition.clone(),
+                    kind: task.kind.clone(),
+                    state: task.state.clone(),
+                    reason: task.failure_reason.clone(),
+                    tokens: task.tokens_used,
+                    attempts: task.attempts,
+                })
+                .collect(),
+        },
+        units: ScanUnitsReport {
+            planned: units.len(),
+            judged,
+            incomplete,
+            passed: outcome_count("passed"),
+            failed: outcome_count("failed"),
+            not_applicable: outcome_count("not_applicable"),
+            inconclusive: outcome_count("inconclusive"),
+            items: units
+                .iter()
+                .map(|unit| ScanUnitItem {
+                    path: unit.path.clone(),
+                    name: unit.name.clone(),
+                    check: unit.check.clone(),
+                    evidence: unit.evidence.clone(),
+                    outcome: unit.outcome.clone(),
+                    reason: unit.reason.clone(),
+                    missing: unit.missing.clone(),
+                    evidence_ids: unit.evidence_ids.clone(),
+                })
+                .collect(),
+        },
+        complete,
+        incomplete_reason: if complete {
+            None
+        } else {
+            Some(causes.join("; "))
+        },
+        findings: "not_attempted",
+        cost: "unmeasured",
+        elapsed_seconds: scan.elapsed_seconds,
+        checkpoint,
+        created_at: scan.created_at.clone(),
+        updated_at: scan.updated_at.clone(),
+    }
+}
+
+/// The human form of one scan: its pin, plan, progress and completion.
+fn print_scan_human(report: &ScanReport) {
+    println!("repository {}", report.repository);
+    println!("scan {} ({})", report.scan, report.origin);
+    println!("commit {}", report.commit);
+    println!("tree {}", report.tree);
+    println!("reference {}", report.reference);
+    if let Some(scope) = &report.scope {
+        println!("scope {scope}");
+    }
+    println!(
+        "lens {} (lens version {}, rules version {}, catalog {})",
+        report.lens, report.lens_version, report.rules_version, report.catalog_version
+    );
+    println!(
+        "budget {} tokens, {} seconds, concurrency {}{}",
+        report.budget.tokens,
+        report
+            .budget
+            .seconds
+            .map(|seconds| seconds.to_string())
+            .unwrap_or_else(|| "none".to_owned()),
+        report.budget.concurrency,
+        match report.budget.reported_tokens {
+            Some(tokens) => format!(" ({tokens} reported used)"),
+            None => String::new(),
+        }
+    );
+    println!("state {}", report.state);
+    if let Some(reason) = &report.stop_reason {
+        println!("stop reason {reason}");
+    }
+    println!(
+        "plan {} unit(s) in {} task(s) over {} subsystem(s), inventory {}",
+        report.plan.units,
+        report.plan.tasks,
+        report.plan.subsystems.len(),
+        report.plan.inventory_provenance
+    );
+    println!(
+        "tasks {} planned, {} claimed, {} finished, {} failed, {} stopped",
+        report.tasks.planned,
+        report.tasks.claimed,
+        report.tasks.finished,
+        report.tasks.failed,
+        report.tasks.stopped
+    );
+    println!(
+        "units {} planned, {} judged, {} incomplete ({} passed, {} failed, {} not applicable, \
+         {} inconclusive)",
+        report.units.planned,
+        report.units.judged,
+        report.units.incomplete,
+        report.units.passed,
+        report.units.failed,
+        report.units.not_applicable,
+        report.units.inconclusive
+    );
+    if report.complete {
+        println!("complete true: every planned unit is judged");
+    } else {
+        println!(
+            "complete false: {}",
+            report
+                .incomplete_reason
+                .as_deref()
+                .unwrap_or("not established")
+        );
+    }
+    println!(
+        "semantic tasks {}: {}",
+        report.semantic_tasks, report.semantic_reason
+    );
+    println!("findings {}", report.findings);
+    println!("cost {} (elapsed {}s)", report.cost, report.elapsed_seconds);
+    if !report.checkpoint.not_started.is_empty() {
+        println!(
+            "checkpoint: not started {}",
+            report.checkpoint.not_started.join(", ")
+        );
+    }
+    if !report.checkpoint.in_flight.is_empty() {
+        println!(
+            "checkpoint: in flight {}",
+            report.checkpoint.in_flight.join(", ")
+        );
+    }
+}
+
+fn print_scan_promote_human(report: &ScanPromoteReport) {
+    println!("scan {} candidate {}", report.scan, report.candidate);
+    println!("generation {}", report.generation);
+    println!("validated commit {}", report.validated_commit);
+    println!(
+        "outcome {} ({} unit(s) admitted)",
+        report.outcome, report.units
+    );
+    if let Some(reason) = &report.reason {
+        println!("reason {reason}");
+    }
+}
+
+/// A refusal on the scan's own terms: what the caller named, before the store is touched.
+fn scan_core_failure(error: reviewgraph_core::Error) -> Failure {
+    match &error {
+        reviewgraph_core::Error::UnknownScanLens { .. }
+        | reviewgraph_core::Error::InvalidScanConcurrency { .. }
+        | reviewgraph_core::Error::RevisionNotCommit { .. }
+        | reviewgraph_core::Error::InvalidSurfaceScope { .. }
+        | reviewgraph_core::Error::EmptySurfaceScope { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
+}
+
+/// A refusal from the scan ledger, in the exit code its cause deserves.
+fn scan_storage_failure(error: reviewgraph_storage::Error) -> Failure {
+    match &error {
+        reviewgraph_storage::Error::ScanNotFound { .. }
+        | reviewgraph_storage::Error::ScanTaskNotFound { .. }
+        | reviewgraph_storage::Error::ScanTaskState { .. }
+        | reviewgraph_storage::Error::ScanBudget { .. }
+        | reviewgraph_storage::Error::ScanSeconds { .. }
+        | reviewgraph_storage::Error::ScanConcurrency { .. }
+        | reviewgraph_storage::Error::ScanBudgetNotWidened { .. }
+        | reviewgraph_storage::Error::ScanUnknownCheck { .. }
+        | reviewgraph_storage::Error::ScanReasonRequired { .. }
+        | reviewgraph_storage::Error::ScanUnitNotPlanned { .. }
+        | reviewgraph_storage::Error::CandidateNotFound { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
+}
+
 /// Validate one `rg_map_submit` document and store it as a `mapper` annotation.
 ///
 /// The document is checked against the contract before the store is opened, so a refused document

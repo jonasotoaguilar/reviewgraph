@@ -27,6 +27,7 @@ pub mod mapper;
 pub mod native;
 pub mod reconcile;
 pub mod route;
+pub mod scan;
 pub mod verify;
 pub mod worker;
 

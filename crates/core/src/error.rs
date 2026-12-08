@@ -54,6 +54,28 @@ pub enum Error {
         /// Why it is refused, in one sentence a caller can act on.
         reason: &'static str,
     },
+    /// A lens the registry does not declare was asked for.
+    ///
+    /// A scan reads under one lens, and a name no lens carries would select nothing while looking
+    /// like a complete plan of nothing.
+    UnknownScanLens {
+        /// The lens exactly as supplied.
+        lens: String,
+        /// Every lens this build declares.
+        known: Vec<&'static str>,
+    },
+    /// A scan concurrency outside the range a run allows.
+    InvalidScanConcurrency {
+        /// The concurrency exactly as supplied.
+        concurrency: usize,
+    },
+    /// A lens manifest could not be built, so no version could be pinned for it.
+    ScanLensManifest {
+        /// The lens the manifest was for.
+        lens: String,
+        /// What the registry said.
+        reason: String,
+    },
     /// The traversal depth the caller asked for is not a bound.
     ///
     /// A depth of zero is not a bound a traversal can honour: it is the absence of a
@@ -168,6 +190,20 @@ impl fmt::Display for Error {
                     "the scope `{scope}` is not a usable scope: {reason}"
                 )
             }
+            Self::UnknownScanLens { lens, known } => write!(
+                formatter,
+                "`{lens}` is not a registered lens; a scan reads under one of: {}",
+                known.join(", ")
+            ),
+            Self::InvalidScanConcurrency { concurrency } => write!(
+                formatter,
+                "a concurrency of {concurrency} is outside the range a scan allows (1 to 8)"
+            ),
+            Self::ScanLensManifest { lens, reason } => write!(
+                formatter,
+                "the `{lens}` lens manifest could not be built, so the scan's lens cannot be \
+                 pinned: {reason}"
+            ),
             Self::InvalidTraceDepth { depth } => write!(
                 formatter,
                 "a traversal depth of {depth} is not a usable bound: a depth of zero would \
