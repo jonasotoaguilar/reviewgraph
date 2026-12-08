@@ -5443,6 +5443,12 @@ struct Warning {
 
 /// One inventory's report: the lanes, what the pass could not establish, and the coverage
 /// projection.
+/// The unknown kind of a review unit whose check the store holds no covering judgement of.
+///
+/// The applicability derivation names the checks a unit is a review unit for; the store decides
+/// whether one of them was ever judged. When none was, no edge is drawn and this states why.
+const CHECKED_BY_UNRECORDED: &str = "checked_by_unrecorded";
+
 #[derive(Serialize)]
 struct SurfaceReport {
     repository: String,
@@ -5897,6 +5903,10 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
         .iter()
         .map(|edge| (edge.kind, edge.from.clone(), edge.to.clone()))
         .collect();
+    // How many (node, check) pairs are review units the derivation names and the store holds no
+    // covering judgement of. They are counted, not drawn: an edge from an empty table would claim
+    // the store says something it does not (D14).
+    let mut unchecked = 0usize;
     for lane in &lanes {
         for unit in &lane.units {
             let Some(node) = graph.node_of(&unit.evidence).map(str::to_owned) else {
@@ -5906,8 +5916,16 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 Some(line) => format!("{}:{line}", unit.path),
                 None => unit.path.clone(),
             };
-            for check in &unit.checks {
-                let target = format!("check:{check}");
+            for row in &unit.coverage.rows {
+                // A `checked_by` edge is a statement about the store, so it needs a stored
+                // judgement that covers this unit: the applicability derivation alone names
+                // checks the store may never have judged, and a `not_applicable` row excludes
+                // the unit from that check rather than reviewing it.
+                if row.judged_commit.is_none() || row.label == "not_applicable" {
+                    unchecked += 1;
+                    continue;
+                }
+                let target = format!("check:{}", row.check);
                 if !seen.insert((
                     surface_edges::EdgeKind::CheckedBy,
                     node.clone(),
@@ -5922,7 +5940,9 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     derivation: surface_edges::Derivation::Exact,
                     basis: None,
                     evidence: format!(
-                        "the unit at {place} is a review unit for this check, by the catalog's own scope declarations"
+                        "the unit at {place} is a review unit for `{}`, and the store holds a \
+                         covering judgement of it ({})",
+                        row.check, row.label
                     ),
                 });
             }
@@ -5952,6 +5972,21 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             .then(left.from.cmp(&right.from))
             .then(left.to.cmp(&right.to))
     });
+    if unchecked > 0 {
+        graph.unknowns.push(surface_edges::GraphUnknown {
+            kind: CHECKED_BY_UNRECORDED,
+            node: None,
+            path: None,
+            line: None,
+            name: None,
+            note: format!(
+                "{unchecked} (node, check) pair(s) are review units the applicability \
+                 derivation names and the store holds no covering judgement of those checks \
+                 for this candidate: no `checked_by` edge is drawn from a table that holds \
+                 nothing, and that says nothing about the code"
+            ),
+        });
+    }
     let mut unattached = Vec::new();
     if let Some((_, projection)) = &projection {
         for finding in projection.findings() {
@@ -6255,7 +6290,7 @@ fn print_surface_human(report: &SurfaceReport) {
     let graph = &report.graph;
     if graph.stored {
         println!(
-            "graph {} stored: {} nodes; {} exact edges; {} inferred edges; {} summarised cycle(s)",
+            "graph {} stored: {} nodes; {} exact edge(s); {} inferred edge(s); {} summarised cycle(s)",
             graph.commit,
             graph.nodes,
             graph.edges.len(),

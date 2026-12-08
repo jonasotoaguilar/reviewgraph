@@ -274,7 +274,7 @@ Five deliveries.
   | --- | --- | --- |
   | `calls` | a `resolved_calls` row of the stored revision, gated by the shared resolved-confidence rule, with both endpoints resolved against `definitions` | exact |
   | `guarded_by` | a declared control shape from the access-control lane, in the same committed path as the definition | exact declaration, **condition unknown** |
-  | `checked_by` | `coverage_units`, through the applicability derivation that gives a unit its checks | exact |
+  | `checked_by` | `coverage_units`: a stored judgement of that check that covers the unit, which the applicability derivation names for it. No stored judgement, no edge — the absence is a `checked_by_unrecorded` unknown with its count, because the derivation names checks the store may never have judged | exact |
   | `has_finding` | `findings`, through the attachment rule D7 states | exact |
   | `may_flow_to` | the bounded traversal over `calls` edges | inferred |
   | `crosses_boundary` | a declared trust-boundary shape on the traversal's shortest call path | inferred |
@@ -316,17 +316,29 @@ Five deliveries.
   (default 24, a depth of 0 refused as invalid usage), 2 000 nodes per trace and 64 traces per
   report; the bound is printed with the report and every trace states whether it is partial, what
   stopped it and how many edges it did not expand. A pair beyond the bound is **not established**
-  — a `trace_bound` unknown says so — and a partial trace draws no inferred edge, because a
-  truncated reach is not an absence. Each node is visited once at its shortest distance, so a
-  cycle terminates; the strongly connected components are computed iteratively (recursion would
-  be bounded by the stack) and every cycle is summarised by its size and members rather than
-  enumerated, and the report's bound line states that it makes no exhaustive path enumeration
-  claim anywhere.
+  and **both directions** record the same `trace_bound` unknown with the direction named, so a
+  reverse trace cut by the bound cannot be quieter than a forward one. A partial trace draws no
+  inferred edge, because a truncated reach is not an absence.
+  - The node cap holds **exactly**: it is checked per node reported, inside the loop that adds a
+    node, because a check outside it lets a whole fan-out through and a trace can pass the bound it
+    prints. The rule to reuse: a bound is enforced where the collection grows, never before it.
+  - A cycle is not a truncation. At the depth limit an edge back to a node the trace already
+    reached adds nothing — breadth-first search reaches every node at its shortest distance, so a
+    node visited once is reached for good — and only an edge to an **unreached** node is a cut.
+    Counting a back-edge as truncation reports a complete reach as partial, which is the same
+    over-claim as hiding a gap. The rule to reuse: a bound is partial only where it hides a node,
+    never where it re-encounters one.
+  Each node is visited once at its shortest distance, so a cycle terminates; the strongly connected
+  components are computed iteratively (recursion would be bounded by the stack) and every cycle is
+  summarised by its size and members rather than enumerated — including a **self-loop**, which is a
+  component of one node calling itself. The report's bound line states that it makes no exhaustive
+  path enumeration claim anywhere.
 - D17 — The unknowns are stated, never silent (S6). The exact ones come from rows: an
   `unresolved_call` per stored unresolved call site, at the definition that encloses it (or with
   no node when none does), plus the structural gaps `missing_definition`, `ambiguous_definition`,
   `no_stored_definition`, `out_of_scope`, `unreadable_definition_file`, `graph_truncated`,
-  `graph_not_stored`, `trace_bound` and `control_conditions`. The four kinds the store cannot
+  `graph_not_stored`, `graph_empty` (a revision row with no definitions or calls is not a stored
+  graph), `no_nodes_in_scope`, `checked_by_unrecorded`, `trace_bound` and `control_conditions`. The four kinds the store cannot
   decide — `reflection`, `generated_code`, `dynamic_dispatch`, `external_contract` — are
   **standing unknowns in every report**: the persisted graph keeps the calls that resolved and
   the call sites that did not, but no reason for a failure and no marker for these kinds, so T2
@@ -466,14 +478,51 @@ Five deliveries.
   generated code, dynamic dispatch and external service contracts cannot be decided from a
   stored row, so they are standing unknowns instead of per-site detections.
 
+- T2 round 1 — the independent verification found six defects; each was fixed with its test
+  written first and its RED observed against the previous build (five CLI tests and one core
+  test). Two of them share a root cause, which is why the fix is one line of consequence:
+  1. A stored **self-call** was dropped. The deduplication guard inserted the pair while testing
+     it, so by the time the edge was pushed the pair already looked seen — for `from == to` only,
+     which is exactly why no other edge was affected. RED: `a_stored_self_call_is_an_edge` found
+     no `calls` edge from `src/x.ts#GET` to itself. The pair is now inserted once, after the
+     refusal check, and the self-call is an edge like any other.
+  2. `checked_by` was drawn from the applicability derivation alone, so a unit read as reviewed by
+     checks the store had never judged — an edge out of an empty table. RED:
+     `checked_by_needs_a_stored_coverage_unit` found thirteen edges with no coverage recorded. The
+     edge now needs a stored judgement that covers the unit (`not_applicable` excluded), and the
+     pairs it cannot draw are counted into a `checked_by_unrecorded` unknown that says the store
+     holds nothing for them.
+  3. Because of 1, a self-loop never reached the component summaries. RED:
+     `a_self_loop_is_summarised_as_a_component` found none; with the edge drawn, the component is
+     one node with a self-loop and is summarised like any other cycle. No code was needed beyond
+     1 — which is the point worth keeping: a dropped edge also drops the cycle it forms.
+  4. The **node cap was exceeded**: 2,501 nodes under a declared 2,000-node bound, because the
+     check ran once per expanded node and the child loop then added a whole fan-out. RED:
+     `the_node_bound_holds_exactly` (core, synthetic rows) got 2,501. The cap is now checked where
+     each node is added, holds exactly, and `stopped_at` names it with the unexpanded edges
+     counted.
+  5. A **back-edge at the depth limit falsely marked a complete trace partial**: the depth branch
+     counted every child of the last node, including the one that leads straight back into the
+     visited set. RED: `a_back_edge_at_the_depth_limit_is_a_cycle_not_a_truncation` got
+     `partial: true, stopped_at: "depth 1"` on a two-node cycle. Only an edge to a node the trace
+     has not reached is a cut now; breadth-first order means a visited node is reached for good,
+     so the back-edge is the cycle, not a truncation.
+  6. **Reverse-only truncation was silent**: the `trace_bound` unknown was pushed for forward
+     traces only, so a reverse trace cut by the bound reported nothing. RED:
+     `a_reverse_trace_reports_its_truncation_too` found the forward unknown and none for the
+     sink's start. Both directions now record it with the direction named in the note.
+  GREEN: 32 CLI tests and the core edge test, the workspace at 852 passing (846 before, plus six),
+  clippy exit 0 with no new warning, `cargo fmt --check` clean.
+
 ## Verification
 
-- Focused: `cargo test --test surface` — 27 passed, 0 failed: one test per rule (a) to (g) of T1,
-  one per defect of round 1, round 2's byte-identity repro, one per rule (a) to (h) of T2 and T2's
-  two read tests, each with its RED observed against the build before its fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 846 passed, 0 failed (818 on the base, seven
-  for T1, nine for round 1, two for round 2, eight for T2 and two for its read tests); the known
-  daemon flake did not fire.
+- Focused: `cargo test --test surface` — 32 passed, 0 failed, plus `cargo test -p
+  reviewgraph-core --test edges` — 1 passed: one test per rule (a) to (g) of T1, one per defect of
+  round 1, round 2's byte-identity repro, one per rule (a) to (h) of T2, T2's two read tests and
+  T2 round 1's six defect tests, each with its RED observed against the build before its fix.
+- Workspace: `cargo test --workspace --no-fail-fast` — 852 passed, 0 failed (818 on the base, seven
+  for T1, nine for round 1, two for round 2, eight for T2, two for its read tests and six for T2
+  round 1); the known daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
   `native::edges`, `Database::findings`, `stored_graph` and the projections, `reviewgraph surface`

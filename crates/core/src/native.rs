@@ -8909,24 +8909,27 @@ pub mod edges {
                     refused = true;
                 }
             }
-            if refused || from == to && !seen_edges.insert((from.clone(), to.clone())) {
+            if refused {
                 continue;
             }
-            if seen_edges.insert((from.clone(), to.clone())) {
-                out.entry(from.clone()).or_default().insert(to.clone());
-                incoming.entry(to.clone()).or_default().insert(from.clone());
-                graph.edges.push(Edge {
-                    kind: EdgeKind::Calls,
-                    from: from.clone(),
-                    to: to.clone(),
-                    derivation: Derivation::Exact,
-                    basis: None,
-                    evidence: format!(
-                        "{}:{} calls it ({})",
-                        call.caller_path, call.caller_line, call.confidence
-                    ),
-                });
+            // One edge per (caller, callee) pair, and a definition that calls itself is a pair
+            // like any other: the recursion is the self-loop the component summary reports.
+            if !seen_edges.insert((from.clone(), to.clone())) {
+                continue;
             }
+            out.entry(from.clone()).or_default().insert(to.clone());
+            incoming.entry(to.clone()).or_default().insert(from.clone());
+            graph.edges.push(Edge {
+                kind: EdgeKind::Calls,
+                from: from.clone(),
+                to: to.clone(),
+                derivation: Derivation::Exact,
+                basis: None,
+                evidence: format!(
+                    "{}:{} calls it ({})",
+                    call.caller_path, call.caller_line, call.confidence
+                ),
+            });
         }
         // --- a declared control shape guards the definitions of its own path ---------
         for unit in inventory.units() {
@@ -9022,7 +9025,9 @@ pub mod edges {
                 depth,
                 graph.component_of(start).map(|found| found.summary.clone()),
             );
-            if trace.partial && *direction == Direction::Forward {
+            // Both directions state their truncation: a reverse trace cut by the bound hides a
+            // reachable entry point exactly as a forward trace hides a sink.
+            if trace.partial {
                 graph.unknowns.push(GraphUnknown {
                     kind: TRACE_BOUND,
                     node: Some(start.clone()),
@@ -9030,8 +9035,9 @@ pub mod edges {
                     line: None,
                     name: None,
                     note: format!(
-                        "the traversal from {start} stopped at {}: pairs beyond it are not \
+                        "the {} traversal from {start} stopped at {}: pairs beyond it are not \
                          established, which is not the same statement as 'no path exists'",
+                        direction.name(),
                         trace.stopped_at.as_deref().unwrap_or("the bound")
                     ),
                 });
@@ -9193,28 +9199,64 @@ pub mod edges {
         let mut partial = false;
         let mut stopped_at: Option<String> = None;
         let mut dropped = 0;
-        while let Some((node, distance)) = pending.pop_front() {
+        'walk: while let Some((node, distance)) = pending.pop_front() {
             let children = edges.get(&node);
             if distance >= depth {
-                // The node is reported, and its edges are not expanded: the bound is what
-                // stopped the walk, and it says so instead of reporting an empty frontier.
-                if let Some(children) = children.filter(|children| !children.is_empty()) {
+                // The node is reported and its edges are not expanded. Only an edge to a node
+                // the walk has **not** reached is cut: a node reached once is reached at its
+                // shortest distance, so an edge back into the visited set is the cycle the walk
+                // already found, and counting it as truncation would report a complete reach as
+                // partial.
+                let unseen = children
+                    .map(|children| {
+                        children
+                            .iter()
+                            .filter(|child| !visited.contains(*child))
+                            .count()
+                    })
+                    .unwrap_or_default();
+                if unseen > 0 {
                     partial = true;
                     stopped_at.get_or_insert_with(|| format!("depth {depth}"));
-                    dropped += children.len();
+                    dropped += unseen;
                 }
                 continue;
             }
-            if steps.len() >= MAX_TRACE_NODES {
-                partial = true;
-                stopped_at.get_or_insert_with(|| format!("node bound {MAX_TRACE_NODES}"));
-                dropped += pending.len() + children.map(BTreeSet::len).unwrap_or_default();
-                break;
-            }
-            for child in children.into_iter().flatten() {
-                if !visited.insert(child.clone()) {
+            let Some(children) = children else {
+                continue;
+            };
+            for (index, child) in children.iter().enumerate() {
+                if visited.contains(child) {
                     continue;
                 }
+                // The cap is checked per node reported, not per node expanded: the loop below
+                // can add a whole fan-out at once, so a check outside it would let the trace
+                // pass the bound it declares.
+                if steps.len() >= MAX_TRACE_NODES {
+                    partial = true;
+                    stopped_at.get_or_insert_with(|| format!("node bound {MAX_TRACE_NODES}"));
+                    dropped += children
+                        .iter()
+                        .skip(index)
+                        .filter(|child| !visited.contains(*child))
+                        .count();
+                    dropped += pending
+                        .iter()
+                        .map(|(waiting, _)| {
+                            edges
+                                .get(waiting)
+                                .map(|children| {
+                                    children
+                                        .iter()
+                                        .filter(|child| !visited.contains(*child))
+                                        .count()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .sum::<usize>();
+                    break 'walk;
+                }
+                visited.insert(child.clone());
                 steps.push(Step {
                     node: child.clone(),
                     distance: distance + 1,
@@ -9318,11 +9360,7 @@ pub mod edges {
             }
             found.push(Component {
                 size: members.len(),
-                summary: format!(
-                    "a {}-definition call cycle: the report summarises the component rather than \
-                     enumerating its paths",
-                    members.len()
-                ),
+                summary: format!("a {}-definition call cycle", members.len()),
                 nodes: members,
             });
         }

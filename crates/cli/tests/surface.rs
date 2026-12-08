@@ -1287,6 +1287,11 @@ struct GraphFixture {
 }
 
 fn graph_fixture() -> GraphFixture {
+    graph_fixture_with(true)
+}
+
+/// The same corridor, with or without the analysis run that records the sink's coverage.
+fn graph_fixture_with(analyze: bool) -> GraphFixture {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
@@ -1352,11 +1357,13 @@ fn graph_fixture() -> GraphFixture {
         .expect("candidate id")
         .to_owned();
     store_graph(repo, &head);
-    let analyzed = run(
-        repo,
-        &["analysis", "run", "--candidate", &candidate, "--json"],
-    );
-    assert_eq!(analyzed.status.code(), Some(0), "{}", stderr(&analyzed));
+    if analyze {
+        let analyzed = run(
+            repo,
+            &["analysis", "run", "--candidate", &candidate, "--json"],
+        );
+        assert_eq!(analyzed.status.code(), Some(0), "{}", stderr(&analyzed));
+    }
     GraphFixture {
         dir,
         candidate,
@@ -1438,6 +1445,11 @@ fn reached(trace: &Value, node: &str) -> bool {
         .expect("a trace reports its steps")
         .iter()
         .any(|step| step["node"] == node)
+}
+
+/// The corridor without the analysis run: no coverage and no finding is recorded for it.
+fn graph_fixture_without_analysis() -> GraphFixture {
+    graph_fixture_with(false)
 }
 
 /// A `surface` run of the graph fixture with `--json`.
@@ -2056,5 +2068,325 @@ fn a_revision_row_without_rows_is_not_a_stored_graph() {
         stdout(&human).contains("revision only, no definitions or calls stored"),
         "{}",
         stdout(&human)
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Round 1 of T2's verification: six defects, one test each (defects 1 and 3 share a fixture).
+// ---------------------------------------------------------------------------------------
+
+/// A repository whose committed file holds a handler that calls itself, with the store's graph
+/// rows for it written straight into the store: the self-call is the stored fact under test.
+fn self_call_fixture() -> GraphFixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/x.ts",
+        "export function GET() {\n  return GET();\n}\n",
+    );
+    let head = commit(repo, "the recursion");
+    let opened = run(repo, &["candidate", "open", "--base", &head, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let text_len = fs::read(repo.join("src/x.ts"))
+        .expect("read the fixture file")
+        .len() as i64;
+    store_rows(
+        repo,
+        &head,
+        &[
+            ("src/x.ts", "x", "module", 1, 0, text_len),
+            ("src/x.ts", "GET", "function", 1, 0, text_len),
+        ],
+        &[("src/x.ts", "GET", 1, "src/x.ts", "GET", "exact")],
+        &[],
+    );
+    GraphFixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+/// A repository whose committed tree is a two-definition cycle and nothing else, with its graph
+/// stored: a trace at the depth limit therefore meets only a node it has already reached.
+fn back_edge_fixture() -> GraphFixture {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(
+        repo,
+        "src/a.ts",
+        "import { back } from \"./b\";\n\nexport function GET() {\n  return back();\n}\n",
+    );
+    write(
+        repo,
+        "src/b.ts",
+        "import { GET } from \"./a\";\n\nexport function back() {\n  return GET();\n}\n",
+    );
+    let head = commit(repo, "the cycle");
+    let opened = run(repo, &["candidate", "open", "--base", &head, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    store_graph(repo, &head);
+    GraphFixture {
+        dir,
+        candidate,
+        head,
+    }
+}
+
+/// Write a graph revision and its rows straight into the store, as an index would.
+///
+/// A stored row is the fact these tests are about, so a fixture that needs one writes it here
+/// instead of depending on what the extractor resolves.
+fn store_rows(
+    repo: &Path,
+    commit: &str,
+    definitions: &[(&str, &str, &str, i64, i64, i64)],
+    calls: &[(&str, &str, i64, &str, &str, &str)],
+    unresolved: &[(&str, &str, i64)],
+) {
+    let path = reviewgraph_storage::database_path(repo).expect("resolve the store path");
+    let connection = rusqlite::Connection::open(&path).expect("open the store");
+    let repository: i64 = connection
+        .query_row("SELECT id FROM repositories", [], |row| row.get(0))
+        .expect("the fixture opened a candidate, so the repository row exists");
+    connection
+        .execute(
+            "INSERT INTO graph_revisions (repository_id, commit_sha, tree_sha, created_at)
+             VALUES (?1, ?2, ?3, datetime('now'))
+             ON CONFLICT (repository_id, commit_sha) DO NOTHING",
+            rusqlite::params![repository, commit, "0".repeat(40)],
+        )
+        .expect("write the revision row");
+    let revision: i64 = connection
+        .query_row(
+            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+            rusqlite::params![repository, commit],
+            |row| row.get(0),
+        )
+        .expect("read the revision row");
+    for (path, name, kind, line, span_start, span_end) in definitions {
+        connection
+            .execute(
+                "INSERT INTO definitions (graph_revision_id, file, name, kind, line, span_start, span_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![revision, path, name, kind, line, span_start, span_end],
+            )
+            .expect("write a definition row");
+    }
+    for (caller_path, caller_name, caller_line, callee_path, callee_name, confidence) in calls {
+        connection
+            .execute(
+                "INSERT INTO resolved_calls
+                     (graph_revision_id, caller_file, caller_name, caller_line, callee_file, callee_name, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    revision,
+                    caller_path,
+                    caller_name,
+                    caller_line,
+                    callee_path,
+                    callee_name,
+                    confidence
+                ],
+            )
+            .expect("write a call row");
+    }
+    for (path, name, line) in unresolved {
+        connection
+            .execute(
+                "INSERT INTO unresolved_call_sites (graph_revision_id, file, name, line)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![revision, path, name, line],
+            )
+            .expect("write an unresolved call site");
+    }
+}
+
+/// Defect 1: a stored call from a definition to itself is an edge, and nothing calls it a gap.
+#[test]
+fn a_stored_self_call_is_an_edge() {
+    let fixture = self_call_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    let call = edge(&data, "calls", "src/x.ts#GET", "src/x.ts#GET");
+    assert_eq!(call["derivation"], "exact", "{call}");
+    assert_eq!(call["source"], "resolved_calls", "{call}");
+    assert_eq!(call["exact"], true, "{call}");
+
+    // The self-call is stored, so the node must not be reported as a gap either: no unknown
+    // claims the call is missing, ambiguous or unresolved.
+    let unknowns = data["graph"]["unknowns"]
+        .as_array()
+        .expect("unknowns")
+        .iter()
+        .filter(|unknown| unknown["node"] == "src/x.ts#GET")
+        .collect::<Vec<_>>();
+    assert!(
+        unknowns.is_empty(),
+        "the stored self-call leaves no unknown at its node: {unknowns:?}"
+    );
+
+    // And the traversal terminates: the recursion is one step back to the start.
+    let forward = trace(&data, "forward", "src/x.ts#GET");
+    assert_eq!(forward["steps"].as_array().expect("steps").len(), 1);
+    assert_eq!(forward["partial"], false, "{forward}");
+}
+
+/// Defect 3: a self-loop is a component of size one, summarised like any other cycle.
+#[test]
+fn a_self_loop_is_summarised_as_a_component() {
+    let fixture = self_call_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    let components = data["graph"]["components"]
+        .as_array()
+        .expect("the graph reports its strongly connected components");
+    assert_eq!(components.len(), 1, "{components:?}");
+    assert_eq!(components[0]["size"], json!(1));
+    assert_eq!(components[0]["nodes"], json!(["src/x.ts#GET"]));
+    assert!(
+        components[0]["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("cycle"),
+        "{components:?}"
+    );
+
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    ));
+    assert!(text.contains("cycle src/x.ts#GET"), "{text}");
+}
+
+/// Defect 2: `checked_by` is drawn from the coverage the store holds, never from the
+/// derivation alone, and the absence is stated with its reason.
+#[test]
+fn checked_by_needs_a_stored_coverage_unit() {
+    let fixture = graph_fixture_without_analysis();
+    let data = graph_surface(&fixture, &[]);
+
+    assert!(
+        edges_of(&data, "checked_by").is_empty(),
+        "no coverage is recorded, so no `checked_by` edge is drawn: {}",
+        data["graph"]["edges"]
+    );
+    let unrecorded = data["graph"]["unknowns"]
+        .as_array()
+        .expect("unknowns")
+        .iter()
+        .find(|unknown| unknown["kind"] == "checked_by_unrecorded")
+        .unwrap_or_else(|| panic!("the absence is stated: {}", data["graph"]["unknowns"]));
+    assert!(
+        unrecorded["note"]
+            .as_str()
+            .expect("note")
+            .contains("no covering judgement"),
+        "{unrecorded}"
+    );
+
+    // The half that must keep working: with the analysis run, the sink's check is recorded and
+    // the edge is drawn.
+    let recorded = graph_fixture();
+    let data = graph_surface(&recorded, &[]);
+    edge(
+        &data,
+        "checked_by",
+        "src/db.ts#query",
+        "check:security/command_injection",
+    );
+}
+
+/// Defect 5: at the depth limit, an edge to a node the trace already reached is a cycle, not a
+/// truncation: the trace is complete and no `trace_bound` unknown is recorded for it.
+#[test]
+fn a_back_edge_at_the_depth_limit_is_a_cycle_not_a_truncation() {
+    let fixture = back_edge_fixture();
+    let data = graph_surface(&fixture, &["--depth", "1"]);
+
+    let forward = trace(&data, "forward", "src/a.ts#GET");
+    assert!(
+        reached(forward, "src/b.ts#back"),
+        "the one edge inside the bound is followed: {forward}"
+    );
+    assert_eq!(
+        forward["partial"], false,
+        "every edge from the last node leads to a node already reached: {forward}"
+    );
+    assert_eq!(forward["stopped_at"], Value::Null, "{forward}");
+    assert_eq!(forward["dropped"], json!(0), "{forward}");
+
+    let bounds = data["graph"]["unknowns"]
+        .as_array()
+        .expect("unknowns")
+        .iter()
+        .filter(|unknown| unknown["kind"] == "trace_bound" && unknown["node"] == "src/a.ts#GET")
+        .collect::<Vec<_>>();
+    assert!(
+        bounds.is_empty(),
+        "a complete trace records no truncation: {bounds:?}"
+    );
+
+    // The cycle is still reported as one.
+    assert_eq!(
+        data["graph"]["components"][0]["size"],
+        json!(2),
+        "{}",
+        data["graph"]["components"]
+    );
+}
+
+/// Defect 6: a trace cut by the bound records the same unknown in both directions.
+#[test]
+fn a_reverse_trace_reports_its_truncation_too() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &["--depth", "1"]);
+
+    let reverse = trace(&data, "reverse", "src/db.ts#query");
+    assert_eq!(reverse["partial"], true, "{reverse}");
+
+    let unknowns = data["graph"]["unknowns"]
+        .as_array()
+        .expect("unknowns")
+        .iter()
+        .filter(|unknown| unknown["kind"] == "trace_bound")
+        .collect::<Vec<_>>();
+    let cut = unknowns
+        .iter()
+        .find(|unknown| unknown["node"] == "src/db.ts#query")
+        .unwrap_or_else(|| panic!("the reverse trace states its truncation: {unknowns:?}"));
+    let note = cut["note"].as_str().expect("note");
+    assert!(
+        note.contains("reverse"),
+        "the note names the direction: {note}"
+    );
+    assert!(
+        note.contains("not established"),
+        "the note refuses the absence reading: {note}"
+    );
+
+    // Both directions say it the same way.
+    assert!(
+        unknowns
+            .iter()
+            .any(|unknown| unknown["node"] == "src/entry.ts#GET"),
+        "the forward trace states its truncation in the same list: {unknowns:?}"
     );
 }
