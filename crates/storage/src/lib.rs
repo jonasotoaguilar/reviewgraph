@@ -124,7 +124,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 18;
 
 /// The default number of findings one verify job is handed (FR-23 S7).
 ///
@@ -903,6 +903,93 @@ UPDATE analysis_modules SET version = 4
  WHERE module_id = 'documentation' AND last_status IS NULL;
 ";
 
+/// The annotation store of FR-24, added in schema 18.
+///
+/// One mapper submission is one row, with the nodes, edges, check candidates, evidence ids and
+/// gaps it reported beside it. The migration is additive only: no earlier table is altered and no
+/// earlier column is reused, so a store at 17 upgrades and keeps every row it holds. The proposal
+/// is kept beside the graph rather than in it, because the structural rows the engine derived are
+/// facts and a submission is a reading of them.
+const MIGRATION_18: &str = "
+CREATE TABLE annotations (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    commit_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    candidate_id TEXT REFERENCES candidates (id),
+    -- `native` is deliberately absent from this set. A native annotation is the projection of
+    -- the store's own graph, coverage and finding rows (S3), so a stored row claiming it would be
+    -- an impersonation of that projection with no source behind it. The column admits the three
+    -- provenances that are proposals: `mapper` is the one this build writes, and `reviewer` and
+    -- `user` are admitted with no writer yet so the vocabulary is one.
+    provenance TEXT NOT NULL CHECK (provenance IN ('mapper', 'reviewer', 'user')),
+    confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high')),
+    tool TEXT NOT NULL CHECK (tool = 'rg_map_submit'),
+    scope TEXT,
+    document TEXT NOT NULL,
+    submitted_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX annotations_by_submission
+    ON annotations (repository_id, commit_sha, ifnull(candidate_id, ''), tool, document);
+CREATE INDEX annotations_by_revision ON annotations (repository_id, commit_sha);
+
+CREATE TABLE annotation_nodes (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    node_key TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT,
+    line_start INTEGER,
+    line_end INTEGER,
+    kind TEXT NOT NULL,
+    note TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_edges (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    from_key TEXT NOT NULL,
+    to_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    -- A submitted edge has no exact representation at all: the only value this column holds is
+    -- 1, so a bug above it still cannot store a mapper's reading as an established fact.
+    inferred INTEGER NOT NULL DEFAULT 1 CHECK (inferred = 1),
+    confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high')),
+    basis TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_checks (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    node_key TEXT NOT NULL,
+    check_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_evidence (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    evidence_id TEXT NOT NULL,
+    -- What the id resolved to when the engine accepted it, so a reader can tell a recorded id
+    -- from a declared name from a committed path without re-resolving anything.
+    resolved TEXT NOT NULL CHECK (resolved IN ('coverage', 'finding', 'declared', 'path')),
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_gaps (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    path TEXT,
+    line INTEGER,
+    note TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -922,6 +1009,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_15,
     MIGRATION_16,
     MIGRATION_17,
+    MIGRATION_18,
 ];
 
 /// The columns this build reads and writes at [`SCHEMA_VERSION`].
@@ -936,6 +1024,152 @@ const REQUIRED_COLUMNS: [(&str, &str); 3] = [
     ("coverage_units", "module_invalidated_reason"),
     ("analysis_modules", "network"),
 ];
+
+/// One node of a stored mapper annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationNode {
+    /// The submission-local key edges and checks refer to.
+    pub key: String,
+    /// Repository-relative path the node sits in.
+    pub path: String,
+    /// The symbol's name, when the mapper stated one.
+    pub name: Option<String>,
+    /// First line of the node, when the mapper stated one.
+    pub line_start: Option<usize>,
+    /// Last line of the node, when the mapper stated one.
+    pub line_end: Option<usize>,
+    /// The node kind the mapper named.
+    pub kind: String,
+    /// Why the mapper put this node in the map.
+    pub note: String,
+}
+
+/// One edge of a stored mapper annotation. Always inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationEdge {
+    /// The key of the node the edge leaves.
+    pub from: String,
+    /// The key of the node the edge reaches.
+    pub to: String,
+    /// The edge kind the mapper named.
+    pub kind: String,
+    /// The mapper's confidence in this edge.
+    pub confidence: String,
+    /// What the mapper's reading rests on.
+    pub basis: String,
+}
+
+/// One check candidate of a stored mapper annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationCheck {
+    /// The key of the node the check would be about.
+    pub node: String,
+    /// A catalog check id.
+    pub check: String,
+    /// Why the check applies here.
+    pub reason: String,
+}
+
+/// One evidence id of a stored mapper annotation, with what it resolved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationEvidence {
+    /// The id exactly as the mapper cited it.
+    pub id: String,
+    /// What it resolved to: `coverage`, `finding`, `declared` or `path`.
+    pub source: String,
+}
+
+/// One gap of a stored mapper annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationGap {
+    /// What kind of gap it is.
+    pub kind: String,
+    /// Where the gap is, when the mapper could place it.
+    pub path: Option<String>,
+    /// The line the gap is at, when the mapper stated one.
+    pub line: Option<usize>,
+    /// What could not be established.
+    pub note: String,
+}
+
+/// One stored mapper annotation, whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Annotation {
+    /// The store's row id.
+    pub id: i64,
+    /// The commit the annotation is about.
+    pub commit: String,
+    /// That commit's tree, as the mapper stated it.
+    pub tree: String,
+    /// The candidate whose scan proposed it, when there was one.
+    pub candidate: Option<String>,
+    /// `mapper`, `reviewer` or `user`; never `native`, which is a projection.
+    pub provenance: String,
+    /// The mapper's own confidence.
+    pub confidence: String,
+    /// The tool the submission came through.
+    pub tool: String,
+    /// The scope the mapper read, when it stated one.
+    pub scope: Option<String>,
+    /// When the store accepted it.
+    pub submitted_at: String,
+    /// The nodes the mapper proposed.
+    pub nodes: Vec<AnnotationNode>,
+    /// The edges the mapper proposed, all inferred.
+    pub edges: Vec<AnnotationEdge>,
+    /// The checks the mapper wants applied.
+    pub checks: Vec<AnnotationCheck>,
+    /// The evidence ids it cited, with what each resolved to.
+    pub evidence: Vec<AnnotationEvidence>,
+    /// The gaps it reported.
+    pub gaps: Vec<AnnotationGap>,
+}
+
+/// One accepted submission, as `record_annotation` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedAnnotation {
+    /// The store's row id.
+    pub id: i64,
+    /// The commit the annotation is about.
+    pub commit: String,
+    /// That commit's tree, as the mapper stated it.
+    pub tree: String,
+    /// The candidate it was recorded for, when there was one.
+    pub candidate: Option<String>,
+    /// `mapper`.
+    pub provenance: String,
+    /// The mapper's own confidence.
+    pub confidence: String,
+    /// The scope the mapper read, when it stated one.
+    pub scope: Option<String>,
+    /// How many nodes were stored.
+    pub nodes: usize,
+    /// How many edges were stored.
+    pub edges: usize,
+    /// How many check candidates were stored.
+    pub checks: usize,
+    /// How many evidence ids resolved.
+    pub evidence: usize,
+    /// How many gaps were stored.
+    pub gaps: usize,
+    /// True when this exact submission was already stored, so nothing was written.
+    pub duplicate: bool,
+    /// When the store accepted it (the first acceptance, for a duplicate).
+    pub submitted_at: String,
+}
+
+/// One evidence source a submission could consult, and whether it could.
+///
+/// The report states this so a mapper's narrower reach is visible rather than inferred: without a
+/// candidate scope no coverage or finding evidence exists to resolve, and only declared names and
+/// committed paths remain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidenceSource {
+    /// `coverage`, `finding`, `declared` or `path`.
+    pub source: &'static str,
+    /// Whether a submission about this revision could resolve an id from it.
+    pub available: bool,
+}
 
 /// A repository as keyed by its canonical common Git directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12156,6 +12390,538 @@ pub(crate) fn create_owner_only(directory: &Path) -> Result<(), Error> {
     // owner-only guarantee is enforced on every open, not only on creation.
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+/// The annotation store's read and write side: one validated `rg_map_submit` submission in,
+/// stored annotations out.
+///
+/// The engine decides everything the mapper cannot: the provenance is this module's constant and
+/// never a document value, an edge is stored inferred because the column admits nothing else, and
+/// an evidence id is stored only after the store resolved it. A refusal writes nothing, because
+/// every rule runs before the first insert.
+impl Database {
+    /// Record one validated mapper submission about `submission.commit`.
+    ///
+    /// Returns [`Error::AnnotationRevisionNotIndexed`] when the store holds no structural graph
+    /// for that commit: the commit may be perfectly real, and the refusal says the revision is
+    /// not indexed rather than implying it does not exist. Returns
+    /// [`Error::CandidateNotFound`] for a candidate this repository does not hold, and
+    /// [`Error::AnnotationEvidenceUnresolved`] naming every evidence id that resolves from no
+    /// source. The same document submitted twice is one annotation: the second call reports
+    /// `duplicate` and writes nothing.
+    ///
+    /// `document` is the canonical submission text, stored so an identical resubmission is
+    /// recognizable and a later reader can see exactly what was proposed.
+    pub fn record_annotation(
+        &mut self,
+        repo: &Path,
+        candidate: Option<&str>,
+        submission: &reviewgraph_core::mapper::Submission,
+        document: &str,
+    ) -> Result<RecordedAnnotation, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The revision has to be indexed: an annotation about a tree the store cannot show
+        // would hang off nothing a reader could reach.
+        let indexed: bool = transaction.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2
+             )",
+            params![repository_id, submission.commit],
+            |row| row.get(0),
+        )?;
+        if !indexed {
+            return Err(Error::AnnotationRevisionNotIndexed {
+                commit: submission.commit.clone(),
+            });
+        }
+        if let Some(candidate) = candidate {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM candidates WHERE repository_id = ?1 AND id = ?2
+                 )",
+                params![repository_id, candidate],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(Error::CandidateNotFound {
+                    id: candidate.to_owned(),
+                });
+            }
+        }
+        let sources = resolve_evidence(&transaction, repo, repository_id, candidate, submission)?;
+
+        if let Some(stored) = select_annotation_by_document(
+            &transaction,
+            repository_id,
+            submission.commit.as_str(),
+            candidate,
+            document,
+        )? {
+            let mut stored = stored;
+            stored.duplicate = true;
+            transaction.commit()?;
+            return Ok(stored);
+        }
+
+        transaction.execute(
+            "INSERT INTO annotations
+                (repository_id, commit_sha, tree_sha, candidate_id, provenance, confidence, tool,
+                 scope, document, submitted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))",
+            params![
+                repository_id,
+                submission.commit,
+                submission.tree,
+                candidate,
+                // The provenance is this module's constant, never a value from the document: a
+                // caller cannot ask to be stored as anything else, whatever its contract said.
+                reviewgraph_core::mapper::PROVENANCE[0],
+                submission.confidence,
+                reviewgraph_core::mapper::TOOL,
+                submission.scope,
+                document
+            ],
+        )?;
+        let id = transaction.last_insert_rowid();
+        for (position, node) in submission.nodes.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_nodes
+                    (annotation_id, position, node_key, path, name, line_start, line_end, kind,
+                     note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    id,
+                    position as i64,
+                    node.key,
+                    node.path,
+                    node.name,
+                    node.line_start.map(|line| line as i64),
+                    node.line_end.map(|line| line as i64),
+                    node.kind,
+                    node.note
+                ],
+            )?;
+        }
+        for (position, edge) in submission.edges.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_edges
+                    (annotation_id, position, from_key, to_key, kind, inferred, confidence, basis)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+                params![
+                    id,
+                    position as i64,
+                    edge.from,
+                    edge.to,
+                    edge.kind,
+                    edge.confidence,
+                    edge.basis
+                ],
+            )?;
+        }
+        for (position, check) in submission.checks.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_checks
+                    (annotation_id, position, node_key, check_id, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, position as i64, check.node, check.check, check.reason],
+            )?;
+        }
+        for (position, (evidence_id, source)) in submission
+            .evidence_ids()
+            .into_iter()
+            .zip(sources.iter())
+            .enumerate()
+        {
+            transaction.execute(
+                "INSERT INTO annotation_evidence (annotation_id, position, evidence_id, resolved)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, position as i64, evidence_id, source],
+            )?;
+        }
+        for (position, gap) in submission.gaps.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_gaps (annotation_id, position, kind, path, line, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    position as i64,
+                    gap.kind,
+                    gap.path,
+                    gap.line.map(|line| line as i64),
+                    gap.note
+                ],
+            )?;
+        }
+        let stored = select_annotation_by_document(
+            &transaction,
+            repository_id,
+            submission.commit.as_str(),
+            candidate,
+            document,
+        )?
+        .ok_or(Error::AnnotationNotFound {
+            commit: submission.commit.clone(),
+        })?;
+        transaction.commit()?;
+        Ok(stored)
+    }
+
+    /// The annotations a revision carries, oldest first.
+    ///
+    /// With `candidate`, only that candidate's; without one, every annotation about the commit,
+    /// because a bare-ref scan is a scope of its own. An unindexed revision answers with an empty
+    /// list: reading the map is a question, and no annotations is a real answer to it.
+    pub fn annotations(
+        &self,
+        commit: &str,
+        candidate: Option<&str>,
+    ) -> Result<Vec<Annotation>, Error> {
+        let repository_id = self.repository.id;
+        let mut statement = self.connection.prepare(
+            "SELECT id, commit_sha, tree_sha, candidate_id, provenance, confidence, tool, scope,
+                    submitted_at
+               FROM annotations
+              WHERE repository_id = ?1 AND commit_sha = ?2
+                AND (?3 IS NULL OR candidate_id = ?3)
+              ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![repository_id, commit, candidate], |row| {
+            Ok(Annotation {
+                id: row.get(0)?,
+                commit: row.get(1)?,
+                tree: row.get(2)?,
+                candidate: row.get(3)?,
+                provenance: row.get(4)?,
+                confidence: row.get(5)?,
+                tool: row.get(6)?,
+                scope: row.get(7)?,
+                submitted_at: row.get(8)?,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                checks: Vec::new(),
+                evidence: Vec::new(),
+                gaps: Vec::new(),
+            })
+        })?;
+        let mut annotations = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for annotation in &mut annotations {
+            annotation.nodes = select_annotation_nodes(&self.connection, annotation.id)?;
+            annotation.edges = select_annotation_edges(&self.connection, annotation.id)?;
+            annotation.checks = select_annotation_checks(&self.connection, annotation.id)?;
+            annotation.evidence = select_annotation_evidence(&self.connection, annotation.id)?;
+            annotation.gaps = select_annotation_gaps(&self.connection, annotation.id)?;
+        }
+        Ok(annotations)
+    }
+
+    /// The evidence sources a submission about this scope could consult.
+    pub fn evidence_sources(&self, candidate: Option<&str>) -> [EvidenceSource; 4] {
+        // Recorded coverage and finding evidence hang off a candidate, so without one there is
+        // no such row a mapper could be citing. Declared catalog names and committed paths are
+        // available either way.
+        let scoped = candidate.is_some();
+        [
+            EvidenceSource {
+                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[0],
+                available: scoped,
+            },
+            EvidenceSource {
+                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[1],
+                available: scoped,
+            },
+            EvidenceSource {
+                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[2],
+                available: true,
+            },
+            EvidenceSource {
+                source: reviewgraph_core::mapper::EVIDENCE_SOURCES[3],
+                available: true,
+            },
+        ]
+    }
+}
+
+/// What each cited evidence id resolved to, or every id that resolved from nowhere.
+///
+/// The four sources are consulted in the order [`reviewgraph_core::mapper::EVIDENCE_SOURCES`]
+/// states. A recorded coverage id belongs to a candidate and must have been judged at this same
+/// commit: evidence about another tree is not evidence about this one. A finding's evidence
+/// belongs to the candidate. A declared name is one the catalog defines. A path citation names
+/// `<commit>:<path>`, and the pinned commit's tree must really carry that regular file.
+fn resolve_evidence(
+    transaction: &rusqlite::Transaction<'_>,
+    repo: &Path,
+    repository_id: i64,
+    candidate: Option<&str>,
+    submission: &reviewgraph_core::mapper::Submission,
+) -> Result<Vec<&'static str>, Error> {
+    let mut resolved = Vec::new();
+    let mut unresolved = Vec::new();
+    for id in submission.evidence_ids() {
+        let source = match evidence_source(
+            transaction,
+            repo,
+            repository_id,
+            candidate,
+            &submission.commit,
+            id,
+        )? {
+            Some(source) => source,
+            None => {
+                unresolved.push(id.to_owned());
+                continue;
+            }
+        };
+        resolved.push(source);
+    }
+    if !unresolved.is_empty() {
+        return Err(Error::AnnotationEvidenceUnresolved { ids: unresolved });
+    }
+    Ok(resolved)
+}
+
+/// Which of the four sources one evidence id resolves from, if any.
+fn evidence_source(
+    transaction: &rusqlite::Transaction<'_>,
+    repo: &Path,
+    repository_id: i64,
+    candidate: Option<&str>,
+    commit: &str,
+    id: &str,
+) -> Result<Option<&'static str>, Error> {
+    if let Some(candidate) = candidate {
+        let recorded: bool = transaction.query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM coverage_evidence AS evidence
+                   JOIN coverage_units AS unit ON unit.id = evidence.unit_id
+                  WHERE unit.repository_id = ?1 AND unit.candidate_id = ?2
+                    AND unit.judged_commit = ?3 AND evidence.evidence_id = ?4
+             )",
+            params![repository_id, candidate, commit, id],
+            |row| row.get(0),
+        )?;
+        if recorded {
+            return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[0]));
+        }
+        let held: bool = transaction.query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM finding_evidence AS evidence
+                   JOIN findings AS finding ON finding.id = evidence.finding_id
+                  WHERE finding.repository_id = ?1 AND finding.candidate_id = ?2
+                    AND evidence.evidence_id = ?3
+             )",
+            params![repository_id, candidate, id],
+            |row| row.get(0),
+        )?;
+        if held {
+            return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[1]));
+        }
+    }
+    if reviewgraph_core::catalog::declares_evidence(id) {
+        return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[2]));
+    }
+    if let Some(path) = reviewgraph_core::reconcile::commit_path(id, commit)
+        && reviewgraph_core::reconcile::commit_has_path(repo, commit, path)
+            .map_err(Error::CommittedTree)?
+    {
+        return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[3]));
+    }
+    Ok(None)
+}
+
+/// The columns one accepted annotation is selected by, before its children are read.
+type StoredAnnotationRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    String,
+);
+
+/// One stored annotation selected by the identity a duplicate submission repeats.
+fn select_annotation_by_document(
+    transaction: &rusqlite::Transaction<'_>,
+    repository_id: i64,
+    commit: &str,
+    candidate: Option<&str>,
+    document: &str,
+) -> Result<Option<RecordedAnnotation>, Error> {
+    let row: Option<StoredAnnotationRow> = transaction
+        .query_row(
+            "SELECT id, commit_sha, tree_sha, candidate_id, provenance, confidence, scope,
+                        submitted_at
+                   FROM annotations
+                  WHERE repository_id = ?1 AND commit_sha = ?2 AND ifnull(candidate_id, '') = ?3
+                    AND tool = ?4 AND document = ?5",
+            params![
+                repository_id,
+                commit,
+                candidate.unwrap_or(""),
+                reviewgraph_core::mapper::TOOL,
+                document
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, commit, tree, candidate, provenance, confidence, scope, submitted_at)) = row
+    else {
+        return Ok(None);
+    };
+    let (nodes, edges, checks, evidence, gaps) = annotation_counts(transaction, id)?;
+    Ok(Some(RecordedAnnotation {
+        id,
+        commit,
+        tree,
+        candidate,
+        provenance,
+        confidence,
+        scope,
+        nodes,
+        edges,
+        checks,
+        evidence,
+        gaps,
+        duplicate: false,
+        submitted_at,
+    }))
+}
+
+/// How many child rows one annotation holds, per kind.
+fn annotation_counts(
+    transaction: &rusqlite::Transaction<'_>,
+    id: i64,
+) -> Result<(usize, usize, usize, usize, usize), Error> {
+    let count = |table: &str| -> Result<usize, Error> {
+        let count: i64 = transaction.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE annotation_id = ?1"),
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    };
+    Ok((
+        count("annotation_nodes")?,
+        count("annotation_edges")?,
+        count("annotation_checks")?,
+        count("annotation_evidence")?,
+        count("annotation_gaps")?,
+    ))
+}
+
+fn select_annotation_nodes(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationNode>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT node_key, path, name, line_start, line_end, kind, note
+           FROM annotation_nodes WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationNode {
+            key: row.get(0)?,
+            path: row.get(1)?,
+            name: row.get(2)?,
+            line_start: row.get::<_, Option<i64>>(3)?.map(|line| line as usize),
+            line_end: row.get::<_, Option<i64>>(4)?.map(|line| line as usize),
+            kind: row.get(5)?,
+            note: row.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_edges(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationEdge>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT from_key, to_key, kind, confidence, basis
+           FROM annotation_edges WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationEdge {
+            from: row.get(0)?,
+            to: row.get(1)?,
+            kind: row.get(2)?,
+            confidence: row.get(3)?,
+            basis: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_checks(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationCheck>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT node_key, check_id, reason
+           FROM annotation_checks WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationCheck {
+            node: row.get(0)?,
+            check: row.get(1)?,
+            reason: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_evidence(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationEvidence>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT evidence_id, resolved
+           FROM annotation_evidence WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationEvidence {
+            id: row.get(0)?,
+            source: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_gaps(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationGap>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT kind, path, line, note
+           FROM annotation_gaps WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationGap {
+            kind: row.get(0)?,
+            path: row.get(1)?,
+            line: row.get::<_, Option<i64>>(2)?.map(|line| line as usize),
+            note: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 #[cfg(test)]

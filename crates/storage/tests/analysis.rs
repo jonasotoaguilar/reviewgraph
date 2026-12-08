@@ -183,8 +183,8 @@ fn a_fresh_store_reaches_schema_sixteen_and_registers_the_modules_at_their_defau
     assert!(table_exists(&path, "analysis_modules"));
     assert_eq!(
         schema_version(&path),
-        17,
-        "a fresh store is schema seventeen"
+        18,
+        "a fresh store is schema eighteen"
     );
 
     let expected: Vec<(String, i64, i64)> = MODULES
@@ -288,6 +288,12 @@ fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
                 "DROP TABLE analysis_modules;
                  ALTER TABLE coverage_units DROP COLUMN module_version;
                  ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+                 DROP TABLE annotation_gaps;
+                 DROP TABLE annotation_evidence;
+                 DROP TABLE annotation_checks;
+                 DROP TABLE annotation_edges;
+                 DROP TABLE annotation_nodes;
+                 DROP TABLE annotations;
                  PRAGMA user_version = 15;",
             )
             .expect("rewind the schema to version fifteen");
@@ -318,8 +324,8 @@ fn a_schema_fifteen_store_upgrades_in_place_and_registers_every_module() {
     );
     assert_eq!(
         schema_version(&path),
-        17,
-        "the ladder reaches seventeen, so the opt-in column arrives with the rest"
+        18,
+        "the ladder reaches eighteen, so the opt-in column arrives with the rest"
     );
     assert_eq!(
         before
@@ -2255,6 +2261,12 @@ fn rewind_to_an_earlier_build_of_sixteen(path: &Path) {
              DROP TABLE analysis_modules_seventeen;
              ALTER TABLE coverage_units DROP COLUMN module_version;
              ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             DROP TABLE annotation_gaps;
+             DROP TABLE annotation_evidence;
+             DROP TABLE annotation_checks;
+             DROP TABLE annotation_edges;
+             DROP TABLE annotation_nodes;
+             DROP TABLE annotations;
              PRAGMA user_version = 16;",
         )
         .expect("rewind the store to the shape an earlier build wrote");
@@ -2268,6 +2280,12 @@ fn rewind_to_schema_fifteen(path: &Path) {
             "DROP TABLE analysis_modules;
              ALTER TABLE coverage_units DROP COLUMN module_version;
              ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             DROP TABLE annotation_gaps;
+             DROP TABLE annotation_evidence;
+             DROP TABLE annotation_checks;
+             DROP TABLE annotation_edges;
+             DROP TABLE annotation_nodes;
+             DROP TABLE annotations;
              PRAGMA user_version = 15;",
         )
         .expect("rewind the schema to version fifteen");
@@ -2353,7 +2371,7 @@ fn a_store_from_an_earlier_build_of_sixteen_is_refused_at_open_with_the_remedy()
 fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
     let fresh = fixture();
     let database = Database::open(fresh.repo()).expect("a fresh store opens");
-    assert_eq!(schema_version(database.path()), 17);
+    assert_eq!(schema_version(database.path()), 18);
     assert!(
         database
             .coverage_state(&fresh.candidate.id)
@@ -2389,8 +2407,8 @@ fn a_fresh_store_and_a_schema_fifteen_store_still_open_and_read_coverage() {
     let database = Database::open(fixture.repo()).expect("a schema fifteen store opens");
     assert_eq!(
         schema_version(&path),
-        17,
-        "the store is upgraded in place through seventeen"
+        18,
+        "the store is upgraded in place through eighteen"
     );
     let units = database
         .coverage_state(&fixture.candidate.id)
@@ -6224,7 +6242,15 @@ fn a_schema_sixteen_store_upgrades_to_seventeen_and_records_no_network_opt_in() 
     let connection = rusqlite::Connection::open(&path).expect("open the store directly");
     rewind_analysis_modules_to_sixteen(&connection);
     connection
-        .execute_batch("PRAGMA user_version = 16;")
+        .execute_batch(
+            "DROP TABLE annotation_gaps;
+             DROP TABLE annotation_evidence;
+             DROP TABLE annotation_checks;
+             DROP TABLE annotation_edges;
+             DROP TABLE annotation_nodes;
+             DROP TABLE annotations;
+             PRAGMA user_version = 16;",
+        )
         .expect("record the earlier version");
     drop(connection);
     assert_eq!(
@@ -6236,8 +6262,8 @@ fn a_schema_sixteen_store_upgrades_to_seventeen_and_records_no_network_opt_in() 
     let database = Database::open(fixture.repo()).expect("a schema sixteen store opens");
     assert_eq!(
         schema_version(&path),
-        17,
-        "the store is upgraded in place to seventeen"
+        18,
+        "the store is upgraded in place to eighteen"
     );
     let mut expected: Vec<(String, i64)> = MODULES
         .iter()
@@ -6293,7 +6319,15 @@ fn a_schema_sixteen_store_upgrades_to_seventeen_and_records_no_network_opt_in() 
         .expect("record the version the earlier build judged under");
     rewind_analysis_modules_to_sixteen(&connection);
     connection
-        .execute_batch("PRAGMA user_version = 16;")
+        .execute_batch(
+            "DROP TABLE annotation_gaps;
+             DROP TABLE annotation_evidence;
+             DROP TABLE annotation_checks;
+             DROP TABLE annotation_edges;
+             DROP TABLE annotation_nodes;
+             DROP TABLE annotations;
+             PRAGMA user_version = 16;",
+        )
         .expect("record the earlier version");
     drop(connection);
 
@@ -6334,7 +6368,15 @@ fn a_store_claiming_seventeen_without_the_network_column_is_refused_at_open() {
     let connection = rusqlite::Connection::open(&path).expect("open the store directly");
     rewind_analysis_modules_to_sixteen(&connection);
     connection
-        .execute_batch("PRAGMA user_version = 17;")
+        .execute_batch(
+            "DROP TABLE annotation_gaps;
+             DROP TABLE annotation_evidence;
+             DROP TABLE annotation_checks;
+             DROP TABLE annotation_edges;
+             DROP TABLE annotation_nodes;
+             DROP TABLE annotations;
+             PRAGMA user_version = 17;",
+        )
         .expect("claim seventeen without the column");
     drop(connection);
     let before = fs::read(&path).expect("read the store");

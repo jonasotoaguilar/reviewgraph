@@ -543,6 +543,19 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
     reason.strip_prefix(DUPLICATE_OF_PREFIX)
 }
 
+/// Whether two commit references name the same commit: the same id, or a hexadecimal
+/// abbreviation of at least seven digits that the full id starts with, in either case.
+///
+/// One rule for every reader that compares a supplied reference with a pinned commit, so an
+/// abbreviation is accepted or refused the same way wherever it appears.
+pub fn same_commit(given: &str, commit: &str) -> bool {
+    commit_reference(given)
+        && given.len() <= commit.len()
+        && commit
+            .to_ascii_lowercase()
+            .starts_with(&given.to_ascii_lowercase())
+}
+
 /// Whether one evidence identifier names a commit by (possibly abbreviated) id.
 ///
 /// FR-27's evidence grammar has three forms, stated here once:
@@ -571,6 +584,19 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
 pub fn commit_reference(evidence_id: &str) -> bool {
     (7..=64).contains(&evidence_id.len())
         && evidence_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether `commit`'s tree carries `path` as a regular file.
+///
+/// One `git ls-tree` read of the exact commit answers the whole question. A directory, a gitlink
+/// and a symlink are not that file: a symlink is a link target, and this never follows one to
+/// claim otherwise. An entry Git reports under another path is not a match for this one.
+pub fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, Error> {
+    if !plain_path(path) {
+        return Ok(false);
+    }
+    Ok(crate::git::commit_entry(repo, commit, path)?
+        .is_some_and(|entry| entry.path == path && entry.is_regular_file()))
 }
 
 /// The path of one `<full pinned sha>:<path>` evidence identifier.

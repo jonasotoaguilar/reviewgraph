@@ -43,6 +43,9 @@ mod worker_run;
 const SCHEMA_VERSION: u32 = 1;
 
 const EXIT_INVALID_USAGE: u8 = 2;
+/// The command could not run yet though nothing the caller supplied was wrong: a revision the
+/// store has not indexed cannot carry annotations (PRD.md's recommended `3`).
+const EXIT_NOT_READY: u8 = 3;
 const EXIT_RUNTIME_FAILURE: u8 = 5;
 
 /// The exit status of a command whose report is printed but whose work is not
@@ -136,6 +139,15 @@ enum Command {
     /// excluded scope, never a pass, and evaluated and clean-current coverage are reported
     /// separately. Nothing here is stored: the map is a projection, not a second database.
     Surface(SurfaceArgs),
+    /// Submit and report the security annotations a mapper proposes about one revision.
+    ///
+    /// `map submit` reads an `rg_map_submit` document, checks it against the contract, and stores
+    /// it with `mapper` provenance. It is a proposal: the document cannot claim `native`, cannot
+    /// declare an exact edge, and cannot cite evidence the store does not hold — each refusal
+    /// names the field or the ids. `map show` reports what the revision carries, native facts
+    /// never among them, because a native annotation is the projection `surface` draws from the
+    /// store's own rows and is not a stored annotation at all.
+    Map(MapArgs),
 }
 
 #[derive(Debug, Args)]
@@ -1004,6 +1016,163 @@ struct WorkerRunArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct MapArgs {
+    #[command(subcommand)]
+    action: MapAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum MapAction {
+    /// Validate one mapper's `rg_map_submit` document and store it as a `mapper` annotation.
+    Submit(MapSubmitArgs),
+    /// Report the annotations one revision carries, and what its evidence could resolve from.
+    Show(MapShowArgs),
+}
+
+#[derive(Debug, Args)]
+struct MapSubmitArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Reference the annotation is about; the document must name the same commit and tree.
+    ///
+    /// The store must already hold this revision's structural graph. A commit that does not
+    /// exist is refused as invalid usage; a commit the store has not indexed is refused as not
+    /// ready, because nothing is wrong with it and the revision is simply not stored yet.
+    #[arg(long = "ref", value_name = "REV", default_value = "HEAD")]
+    reference: String,
+
+    /// Candidate whose scan proposed the annotation.
+    ///
+    /// Without it the annotation is bound to the revision alone. With it, recorded coverage and
+    /// finding evidence can resolve too, and the report states which sources were available.
+    #[arg(long, value_name = "ID")]
+    candidate: Option<String>,
+
+    /// `rg_map_submit` payload document, or `-` to read it from standard input.
+    #[arg(long, value_name = "PATH", default_value = "-")]
+    file: String,
+}
+
+#[derive(Debug, Args)]
+struct MapShowArgs {
+    #[command(flatten)]
+    target: JobTargetArgs,
+
+    /// Reference whose annotations are reported; defaults to HEAD.
+    #[arg(long = "ref", value_name = "REV", default_value = "HEAD")]
+    reference: String,
+
+    /// Candidate whose annotations are reported; without it, every annotation of the revision.
+    #[arg(long, value_name = "ID")]
+    candidate: Option<String>,
+}
+
+/// One accepted submission, as `map submit` reports it.
+#[derive(Debug, Serialize)]
+struct MapSubmitReport {
+    repository: String,
+    database: String,
+    annotation_id: i64,
+    commit: String,
+    tree: String,
+    candidate: Option<String>,
+    provenance: String,
+    confidence: String,
+    scope: Option<String>,
+    nodes: usize,
+    edges: usize,
+    checks: usize,
+    evidence: usize,
+    gaps: usize,
+    /// True when this exact submission was already stored, in which case nothing was written.
+    duplicate: bool,
+    submitted_at: String,
+}
+
+/// The annotations one revision carries, and the evidence sources a submission could consult.
+#[derive(Debug, Serialize)]
+struct MapShowReport {
+    repository: String,
+    database: String,
+    commit: String,
+    candidate: Option<String>,
+    annotations: Vec<MapAnnotationReport>,
+    /// Per source: whether a submission about this scope could resolve an id from it, and how
+    /// many of these annotations' evidence ids did.
+    sources: BTreeMap<String, MapEvidenceSourceReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct MapEvidenceSourceReport {
+    available: bool,
+    ids: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct MapAnnotationReport {
+    id: i64,
+    provenance: String,
+    confidence: String,
+    tool: String,
+    scope: Option<String>,
+    submitted_at: String,
+    nodes: Vec<MapNodeReport>,
+    edges: Vec<MapEdgeReport>,
+    checks: Vec<MapCheckReport>,
+    evidence: Vec<MapEvidenceReport>,
+    gaps: Vec<MapGapReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct MapNodeReport {
+    key: String,
+    path: String,
+    name: Option<String>,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+    kind: String,
+    note: String,
+}
+
+/// One annotation edge, always inferred.
+///
+/// `derivation` and `exact` are stated rather than derived from a stored column, because the
+/// column admits one value: there is no stored form in which this edge is exact.
+#[derive(Debug, Serialize)]
+struct MapEdgeReport {
+    from: String,
+    to: String,
+    kind: String,
+    inferred: bool,
+    derivation: &'static str,
+    exact: bool,
+    confidence: String,
+    basis: String,
+}
+
+#[derive(Debug, Serialize)]
+struct MapCheckReport {
+    node: String,
+    check: String,
+    reason: String,
+}
+
+#[derive(Debug, Serialize)]
+struct MapEvidenceReport {
+    id: String,
+    source: String,
+}
+
+#[derive(Debug, Serialize)]
+struct MapGapReport {
+    kind: String,
+    path: Option<String>,
+    line: Option<usize>,
+    note: String,
+}
+
 fn main() -> ExitCode {
     let wants_json = std::env::args_os().any(|arg| arg.to_str() == Some("--json"));
     let cli = match Cli::try_parse() {
@@ -1433,6 +1602,26 @@ fn dispatch(command: &Command) -> Result<(), Failure> {
             }
             Ok(())
         }
+        Command::Map(args) => match &args.action {
+            MapAction::Submit(args) => {
+                let report = map_submit(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_map_submit_human(&report);
+                }
+                Ok(())
+            }
+            MapAction::Show(args) => {
+                let report = map_show(args)?;
+                if args.target.json {
+                    print_json(&report, &[]);
+                } else {
+                    print_map_show_human(&report);
+                }
+                Ok(())
+            }
+        },
     }
 }
 
@@ -3848,6 +4037,20 @@ impl Failure {
             kind: "runtime_failure",
             message: error.to_string(),
             code: EXIT_RUNTIME_FAILURE,
+            reported: false,
+        }
+    }
+
+    /// A store that is not ready for a request whose own wording was fine.
+    ///
+    /// PRD.md's recommended exit codes reserve `3` for "not ready/pending": the revision a mapper
+    /// named is real and the store has not indexed it, so retrying after the index is the remedy
+    /// and correcting the document is not.
+    fn not_ready(message: String) -> Self {
+        Self {
+            kind: "not_ready",
+            message,
+            code: EXIT_NOT_READY,
             reported: false,
         }
     }
@@ -6304,6 +6507,316 @@ impl From<&Finding> for SurfaceFindingReport {
 
 /// Classify an inventory refusal: a reference that does not resolve is a caller mistake, and
 /// a Git failure is this build's runtime failure.
+/// Validate one `rg_map_submit` document and store it as a `mapper` annotation.
+///
+/// The document is checked against the contract before the store is opened, so a refused document
+/// creates and writes nothing, and the store checks it again at its own boundary. The ref is
+/// resolved before the store is opened for the same reason: an unknown reference must not leave a
+/// store behind. The document states the commit and tree it is about, and the engine compares both
+/// with what the ref really is, because a submission about another tree is a submission about
+/// another revision.
+fn map_submit(args: &MapSubmitArgs) -> Result<MapSubmitReport, Failure> {
+    let parsed = read_tool_document(reviewgraph_core::mapper::TOOL, &args.file)?;
+    let document = document_of(&parsed);
+    let submission = reviewgraph_core::mapper::submission(&document)
+        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    let commit = reviewgraph_core::resolve_commit(&args.target.repo, &args.reference)
+        .map_err(surface_failure)?;
+    if !reviewgraph_core::reconcile::same_commit(&submission.commit, &commit) {
+        return Err(Failure::invalid_usage(format!(
+            "field `ref.commit` names `{}`, but `{}` resolves to {commit}; a submission is about \
+             the revision it was produced for",
+            submission.commit, args.reference
+        )));
+    }
+    let tree =
+        reviewgraph_core::commit_tree(&args.target.repo, &commit).map_err(surface_failure)?;
+    if !reviewgraph_core::reconcile::same_commit(&submission.tree, &tree) {
+        return Err(Failure::invalid_usage(format!(
+            "field `ref.tree` names `{}`, but commit {commit} carries {tree}",
+            submission.tree
+        )));
+    }
+    // The candidate is looked up through a read-only connection first, so a refusal cannot
+    // create a store or rewrite one left in another journal mode (`surface` does the same).
+    if let Some(id) = &args.candidate
+        && reviewgraph_storage::candidate_exists(&args.target.repo, id).map_err(Failure::runtime)?
+            == Some(false)
+    {
+        return Err(Failure::invalid_usage(format!(
+            "no candidate `{id}` in this repository"
+        )));
+    }
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let recorded = database
+        .record_annotation(
+            &args.target.repo,
+            args.candidate.as_deref(),
+            &submission,
+            &document.canonical_json(),
+        )
+        .map_err(annotation_failure)?;
+    Ok(MapSubmitReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        annotation_id: recorded.id,
+        commit: recorded.commit,
+        tree: recorded.tree,
+        candidate: recorded.candidate,
+        provenance: recorded.provenance,
+        confidence: recorded.confidence,
+        scope: recorded.scope,
+        nodes: recorded.nodes,
+        edges: recorded.edges,
+        checks: recorded.checks,
+        evidence: recorded.evidence,
+        gaps: recorded.gaps,
+        duplicate: recorded.duplicate,
+        submitted_at: recorded.submitted_at,
+    })
+}
+
+/// Report the annotations one revision carries, with the evidence sources that could resolve.
+fn map_show(args: &MapShowArgs) -> Result<MapShowReport, Failure> {
+    let commit = reviewgraph_core::resolve_commit(&args.target.repo, &args.reference)
+        .map_err(surface_failure)?;
+    if let Some(id) = &args.candidate
+        && reviewgraph_storage::candidate_exists(&args.target.repo, id).map_err(Failure::runtime)?
+            == Some(false)
+    {
+        return Err(Failure::invalid_usage(format!(
+            "no candidate `{id}` in this repository"
+        )));
+    }
+    worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
+    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    let annotations = database
+        .annotations(&commit, args.candidate.as_deref())
+        .map_err(Failure::runtime)?;
+    let mut sources: BTreeMap<String, MapEvidenceSourceReport> = BTreeMap::new();
+    for source in database.evidence_sources(args.candidate.as_deref()) {
+        sources.insert(
+            source.source.to_owned(),
+            MapEvidenceSourceReport {
+                available: source.available,
+                ids: 0,
+            },
+        );
+    }
+    for annotation in &annotations {
+        for evidence in &annotation.evidence {
+            if let Some(entry) = sources.get_mut(&evidence.source) {
+                entry.ids += 1;
+            }
+        }
+    }
+    let annotations = annotations
+        .iter()
+        .map(|annotation| MapAnnotationReport {
+            id: annotation.id,
+            provenance: annotation.provenance.clone(),
+            confidence: annotation.confidence.clone(),
+            tool: annotation.tool.clone(),
+            scope: annotation.scope.clone(),
+            submitted_at: annotation.submitted_at.clone(),
+            nodes: annotation
+                .nodes
+                .iter()
+                .map(|node| MapNodeReport {
+                    key: node.key.clone(),
+                    path: node.path.clone(),
+                    name: node.name.clone(),
+                    line_start: node.line_start,
+                    line_end: node.line_end,
+                    kind: node.kind.clone(),
+                    note: node.note.clone(),
+                })
+                .collect(),
+            edges: annotation
+                .edges
+                .iter()
+                .map(|edge| MapEdgeReport {
+                    from: edge.from.clone(),
+                    to: edge.to.clone(),
+                    kind: edge.kind.clone(),
+                    // The stored column admits one value, so these two statements rest on the
+                    // schema rather than on this line's care.
+                    inferred: true,
+                    derivation: "inferred",
+                    exact: false,
+                    confidence: edge.confidence.clone(),
+                    basis: edge.basis.clone(),
+                })
+                .collect(),
+            checks: annotation
+                .checks
+                .iter()
+                .map(|check| MapCheckReport {
+                    node: check.node.clone(),
+                    check: check.check.clone(),
+                    reason: check.reason.clone(),
+                })
+                .collect(),
+            evidence: annotation
+                .evidence
+                .iter()
+                .map(|evidence| MapEvidenceReport {
+                    id: evidence.id.clone(),
+                    source: evidence.source.clone(),
+                })
+                .collect(),
+            gaps: annotation
+                .gaps
+                .iter()
+                .map(|gap| MapGapReport {
+                    kind: gap.kind.clone(),
+                    path: gap.path.clone(),
+                    line: gap.line,
+                    note: gap.note.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(MapShowReport {
+        repository: path_text(database.repository().common_dir()),
+        database: path_text(database.path()),
+        commit,
+        candidate: args.candidate.clone(),
+        annotations,
+        sources,
+    })
+}
+
+/// A refusal of the annotation store, in the exit code its cause deserves.
+///
+/// A document that claimed something the store cannot hold, a candidate this repository does not
+/// have and an evidence id that resolves from nowhere are all caller mistakes. A revision the
+/// store has not indexed is not: the commit is real, so the answer is that the store is not ready
+/// for it yet.
+fn annotation_failure(error: reviewgraph_storage::Error) -> Failure {
+    match &error {
+        reviewgraph_storage::Error::AnnotationEvidenceUnresolved { .. }
+        | reviewgraph_storage::Error::CandidateNotFound { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        reviewgraph_storage::Error::AnnotationRevisionNotIndexed { .. } => {
+            Failure::not_ready(error.to_string())
+        }
+        // A commit Git cannot read inside a repository this build opened, and every store
+        // failure, are runtime failures: there is nothing in the document to correct.
+        _ => Failure::runtime(error),
+    }
+}
+
+/// The human form of one accepted submission.
+fn print_map_submit_human(report: &MapSubmitReport) {
+    println!("repository {}", report.repository);
+    println!("database {}", report.database);
+    println!("commit {}", report.commit);
+    println!("tree {}", report.tree);
+    if let Some(candidate) = &report.candidate {
+        println!("candidate {candidate}");
+    }
+    println!(
+        "annotation {} {} confidence {}",
+        report.annotation_id, report.provenance, report.confidence
+    );
+    if let Some(scope) = &report.scope {
+        println!("scope {scope}");
+    }
+    println!(
+        "nodes {} edges {} checks {} evidence {} gaps {}",
+        report.nodes, report.edges, report.checks, report.evidence, report.gaps
+    );
+    if report.duplicate {
+        println!(
+            "duplicate true: this exact submission was already stored, so nothing was written"
+        );
+    }
+}
+
+/// The human form of one revision's annotations.
+///
+/// Every edge is printed as inferred, and no edge is ever printed as an exact data-flow fact:
+/// the map holds proposals, and the exact edges are what `surface` derives from the store's graph.
+fn print_map_show_human(report: &MapShowReport) {
+    println!("repository {}", report.repository);
+    println!("commit {}", report.commit);
+    if let Some(candidate) = &report.candidate {
+        println!("candidate {candidate}");
+    }
+    println!("annotations {}", report.annotations.len());
+    for annotation in &report.annotations {
+        println!(
+            "annotation {} {} confidence {} submitted {}",
+            annotation.id, annotation.provenance, annotation.confidence, annotation.submitted_at
+        );
+        if let Some(scope) = &annotation.scope {
+            println!("  scope {scope}");
+        }
+        println!("  nodes {}", annotation.nodes.len());
+        for node in &annotation.nodes {
+            let line = match node.line_start {
+                Some(line) => format!(":{line}"),
+                None => String::new(),
+            };
+            let name = node
+                .name
+                .as_ref()
+                .map(|name| format!(" {name}"))
+                .unwrap_or_default();
+            println!(
+                "    {} {}{}{} — {}",
+                node.kind, node.path, line, name, node.note
+            );
+        }
+        println!("  edges {} (inferred)", annotation.edges.len());
+        for edge in &annotation.edges {
+            println!(
+                "    {} {} -> {} confidence {} — {}",
+                edge.kind, edge.from, edge.to, edge.confidence, edge.basis
+            );
+        }
+        println!("  checks {}", annotation.checks.len());
+        for check in &annotation.checks {
+            println!("    {} at {} — {}", check.check, check.node, check.reason);
+        }
+        println!("  evidence {}", annotation.evidence.len());
+        for evidence in &annotation.evidence {
+            println!("    {} ({})", evidence.id, evidence.source);
+        }
+        println!("  gaps {}", annotation.gaps.len());
+        for gap in &annotation.gaps {
+            let place = gap
+                .path
+                .as_ref()
+                .map(|path| match gap.line {
+                    Some(line) => format!("{path}:{line} "),
+                    None => format!("{path} "),
+                })
+                .unwrap_or_default();
+            println!("    {} — {}{}", gap.kind, place, gap.note);
+        }
+    }
+    let sources: Vec<String> = report
+        .sources
+        .iter()
+        .map(|(name, source)| {
+            format!(
+                "{name} {} ({})",
+                if source.available {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                source.ids
+            )
+        })
+        .collect();
+    println!("evidence sources: {}", sources.join(", "));
+}
+
 fn surface_failure(error: reviewgraph_core::Error) -> Failure {
     match &error {
         // A caller mistake: a reference that names no commit inside a repository this build
@@ -6562,11 +7075,9 @@ fn print_surface_human(report: &SurfaceReport) {
 /// full id and an abbreviation of it are two spellings of one tree. The rule is the store's own
 /// binding for a cited path: hex digits only, never longer than the commit, and a prefix of it.
 fn same_commit(recorded: &str, commit: &str) -> bool {
-    reviewgraph_core::reconcile::commit_reference(recorded)
-        && recorded.len() <= commit.len()
-        && commit
-            .to_ascii_lowercase()
-            .starts_with(&recorded.to_ascii_lowercase())
+    // One rule, in the core: a mapper submission and a coverage judgement compare a reference
+    // with a pinned commit the same way, so an abbreviation is accepted or refused alike.
+    reviewgraph_core::reconcile::same_commit(recorded, commit)
 }
 
 /// A share as whole percent, or `n/a` when the denominator is zero.

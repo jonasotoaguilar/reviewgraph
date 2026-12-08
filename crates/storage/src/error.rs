@@ -326,6 +326,32 @@ pub enum Error {
         /// The status exactly as supplied by the caller.
         status: String,
     },
+    /// A mapper annotation names a revision this store has not indexed.
+    ///
+    /// The commit itself is real: the store simply holds no structural graph for it, so an
+    /// annotation about it would hang off nothing. A commit that does not exist is invalid usage,
+    /// and this is a store that is not ready, which is why the words say "not indexed" rather
+    /// than "does not exist".
+    AnnotationRevisionNotIndexed {
+        /// The full commit id the submission named.
+        commit: String,
+    },
+    /// A mapper annotation cites evidence ids this store cannot resolve.
+    ///
+    /// Every unresolved id is named, in submission order, so the refusal is actionable in one
+    /// round rather than one id per attempt.
+    AnnotationEvidenceUnresolved {
+        /// Every id that resolved from no source.
+        ids: Vec<String>,
+    },
+    /// A stored annotation vanished between its insert and its selection.
+    ///
+    /// This cannot come from ordinary use: the row is written and selected back in one
+    /// transaction, so a reader that sees this has a store problem, not a submission problem.
+    AnnotationNotFound {
+        /// The commit the annotation was about.
+        commit: String,
+    },
     /// A native module result states no reason for a status other than `completed`.
     ///
     /// D1: a module that did not complete states why, so a reader never takes silence
@@ -553,6 +579,25 @@ impl fmt::Display for Error {
                 formatter,
                 "status `{status}` is not a native analysis status for module `{module}`: {}",
                 reviewgraph_core::native::status_names().join(", ")
+            ),
+            Self::AnnotationRevisionNotIndexed { commit } => write!(
+                formatter,
+                "revision `{commit}` is not indexed in this store, so it cannot carry \
+                 annotations yet: the commit exists, and this store holds no structural graph \
+                 for it; index the revision first"
+            ),
+            Self::AnnotationEvidenceUnresolved { ids } => write!(
+                formatter,
+                "the submission cites evidence this store does not hold: {}; each id must be a \
+                 coverage or finding evidence id recorded for the candidate at this commit, a \
+                 declared evidence name from the check catalog, or `<commit>:<path>` naming a \
+                 committed path of the pinned revision",
+                ids.join(", ")
+            ),
+            Self::AnnotationNotFound { commit } => write!(
+                formatter,
+                "the annotation about `{commit}` was stored but could not be read back; the \
+                 store is inconsistent, and the submission itself was valid"
             ),
             Self::AnalysisReasonRequired { module, status } => write!(
                 formatter,

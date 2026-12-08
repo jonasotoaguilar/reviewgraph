@@ -993,6 +993,17 @@ pub fn known(check: &str) -> bool {
     get(check).is_some()
 }
 
+/// Whether `evidence` is one of the evidence names the catalog declares for any check.
+///
+/// A mapper may cite a declared name instead of a recorded evidence id, so the name has to be
+/// one the catalog really declares: a misspelt or invented name resolves from nowhere and is
+/// refused like any other unresolvable id rather than stored as opaque text.
+pub fn declares_evidence(evidence: &str) -> bool {
+    CHECKS
+        .iter()
+        .any(|record| required_evidence(record).contains(&evidence))
+}
+
 /// The labels a submission has to name for one record, in declaration order.
 ///
 /// Each `evidence_required` entry is one requirement and is its own label, so a

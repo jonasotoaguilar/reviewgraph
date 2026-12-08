@@ -224,6 +224,11 @@ pub enum Kind {
     LineNumber,
     /// One of a fixed set of values.
     Choice(&'static [&'static str]),
+    /// `true` or `false`, as JSON states them.
+    ///
+    /// A contract that accepts a boolean decides what the value may be; the shape alone does
+    /// not make `false` acceptable anywhere it is accepted.
+    Bool,
     /// A lens identifier: a known lens, or that lens under its `rg-` profile name.
     ///
     /// The FR-19 wire sample uses the short name while the profile files carry the
@@ -376,6 +381,34 @@ impl ToolContract {
                     )),
                     _ => Ok(()),
                 }
+            }
+            // FR-24 and S4: only the engine establishes an exact edge, so a document that
+            // declares one exact is refused here, before any store is opened, rather than
+            // stored as something it is not. The field is named so the mapper can see that the
+            // claim itself is what failed, not the edge.
+            "rg_map_submit" => {
+                if let Some(Document::Array(edges)) = value("edges") {
+                    for (index, edge) in edges.iter().enumerate() {
+                        let Document::Object(fields) = edge else {
+                            continue;
+                        };
+                        let claimed = fields
+                            .iter()
+                            .find(|(name, _)| *name == "inferred")
+                            .map(|(_, value)| value);
+                        if let Some(Document::Bool(false)) = claimed {
+                            return Err(refuse(
+                                self.tool,
+                                format!(
+                                    "field `edges[{index}].inferred` claims this edge is exact; \
+                                     a submitted edge is inferred, and only the engine \
+                                     establishes an exact one"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -577,8 +610,77 @@ const VERIFY_SUBMIT: ToolContract = ToolContract {
     result: "durable, idempotent acceptance acknowledgement; the daemon translates the decision",
 };
 
+/// One node a mapper proposes: where it is, what it is, and why it is in the map.
+const MAP_NODE_FIELDS: &[Field] = &[
+    required("key", Kind::Text),
+    required("path", Kind::Text),
+    required("kind", Kind::Choice(crate::mapper::NODE_KINDS)),
+    required("note", Kind::Text),
+    optional("name", Kind::Text),
+    optional("line", Kind::LineNumber),
+    optional("line_end", Kind::LineNumber),
+];
+
+/// One edge a mapper proposes.
+///
+/// `inferred` is accepted so a document that states the truth about its own edge is not refused
+/// for saying it; a document that claims the opposite is refused by the rule below, because no
+/// submitted edge has an exact form to claim.
+const MAP_EDGE_FIELDS: &[Field] = &[
+    required("from", Kind::Text),
+    required("to", Kind::Text),
+    required("kind", Kind::Choice(crate::mapper::EDGE_KINDS)),
+    required("confidence", Kind::Choice(crate::mapper::CONFIDENCE)),
+    required("basis", Kind::Text),
+    optional("inferred", Kind::Bool),
+];
+
+/// One check a mapper wants applied to a node it mapped.
+const MAP_CHECK_FIELDS: &[Field] = &[
+    required("node", Kind::Text),
+    required("check", Kind::Text),
+    required("reason", Kind::Text),
+];
+
+/// One thing the mapper could not establish, which is part of what it reports.
+const MAP_GAP_FIELDS: &[Field] = &[
+    required("kind", Kind::Choice(crate::mapper::GAP_KINDS)),
+    required("note", Kind::Text),
+    optional("path", Kind::Text),
+    optional("line", Kind::LineNumber),
+];
+
+/// The revision a submission is about: the commit and its tree, both stated by the mapper and
+/// both checked against the pinned ref by the engine.
+const MAP_REF_FIELDS: &[Field] = &[required("commit", Kind::Text), required("tree", Kind::Text)];
+
+/// FR-24: one mapper's proposal about one pinned revision.
+///
+/// `provenance` admits `mapper` alone: a document cannot ask to be stored as a native fact, and
+/// the store's column refuses `native` besides. Confidence is the mapper's own measurement, so
+/// it is the declared scale and not the reviewers' `unknown`, which is the absence of a
+/// measurement and is reported as a gap instead.
+const MAP: ToolContract = ToolContract {
+    tool: "rg_map_submit",
+    fields: &[
+        // The command already knows which tool it reads, and a document naming another one is
+        // refused by name rather than silently read as this tool's.
+        optional("tool", Kind::Choice(&[crate::mapper::TOOL])),
+        required("provenance", Kind::Choice(crate::mapper::PROVENANCE)),
+        required("ref", Kind::Object(MAP_REF_FIELDS)),
+        required("confidence", Kind::Choice(crate::mapper::CONFIDENCE)),
+        required("nodes", Kind::Objects(MAP_NODE_FIELDS)),
+        required("edges", Kind::Objects(MAP_EDGE_FIELDS)),
+        required("check_candidates", Kind::Objects(MAP_CHECK_FIELDS)),
+        required("evidence", Kind::Texts),
+        required("gaps", Kind::Objects(MAP_GAP_FIELDS)),
+        optional("scope", Kind::Text),
+    ],
+    result: "acceptance acknowledgement; the engine validates and commits the annotation with `mapper` provenance, and no submitted edge is exact",
+};
+
 /// Every contracted worker tool, in the order the PRD states them.
-pub const TOOL_CONTRACTS: &[ToolContract] = &[START, SUBMIT, ANALYSIS, RELATED, VERIFY_SUBMIT];
+pub const TOOL_CONTRACTS: &[ToolContract] = &[START, SUBMIT, ANALYSIS, RELATED, VERIFY_SUBMIT, MAP];
 
 /// The contract `role` may use for `tool`, refusing an unknown role, a tool the
 /// role does not hold and a tool this build does not contract, in that order.
@@ -1026,6 +1128,13 @@ fn validate_value(tool: &str, path: &str, kind: Kind, value: &Document<'_>) -> R
             _ => Err(refuse(
                 tool,
                 format!("field `{path}` must be a whole number"),
+            )),
+        },
+        Kind::Bool => match value {
+            Document::Bool(_) => Ok(()),
+            _ => Err(refuse(
+                tool,
+                format!("field `{path}` must be true or false"),
             )),
         },
         Kind::Lens => match value {

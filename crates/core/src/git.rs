@@ -472,6 +472,19 @@ impl TreeEntry {
     }
 }
 
+/// The tree id of one commit, as Git resolves it.
+///
+/// The mapper's submission states the tree it read, and a submission about another tree is a
+/// submission about another revision, so the engine compares this id with the one the document
+/// names rather than trusting the document's own statement.
+pub fn commit_tree(repo: &Path, commit: &str) -> Result<String, Error> {
+    let output = git_output(
+        repo,
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+    )?;
+    Ok(String::from_utf8_lossy(&output).trim().to_owned())
+}
+
 /// The entry `path` names in `commit`'s tree, when the commit has one.
 ///
 /// One `git ls-tree` read of the exact commit answers the whole question — the mode,

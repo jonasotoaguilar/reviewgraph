@@ -619,6 +619,12 @@ fn a_schema_ten_store_keeps_every_row_when_it_is_migrated() {
                  DROP TABLE coverage_history_dependencies;
                  DROP TABLE coverage_history_evidence;
                  DROP TABLE coverage_history;
+                 DROP TABLE annotation_gaps;
+                 DROP TABLE annotation_evidence;
+                 DROP TABLE annotation_checks;
+                 DROP TABLE annotation_edges;
+                 DROP TABLE annotation_nodes;
+                 DROP TABLE annotations;
                  PRAGMA user_version = 10;",
             )
             .expect("rewind the schema to version ten");
@@ -632,7 +638,7 @@ fn a_schema_ten_store_keeps_every_row_when_it_is_migrated() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read the schema version");
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     assert_eq!(
         legacy_rows(&connection),
         previous,

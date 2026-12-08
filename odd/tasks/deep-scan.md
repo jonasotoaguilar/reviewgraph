@@ -364,6 +364,85 @@ Five deliveries.
   part of S6 that cannot be delivered as per-site detection, and saying so is the honest
   maximum: the absence of an edge here is never evidence that none exists.
 
+- D18 — The annotation store is schema 18: one `annotations` row and its five typed child
+tables, added and never altered (S4). The
+  parent approved a new migration after T3 proved no existing table could hold a mapper
+  annotation: `coverage_units` is candidate-keyed, one row per `(candidate, check)` and carries an
+  *outcome*, so a check a mapper only *proposes* would enter the coverage state machine as a
+  native judgement; `findings` is a lifecycle fact with a dedup key and a severity; `analyses` is a
+  job/attempt payload and not queryable per annotation; and no table anywhere has a
+  provenance-and-evidence shape. A JSON blob was rejected for the reason the decision was asked
+  for: this codebase stores typed rows, and T5 has to query annotations by provenance, revision
+  and node. So `MIGRATION_18` adds `annotations` plus `annotation_nodes`, `annotation_edges`,
+  `annotation_checks`, `annotation_evidence` and `annotation_gaps`; `SCHEMA_VERSION` becomes 18; no
+  earlier table is altered and no earlier column reused, so a store at 17 upgrades and keeps every
+  row (pinned by `an_upgrade_from_seventeen_keeps_every_row`). The provenance column admits
+  `mapper`, `reviewer` and `user` and **excludes `native` by CHECK**: a native annotation is the
+  projection of the store's own graph, coverage and finding rows (S3), so a stored row claiming it
+  would be an impersonation of that projection with no source behind it. `reviewer` and `user` are
+  admitted with no writer in this cut, so the vocabulary is one and an empty category is visibly
+  unused rather than read as a missing feature. `annotation_edges.inferred` is `NOT NULL
+  DEFAULT 1 CHECK (inferred = 1)`: a submitted edge has no representation as an exact one, so the
+  guarantee holds even if the code above it is wrong. One submission is one row, unique on
+  `(repository, commit, candidate, tool, document)`, so the same document again is `duplicate:
+  true` and writes nothing (D6), and no `UPDATE` path exists at all: a later submission is a
+  different annotation, never a rewrite or a promotion of an earlier one. A submission is
+  revision-bound (`commit_sha`, `tree_sha`, both compared with the resolved ref) and candidate-
+  scoped when the caller names a candidate. Exit codes follow the PRD's own table: `2` for
+  everything the document or the caller got wrong (malformed, non-`mapper` provenance, an exact
+  edge claimed, a check outside the catalog, unresolvable evidence ids, a ref that does not
+  resolve, a candidate this repository does not hold), `3` for a commit the store has not indexed,
+  `5` for a Git or store failure including a directory that is not a repository. The `3` is
+  deliberate and the message says the revision is **not indexed** — the commit is real, and saying
+  "does not exist" would send a reader to `git fsck` for a store-shaped problem.
+- D19 — Provenance separation and engine validation are three mechanical layers, not a convention
+  (S4). **The contract** (`crates/core/src/contract.rs`, the `MAP` entry) declares the shape and
+  refuses at read time: an unknown or missing field, a wrong type or an empty string by name;
+  `provenance` is a `Choice` of exactly `["mapper"]`, so `"provenance": "native"` is refused with
+  the field named and nothing reaches the store; and an edge object that says `"inferred": false`
+  is refused by a cross-field rule that names `edges[<i>].inferred`, because the claim itself is
+  what fails, not the edge. `crates/core/src/mapper.rs` then refuses what only the whole document
+  can show, also naming the field: a duplicate node key, an edge or check naming a node key the
+  submission does not declare, a check the catalog does not define, a commit or tree that is not a
+  reference, an evidence id citing another commit or a path that is not plain, and a scope that is
+  not a plain relative path. **The writer** (`Database::record_annotation`) takes the provenance
+  from `mapper::PROVENANCE[0]` and never from the document — pinned by
+  `the_writer_stores_mapper_provenance_whatever_the_submission_claims`, which hands it a submission
+  whose own field says `native` and gets `mapper` stored — and it writes every edge with
+  `inferred = 1` literally. **The schema** is the third layer: the two CHECKs above, pinned by
+  `an_annotation_cannot_claim_native_provenance` and `an_annotation_edge_cannot_be_stored_exact`,
+  which try the forbidden values through a raw connection and get the column's own refusal. The
+  engine, not the mapper, commits the edge: an edge is stored only after the submission's non-empty
+  `basis`, its declared confidence, both endpoint keys, its check ids and its evidence ids were
+  accepted, and **any failure refuses the whole submission** with every offending item named in one
+  refusal — a partially applied document would let a mapper learn by probing and would leave a
+  document half-true. Evidence resolves from four sources in a fixed order:
+  `coverage` (a recorded `coverage_evidence` id of the candidate **judged at this same commit** — a
+  judgement of another tree is not evidence about this one), `finding` (a recorded
+  `finding_evidence` id of the candidate), `declared` (an evidence name the check catalog
+  declares), and `path` (`<commit>:<path>` naming a regular file the pinned commit's tree carries).
+  An id that resolves from none is refused with **every** unresolved id listed; it is never stored
+  as opaque text. `map show` states, per source, whether a submission about this scope could
+  resolve from it and how many of this annotation's ids did, so a bare-ref submission's narrower
+  reach is visible rather than inferred (the parent's addition to D3). A mapper's confidence is
+  stored and reported as given and never recomputed into certainty; `unknown` is deliberately not
+  on the mapper's scale, because a mapper that cannot measure says so in a gap. Gaps are their own
+  rows, sharing the surface graph's unknown vocabulary (`unresolved_call`, `reflection`,
+  `generated_code`, `dynamic_dispatch`, `external_contract`) plus `scope` and `other`, so a gap and
+  an unknown speak one language and a reader can tell what the mapper could not establish from what
+  it could. **The native side is not a row, so there is nothing to overwrite.** T3's rule (c) first
+  read "a submission overwriting an existing native annotation is refused and the native annotation
+  is byte-identical afterwards"; no such object exists, because a native annotation is the
+  projection `surface` draws from the store's graph, coverage and finding rows. The stronger
+  property is the one pinned: the native projection is byte-identical after a mapper submission
+  (`a_mapper_annotation_never_replaces_the_native_projection` compares the exact-edge list before
+  and after), the mapper's edge on the same endpoints and kind is a separate object labelled
+  `mapper` and `inferred`, and no command merges the two lists — the map report holds the mapper
+  edge and nothing native, the surface report holds the native edge and no mapper edge.
+  Impersonation is impossible rather than detected. The limit this leaves: nothing promotes a
+  mapper annotation to a native fact, and nothing should — an exact edge is what the engine
+  derived from stored rows, and a reading stays a reading.
+
 ## Tasks
 
 - T1 — S1, S2, S3, S7, S8, S9, S10, S13, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11 — Writer:
@@ -382,6 +461,9 @@ Five deliveries.
 - T3 — S4 — Writer: the mapper submission contract (`rg_map_submit`) and the annotation store:
   scope, nodes, edges, check candidates, evidence ids, confidence and gaps, with `mapper` provenance
   kept apart from `native`, and the engine — not the mapper — validating and committing an edge.
+  Shipped: the `MAP` contract, `core::mapper::submission` validation, schema 18's six tables,
+  `Database::record_annotation` and `annotations`, and `reviewgraph map submit` / `map show`; the
+  shape is D18 and the three refusal layers are D19.
 - T4 — S11, S12, S14, S15, S16, S17 — Writer: the scan run. A scan ID independent of a candidate
   that pins ref, lens and rule versions, scope and budget; a baseline and a delta; persisted,
   revision-bound scan coverage that enters a candidate's overlay through the reconciliation the
@@ -621,20 +703,70 @@ Five deliveries.
   GREEN: 39 CLI tests, the binary unit test and the core edge test, the workspace at 860 passing
   (857 before, plus three), clippy exit 0 with no new warning, `cargo fmt --check` clean.
 
+- T3 — the mapper submission contract and the annotation store (S4). Tests written first, one per
+  rule; RED observed against the build before the change:
+  - (a) `a_submission_is_stored_with_mapper_provenance_and_its_evidence`
+  - (b) `a_submission_claiming_native_provenance_is_refused_and_stores_nothing`
+  - (c) `a_mapper_annotation_never_replaces_the_native_projection` (restated — see D19)
+  - (d) `a_mapper_edge_is_inferred_and_never_reported_exact`
+  - (e) `an_unresolvable_evidence_id_is_refused_by_name`
+  - (f) `a_mappers_confidence_is_carried_and_never_promoted`
+  - (g) `gaps_are_stored_apart_from_nodes_and_edges`
+  - (h) `the_ports_refuse_unknown_refs_malformed_documents_and_unknown_revisions`
+  plus `a_revision_with_no_annotations_reads_as_empty` and
+  `candidate_scoped_evidence_resolves_from_coverage_and_the_report_says_so` for D3's addition.
+  RED: all nine `map` tests failed at once with clap's `unrecognized subcommand 'map'` (exit 2 for
+  the tests expecting 0), and the storage pins failed with `no such table: annotations` and, for
+  the upgrade, `left: 18 right: 17`. The three refusal layers needed no separate RED: each new
+  test that asserts a refusal was watched failing at its own assertion before the layer existed.
+  Shape shipped, per the approved option 1: `MIGRATION_18` adds `annotations`, `annotation_nodes`,
+  `annotation_edges`, `annotation_checks`, `annotation_evidence` and `annotation_gaps`, additive
+  only, with `SCHEMA_VERSION = 18` (D18). The `MAP` contract is the sixth entry in the contract
+  table and `rg_map_submit` is the tool the `rg-map` role already held, so no role table changed.
+  The engine owns everything the mapper proposes *about*: the writer takes the provenance from its
+  own constant, the schema refuses `native` and any exact edge, and a failing item refuses the
+  whole document with the field or the ids named (D19).
+  Working through it also required updating the fixtures that pin the migration ladder, which is
+  the pattern this repository already uses for a new version: five storage test files and one CLI
+  test rewind a store by dropping the tables added after their version, so each now drops the
+  annotation tables too, and the assertions that pinned "the ladder reaches seventeen" now read
+  eighteen. `an_upgrade_from_seventeen_keeps_every_row` builds the real 17 shape (drops the six
+  tables, claims 17) rather than faking a version over this build's tables, and pins that a row
+  written before the upgrade survives it. The one test whose meaning changed is
+  `a_store_claiming_seventeen_without_the_network_column_is_refused_at_open`: the `SchemaShape`
+  refusal names the version the store *recorded before this open* (17), not the version the ladder
+  reached (18), because `migrate` reports `found` and rolls the ladder back — so the assertion and
+  its message were left alone apart from the annotation drops, and the reasoning is recorded here
+  so a later reader does not "fix" it back.
+  GREEN: `cargo test -p reviewgraph --test map` 10 passed; `cargo test -p reviewgraph-storage
+  --test annotations` 8 passed; `cargo test -p reviewgraph-core --test contract` 27 passed;
+  `cargo test --workspace --no-fail-fast` 878 passed, 0 failed (860 before, plus 10 and 8);
+  clippy exit 0 with 27 warnings, the baseline set and no new location; `cargo fmt --check` clean.
+  No commit.
+
 ## Verification
 
-- Focused: `cargo test --test surface` — 39 passed, 0 failed, plus `cargo test -p reviewgraph
+- T3 focused: `cargo test -p reviewgraph --test map` — 10 passed, 0 failed (one per rule (a) to (h),
+  one for the restated rule (c), plus the empty-revision read and D3's candidate-scoped evidence
+  test), and `cargo test -p reviewgraph-storage --test annotations` — 8 passed (the schema, the
+  upgrade from 17, the two CHECK refusals, the writer's provenance, the duplicate, the unindexed
+  revision and evidence resolution), and `cargo test -p reviewgraph-core --test contract` — 27
+  passed (the tool table now names six contracts). RED for the ten CLI tests was observed together
+  before the change: every one failed on the missing `map` subcommand.
+- T1/T2 focused: `cargo test --test surface` — 39 passed, 0 failed, plus `cargo test -p reviewgraph
   --bin reviewgraph` — 1 passed, and `cargo test -p reviewgraph-core --test edges` — 1 passed: one
   test per rule (a) to (g) of T1, one per defect of round 1, round 2's byte-identity repro, one per
   rule (a) to (h) of T2, T2's two read tests, T2 round 1's six defect tests, round 2's three items,
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 860 passed, 0 failed (818 on the base, seven
+- Workspace: `cargo test --workspace --no-fail-fast` — 878 passed, 0 failed (818 on the base, seven
   for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six for T2
-  round 1, four for T2 round 2, one for round 3 and three for round 4); the known daemon flake did
-  not fire.
-- `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
+  round 1, four for T2 round 2, one for round 3, three for round 4 and eighteen for T3); the known
+  daemon flake did not fire.
+- `cargo clippy --workspace --all-targets` — exit 0, 27 warnings after T3 as well (the four T3
+  introduced — a `manual_contains`, a complex tuple type, an elidable lifetime in a test helper and
+  two boolean `assert_eq!`s — were removed rather than counted), every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
   `native::edges`, `Database::findings`, `stored_graph` and the projections, `reviewgraph surface`
   with `--depth`). No existing command, option, parser or helper was changed, so no differential
