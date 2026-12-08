@@ -1701,3 +1701,98 @@ fn planned_units(view: &Value) -> Vec<(String, Option<String>, String, String)> 
         })
         .collect()
 }
+
+/// Rule: a report whose plan stopped at the inventory's bound never claims the whole tree.
+///
+/// Two statements in one report contradict when a bounded read is called the whole tree: the
+/// uncertainty block says the read stopped and five paths went unread, while the scope sentence
+/// says the plan is the tree's. One predicate decides both halves of that sentence, so a truncated
+/// scan says which paths it read and which bound stopped it, and a whole read may still say it
+/// covered the tree.
+#[test]
+fn a_bounded_unscoped_report_does_not_claim_the_whole_tree() {
+    let (dir, _) = large_fixture(2005);
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id");
+    let data = report(repo, id);
+    assert_eq!(data["uncertainty"]["truncated"], true);
+    assert_eq!(data["uncertainty"]["limit"], 2000);
+    assert!(
+        data["uncertainty"]["unknown_count"]
+            .as_u64()
+            .expect("a count")
+            > 0
+    );
+    let scope = data["scope_statement"].as_str().expect("a statement");
+    assert!(!scope.contains("every in-scope unit"), "{scope}");
+    assert!(!scope.contains("are the whole tree's"), "{scope}");
+    assert!(
+        scope.contains("2000") && scope.contains("unread"),
+        "the sentence names the bound and what it left unread: {scope}"
+    );
+    let human = scan(repo, &["report", id]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(!text.contains("are the whole tree's"), "{text}");
+}
+
+/// Rule: a stale judgement is stale, and appears in exactly one section.
+///
+/// Coverage counts a judgement under a moved check definition as `stale` and in none of its
+/// current buckets, so the detail lists must count the same way: a stale `not_applicable` is not an
+/// exclusion and a stale `inconclusive` is not a current unknown. The unit row itself carries the
+/// statement, so the two lists cannot quietly restate a historical judgement as a current one.
+#[test]
+fn stale_outcomes_do_not_populate_current_coverage_details() {
+    let (dir, _) = fixture();
+    let repo = dir.path();
+    let started = start(repo, "HEAD");
+    let id = started["scan"].as_str().expect("a scan id");
+    let path = reviewgraph_storage::database_path(repo).expect("the store path");
+    let db = rusqlite::Connection::open(path).expect("open the store directly");
+    for (offset, outcome) in [(0_i64, "not_applicable"), (1, "inconclusive")] {
+        assert_eq!(
+            db.execute(
+                "UPDATE scan_units SET outcome=?1, reason='prior judgement',
+                    missing='missing prior evidence', check_version='earlier-definition'
+                 WHERE id=(SELECT id FROM scan_units WHERE scan_id=?2 ORDER BY id LIMIT 1 OFFSET ?3)",
+                rusqlite::params![outcome, id, offset],
+            )
+            .expect("write the stale judgement"),
+            1
+        );
+    }
+    drop(db);
+    let data = report(repo, id);
+    assert_eq!(data, status(repo, id));
+    assert_eq!(data["coverage"]["stale"], 2);
+    assert_eq!(data["coverage"]["excluded"], 0);
+    assert_eq!(data["coverage"]["inconclusive"], 0);
+    assert_eq!(data["coverage"]["denominator"], data["coverage"]["planned"]);
+    assert!(
+        data["exclusions"]
+            .as_array()
+            .expect("exclusions")
+            .is_empty()
+    );
+    assert!(
+        data["unknowns"]["inconclusive"]
+            .as_array()
+            .expect("unknowns")
+            .is_empty()
+    );
+    let units = data["units"]["items"].as_array().expect("units");
+    for outcome in ["not_applicable", "inconclusive"] {
+        assert!(
+            units.iter().any(|unit| unit["outcome"] == outcome),
+            "the judgement is still the unit's own row: {outcome}"
+        );
+    }
+    let stale: Vec<&Value> = units.iter().filter(|unit| unit["stale"] == true).collect();
+    assert_eq!(
+        stale.len(),
+        2,
+        "the place that names staleness is the unit row: {stale:?}"
+    );
+}

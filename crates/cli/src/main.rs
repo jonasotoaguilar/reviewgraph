@@ -1601,6 +1601,11 @@ struct ScanUncertaintyReport {
     unknown_count: i64,
 }
 
+/// The plan's units and the judgements recorded against them.
+///
+/// The outcome tallies here are the **recorded** judgements, whatever check version they were made
+/// under: a stale row keeps its outcome and is counted here. `coverage` is the standing at the pin
+/// and counts only current rows, so the two are different questions and are never summed together.
 #[derive(Debug, Serialize)]
 struct ScanUnitsReport {
     planned: usize,
@@ -1623,6 +1628,9 @@ struct ScanUnitItem {
     check: String,
     /// The inventory's evidence fingerprint: the plan's own identity for the row.
     evidence: String,
+    /// Whether the judgement was made under a check definition that has since moved. A stale row
+    /// is historical: it is in `coverage.stale` and in neither of the current lists.
+    stale: bool,
     outcome: Option<String>,
     reason: Option<String>,
     missing: Option<String>,
@@ -7522,12 +7530,20 @@ fn scan_completeness(scan: &Scan, view: &ScanView) -> (bool, Option<String>) {
 ///
 /// A unit judged under a check definition that has since moved is `stale` whatever its outcome, so
 /// the four fields partition the plan exactly; the evaluated three then partition `evaluated`.
+/// Whether a judged unit is **current**: it was judged under the check definition installed now.
+///
+/// One predicate for every place a judgement's currency is reported: coverage counts a unit under
+/// this rule, the exclusion and inconclusive lists are filtered by it, and the unit row's own
+/// `stale` statement is its negation. A stale judgement is neither an exclusion nor an inconclusive
+/// current judgement — it is stale, and the row that holds it says so.
+fn unit_current(unit: &reviewgraph_storage::ScanUnit) -> bool {
+    reviewgraph_core::catalog::get(&unit.check)
+        .map(reviewgraph_core::catalog::CheckRecord::version)
+        .as_deref()
+        == Some(unit.check_version.as_str())
+}
+
 fn scan_coverage(view: &ScanView) -> ScanCoverageReport {
-    let version = |check: &str| {
-        reviewgraph_core::catalog::get(check)
-            .map(reviewgraph_core::catalog::CheckRecord::version)
-            .unwrap_or_default()
-    };
     let mut coverage = ScanCoverageReport {
         planned: view.units.len(),
         denominator: 0,
@@ -7544,7 +7560,7 @@ fn scan_coverage(view: &ScanView) -> ScanCoverageReport {
             coverage.unjudged += 1;
             continue;
         };
-        if version(&unit.check) != unit.check_version {
+        if !unit_current(unit) {
             coverage.stale += 1;
             continue;
         }
@@ -7568,28 +7584,101 @@ fn scan_coverage(view: &ScanView) -> ScanCoverageReport {
     coverage
 }
 
+/// What a scan's plan covers, as the one value its sentence is written from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoverKind<'a> {
+    /// A delta: the paths that changed or were left unsettled since its baseline.
+    Delta,
+    /// A full pass limited to one scope.
+    Scope(&'a str),
+    /// A full pass over the repository.
+    WholeTree,
+}
+
+/// What the read itself established, when it stopped before the tree was exhausted.
+#[derive(Debug, Clone, Copy)]
+struct Truncation {
+    limit: Option<i64>,
+    unread: i64,
+}
+
+/// The one predicate the report's coverage claim is made from.
+///
+/// A scan's plan is the whole tree's only when the pass was full, unscoped **and** the read it
+/// planned from was not bounded. A truncated scan's plan is what that read reached, so the same
+/// value that withholds "the whole tree" also supplies the bound it stopped at and the number of
+/// committed paths it left unread: one decision, stated once, instead of two tests that can
+/// disagree inside one report.
+struct Covering<'a> {
+    kind: CoverKind<'a>,
+    truncation: Option<Truncation>,
+}
+
+impl Covering<'_> {
+    /// Whether this scan's plan may be called the whole tree's.
+    fn is_whole_tree(&self) -> bool {
+        matches!(self.kind, CoverKind::WholeTree) && self.truncation.is_none()
+    }
+
+    /// The clause that states the bound the read stopped at, when it stopped.
+    fn truncation_clause(&self, commit: &str) -> String {
+        match self.truncation {
+            Some(Truncation { limit, unread }) => format!(
+                ", and the read itself stopped at the inventory's bound of {} committed source \
+                 files, leaving {unread} committed path(s) unread; those paths are named by \
+                 `surface --ref {commit}`",
+                limit
+                    .map(|limit| limit.to_string())
+                    .unwrap_or_else(|| "an unrecorded".to_owned())
+            ),
+            None => String::new(),
+        }
+    }
+}
+
+/// What this scan's plan covers, decided once from the stored row.
+fn covering(scan: &Scan) -> Covering<'_> {
+    let kind = match (scan.mode.as_str(), scan.scope.as_deref()) {
+        ("delta", _) => CoverKind::Delta,
+        (_, Some(scope)) => CoverKind::Scope(scope),
+        _ => CoverKind::WholeTree,
+    };
+    Covering {
+        kind,
+        truncation: scan.inventory_truncated.then_some(Truncation {
+            limit: scan.inventory_limit,
+            unread: scan.inventory_unknowns,
+        }),
+    }
+}
+
 /// The sentence that says what this scan's counts describe.
 fn scan_scope_statement(scan: &Scan, paths: usize, baseline: Option<&Scan>) -> String {
-    match (scan.mode.as_str(), &scan.scope) {
-        ("delta", _) => format!(
-            "this scan is a delta against the scan `{}` at {}: its {} planned path(s) are the ones \
-             that changed or were left unsettled since that baseline, so its counts describe the \
-             delta, not the whole tree",
+    let covering = covering(scan);
+    let clause = covering.truncation_clause(&scan.commit);
+    match covering.kind {
+        CoverKind::Delta => format!(
+            "this scan is a delta against the scan `{}` at {}: its {paths} planned path(s) are the \
+             ones that changed or were left unsettled since that baseline, so its counts describe \
+             the delta, not the whole tree{clause}",
             scan.baseline_scan_id.as_deref().unwrap_or("unknown"),
             baseline
                 .map(|scan| scan.commit.as_str())
                 .unwrap_or("an unknown commit"),
-            paths
         ),
-        (_, Some(scope)) => format!(
+        CoverKind::Scope(scope) => format!(
             "this scan is a full pass limited to `{scope}` at {}: its {paths} planned path(s) are \
-             that scope's, so its counts describe the scope, not the whole tree",
+             that scope's, so its counts describe the scope, not the whole tree{clause}",
             scan.commit
         ),
-        _ => format!(
-            "this scan is a full pass over every in-scope unit of the repository at {}: its \
-             {paths} planned path(s) are the whole tree's",
+        CoverKind::WholeTree if covering.is_whole_tree() => format!(
+            "this scan is a full pass over every in-scope unit of the repository at {}: its {paths} \
+             planned path(s) are the whole tree's",
             scan.commit
+        ),
+        CoverKind::WholeTree => format!(
+            "this scan is a full pass whose plan is what the inventory read, not the whole tree: \
+             its {paths} planned path(s) are bounded by that read{clause}"
         ),
     }
 }
@@ -7749,6 +7838,7 @@ fn scan_report(
                     name: unit.name.clone(),
                     check: unit.check.clone(),
                     evidence: unit.evidence.clone(),
+                    stale: unit.outcome.is_some() && !unit_current(unit),
                     outcome: unit.outcome.clone(),
                     reason: unit.reason.clone(),
                     missing: unit.missing.clone(),
@@ -7759,7 +7849,7 @@ fn scan_report(
         coverage: scan_coverage(view),
         exclusions: units
             .iter()
-            .filter(|unit| unit.outcome.as_deref() == Some("not_applicable"))
+            .filter(|unit| unit.outcome.as_deref() == Some("not_applicable") && unit_current(unit))
             .map(|unit| ScanExclusionItem {
                 path: unit.path.clone(),
                 name: unit.name.clone(),
@@ -7771,7 +7861,9 @@ fn scan_report(
         unknowns: ScanUnknownsReport {
             inconclusive: units
                 .iter()
-                .filter(|unit| unit.outcome.as_deref() == Some("inconclusive"))
+                .filter(|unit| {
+                    unit.outcome.as_deref() == Some("inconclusive") && unit_current(unit)
+                })
                 .map(|unit| ScanInconclusiveItem {
                     path: unit.path.clone(),
                     name: unit.name.clone(),

@@ -671,6 +671,23 @@ tables, added and never altered (S4). The
   as an object (`scan`, `commit`, `complete`, `incomplete_reason`), the same completeness rule
   applied to that scan's own rows, and `scope_statement` says in words that a delta's counts are
   the delta's and a scoped pass's are the scope's, so neither can be read as the whole tree.
+  **The coverage claim is one predicate, and a bounded read may not be called the tree's.**
+  `covering(scan)` is that value: a full, unscoped, **untruncated** pass may say its plan is the
+  whole tree's, and every other case says what its plan actually is — the delta's paths, the
+  scope's, or what the bounded read reached — with the truncation clause, the bound and the number
+  of committed paths left unread taken from the same value, so the sentence cannot contradict the
+  uncertainty block beside it (round 1's defect 1, where a truncated scan reported five unread
+  paths and "are the whole tree's" in one report). The clause also names where those paths are
+  read: `surface --ref <commit>`, because D27 carries the count and the bound, not the paths
+  themselves. **Currency has one predicate too.** `unit_current(unit)` decides whether a judgement
+  was made under the check definition installed now; `scan_coverage`, the `exclusions` list, the
+  `unknowns.inconclusive` list and each unit row's `stale` statement all read it, so a stale
+  judgement appears in exactly one place — its own row, marked `stale` — and in
+  `coverage.stale` alone, never in a list that says "excluded" or "inconclusive now" (round 1's
+  defect 2, where a stale `not_applicable` was listed as an exclusion while `coverage.excluded`
+  counted zero). The units block's outcome tallies are deliberately the **recorded** judgements,
+  whatever version they were made under, and its doc comment says so: the two blocks answer
+  different questions and are never summed.
 - D29 — The report is a CLI command, and the Pi-facing tool the PRD names is **not** delivered
   here. FR-17 lists `rg_deep_scan`, `rg_scan_status` and `rg_scan_report` among the developer's
   tools and FR-16 describes the package layout, but this repository has no `integrations/pi`
@@ -1259,8 +1276,33 @@ tables, added and never altered (S4). The
   Migration-ladder fixtures moved to 20, and one deliberate rewind to 19 (`an_upgrade_from_nineteen_keeps_every_scan`)
   drops the three columns so the upgrade is observed rather than assumed. No commit.
 
+- T5 round 1 — two defects, both in the report's own statements, each RED observed against the
+  shipped build. **(1) A truncated scan called its plan the whole tree's.** RED:
+  `a_bounded_unscoped_report_does_not_claim_the_whole_tree` (a 2005-file fixture, so the inventory's
+  bound stops the read) found "a full pass over every in-scope unit … are the whole tree's" beside
+  an uncertainty block reporting `truncated: true`, `limit: 2000` and five unread paths — two
+  statements in one report contradicting each other. Fix: `covering(scan)` decides the sentence once
+  (full + unscoped + untruncated is the only case that may say the tree's), and the same value
+  supplies the truncation clause with the bound and the count of unread paths, pointing at
+  `surface --ref <commit>` for the paths themselves.
+  **(2) Stale judgements populated the current-coverage lists.** RED:
+  `stale_outcomes_do_not_populate_current_coverage_details` (two units moved to an earlier check
+  version through a raw connection) failed on `exclusions` holding the stale `not_applicable` and
+  `unknowns.inconclusive` holding the stale `inconclusive`, while `coverage.stale` was 2 and both
+  current buckets were 0. Fix: one `unit_current` predicate decides coverage, both lists and each
+  unit row's new `stale` statement, so a stale judgement appears exactly once — in its row — and in
+  `coverage.stale` alone. `report` and `status` are compared field by field in that test, so the
+  two commands cannot report different arithmetic.
+  GREEN: `cargo test -p reviewgraph --test scan` 28 passed (26 before, plus the two regression
+  rows); `cargo test --workspace --no-fail-fast` 928 passed, 0 failed; clippy exit 0 with the
+  baseline's fifteen warning locations and no new one; `cargo fmt --check` clean. No commit.
+
 ## Verification
 
+- T5 round 1 focused: `cargo test -p reviewgraph --test scan` — 28 passed, 0 failed (the two
+  verifier-authored regression rows: a bounded unscoped report that never claims the whole tree,
+  and stale outcomes that stay out of the current-coverage lists, asserted with `report == status`
+  and with the unit row as the one place staleness is stated).
 - T5 focused: `cargo test -p reviewgraph --test scan` — 26 passed, 0 failed (the eight S18 rows:
   an incomplete item named with its reason, an empty uncertainty block for a whole read, truncation
   stated when the bounded read stopped, a delta naming its baseline and its own counts, cost never
@@ -1308,8 +1350,8 @@ tables, added and never altered (S4). The
   round 3's state pin (green on its first run, shown to fail under a loosened predicate) and round
   4's pair-and-edge accounting tests, each other with its RED observed against the build before its
   fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 926 passed, 0 failed after T5 (eleven new
-  rows); 915 after T4 round 1 (nine new rows); 906 before it. Earlier: 906 passed, 0 failed after T4 (818 on the
+- Workspace: `cargo test --workspace --no-fail-fast` — 928 passed, 0 failed after T5 round 1 (two
+  new rows); 926 after T5 (eleven new rows); 915 after T4 round 1 (nine new rows); 906 before it. Earlier: 906 passed, 0 failed after T4 (818 on the
   base, seven for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six
   for T2 round 1, four for T2 round 2, one for round 3, three for round 4, eighteen for T3, six for
   T3 round 1, one for round 2 and twenty-one for T4); the known daemon flake did not fire. The
