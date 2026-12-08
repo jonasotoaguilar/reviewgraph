@@ -5449,6 +5449,16 @@ struct Warning {
 /// whether one of them was ever judged. When none was, no edge is drawn and this states why.
 const CHECKED_BY_UNRECORDED: &str = "checked_by_unrecorded";
 
+/// The unknown kind of a review unit whose check was judged, but of another commit.
+///
+/// A judgement is about the tree it was made of: reporting one as this tree's would be the same
+/// claim a stale row refuses. The note names the commits so a reader sees "there is a judgement,
+/// of another tree" rather than silence.
+const CHECKED_BY_OTHER_TREE: &str = "checked_by_other_tree";
+
+/// The unknown kind of a review unit whose check was judged of this commit for other units.
+const CHECKED_BY_UNSCOPED: &str = "checked_by_unscoped";
+
 #[derive(Serialize)]
 struct SurfaceReport {
     repository: String,
@@ -5498,6 +5508,23 @@ struct SurfaceGraphReport {
     /// Traces the trace budget left out.
     starts_truncated: usize,
     traversal: SurfaceTraversalReport,
+    /// What the `checked_by` decision came to, by category. One count per reason, so a reader
+    /// can tell a judged tree from an unjudged one without reading the notes.
+    checked_by: SurfaceCheckedByReport,
+}
+
+#[derive(Serialize, Default)]
+struct SurfaceCheckedByReport {
+    /// Edges drawn: a judgement of this commit that covers the unit.
+    edges: usize,
+    /// Review units with no judgement of that check at all.
+    unrecorded: usize,
+    /// Review units whose check was judged, of another commit.
+    other_tree: usize,
+    /// Review units whose check was judged of this commit for other units.
+    unscoped: usize,
+    /// Review units that sit on no stored definition, so no node starts an edge at them.
+    unplaced: usize,
 }
 
 #[derive(Serialize)]
@@ -5636,6 +5663,9 @@ struct SurfaceRowReport {
     reason: Option<String>,
     missing: Option<String>,
     judged_commit: Option<String>,
+    /// The commit a stored judgement of this check was recorded at, whether or not it covers
+    /// this unit; absent when the store holds no judgement of the check at all.
+    recorded_commit: Option<String>,
     /// Why the stored judgement does not cover this unit, absent when it does.
     note: Option<String>,
 }
@@ -5791,6 +5821,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                         reason: None,
                         missing: None,
                         judged_commit: None,
+                        recorded_commit: None,
                         covers: false,
                         note: Some(
                             "no candidate was named, so nothing is projected onto this \
@@ -5825,6 +5856,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     reason: row.reason,
                     missing: row.missing,
                     judged_commit: row.judged_commit,
+                    recorded_commit: row.recorded_commit,
                     note: row.note,
                 });
             }
@@ -5896,35 +5928,54 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
     }
     totals.attached_findings = attached_open;
     // The two edge kinds the report adds from the rows the inventory already projects: a unit
-    // is a review unit for its applicable checks, and a finding that attached to it is an edge
-    // from the node it sits on. Without a stored graph there are no nodes, so nothing is added.
+    // is a review unit for a check the store judged of **this** tree, and a finding that attached
+    // to it is an edge from the node it sits on. Without a stored graph there are no nodes, so no
+    // edge is added; without a candidate there are no rows, so nothing is counted either.
     let mut seen: BTreeSet<(surface_edges::EdgeKind, String, String)> = graph
         .edges
         .iter()
         .map(|edge| (edge.kind, edge.from.clone(), edge.to.clone()))
         .collect();
-    // How many (node, check) pairs are review units the derivation names and the store holds no
-    // covering judgement of. They are counted, not drawn: an edge from an empty table would claim
-    // the store says something it does not (D14).
-    let mut unchecked = 0usize;
+    // Every `checked_by` decision lands in exactly one of these fields, and the unknowns below are
+    // minted from the same numbers: a count and the reason it states cannot drift apart.
+    let mut checked = SurfaceCheckedByReport::default();
+    let mut recorded_at: BTreeSet<String> = BTreeSet::new();
     for lane in &lanes {
         for unit in &lane.units {
-            let Some(node) = graph.node_of(&unit.evidence).map(str::to_owned) else {
-                continue;
-            };
             let place = match unit.line_start {
                 Some(line) => format!("{}:{line}", unit.path),
                 None => unit.path.clone(),
             };
             for row in &unit.coverage.rows {
-                // A `checked_by` edge is a statement about the store, so it needs a stored
-                // judgement that covers this unit: the applicability derivation alone names
-                // checks the store may never have judged, and a `not_applicable` row excludes
-                // the unit from that check rather than reviewing it.
-                if row.judged_commit.is_none() || row.label == "not_applicable" {
-                    unchecked += 1;
+                // A `not_applicable` row is excluded scope, not a gap: the row carries its
+                // rationale and no edge is due.
+                if row.label == "not_applicable" {
                     continue;
                 }
+                // No judgement of this check exists at all for the candidate: this is the only
+                // category whose row says "nothing was assessed", and it is counted as such.
+                let Some(recorded) = row.recorded_commit.as_deref() else {
+                    checked.unrecorded += 1;
+                    continue;
+                };
+                // A judgement of another tree says nothing about this one, so it draws no edge:
+                // its row is the store's account of a judgement made of a different commit.
+                if !same_commit(recorded, &inventory.commit) {
+                    checked.other_tree += 1;
+                    recorded_at.insert(recorded.to_owned());
+                    continue;
+                }
+                // A judgement of this commit whose recorded scope does not include this unit.
+                if row.judged_commit.is_none() {
+                    checked.unscoped += 1;
+                    continue;
+                }
+                let Some(node) = graph.node_of(&unit.evidence).map(str::to_owned) else {
+                    // The unit sits on no stored definition, so there is no node to start an
+                    // edge at; the graph already reports that as `no_stored_definition`.
+                    checked.unplaced += 1;
+                    continue;
+                };
                 let target = format!("check:{}", row.check);
                 if !seen.insert((
                     surface_edges::EdgeKind::CheckedBy,
@@ -5933,19 +5984,25 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                 )) {
                     continue;
                 }
+                checked.edges += 1;
                 graph.edges.push(surface_edges::Edge {
                     kind: surface_edges::EdgeKind::CheckedBy,
                     from: node.clone(),
                     to: target,
                     derivation: surface_edges::Derivation::Exact,
                     basis: None,
+                    // The state is the store's: `current` is a judgement of this tree that still
+                    // holds, `stale` one of this tree that was invalidated. Both are judgements
+                    // of this commit; neither is a pass.
                     evidence: format!(
-                        "the unit at {place} is a review unit for `{}`, and the store holds a \
-                         covering judgement of it ({})",
-                        row.check, row.label
+                        "the unit at {place} is a review unit for `{}`, and the store holds a                          judgement of this commit, which it reports as {}",
+                        row.check, row.state
                     ),
                 });
             }
+            let Some(node) = graph.node_of(&unit.evidence).map(str::to_owned) else {
+                continue;
+            };
             for finding in &unit.coverage.findings {
                 let target = format!("finding:{}", finding.key);
                 if !seen.insert((
@@ -5972,7 +6029,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             .then(left.from.cmp(&right.from))
             .then(left.to.cmp(&right.to))
     });
-    if unchecked > 0 {
+    if checked.unrecorded > 0 {
         graph.unknowns.push(surface_edges::GraphUnknown {
             kind: CHECKED_BY_UNRECORDED,
             node: None,
@@ -5980,13 +6037,48 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             line: None,
             name: None,
             note: format!(
-                "{unchecked} (node, check) pair(s) are review units the applicability \
-                 derivation names and the store holds no covering judgement of those checks \
-                 for this candidate: no `checked_by` edge is drawn from a table that holds \
-                 nothing, and that says nothing about the code"
+                "{} (unit, check) pair(s) are review units the applicability derivation names \
+                 and the store holds no judgement of those checks for this candidate: nothing \
+                 was recorded for them, so no `checked_by` edge is drawn and nothing here says \
+                 the checks passed",
+                checked.unrecorded
             ),
         });
     }
+    if checked.other_tree > 0 {
+        graph.unknowns.push(surface_edges::GraphUnknown {
+            kind: CHECKED_BY_OTHER_TREE,
+            node: None,
+            path: None,
+            line: None,
+            name: None,
+            note: format!(
+                "{} (unit, check) pair(s) hold a judgement recorded at {}, not at this \
+                 inventory's commit {}: no `checked_by` edge is drawn, because a judgement of \
+                 another tree says nothing about this one",
+                checked.other_tree,
+                recorded_at.iter().cloned().collect::<Vec<_>>().join(", "),
+                inventory.commit
+            ),
+        });
+    }
+    if checked.unscoped > 0 {
+        graph.unknowns.push(surface_edges::GraphUnknown {
+            kind: CHECKED_BY_UNSCOPED,
+            node: None,
+            path: None,
+            line: None,
+            name: None,
+            note: format!(
+                "{} (unit, check) pair(s) hold a judgement of this commit whose recorded scope \
+                 does not include the unit: no `checked_by` edge is drawn, and each row names \
+                 the scopes the judgement did record",
+                checked.unscoped
+            ),
+        });
+    }
+    graph.unknowns.sort();
+    graph.unknowns.dedup();
     let mut unattached = Vec::new();
     if let Some((_, projection)) = &projection {
         for finding in projection.findings() {
@@ -6125,6 +6217,7 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
             claim: "bounded traversal with cycle detection and summarised strongly connected components: a trace states its bound and its truncation, and the report makes no path enumeration claim",
         },
         starts_truncated: graph.starts_truncated,
+        checked_by: checked,
         traversal: SurfaceTraversalReport {
             traces: graph
                 .traces
@@ -6453,6 +6546,19 @@ fn print_surface_human(report: &SurfaceReport) {
     }
 }
 
+/// Whether `recorded` names the same commit as `commit`, by full id or its abbreviation.
+///
+/// The store records the reference a judgement was made at, exactly as the caller wrote it, so a
+/// full id and an abbreviation of it are two spellings of one tree. The rule is the store's own
+/// binding for a cited path: hex digits only, never longer than the commit, and a prefix of it.
+fn same_commit(recorded: &str, commit: &str) -> bool {
+    reviewgraph_core::reconcile::commit_reference(recorded)
+        && recorded.len() <= commit.len()
+        && commit
+            .to_ascii_lowercase()
+            .starts_with(&recorded.to_ascii_lowercase())
+}
+
 /// A share as whole percent, or `n/a` when the denominator is zero.
 fn percent(part: usize, whole: usize) -> String {
     match part
@@ -6461,5 +6567,42 @@ fn percent(part: usize, whole: usize) -> String {
     {
         Some(share) => format!("{share}%"),
         None => "n/a".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_commit;
+
+    /// The rule `checked_by` applies to a judgement's commit: the same tree, by full id or an
+    /// abbreviation of it, and nothing else.
+    #[test]
+    fn a_judgement_is_of_this_commit_by_full_id_or_abbreviation() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert!(same_commit(commit, commit), "the full id is this commit");
+        assert!(
+            same_commit("0123456", commit),
+            "a hex abbreviation names the commit the id starts with"
+        );
+        assert!(
+            same_commit("0123456789ABCDEF", commit),
+            "hex is compared without case"
+        );
+        assert!(
+            !same_commit("89abcdef", commit),
+            "a prefix of the commit only counts from its start"
+        );
+        assert!(
+            !same_commit("fedcba9876543210fedcba9876543210fedcba98", commit),
+            "another commit is another tree"
+        );
+        assert!(
+            !same_commit("not-a-commit", commit),
+            "only hex digits name a commit"
+        );
+        assert!(
+            !same_commit(&format!("{commit}0"), commit),
+            "a value longer than the commit is not one of its abbreviations"
+        );
     }
 }

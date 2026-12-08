@@ -274,7 +274,7 @@ Five deliveries.
   | --- | --- | --- |
   | `calls` | a `resolved_calls` row of the stored revision, gated by the shared resolved-confidence rule, with both endpoints resolved against `definitions` | exact |
   | `guarded_by` | a declared control shape from the access-control lane, in the same committed path as the definition | exact declaration, **condition unknown** |
-  | `checked_by` | `coverage_units`: a stored judgement of that check that covers the unit, which the applicability derivation names for it. No stored judgement, no edge — the absence is a `checked_by_unrecorded` unknown with its count, because the derivation names checks the store may never have judged | exact |
+  | `checked_by` | `coverage_units`: the applicability derivation names a check for the unit, **and** the store holds a judgement of that check recorded at this inventory's own commit (full id or an abbreviation of it) that covers the unit. The edge is a judgement of *this tree* and its evidence says whether the store holds it as `current` or `stale` — a stale judgement of this commit is still a judgement of this tree, just invalidated, and is never a pass. Everything else draws nothing, and the four counts in `checked_by` are minted from the same predicate as the edges: `unrecorded` (no judgement of the check at all, the only category whose row says nothing was assessed), `other_tree` (a judgement recorded at another commit, its commit named in the unknown), `unscoped` (a judgement of this commit that covers other units) and `unplaced` (the unit sits on no stored definition, so no node starts an edge) | exact |
   | `has_finding` | `findings`, through the attachment rule D7 states | exact |
   | `may_flow_to` | the bounded traversal over `calls` edges | inferred |
   | `crosses_boundary` | a declared trust-boundary shape on the traversal's shortest call path | inferred |
@@ -331,14 +331,17 @@ Five deliveries.
   Each node is visited once at its shortest distance, so a cycle terminates; the strongly connected
   components are computed iteratively (recursion would be bounded by the stack) and every cycle is
   summarised by its size and members rather than enumerated — including a **self-loop**, which is a
-  component of one node calling itself. The report's bound line states that it makes no exhaustive
-  path enumeration claim anywhere.
+  component of one node calling itself. The sentence the report renders, and the one a test pins
+  exactly, is `a {n}-definition call cycle, summarised by its size and members rather than
+  enumerated`: the summary and this decision are one string, so they cannot drift apart. The
+  report's bound line states that it makes no exhaustive path enumeration claim anywhere.
 - D17 — The unknowns are stated, never silent (S6). The exact ones come from rows: an
   `unresolved_call` per stored unresolved call site, at the definition that encloses it (or with
   no node when none does), plus the structural gaps `missing_definition`, `ambiguous_definition`,
   `no_stored_definition`, `out_of_scope`, `unreadable_definition_file`, `graph_truncated`,
   `graph_not_stored`, `graph_empty` (a revision row with no definitions or calls is not a stored
-  graph), `no_nodes_in_scope`, `checked_by_unrecorded`, `trace_bound` and `control_conditions`. The four kinds the store cannot
+  graph), `no_nodes_in_scope`, `checked_by_unrecorded`, `checked_by_other_tree` (naming the commit
+  the judgement was recorded at), `checked_by_unscoped`, `trace_bound` and `control_conditions`. The four kinds the store cannot
   decide — `reflection`, `generated_code`, `dynamic_dispatch`, `external_contract` — are
   **standing unknowns in every report**: the persisted graph keeps the calls that resolved and
   the call sites that did not, but no reason for a failure and no marker for these kinds, so T2
@@ -514,15 +517,55 @@ Five deliveries.
   GREEN: 32 CLI tests and the core edge test, the workspace at 852 passing (846 before, plus six),
   clippy exit 0 with no new warning, `cargo fmt --check` clean.
 
+- T2 round 2 — the verification found one blocker in round 1's defect-2 fix and two smaller
+  items; each was fixed with its test written first and its RED observed against the previous
+  build (three CLI tests and one unit test).
+  - The blocker: `checked_by` still drew an edge for a judgement recorded at **another commit** —
+    a stale row with a `judged_commit` that is not the inventory's ref. `judged_commit.is_some()`
+    was the predicate the round-1 note described as "covers this tree", and it only asks whether
+    a judgement covers the unit's *scope*; the store's own row for a head advance keeps covering
+    and turns `stale`. RED: `checked_by_needs_a_judgement_of_the_inventorys_commit` moved the
+    branch head after the analysis ran and found the edge, with `(stale)` in its evidence. The
+    predicate is now the ref rule: a judgement recorded at the inventory's own commit, by full id
+    or a hex abbreviation of it (`same_commit`, pinned by a unit test), covering the unit. The row
+    grew `recorded_commit` — the commit a judgement was recorded at whether or not it covers the
+    unit — so the three non-drawn categories are distinguishable, and the edge's evidence names
+    the state the store holds (`current` or `stale`): a stale judgement of this commit keeps its
+    edge because it is a judgement of this tree, just invalidated, and is never read as a pass.
+    A judgement of another commit now lands in `checked_by_other_tree`, whose note names both
+    commits, so a reader sees "there is a judgement, of another tree" rather than silence.
+  - The count drifted from the rows: `checked_by_unrecorded` counted every pair the edge could not
+    draw, including `not_applicable` exclusions and other-tree judgements, while the row's own
+    note stays "nothing was assessed" only for a pair with no judgement at all. Every `checked_by`
+    decision now lands in one field of a single `checked_by` struct — `edges`, `unrecorded`,
+    `other_tree`, `unscoped`, `unplaced` — and the unknowns are minted from those same fields, so
+    the number and the reason cannot disagree. `checked_by_needs_a_stored_coverage_unit` pins the
+    equality: the report's `unrecorded` equals the number of rows whose note says no judgement is
+    recorded, and the unknown states the same number.
+  - E6 wording drift: the round-1 shortening of the cycle summary left the code's sentence without
+    the clause D16 states. The code now renders exactly `a {n}-definition call cycle, summarised by
+    its size and members rather than enumerated`, D16 quotes that string, and
+    `the_cycle_summary_is_the_documented_sentence` asserts it word for word for a two-node cycle
+    and for a self-loop.
+  - The stale-judgement-of-this-commit branch is implemented and is the only branch the store can
+    produce for a judgement of the inventory's commit in the ordinary case: staleness is derived
+    against the head, so a judgement recorded at the head reads `current`. A row that is both
+    stale **and** of this commit would need an invalidation the read-time derivation does not
+    produce, so that branch is pinned by the predicate and by the `current` case, and this is
+    stated rather than claimed as a fixture.
+  GREEN: 35 CLI tests, the binary's 1 unit test and the core edge test, the workspace at 856
+  passing (852 before, plus four), clippy exit 0 with no new warning, `cargo fmt --check` clean.
+
 ## Verification
 
-- Focused: `cargo test --test surface` — 32 passed, 0 failed, plus `cargo test -p
-  reviewgraph-core --test edges` — 1 passed: one test per rule (a) to (g) of T1, one per defect of
-  round 1, round 2's byte-identity repro, one per rule (a) to (h) of T2, T2's two read tests and
-  T2 round 1's six defect tests, each with its RED observed against the build before its fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 852 passed, 0 failed (818 on the base, seven
-  for T1, nine for round 1, two for round 2, eight for T2, two for its read tests and six for T2
-  round 1); the known daemon flake did not fire.
+- Focused: `cargo test --test surface` — 35 passed, 0 failed, plus `cargo test -p reviewgraph
+  --bin reviewgraph` — 1 passed, and `cargo test -p reviewgraph-core --test edges` — 1 passed: one
+  test per rule (a) to (g) of T1, one per defect of round 1, round 2's byte-identity repro, one per
+  rule (a) to (h) of T2, T2's two read tests, T2 round 1's six defect tests and round 2's three
+  items, each with its RED observed against the build before its fix.
+- Workspace: `cargo test --workspace --no-fail-fast` — 856 passed, 0 failed (818 on the base, seven
+  for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six for T2
+  round 1 and four for T2 round 2); the known daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
   `native::edges`, `Database::findings`, `stored_graph` and the projections, `reviewgraph surface`

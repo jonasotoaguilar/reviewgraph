@@ -1860,8 +1860,16 @@ pub struct SurfaceRow {
     pub reason: Option<String>,
     /// What an `inconclusive` judgement is missing.
     pub missing: Option<String>,
-    /// The commit the judgement was made at, absent when nothing was judged.
+    /// The commit the judgement was made at, present only when the judgement covers this unit.
     pub judged_commit: Option<String>,
+    /// The commit any stored judgement of this check was recorded at, whether or not it covers
+    /// this unit, or `None` when the store holds no judgement of the check at all.
+    ///
+    /// The two fields answer different questions: `judged_commit` says "this judgement is about
+    /// this unit", and `recorded_commit` says "a judgement exists, and this is the tree it was
+    /// made of". A caller that must not claim a judgement of another tree as its own reads this
+    /// one, and a caller reporting the absence of any judgement reads `None`.
+    pub recorded_commit: Option<String>,
     /// Whether the judgement's recorded scope includes this unit.
     pub covers: bool,
     /// Why the judgement does not cover this unit, absent when it does not cover it.
@@ -1951,6 +1959,7 @@ impl SurfaceProjection {
                 reason: None,
                 missing: None,
                 judged_commit: None,
+                recorded_commit: None,
                 covers: false,
                 note: Some(
                     "no judgement of this check is recorded for the candidate, so nothing was \
@@ -1999,6 +2008,7 @@ impl SurfaceProjection {
                 reason: None,
                 missing: None,
                 judged_commit: None,
+                recorded_commit: Some(judgement.judged_commit.clone()),
                 covers: false,
                 note,
             };
@@ -2012,6 +2022,7 @@ impl SurfaceProjection {
             reason: judgement.reason.clone(),
             missing: judgement.missing.clone(),
             judged_commit: Some(judgement.judged_commit.clone()),
+            recorded_commit: Some(judgement.judged_commit.clone()),
             covers: true,
             note: None,
         }

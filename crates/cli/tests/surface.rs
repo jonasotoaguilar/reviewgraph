@@ -2277,7 +2277,8 @@ fn a_self_loop_is_summarised_as_a_component() {
 }
 
 /// Defect 2: `checked_by` is drawn from the coverage the store holds, never from the
-/// derivation alone, and the absence is stated with its reason.
+/// derivation alone, and the count it reports is the count of rows that say nothing was
+/// recorded — one predicate, one number.
 #[test]
 fn checked_by_needs_a_stored_coverage_unit() {
     let fixture = graph_fixture_without_analysis();
@@ -2288,6 +2289,29 @@ fn checked_by_needs_a_stored_coverage_unit() {
         "no coverage is recorded, so no `checked_by` edge is drawn: {}",
         data["graph"]["edges"]
     );
+    let nothing_recorded = data["lanes"]
+        .as_array()
+        .expect("lanes")
+        .iter()
+        .flat_map(|lane| lane["units"].as_array().expect("units"))
+        .flat_map(|unit| unit["coverage"]["rows"].as_array().expect("rows"))
+        .filter(|row| {
+            row["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("no judgement of this check is recorded"))
+        })
+        .count();
+    assert!(
+        nothing_recorded > 0,
+        "the fixture names review units with no judgement: {data}"
+    );
+    assert_eq!(
+        data["graph"]["checked_by"]["unrecorded"],
+        json!(nothing_recorded),
+        "the count is the number of rows that say nothing was recorded: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(data["graph"]["checked_by"]["edges"], json!(0));
     let unrecorded = data["graph"]["unknowns"]
         .as_array()
         .expect("unknowns")
@@ -2298,8 +2322,8 @@ fn checked_by_needs_a_stored_coverage_unit() {
         unrecorded["note"]
             .as_str()
             .expect("note")
-            .contains("no covering judgement"),
-        "{unrecorded}"
+            .starts_with(&format!("{nothing_recorded} (unit, check) pair(s)")),
+        "the note states the same number the rows justify: {unrecorded}"
     );
 
     // The half that must keep working: with the analysis run, the sink's check is recorded and
@@ -2388,5 +2412,128 @@ fn a_reverse_trace_reports_its_truncation_too() {
             .iter()
             .any(|unknown| unknown["node"] == "src/entry.ts#GET"),
         "the forward trace states its truncation in the same list: {unknowns:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// T2 round 2: `checked_by` must be a judgement of the inventory's own commit, and the count
+// of pairs it cannot draw must be the count of rows that say nothing was recorded.
+// ---------------------------------------------------------------------------------------
+
+/// Rule: `checked_by` is an edge about *this* tree. A judgement recorded at another commit —
+/// which the store reports as stale — produces no edge, and the pairs it cannot draw are stated
+/// with the commit they were recorded at.
+#[test]
+fn checked_by_needs_a_judgement_of_the_inventorys_commit() {
+    let fixture = sink_fixture();
+    // Move the branch head: the analysis ran at the previous commit, so its judgement is now a
+    // judgement of another tree and the store reports the row as stale.
+    write(
+        fixture.dir.path(),
+        "src/other.ts",
+        "export const other = 1;\n",
+    );
+    let moved = commit(fixture.dir.path(), "move the head");
+    store_graph(fixture.dir.path(), &moved);
+
+    let data = surface(
+        fixture.dir.path(),
+        &["--ref", "HEAD", "--candidate", &fixture.candidate],
+    );
+    let sink = only_unit(&data, "sinks");
+    let rows = sink["coverage"]["rows"].as_array().expect("rows");
+    assert_eq!(
+        rows[0]["state"], "stale",
+        "the fixture holds a stale judgement: {rows:?}"
+    );
+    assert_eq!(
+        rows[0]["judged_commit"],
+        json!(fixture.head),
+        "recorded at the previous commit, not at the inventory's: {rows:?}"
+    );
+    assert_ne!(fixture.head, moved);
+
+    assert!(
+        edges_of(&data, "checked_by").is_empty(),
+        "a judgement of another tree draws no `checked_by` edge: {}",
+        data["graph"]["edges"]
+    );
+    assert_eq!(data["graph"]["checked_by"]["edges"], json!(0));
+    assert!(
+        data["graph"]["checked_by"]["other_tree"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "the pair is counted as a judgement of another tree: {}",
+        data["graph"]["checked_by"]
+    );
+    let unknown = data["graph"]["unknowns"]
+        .as_array()
+        .expect("unknowns")
+        .iter()
+        .find(|unknown| unknown["kind"] == "checked_by_other_tree")
+        .unwrap_or_else(|| panic!("the absence is stated: {}", data["graph"]["unknowns"]));
+    let note = unknown["note"].as_str().expect("note");
+    assert!(
+        note.contains(&fixture.head),
+        "the note names the commit the judgement was recorded at: {note}"
+    );
+    assert!(
+        note.contains(&moved),
+        "the note names this inventory's commit: {note}"
+    );
+}
+
+/// Rule: a judgement recorded at the inventory's own commit keeps its edge, and the edge says
+/// whether the store holds that judgement as current or stale.
+#[test]
+fn a_judgement_of_the_inventorys_commit_keeps_its_edge() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+
+    let call = edge(
+        &data,
+        "checked_by",
+        "src/db.ts#query",
+        "check:security/command_injection",
+    );
+    let evidence = call["evidence"].as_str().expect("evidence");
+    assert!(
+        evidence.contains("current"),
+        "the edge names the state the store holds the judgement in: {evidence}"
+    );
+    assert_eq!(
+        data["graph"]["checked_by"]["edges"],
+        json!(1),
+        "one pair is drawable: {}",
+        data["graph"]["checked_by"]
+    );
+    assert_eq!(
+        data["graph"]["checked_by"]["other_tree"],
+        json!(0),
+        "nothing was judged at another commit: {}",
+        data["graph"]["checked_by"]
+    );
+}
+
+/// Rule E6: the cycle summary in the human report is the sentence D16 states, pinned exactly.
+#[test]
+fn the_cycle_summary_is_the_documented_sentence() {
+    let fixture = graph_fixture();
+    let data = graph_surface(&fixture, &[]);
+    assert_eq!(
+        data["graph"]["components"][0]["summary"],
+        json!(
+            "a 2-definition call cycle, summarised by its size and members rather than enumerated"
+        )
+    );
+
+    let single = self_call_fixture();
+    let data = graph_surface(&single, &[]);
+    assert_eq!(
+        data["graph"]["components"][0]["summary"],
+        json!(
+            "a 1-definition call cycle, summarised by its size and members rather than enumerated"
+        )
     );
 }

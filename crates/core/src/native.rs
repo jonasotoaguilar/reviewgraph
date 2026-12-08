@@ -9360,7 +9360,11 @@ pub mod edges {
             }
             found.push(Component {
                 size: members.len(),
-                summary: format!("a {}-definition call cycle", members.len()),
+                summary: format!(
+                    "a {}-definition call cycle, summarised by its size and members rather than \
+                     enumerated",
+                    members.len()
+                ),
                 nodes: members,
             });
         }
