@@ -280,6 +280,11 @@ Five deliveries.
   | `crosses_boundary` | a declared trust-boundary shape on the traversal's shortest call path | inferred |
   | `reads`, `writes`, `depends_on`, `exposes` | no stored source in this build | **not drawn**, named with the reason |
 
+  A covering judgement of this commit whose derived state is stale keeps its `checked_by` edge: it
+  is a judgement of this tree, invalidated, and never a pass. That state is reachable through a
+  public command — `analysis disable <module>` writes the invalidation marker on the candidate's own
+  judgement — so the classification is pinned by a test that produces the state, not argued from the
+  predicate alone.
   Nothing infers an edge from a plausible neighbour: a call row whose endpoint no stored
   definition holds is a `missing_definition` unknown, one whose identity two definitions share is
   an `ambiguous_definition` unknown, and a row whose endpoint is outside the inventory's scope is
@@ -334,7 +339,9 @@ Five deliveries.
   component of one node calling itself. The sentence the report renders, and the one a test pins
   exactly, is `a {n}-definition call cycle, summarised by its size and members rather than
   enumerated`: the summary and this decision are one string, so they cannot drift apart. The
-  report's bound line states that it makes no exhaustive path enumeration claim anywhere.
+  report's bound line states that it makes no exhaustive path enumeration claim anywhere. D14's
+  `checked_by` state rule is pinned the same way: a test produces the stale-of-this-commit state
+  through a public command rather than arguing it from the predicate.
 - D17 — The unknowns are stated, never silent (S6). The exact ones come from rows: an
   `unresolved_call` per stored unresolved call site, at the definition that encloses it (or with
   no node when none does), plus the structural gaps `missing_definition`, `ambiguous_definition`,
@@ -556,16 +563,37 @@ Five deliveries.
   GREEN: 35 CLI tests, the binary's 1 unit test and the core edge test, the workspace at 856
   passing (852 before, plus four), clippy exit 0 with no new warning, `cargo fmt --check` clean.
 
+- T2 round 3 — the stale-of-this-commit classification is now produced and pinned, not argued.
+  The state turned out to be **reachable through a public command**, so nothing needed a
+  hand-written row and no constraint had to be recorded as blocking: `analysis disable <module>`
+  writes the module's invalidation marker on the candidate's own judged units, which keeps the
+  judgement at the commit it was recorded at and over the scope it covered and makes the store
+  derive `stale`. `a_stale_judgement_of_this_commit_keeps_its_edge_and_is_never_clean` disables
+  the rules module after the analysis ran, then asserts the row reads `state: stale` with
+  `judged_commit` equal to the inventory's commit, the `checked_by` edge is drawn with evidence
+  naming `stale`, `checked_by` counts one edge and no `other_tree` pair, and nothing calls it a
+  pass or clean (`verified_rows 0`, `evaluated_units 0`, `clean_current_units 0`, and the human
+  report prints the row as `stale` and `clean-current 0 (0%)`).
+  The test was green on its first run, because the branch was implemented in round 2; to show it
+  is not decorative it was run once against a deliberately loosened predicate (an edge only for a
+  `current` row), where it failed at exactly the edge assertion with
+  `checked_by {edges: 0, unscoped: 1}`, and the predicate was then restored byte-identically
+  (sha256 checked). That loosening is the rot the test exists to catch.
+  No RED was available for this row: the behaviour it pins is already shipped, and its motivating
+  RED was round 2's `a_judgement_of_the_inventorys_commit_keeps_its_edge`, which failed on the
+  evidence wording before the state was named.
+
 ## Verification
 
-- Focused: `cargo test --test surface` — 35 passed, 0 failed, plus `cargo test -p reviewgraph
+- Focused: `cargo test --test surface` — 36 passed, 0 failed, plus `cargo test -p reviewgraph
   --bin reviewgraph` — 1 passed, and `cargo test -p reviewgraph-core --test edges` — 1 passed: one
   test per rule (a) to (g) of T1, one per defect of round 1, round 2's byte-identity repro, one per
-  rule (a) to (h) of T2, T2's two read tests, T2 round 1's six defect tests and round 2's three
-  items, each with its RED observed against the build before its fix.
-- Workspace: `cargo test --workspace --no-fail-fast` — 856 passed, 0 failed (818 on the base, seven
+  rule (a) to (h) of T2, T2's two read tests, T2 round 1's six defect tests, round 2's three items
+  and round 3's state pin (green on its first run, shown to fail under a loosened predicate), each
+  other with its RED observed against the build before its fix.
+- Workspace: `cargo test --workspace --no-fail-fast` — 857 passed, 0 failed (818 on the base, seven
   for T1, nine for round 1, two for round 2, eight for T2, two for its read tests, six for T2
-  round 1 and four for T2 round 2); the known daemon flake did not fire.
+  round 1, four for T2 round 2 and one for round 3); the known daemon flake did not fire.
 - `cargo clippy --workspace --all-targets` — exit 0, 27 warnings, every one of them pre-existing and
   none in the files this cut adds to (`catalog.rs` digest helper, `native::surface`,
   `native::edges`, `Database::findings`, `stored_graph` and the projections, `reviewgraph surface`

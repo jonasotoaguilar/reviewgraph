@@ -2537,3 +2537,94 @@ fn the_cycle_summary_is_the_documented_sentence() {
         )
     );
 }
+
+/// A covering judgement of **this** commit whose derived state is stale still draws its
+/// `checked_by` edge, the edge says `stale`, and nothing anywhere calls it a pass or clean.
+///
+/// The state is reachable through the public command that invalidates a module's judgements:
+/// the judgement keeps the commit it was recorded at and the scope it covered, and the store
+/// derives `stale` from the module's invalidation marker. This is the classification the round-2
+/// predicate claims, and the one that must not rot when a real invalidation feature lands.
+#[test]
+fn a_stale_judgement_of_this_commit_keeps_its_edge_and_is_never_clean() {
+    let fixture = sink_fixture();
+    store_graph(fixture.dir.path(), &fixture.head);
+    // Invalidating the rules module's judgements is a public command, so the state is not a
+    // hand-written row: the judgement of this commit is now stale by the store's own derivation.
+    let disabled = run(
+        fixture.dir.path(),
+        &["analysis", "disable", "rules", "--json"],
+    );
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+
+    let data = surface(
+        fixture.dir.path(),
+        &["--ref", "HEAD", "--candidate", &fixture.candidate],
+    );
+    let sink = only_unit(&data, "sinks");
+    let rows = sink["coverage"]["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0]["state"], "stale",
+        "the store derives the stale state: {rows:?}"
+    );
+    assert_eq!(
+        rows[0]["judged_commit"],
+        json!(fixture.head),
+        "the judgement is of this very commit: {rows:?}"
+    );
+    assert_eq!(rows[0]["recorded_commit"], json!(fixture.head), "{rows:?}");
+    assert_eq!(rows[0]["label"], "stale", "{rows:?}");
+
+    // The edge is drawn, and it says exactly which state it represents.
+    let call = edge(
+        &data,
+        "checked_by",
+        "src/db/query.ts#load",
+        "check:security/sql_injection",
+    );
+    assert_eq!(call["derivation"], "exact", "{call}");
+    assert!(
+        call["evidence"]
+            .as_str()
+            .expect("evidence")
+            .contains("reports as stale"),
+        "the edge names the state: {call}"
+    );
+    assert_eq!(
+        data["graph"]["checked_by"],
+        json!({
+            "edges": 1,
+            "unrecorded": 0,
+            "other_tree": 0,
+            "unscoped": 0,
+            "unplaced": 0,
+        }),
+        "the pair is a judgement of this commit, not of another tree"
+    );
+
+    // Nothing calls it a pass or clean: the row is stale, nothing is verified, the unit is not
+    // evaluated as current and clean-current coverage is zero.
+    assert_eq!(data["coverage"]["stale_rows"], json!(1), "{data}");
+    assert_eq!(data["coverage"]["verified_rows"], json!(0), "{data}");
+    assert_eq!(data["coverage"]["clean_current_units"], json!(0), "{data}");
+    assert_eq!(data["coverage"]["evaluated_units"], json!(0), "{data}");
+    let text = stdout(&run(
+        fixture.dir.path(),
+        &[
+            "surface",
+            "--ref",
+            "HEAD",
+            "--candidate",
+            &fixture.candidate,
+        ],
+    ));
+    assert!(
+        text.contains("check security/sql_injection stale"),
+        "the human report reads the row as stale: {text}"
+    );
+    assert!(
+        text.contains("clean-current 0 (0%)"),
+        "nothing is reported clean: {text}"
+    );
+}
