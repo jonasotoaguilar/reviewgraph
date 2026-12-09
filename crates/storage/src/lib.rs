@@ -12575,15 +12575,18 @@ pub struct StoredGraph {
 /// commit — and a store this build does not read at its schema is an error instead, because
 /// "another build wrote this" and "nothing is stored" send a caller to different places.
 ///
-/// The connection is read-only for the same reason [`candidate_exists`] is: a report must not
-/// change the store it reads, and opening read-write would set the journal mode and migrate the
-/// schema. A store in another journal mode gains nothing from a read.
+/// The connection is read-only for the same reason [`candidate_exists`] is, and it owes the store
+/// the same thing: a report must not change the store it reads, and opening read-write would set
+/// the journal mode and migrate the schema. It is [`open_without_sidecars`], so a clean
+/// write-ahead-log store stays the single file it was instead of gaining a `-wal` and a `-shm`
+/// beside it, and a live `-wal` keeps its frames. A store in another journal mode gains nothing
+/// from a read.
 pub fn stored_graph(repo: &Path, commit: &str) -> Result<Option<StoredGraph>, Error> {
     let path = database_path(repo)?;
     if !path.exists() {
         return Ok(None);
     }
-    let connection = open_read_only(&path)?;
+    let connection = open_without_sidecars(&path)?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != i64::from(SCHEMA_VERSION) {
         return Err(Error::UnsupportedSchema {

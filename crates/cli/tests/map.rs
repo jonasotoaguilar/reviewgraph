@@ -1353,3 +1353,42 @@ fn a_successful_map_show_leaves_a_delete_mode_store_alone() {
         "a successful `map show` left sidecars behind: {sidecars:?}"
     );
 }
+
+/// Rule: a successful `map show` leaves a clean WAL store as one file.
+///
+/// The DELETE-mode case says the read does not convert the store; this says the same read adds no
+/// sidecar to a store that already documents WAL, which is the store every earlier command leaves.
+#[test]
+fn a_successful_map_show_leaves_a_clean_wal_store_as_one_file() {
+    let (dir, head) = repository();
+    let repo = dir.path();
+    let accepted = submit(repo, &head, &submission(repo, &head));
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+    let db = reviewgraph_storage::database_path(repo).unwrap();
+    let files = || {
+        let mut names: Vec<_> = fs::read_dir(db.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let expected = vec![db.file_name().unwrap().to_os_string()];
+    let before = fs::read(&db).unwrap();
+    assert_eq!(&before[18..20], &[2, 2], "the fixture leaves a WAL store");
+    assert_eq!(files(), expected);
+
+    let output = map(repo, &["show", "--ref", &head]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("annotations 1"),
+        "the report is the ordinary one: {}",
+        stdout(&output)
+    );
+    assert_eq!(
+        fs::read(&db).unwrap(),
+        before,
+        "the report changed the store's bytes"
+    );
+    assert_eq!(files(), expected, "the report left a sidecar behind");
+}

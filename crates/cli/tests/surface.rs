@@ -3062,3 +3062,36 @@ fn a_candidate_scoped_surface_leaves_a_delete_mode_store_alone() {
         "a successful candidate-scoped surface left sidecars behind: {sidecars:?}"
     );
 }
+
+/// Rule: a successful candidate-scoped `surface` leaves a clean WAL store as one file.
+///
+/// The DELETE-mode case is the one C was written for, and it is not the whole rule: a clean
+/// write-ahead-log store is one file, and every read the report performs has to leave it that way.
+/// The inventory's own graph read is part of the report, so a read-only connection that
+/// materialises `-wal` and `-shm` beside it fails this even when the projection is read correctly.
+#[test]
+fn a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file() {
+    let fixture = handler_fixture();
+    let repo = fixture.dir.path();
+    let db = reviewgraph_storage::database_path(repo).unwrap();
+    let files = || {
+        let mut names: Vec<_> = fs::read_dir(db.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let expected = vec![db.file_name().unwrap().to_os_string()];
+    let before = fs::read(&db).unwrap();
+    assert_eq!(&before[18..20], &[2, 2], "the fixture leaves a WAL store");
+    assert_eq!(files(), expected);
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &fixture.candidate]);
+    assert_eq!(data["coverage"]["candidate_id"], json!(fixture.candidate));
+    assert_eq!(
+        fs::read(&db).unwrap(),
+        before,
+        "the report changed the store's bytes"
+    );
+    assert_eq!(files(), expected, "the report left a sidecar behind");
+}

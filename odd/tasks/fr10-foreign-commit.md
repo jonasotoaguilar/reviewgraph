@@ -191,9 +191,6 @@ The stored rows prove the promise was made: one `jobs` row
   revision is resolved, so naming a branch there would mean opening the store for a malformed flag.
   It is a refusal *about the flag*, and the caller cannot mistake which fact was wrong.
 - **`candidate_exists` (`surface --candidate`) and `annotation_admission` (`rg_map_submit`) no longer leave a sidecar; their turn came in the storage-hygiene delivery.** Both read through `open_without_sidecars`, the function this entry named: a WAL store whose `-wal` holds no frames is read `immutable=1` and stays the single file it was, every other store is read read-only and needs no sidecar, and a live `-wal` keeps its frames and its `-shm` exactly as found. That holds for a refusal and for an ordinary successful read alike. `odd/tasks/storage-hygiene.md` (D2, B1) is the decision and the tests; `-shm` is the WAL index, so it is asserted present and never compared byte for byte.
-  same read-only open and have the same latent sidecar behaviour.** They are different commands with
-  their own tests, so they were not changed here; `open_without_sidecars` is the function to reach
-  for when their turn comes.
 - **`immutable=1` is a snapshot without locks.** If another process writes between the header read
   and the open, the admission can read the state before that write. The consequence is bounded to a
   refusal (which a caller retries) or to `Ready`, which the writer re-checks under a write
@@ -262,8 +259,3 @@ el abierto FR-10 (un commit fuera de la rama del candidato se acepta)
   change of the exit code; D4 yes to the read-only pre-check, with `candidate_exists` as the
   precedent and an unanswerable read falling back to the ordinary path; T3 stays a follow-up
   because `candidate_commits` is a schema move and `findings resolve` is not blocked by FR-10.
-
-## Named limits
-
-- A live WAL's `-shm` is the WAL index, not data: every reader moves its read marks. A refusal is therefore measured by the main file, the `-wal` and the set of files present, never by `-shm`'s bytes — no correct implementation can hold those still.
-- `candidate_exists` (`surface --candidate`) and `annotation_admission` (`rg_map_submit`) were moved onto `open_without_sidecars` by `odd/tasks/storage-hygiene.md` (D2, B1): a refusal and an ordinary successful read each leave a clean WAL store as one file, and a live `-wal` keeps its frames and its sidecars. Fixed there, not left latent here. and have the same latent sidecar behaviour this round fixed for `job submit`. `open_without_sidecars` is the function to reuse when their turn comes. Reported, not silently fixed.

@@ -17,7 +17,7 @@ delivery needs to unblock it.
 | --- | --- | --- |
 | A | Read, in D1, why the PRD's `candidate_commits` table is **not deliverable in this build** — the consumer FR-12 names has no command, no stored fix commit and no writer — and what a future delivery needs before it can be built | A1, A2 |
 | B | Run `surface --candidate` and `rg_map_submit` and get a clean WAL store back as **one file** — for a refusal and for an ordinary successful read alike — while a live `-wal` keeps its frames and its sidecars | B1 |
-| C | Read `map show` and a candidate-scoped `surface` against a DELETE-mode store and find it still in DELETE mode, byte-identical, because the projection is computed through a connection that cannot convert it | C1 |
+| C | Read `map show` and a candidate-scoped `surface` against a DELETE-mode store and find it still in DELETE mode, byte-identical, because the projection is computed through a connection that cannot convert it — and against a clean WAL store and find it still one file, because every read the report performs is such a connection | C1 |
 
 ## Starting point (main `3b47a50`, schema 20, 949 passing)
 
@@ -132,18 +132,31 @@ delivery needs to unblock it.
   candidate-scoped read leaves the store in WAL — that is S5's defect pinned as intended behaviour.
   The test keeps its refusal half unchanged and its successful-read half now asserts the truth C
   delivers. Nothing else about it is removed.
+- **D6 — The guarantee is about every read a report performs, not about the connection it starts
+  with.** Round 1 closed the projection's connection and declared a successful read sidecar-free;
+  it was not. `surface_report` reads the store **twice** — once for the projection and once for the
+  inventory's stored graph — and `stored_graph` was still a plain read-only connection, which
+  materialises `-wal` and `-shm` beside a clean WAL store. The candidate-left file set showed it:
+  a successful `surface --candidate` on a clean WAL store returned with three files, exactly as the
+  control did, because the second read was never the one under test. So the rule is stated where it
+  has to hold: **every read the command performs** uses `open_without_sidecars`, and the test is
+  written against the command's observable result — the store's bytes and its file set after a
+  successful read — instead of against the function that was meant to be the only reader.
+  `stored_graph` moved onto that read, and the same result is pinned for `map show`, which has only
+  the profile read and passed already: two commands, two tests, one rule.
 
 ## What was built
 
 - **B — `candidate_exists` and `annotation_admission` read without sidecars.** Both call
   `open_without_sidecars` instead of `open_read_only`, and both doc comments now state what the read
   leaves behind: a clean WAL store as one file, a live `-wal` untouched. `open_read_only`'s own
-  comment says which read is the one that creates nothing.
-- **C — `Database::open_projection`.** A read-only handle to an existing store at this build's
-  schema version, with the repository row read instead of upserted (`select_repository`) and no
-  `ensure_modules`, no `migrate` and no journal-mode pragma. `map show` and the candidate-scoped
-  branch of `surface` use it and fall back to `Database::open` only when a store must be created or
-  migrated, which is a write either way.
+  comment says which read is the one that creates nothing.- **C — `Database::open_projection`, and `stored_graph` on the same read.** A read-only handle to an
+  existing store at this build's schema version, with the repository row read instead of upserted
+  (`select_repository`) and no `ensure_modules`, no `migrate` and no journal-mode pragma. `map show`
+  and the candidate-scoped branch of `surface` use it and fall back to `Database::open` only when a
+  store must be created or migrated, which is a write either way. The report's own graph read,
+  `stored_graph`, moved onto `open_without_sidecars` too (D6): it is a second read of the same store,
+  and a report that reads twice owes the file set twice.
 - **A — declared absent, nothing built.** D1 is the decision: no migration, no `candidate_commits`,
   no schema move. A future delivery's unblocking conditions are stated there.
 
@@ -160,8 +173,10 @@ delivery needs to unblock it.
   `crates/storage/tests/annotations.rs::an_admission_leaves_a_clean_wal_store_as_one_file`,
   `::an_admission_keeps_a_live_wal_and_its_sidecars`.
 - C1 — S5 — Done. `crates/cli/tests/map.rs::a_successful_map_show_leaves_a_delete_mode_store_alone`,
-  `crates/cli/tests/surface.rs::a_candidate_scoped_surface_leaves_a_delete_mode_store_alone`, and
-  D5's reversal in `::a_refused_candidate_leaves_an_existing_store_byte_identical`.
+  `::a_successful_map_show_leaves_a_clean_wal_store_as_one_file`,
+  `crates/cli/tests/surface.rs::a_candidate_scoped_surface_leaves_a_delete_mode_store_alone`,
+  `::a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file`, and D5's reversal in
+  `::a_refused_candidate_leaves_an_existing_store_byte_identical`.
 
 ## Named limits
 
@@ -174,12 +189,12 @@ delivery needs to unblock it.
   `surface` against a store at another schema version fall back to `Database::open`, which migrates
   it and sets WAL. That is a write command's cost, and it happens because the store's shape is not
   this build's to read as it stands.
-- **The documents this delivery closed still say what they said.** The two Known-limit entries S4
-  and S5 live in `odd/tasks/fr10-foreign-commit.md` and `odd/tasks/deep-scan.md`, which are not this
-  delivery's edit surfaces, and so does the T3 row that A closes; the closing decision and its
-  evidence are recorded here instead, and the exact replacement wording is in this unit's handoff
-  for those documents' owner to apply. A reader of either file is told so by this entry rather than
-  by an edit to it.
+- **The documents this delivery closed were updated by their owner, and the record here is the
+  decision they point at.** The two Known-limit entries S4 and S5 live in
+  `odd/tasks/fr10-foreign-commit.md` and `odd/tasks/deep-scan.md`, and so does the T3 row A closes;
+  those edits are the owner's, and this delivery's surfaces do not include them. Where one of those
+  files still carries a leftover fragment of the old wording, the authority is this document (D1–D6)
+  and the source file's own owner applies the remainder.
 - **A is not delivered, and that is a decision with a reason, not a queued task.**
   `candidate_commits` does not exist in this tree and no command reads a recorded lineage, because
   the consumer that would read it does not exist either (D1). `branch_membership`'s reachability
@@ -203,15 +218,20 @@ delivery needs to unblock it.
   reversal in `a_refused_candidate_leaves_an_existing_store_byte_identical` failed on “a successful
   read changed a DELETE-mode store's bytes”. GREEN after `Database::open_projection`: all three
   pass, and the 39 other `surface` tests and 15 other `map` tests are unchanged.
+- **C, verification round 1 (D6).** The successful-read half on a clean WAL store was still wrong:
+  `a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file` failed with
+  `["reviewgraph.sqlite3", "reviewgraph.sqlite3-shm", "reviewgraph.sqlite3-wal"]` where one file
+  was required, while the store's bytes were unchanged — a second read of the same store, not a
+  write. Green after `stored_graph` moved onto `open_without_sidecars`; the same result for
+  `map show` (`a_successful_map_show_leaves_a_clean_wal_store_as_one_file`) passed on the first run,
+  because that command reads the store once and that read was already fixed.
 - **A.** Declared absent, nothing built (D1). Nothing in this delivery moves the schema:
   `SCHEMA_VERSION` stays 20, and `crates/storage/tests/annotations.rs::the_store_reaches_the_annotation_schema`
   keeps asserting 20 because 20 is what this build reads.
 
 ## Verification
 
-- `cargo test --workspace --no-fail-fast` — 955 passed, 0 failed (baseline 949; the six added tests
-  are the four named in B1 and the two in C1, and D5 changed an assertion rather than adding a
-  case).
+- `cargo test --workspace --no-fail-fast` — 957 passed, 0 failed, 56 test binaries (baseline 949: the eight added tests are the four named in B1, the four in C1, and D5 changed an assertion rather than adding a case).
 - `cargo clippy --workspace --all-targets` — 15 warning locations, the pre-existing set; none of
   them in the code this delivery touched.
 - `cargo fmt --check` — clean.
