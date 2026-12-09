@@ -3585,6 +3585,41 @@ impl Database {
         Ok(())
     }
 
+    /// Open an existing store for a read that must leave it exactly as it was found.
+    ///
+    /// [`Self::open`] is not a neutral read: it creates and migrates the store and sets
+    /// `journal_mode = WAL`, which rewrites the file header of a store left in another mode. A
+    /// report that only reads owes the store better than that, so this opens the same store
+    /// through [`open_without_sidecars`] — a live write-ahead log untouched, a clean one read
+    /// `immutable=1` — and reads the repository row ([`select_repository`]) instead of inserting
+    /// it. A store found in DELETE mode is left in DELETE mode.
+    ///
+    /// `None` means the ordinary path owns the answer: there is no store yet, or this build would
+    /// have to migrate one written by another version. Both are writes, and a read that must not
+    /// write cannot be the one to perform them. The handle this returns reads and nothing else —
+    /// SQLite itself refuses a write reached through it.
+    pub fn open_projection(repo: &Path) -> Result<Option<Self>, Error> {
+        let path = database_path(repo)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let connection = open_without_sidecars(&path)?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(None);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let Some(repository) = select_repository(&connection, &common_dir)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            connection,
+            path,
+            repository,
+            verification_batch_limit: DEFAULT_VERIFICATION_BATCH_LIMIT,
+        }))
+    }
+
     /// Open the store for a Git hook: no creation retry loop, short write wait.
     ///
     /// A hook must never delay a commit measurably, so this gives up quickly and
@@ -9992,6 +10027,31 @@ fn upsert_repository(connection: &mut Connection, common_dir: &Path) -> Result<R
     })
 }
 
+/// Find the repository row this store already holds for `common_dir`, without creating one.
+///
+/// [`upsert_repository`] is the write path: it records the row on every write open. A read that
+/// must not write asks the same key and answers `None` when the store holds no row for it — a store
+/// this build cannot reason about, rather than one a read may create.
+fn select_repository(
+    connection: &Connection,
+    common_dir: &Path,
+) -> Result<Option<Repository>, Error> {
+    let key = common_dir.to_str().ok_or_else(|| Error::NonUtf8Path {
+        path: common_dir.to_path_buf(),
+    })?;
+    let id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM repositories WHERE common_dir = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(id.map(|id| Repository {
+        id,
+        common_dir: common_dir.to_path_buf(),
+    }))
+}
+
 /// Register every native analysis module this build knows for one repository.
 ///
 /// A store upgraded from an earlier schema is registered by the migration that created
@@ -12515,15 +12575,18 @@ pub struct StoredGraph {
 /// commit — and a store this build does not read at its schema is an error instead, because
 /// "another build wrote this" and "nothing is stored" send a caller to different places.
 ///
-/// The connection is read-only for the same reason [`candidate_exists`] is: a report must not
-/// change the store it reads, and opening read-write would set the journal mode and migrate the
-/// schema. A store in another journal mode gains nothing from a read.
+/// The connection is read-only for the same reason [`candidate_exists`] is, and it owes the store
+/// the same thing: a report must not change the store it reads, and opening read-write would set
+/// the journal mode and migrate the schema. It is [`open_without_sidecars`], so a clean
+/// write-ahead-log store stays the single file it was instead of gaining a `-wal` and a `-shm`
+/// beside it, and a live `-wal` keeps its frames. A store in another journal mode gains nothing
+/// from a read.
 pub fn stored_graph(repo: &Path, commit: &str) -> Result<Option<StoredGraph>, Error> {
     let path = database_path(repo)?;
     if !path.exists() {
         return Ok(None);
     }
-    let connection = open_read_only(&path)?;
+    let connection = open_without_sidecars(&path)?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != i64::from(SCHEMA_VERSION) {
         return Err(Error::UnsupportedSchema {
@@ -12649,7 +12712,9 @@ pub fn stored_graph(repo: &Path, commit: &str) -> Result<Option<StoredGraph>, Er
 /// The flag is the read-only one SQLite offers, so no statement this build sends through it can
 /// change a row, the journal mode or the schema. A write-ahead-log store is read through its
 /// `-shm` index, which SQLite creates beside a writable directory even for a read-only handle;
-/// the database file itself is never written.
+/// the database file itself is never written. A caller that owes the store its **file set** too
+/// reads through [`open_without_sidecars`], which takes this connection only when the store needs
+/// no sidecar.
 fn open_read_only(path: &Path) -> Result<Connection, Error> {
     Ok(Connection::open_with_flags(
         path,
@@ -12672,19 +12737,20 @@ fn open_read_only(path: &Path) -> Result<Connection, Error> {
 /// not establish either, and the caller keeps its ordinary path and refuses there, because
 /// failing to answer must never refuse a candidate the store really holds.
 ///
-/// The guarantee is about the **database file**: its bytes and its journal mode are never
-/// changed, which is what a command that refuses owes the store it refuses against. A
-/// write-ahead-log store is read through its `-shm` index, and SQLite creates that file (and an
-/// empty `-wal`) beside a writable directory even for a read-only handle; a store in another
-/// journal mode needs neither and gains nothing. A store nothing holds open has no pending
-/// write-ahead log to read, so the database file is the whole answer.
+/// The guarantee is about the **store**, not only its main file: its bytes, its journal mode and
+/// its file set are never changed, which is what a command that asks and refuses owes the store it
+/// asks about. Reading therefore goes through [`open_without_sidecars`]: a write-ahead-log store
+/// whose log holds no frames is read `immutable=1`, so SQLite materialises neither the `-wal` nor
+/// the `-shm` it would otherwise create beside a writable directory, and a store in another
+/// journal mode needs neither. A store nothing holds open has no pending write-ahead log to read,
+/// so the database file is the whole answer.
 pub fn candidate_exists(repo: &Path, candidate: &str) -> Result<Option<bool>, Error> {
     let path = database_path(repo)?;
     if !path.exists() {
         return Ok(Some(false));
     }
     let read = (|| -> Result<Option<bool>, Error> {
-        let connection = open_read_only(&path)?;
+        let connection = open_without_sidecars(&path)?;
         // A store this build does not read at its version is one the ordinary path has to
         // refuse or migrate, so nothing is established here.
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -12917,6 +12983,10 @@ pub enum AnnotationAdmission {
 /// either way: is the revision indexed, does the candidate exist, does every evidence id resolve,
 /// and is this document already stored. A refusal that reaches the writer instead is still
 /// correct; it simply costs one journal-mode conversion.
+///
+/// The read is [`open_without_sidecars`], so it owes the store its file set as well as its bytes:
+/// a clean write-ahead-log store is read `immutable=1` and stays one file, and a live `-wal` keeps
+/// its frames and its `-shm` index exactly as they were found.
 pub fn annotation_admission(
     repo: &Path,
     commit: &str,
@@ -12929,7 +12999,7 @@ pub fn annotation_admission(
         return Ok(AnnotationAdmission::Unknown);
     }
     let read = (|| -> Result<AnnotationAdmission, Error> {
-        let connection = open_read_only(&path)?;
+        let connection = open_without_sidecars(&path)?;
         // A store this build does not read at its version is one the ordinary path has to
         // refuse or migrate, so nothing is established here.
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;

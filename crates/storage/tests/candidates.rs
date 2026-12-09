@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use reviewgraph_storage::{Database, Error, OpenCandidate, SCHEMA_VERSION};
@@ -539,4 +539,175 @@ fn a_candidate_lookup_reads_the_store_without_changing_it() {
         !empty.path().join(".git/reviewgraph").exists(),
         "the lookup created a store"
     );
+}
+
+/// Every file in the store's directory, by name, without opening anything.
+fn store_files(store: &Path) -> Vec<String> {
+    let directory = store.parent().expect("the store has a directory");
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("read the store directory")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Leave a WAL store as a clean close does — every page checkpointed, no sidecar — and report the
+/// bytes the main file holds then.
+fn clean_wal_store(store: &Path) -> Vec<u8> {
+    {
+        let connection = rusqlite::Connection::open(store).expect("open the store");
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint the store");
+    }
+    fs::read(store).expect("read the store")
+}
+
+/// The one file a clean store is: the database itself.
+fn one_file(store: &Path) -> Vec<String> {
+    vec![
+        store
+            .file_name()
+            .expect("the store has a name")
+            .to_string_lossy()
+            .into_owned(),
+    ]
+}
+
+/// Rule: the candidate lookup leaves a clean WAL store as one file, for either answer.
+///
+/// A clean close of a WAL store leaves the single database file. A read-only connection
+/// materialises `-wal` and `-shm` beside that store when they are absent, so a lookup that answers
+/// "this candidate exists" and one that answers "it does not" both used to leave three files where
+/// the store was one.
+#[test]
+fn a_candidate_lookup_leaves_a_clean_wal_store_as_one_file() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &fixture.base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+            .id
+    };
+    let store = reviewgraph_storage::database_path(repo).expect("resolve the store");
+    let before = clean_wal_store(&store);
+    assert_eq!(
+        store_files(&store),
+        one_file(&store),
+        "the fixture starts clean"
+    );
+
+    assert_eq!(
+        reviewgraph_storage::candidate_exists(repo, &candidate).expect("lookup"),
+        Some(true),
+        "the ordinary successful read"
+    );
+    assert_eq!(
+        store_files(&store),
+        one_file(&store),
+        "a successful lookup left a sidecar behind"
+    );
+    assert_eq!(
+        fs::read(&store).expect("read the store"),
+        before,
+        "a successful lookup changed the store's bytes"
+    );
+
+    assert_eq!(
+        reviewgraph_storage::candidate_exists(repo, "no-such-candidate").expect("lookup"),
+        Some(false),
+        "the refusal"
+    );
+    assert_eq!(
+        store_files(&store),
+        one_file(&store),
+        "a refused lookup left a sidecar behind"
+    );
+    assert_eq!(
+        fs::read(&store).expect("read the store"),
+        before,
+        "a refused lookup changed the store's bytes"
+    );
+}
+
+/// Rule: the candidate lookup leaves a live WAL's frames and sidecars exactly as it found them.
+///
+/// This store is not the clean one: `-wal` holds committed frames that were never checkpointed, so
+/// the candidate row is only readable through the log, and its `-shm` is present. Reading it must
+/// neither checkpoint, nor truncate, nor delete, nor append.
+#[test]
+fn a_candidate_lookup_keeps_a_live_wal_and_its_sidecars() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let candidate = {
+        let mut database = Database::open(repo).expect("open store");
+        database
+            .open_candidate(
+                repo,
+                &OpenCandidate {
+                    base: &fixture.base,
+                    branch: None,
+                    intent: None,
+                },
+            )
+            .expect("open candidate")
+            .id
+    };
+    let store = reviewgraph_storage::database_path(repo).expect("resolve the store");
+    let live = rusqlite::Connection::open(&store).expect("open the store");
+    live.execute_batch("PRAGMA wal_autocheckpoint=0;")
+        .expect("keep committed frames in the WAL");
+    live.execute(
+        "UPDATE candidates SET intent = 'a live write' WHERE id = ?1",
+        [&candidate],
+    )
+    .expect("write to the WAL");
+    let wal = PathBuf::from(format!("{}-wal", store.display()));
+    let shm = PathBuf::from(format!("{}-shm", store.display()));
+    let main_before = fs::read(&store).expect("read the store");
+    let wal_before = fs::read(&wal).expect("read the log");
+    assert!(
+        wal_before.len() > 32 && shm.is_file(),
+        "the fixture holds a live write-ahead log"
+    );
+    let files = store_files(&store);
+
+    assert_eq!(
+        reviewgraph_storage::candidate_exists(repo, &candidate).expect("lookup"),
+        Some(true),
+        "the live log is how the candidate row is readable"
+    );
+    assert_eq!(
+        store_files(&store),
+        files,
+        "the lookup changed the file set"
+    );
+    assert_eq!(
+        fs::read(&store).expect("read the store"),
+        main_before,
+        "the lookup changed the store's bytes"
+    );
+    assert_eq!(
+        fs::read(&wal).expect("read the log"),
+        wal_before,
+        "the lookup checkpointed, truncated or appended to the log"
+    );
+    assert!(shm.is_file(), "the lookup removed the WAL index");
+    drop(live);
 }

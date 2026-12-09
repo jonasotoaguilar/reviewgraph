@@ -1188,7 +1188,7 @@ fn nothing_attaches_when_the_ref_is_not_the_candidates_head() {
 }
 
 /// Defect 8, round 2: a refusal leaves an existing store exactly as it found it, in either
-/// journal mode, and a successful read still opens it for writing.
+/// journal mode, and so does a successful read.
 #[test]
 fn a_refused_candidate_leaves_an_existing_store_byte_identical() {
     let fixture = handler_fixture();
@@ -1246,22 +1246,37 @@ fn a_refused_candidate_leaves_an_existing_store_byte_identical() {
     );
     drop(connection);
 
-    // A successful read is work: it opens the store read-write, which is what puts a store back
-    // in the mode the store documents, so the command is not read-only.
+    // And a successful read is not a write either: the projection is computed through a
+    // connection that cannot convert the store, so the store it read is still in DELETE mode,
+    // byte-identical, with no sidecar beside it.
+    let successful_before = fs::read(&store).expect("read the store");
     let data = surface(
         fixture.dir.path(),
         &["--ref", "HEAD", "--candidate", &fixture.candidate],
     );
     assert_eq!(data["coverage"]["candidate_id"], json!(fixture.candidate));
+    assert!(
+        fs::read(&store).expect("read the store") == successful_before,
+        "a successful read changed a DELETE-mode store's bytes"
+    );
     let connection = rusqlite::Connection::open(&store).expect("open the store");
     let mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("read the journal mode");
     assert_eq!(
         mode.to_ascii_lowercase(),
-        "wal",
-        "a successful read still opens the store for writing"
+        "delete",
+        "a successful read leaves the journal mode it found"
     );
+    drop(connection);
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = std::path::PathBuf::from(format!("{}{suffix}", store.display()));
+        assert!(
+            !sidecar.exists(),
+            "a successful read left a sidecar behind: {}",
+            sidecar.display()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2974,4 +2989,146 @@ fn a_covered_pair_with_no_node_is_accounted_unplaced() {
         "the graph already states the unit sits on no definition: {}",
         data["graph"]["unknowns"]
     );
+}
+
+/// Force the store into DELETE journal mode and report the database file's bytes.
+///
+/// The mode matters: `Database::open` sets `journal_mode = WAL`, which rewrites a store left in
+/// another mode, so a store in DELETE mode is what shows whether a command that only read it
+/// touched it.
+fn as_delete_mode(store: &Path) -> Vec<u8> {
+    {
+        let connection = rusqlite::Connection::open(store).expect("open the store directly");
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .expect("force DELETE journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+    }
+    fs::read(store).expect("read the store")
+}
+
+/// The store's bytes, its journal mode, and whether either sidecar exists.
+fn store_state(store: &Path) -> (Vec<u8>, String, Vec<String>) {
+    let connection = rusqlite::Connection::open(store).expect("open the store directly");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    drop(connection);
+    let sidecars: Vec<String> = ["-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| format!("{}{suffix}", store.display()))
+        .filter(|path| Path::new(path).exists())
+        .collect();
+    (
+        fs::read(store).expect("read the store"),
+        mode.to_ascii_lowercase(),
+        sidecars,
+    )
+}
+
+/// Rule: a candidate-scoped `surface` reads a DELETE-mode store without converting it.
+///
+/// The projection is the store's coverage and finding rows read onto an inventory, and it needs a
+/// connection that can read rather than one that can write: `Database::open` set
+/// `journal_mode = WAL` before any of that happened, so a command that only reads rewrote the
+/// store it read. It is now read through a connection that cannot write, and the store it read is
+/// left in the mode it was found in, byte-identical, with no sidecar beside it.
+#[test]
+fn a_candidate_scoped_surface_leaves_a_delete_mode_store_alone() {
+    let fixture = handler_fixture();
+    let repo = fixture.dir.path();
+    let store = reviewgraph_storage::database_path(repo).expect("resolve the store");
+    let before = as_delete_mode(&store);
+
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &fixture.candidate]);
+    assert_eq!(
+        data["coverage"]["candidate_id"],
+        json!(fixture.candidate),
+        "the ordinary successful read"
+    );
+    assert_eq!(data["commit"], json!(fixture.head));
+
+    let (after, mode, sidecars) = store_state(&store);
+    assert_eq!(
+        after, before,
+        "a successful candidate-scoped surface changed the store's bytes"
+    );
+    assert_eq!(
+        mode, "delete",
+        "a successful candidate-scoped surface converted the store to WAL"
+    );
+    assert!(
+        sidecars.is_empty(),
+        "a successful candidate-scoped surface left sidecars behind: {sidecars:?}"
+    );
+}
+
+/// Rule: a successful candidate-scoped `surface` leaves a clean WAL store as one file, and the
+/// graph it reads is really the stored one.
+///
+/// The DELETE-mode case is the one C was written for, and it is not the whole rule: a clean
+/// write-ahead-log store is one file, and every read the report performs has to leave it that way.
+/// The inventory's own graph read is part of the report, so a read-only connection that
+/// materialises `-wal` and `-shm` beside it fails this even when the projection is read correctly.
+/// The rows stored below are the other half of that: the second read must **return** what the store
+/// holds, so a graph read that quietly answered nothing cannot pass a file-set assertion alone.
+#[test]
+fn a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file() {
+    let fixture = handler_fixture();
+    let repo = fixture.dir.path();
+    let db = reviewgraph_storage::database_path(repo).unwrap();
+    let files = || {
+        let mut names: Vec<_> = fs::read_dir(db.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let expected = vec![db.file_name().unwrap().to_os_string()];
+    // One stored call the committed tree does not resolve: `StoredOnlyMarker` is a definition only
+    // the store holds, so the edge this test asserts can only come from the stored-graph read.
+    store_rows(
+        repo,
+        &fixture.head,
+        &[
+            ("src/api/route.ts", "GET", "function", 1, 1, 3),
+            ("src/base.ts", "StoredOnlyMarker", "function", 1, 1, 1),
+        ],
+        &[(
+            "src/api/route.ts",
+            "GET",
+            2,
+            "src/base.ts",
+            "StoredOnlyMarker",
+            "exact",
+        )],
+        &[],
+    );
+    let before = fs::read(&db).unwrap();
+    assert_eq!(&before[18..20], &[2, 2], "the fixture leaves a WAL store");
+    assert_eq!(files(), expected);
+    let data = surface(repo, &["--ref", "HEAD", "--candidate", &fixture.candidate]);
+    assert_eq!(data["coverage"]["candidate_id"], json!(fixture.candidate));
+    assert_eq!(
+        data["graph"]["stored"], true,
+        "the report read the stored graph"
+    );
+    assert!(
+        data["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| {
+                edge["source"] == "resolved_calls" && edge["to"] == "src/base.ts#StoredOnlyMarker"
+            }),
+        "the stored call is an edge in the report: {}",
+        data["graph"]["edges"]
+    );
+    assert_eq!(
+        fs::read(&db).unwrap(),
+        before,
+        "the report changed the store's bytes"
+    );
+    assert_eq!(files(), expected, "the report left a sidecar behind");
 }

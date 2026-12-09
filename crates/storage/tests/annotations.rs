@@ -423,3 +423,177 @@ fn evidence_resolves_from_its_source_or_is_refused_by_name() {
         "the refused submission wrote nothing"
     );
 }
+
+/// Every file in the store's directory, by name, without opening anything.
+fn store_files(store: &Path) -> Vec<String> {
+    let directory = store.parent().expect("the store has a directory");
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("read the store directory")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Leave a WAL store as a clean close does — every page checkpointed, no sidecar — and report the
+/// bytes the main file holds then.
+fn clean_wal_store(store: &Path) -> Vec<u8> {
+    {
+        let connection = rusqlite::Connection::open(store).expect("open the store");
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint the store");
+    }
+    fs::read(store).expect("read the store")
+}
+
+/// The one file a clean store is: the database itself.
+fn one_file(store: &Path) -> Vec<String> {
+    vec![
+        store
+            .file_name()
+            .expect("the store has a name")
+            .to_string_lossy()
+            .into_owned(),
+    ]
+}
+
+/// Rule: the annotation admission leaves a clean WAL store as one file, whichever it answers.
+///
+/// The admission decides a refusal and an already-stored document before the store is opened for
+/// writing, and it now also decides the ordinary case through a read that creates nothing: a
+/// clean WAL store stays the single file it was, and its bytes are untouched.
+#[test]
+fn an_admission_leaves_a_clean_wal_store_as_one_file() {
+    let (dir, head, database) = indexed();
+    let store = database.path().to_path_buf();
+    drop(database);
+    let before = clean_wal_store(&store);
+    assert_eq!(
+        store_files(&store),
+        one_file(&store),
+        "the fixture starts clean"
+    );
+
+    // The ordinary successful read: nothing refuses this submission, so the caller writes it.
+    let admitted = submission(&head, &["identity-paths"]);
+    assert!(
+        matches!(
+            reviewgraph_storage::annotation_admission(
+                dir.path(),
+                &head,
+                None,
+                &admitted,
+                "{\"admission\":1}"
+            )
+            .expect("admission"),
+            reviewgraph_storage::AnnotationAdmission::Ready
+        ),
+        "the fixture's document is admitted"
+    );
+    assert_eq!(
+        store_files(&store),
+        one_file(&store),
+        "an admitted submission left a sidecar behind"
+    );
+    assert_eq!(
+        fs::read(&store).expect("read the store"),
+        before,
+        "an admitted submission changed the store's bytes"
+    );
+
+    // The refusal: an evidence id that resolves from nowhere.
+    let refused = submission(&head, &["no-such-evidence"]);
+    assert!(
+        matches!(
+            reviewgraph_storage::annotation_admission(
+                dir.path(),
+                &head,
+                None,
+                &refused,
+                "{\"admission\":2}"
+            )
+            .expect("admission"),
+            reviewgraph_storage::AnnotationAdmission::Refused(_)
+        ),
+        "the fixture's second document is refused"
+    );
+    assert_eq!(
+        store_files(&store),
+        one_file(&store),
+        "a refused submission left a sidecar behind"
+    );
+    assert_eq!(
+        fs::read(&store).expect("read the store"),
+        before,
+        "a refused submission changed the store's bytes"
+    );
+}
+
+/// Rule: the annotation admission leaves a live WAL's frames and sidecars exactly as it found them.
+///
+/// The store holds committed frames that were never checkpointed, so reading it goes through the
+/// log and its index. The admission must neither checkpoint, nor truncate, nor delete, nor append.
+#[test]
+fn an_admission_keeps_a_live_wal_and_its_sidecars() {
+    let (dir, head, database) = indexed();
+    let store = database.path().to_path_buf();
+    drop(database);
+    let live = rusqlite::Connection::open(&store).expect("open the store");
+    live.execute_batch("PRAGMA wal_autocheckpoint=0;")
+        .expect("keep committed frames in the WAL");
+    live.execute(
+        "INSERT INTO events (repository_id, kind, reference, recorded_at)
+         VALUES ((SELECT id FROM repositories), 'test', 'live', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .expect("write to the WAL");
+    let wal = std::path::PathBuf::from(format!("{}-wal", store.display()));
+    let shm = std::path::PathBuf::from(format!("{}-shm", store.display()));
+    let main_before = fs::read(&store).expect("read the store");
+    let wal_before = fs::read(&wal).expect("read the log");
+    assert!(
+        wal_before.len() > 32 && shm.is_file(),
+        "the fixture holds a live write-ahead log"
+    );
+    let files = store_files(&store);
+
+    let admitted = submission(&head, &["identity-paths"]);
+    assert!(
+        matches!(
+            reviewgraph_storage::annotation_admission(
+                dir.path(),
+                &head,
+                None,
+                &admitted,
+                "{\"admission\":3}"
+            )
+            .expect("admission"),
+            reviewgraph_storage::AnnotationAdmission::Ready
+        ),
+        "the live log is how the revision row is readable"
+    );
+    assert_eq!(
+        store_files(&store),
+        files,
+        "the admission changed the file set"
+    );
+    assert_eq!(
+        fs::read(&store).expect("read the store"),
+        main_before,
+        "the admission changed the store's bytes"
+    );
+    assert_eq!(
+        fs::read(&wal).expect("read the log"),
+        wal_before,
+        "the admission checkpointed, truncated or appended to the log"
+    );
+    assert!(shm.is_file(), "the admission removed the WAL index");
+    drop(live);
+}
