@@ -1316,3 +1316,40 @@ fn one_rule_decides_the_ref_and_its_evidence_in_both_directions_of_length() {
         "the two refused documents stored nothing"
     );
 }
+
+/// Rule: a successful `map show` reads a DELETE-mode store without converting it.
+///
+/// `Database::open` sets `journal_mode = WAL`, so a store left in DELETE mode was rewritten by a
+/// command that only reads. The projection is read through a connection that cannot write, so the
+/// store is left in the mode it was found in, byte-identical, with no sidecar beside it.
+#[test]
+fn a_successful_map_show_leaves_a_delete_mode_store_alone() {
+    let (dir, head) = repository();
+    let repo = dir.path();
+    let accepted = submit(repo, &head, &submission(repo, &head));
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+    let store = reviewgraph_storage::database_path(repo).expect("resolve the store");
+    let before = as_delete_mode(&store);
+
+    let output = map(repo, &["show", "--ref", &head]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("annotations 1"),
+        "the report is the ordinary one: {}",
+        stdout(&output)
+    );
+
+    let (after, mode, sidecars) = store_state(&store);
+    assert_eq!(
+        after, before,
+        "a successful `map show` changed the store's bytes"
+    );
+    assert_eq!(
+        mode, "delete",
+        "a successful `map show` converted the store to WAL"
+    );
+    assert!(
+        sidecars.is_empty(),
+        "a successful `map show` left sidecars behind: {sidecars:?}"
+    );
+}

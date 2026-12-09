@@ -771,7 +771,7 @@ tables, added and never altered (S4). The
 
 ## Known limits
 
-- **A successful `map show` and a candidate-scoped `surface` are not read-only behaviour.** Both
+- **A successful `map show` and a candidate-scoped `surface` are read-only behaviour now, and the store they read is left as it was found.** The follow-up shape this entry named was taken by `odd/tasks/storage-hygiene.md` (D3, C1): the projection is computed through `Database::open_projection`, a handle opened through `open_without_sidecars` that creates no store, migrates none and sets no journal mode. A store found in DELETE mode is left in DELETE mode, byte-identical where nothing else changed; a WAL store is left as one file, or with its live `-wal` untouched. D18's rule is unchanged — a refusal or a duplicate is still decided before the store is opened — and the successful read now follows it. Two bounds are kept rather than implied: a store at another schema version falls back to `Database::open`, because migrating it is a write, and a store whose `-wal` holds no frames is read `immutable=1`, a snapshot without locks. Both
   open the store read-write, so `Database::open` sets `journal_mode = WAL` and a store left in
   DELETE mode is converted by a command that only reads. Refusals and duplicates are decided
   before the store is opened (D18) and leave the file byte-identical; this is the successful-read
@@ -1160,10 +1160,7 @@ tables, added and never altered (S4). The
   `cargo test -p reviewgraph --bin reviewgraph` 1 passed; `cargo test --workspace --no-fail-fast`
   885 passed, 0 failed (884 before, plus the one rule test); clippy exit 0 with 27 warnings, the
   baseline set and no new location; `cargo fmt --check` clean. No commit.
-  Also recorded, not fixed: a successful `map show` and a candidate-scoped `surface` still convert
-  a DELETE-mode store to WAL. The decision is to accept it for now and it is written in
-  `## Known limits` with the follow-up shape (a read-only projection path) and the verifier's
-  wording that it is not read-only behaviour.
+  Also recorded then, and fixed since: a successful `map show` and a candidate-scoped `surface` used to convert a DELETE-mode store to WAL. `odd/tasks/storage-hygiene.md` (D3, C1) took the follow-up shape this entry described — a read-only projection path for both commands at once — so the entry in `## Known limits` now states that the read is read-only behaviour.
 
 - T4 — the scan run (S11, S12, S14, S15, S16, S17). Schema 19, additive: `scans`, `scan_tasks`,
   `scan_units`, `scan_evidence`, `scan_promotions`, plus two `CREATE UNIQUE INDEX` statements

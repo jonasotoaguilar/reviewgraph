@@ -138,7 +138,9 @@ enum Command {
     /// unresolved finding, and `finding`, `stale` and `unverified` are shown together by the
     /// documented precedence `finding > stale > unverified > verified`. `not_applicable` is
     /// excluded scope, never a pass, and evaluated and clean-current coverage are reported
-    /// separately. Nothing here is stored: the map is a projection, not a second database.
+    /// separately. Nothing here is stored: the map is a projection, not a second database, and it
+    /// is read through a connection that cannot write — a store found in DELETE journal mode is
+    /// left in DELETE mode.
     Surface(SurfaceArgs),
     /// Start, inspect and promote a Deep Scan of one committed tree.
     ///
@@ -160,7 +162,9 @@ enum Command {
     /// declare an exact edge, and cannot cite evidence the store does not hold — each refusal
     /// names the field or the ids. `map show` reports what the revision carries, native facts
     /// never among them, because a native annotation is the projection `surface` draws from the
-    /// store's own rows and is not a stored annotation at all.
+    /// store's own rows and is not a stored annotation at all. `map show` is a read that leaves
+    /// the store as it found it: it writes no row, adds no sidecar and keeps the journal mode it
+    /// read.
     Map(MapArgs),
 }
 
@@ -6519,7 +6523,15 @@ fn surface_report(args: &SurfaceArgs) -> Result<SurfaceReport, Failure> {
                     "no candidate `{id}` in this repository"
                 )));
             }
-            let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+            // The projection is the store's own coverage and finding rows read onto an inventory,
+            // so it needs a connection that can read, not one that can write: `Database::open`
+            // sets `journal_mode = WAL`, which rewrote a store left in another mode by a command
+            // that only reads. A store this build would have to create or migrate stays the
+            // ordinary path's, because that is a write either way.
+            let database = match Database::open_projection(&args.target.repo) {
+                Ok(Some(database)) => database,
+                _ => Database::open(&args.target.repo).map_err(Failure::runtime)?,
+            };
             if database.candidate(id).map_err(Failure::runtime)?.is_none() {
                 return Err(Failure::invalid_usage(format!(
                     "no candidate `{id}` in this repository"
@@ -8420,7 +8432,14 @@ fn map_show(args: &MapShowArgs) -> Result<MapShowReport, Failure> {
         )));
     }
     worker_run::require_store(&args.target.repo).map_err(Failure::runtime)?;
-    let database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
+    // `map show` is a read: the annotations and their evidence resolution come from rows, and
+    // `Database::open` set `journal_mode = WAL`, which converted a store left in another mode.
+    // The ordinary path keeps the answers a read cannot give — creating a store, or migrating one
+    // written by another version.
+    let database = match Database::open_projection(&args.target.repo) {
+        Ok(Some(database)) => database,
+        _ => Database::open(&args.target.repo).map_err(Failure::runtime)?,
+    };
     let annotations = database
         .annotations(&commit, args.candidate.as_deref())
         .map_err(Failure::runtime)?;
