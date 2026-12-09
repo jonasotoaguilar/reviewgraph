@@ -98,8 +98,9 @@ use reviewgraph_core::catalog::{self, DependencyKind, Outcome};
 use reviewgraph_core::contract::Document;
 use reviewgraph_core::native::{
     self, ModuleId, ModuleJudgement, ModuleRead, ModuleResult, ModuleState, ModuleStatus,
+    surface::RowLabel,
 };
-use reviewgraph_core::paths::{PathKind, path_kinds};
+use reviewgraph_core::paths::{PathKind, is_source_code, path_kinds};
 use reviewgraph_core::reconcile::{
     ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
     CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
@@ -123,7 +124,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use error::Error;
 
 /// The schema version this build writes and understands.
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 20;
 
 /// The default number of findings one verify job is handed (FR-23 S7).
 ///
@@ -902,6 +903,216 @@ UPDATE analysis_modules SET version = 4
  WHERE module_id = 'documentation' AND last_status IS NULL;
 ";
 
+/// The annotation store of FR-24, added in schema 18.
+///
+/// One mapper submission is one row, with the nodes, edges, check candidates, evidence ids and
+/// gaps it reported beside it. The migration is additive only: no earlier table is altered and no
+/// earlier column is reused, so a store at 17 upgrades and keeps every row it holds. The proposal
+/// is kept beside the graph rather than in it, because the structural rows the engine derived are
+/// facts and a submission is a reading of them.
+const MIGRATION_18: &str = "
+CREATE TABLE annotations (
+    id INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    commit_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    candidate_id TEXT REFERENCES candidates (id),
+    -- `native` is deliberately absent from this set. A native annotation is the projection of
+    -- the store's own graph, coverage and finding rows (S3), so a stored row claiming it would be
+    -- an impersonation of that projection with no source behind it. The column admits the three
+    -- provenances that are proposals: `mapper` is the one this build writes, and `reviewer` and
+    -- `user` are admitted with no writer yet so the vocabulary is one.
+    provenance TEXT NOT NULL CHECK (provenance IN ('mapper', 'reviewer', 'user')),
+    confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high')),
+    tool TEXT NOT NULL CHECK (tool = 'rg_map_submit'),
+    scope TEXT,
+    document TEXT NOT NULL,
+    submitted_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX annotations_by_submission
+    ON annotations (repository_id, commit_sha, ifnull(candidate_id, ''), tool, document);
+CREATE INDEX annotations_by_revision ON annotations (repository_id, commit_sha);
+
+CREATE TABLE annotation_nodes (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    node_key TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT,
+    line_start INTEGER,
+    line_end INTEGER,
+    kind TEXT NOT NULL,
+    note TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_edges (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    from_key TEXT NOT NULL,
+    to_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    -- A submitted edge has no exact representation at all: the only value this column holds is
+    -- 1, so a bug above it still cannot store a mapper's reading as an established fact.
+    inferred INTEGER NOT NULL DEFAULT 1 CHECK (inferred = 1),
+    confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high')),
+    basis TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_checks (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    node_key TEXT NOT NULL,
+    check_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_evidence (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    evidence_id TEXT NOT NULL,
+    -- What the id resolved to when the engine accepted it, so a reader can tell a recorded id
+    -- from a declared name from a committed path without re-resolving anything.
+    resolved TEXT NOT NULL CHECK (resolved IN ('coverage', 'finding', 'declared', 'path')),
+    PRIMARY KEY (annotation_id, position)
+);
+
+CREATE TABLE annotation_gaps (
+    annotation_id INTEGER NOT NULL REFERENCES annotations (id),
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    path TEXT,
+    line INTEGER,
+    note TEXT NOT NULL,
+    PRIMARY KEY (annotation_id, position)
+);
+";
+
+/// The Deep Scan ledger of FR-25, added in schema 19.
+///
+/// A scan is independent of every development candidate: it pins one committed tree, the lens and
+/// its versions, the scope and the budget. The PRD plans exactly these rows (`scan_runs`,
+/// `scan_partitions`, `scan_checkpoints`), split here into a scan, its tasks, its per-unit
+/// judgements, their evidence and the promotions that admit them into a candidate overlay.
+///
+/// Additive only: no earlier table is altered and no earlier column is reused. The CHECKs make
+/// the guarantees that SQL can hold into facts — a delta cannot exist without a baseline, a scan
+/// has no "complete" state to assert, a `not_applicable` needs a rationale. Two guarantees cannot
+/// be CHECKs, because they compare a row with another row, and they are enforced by the writer
+/// instead: a unit's `judged_commit` is the scan's own commit (`record_scan_unit` takes no commit
+/// from its caller), and a promotion is written as `promoted` only after the candidate's head was
+/// read and found equal to the scan's commit (`promote_scan`). A reader must not assume the schema
+/// covers those two.
+const MIGRATION_19: &str = "
+CREATE TABLE scans (
+    id TEXT PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories (id),
+    -- the ref exactly as it was named, for audit; the pin is the commit and tree below
+    reference TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    lens TEXT NOT NULL,
+    lens_version TEXT NOT NULL,
+    rules_version TEXT NOT NULL,
+    catalog_version INTEGER NOT NULL,
+    scope TEXT,
+    mode TEXT NOT NULL CHECK (mode IN ('full', 'delta')),
+    baseline_scan_id TEXT REFERENCES scans (id),
+    budget_tokens INTEGER NOT NULL CHECK (budget_tokens > 0),
+    budget_seconds INTEGER,
+    concurrency INTEGER NOT NULL CHECK (concurrency BETWEEN 1 AND 8),
+    -- completion is derived from units and the plan, so there is no 'complete' value to set
+    state TEXT NOT NULL CHECK (state IN ('running', 'stopped', 'cancelled', 'exhausted')),
+    stop_reason TEXT,
+    -- the inventory's own state when the plan was read: recomputing it later would report
+    -- today's inventory, not the one this scan planned
+    inventory_provenance TEXT NOT NULL,
+    inventory_unknowns INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    -- a delta cannot exist without a baseline, and a full scan cannot carry one
+    CHECK ((mode = 'delta') = (baseline_scan_id IS NOT NULL))
+);
+-- The same request names the same scan. The index is separate from the table because a UNIQUE
+-- constraint cannot hold an expression, and a NULL scope or baseline must still collide with
+-- itself: two full scans of one tree are one scan, not one per NULL.
+CREATE UNIQUE INDEX scans_identity ON scans (
+    repository_id, commit_sha, lens, ifnull(scope, ''), mode, ifnull(baseline_scan_id, '')
+);
+
+CREATE TABLE scan_tasks (
+    id TEXT PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans (id),
+    partition TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('map', 'hunt', 'verify')),
+    state TEXT NOT NULL CHECK (state IN ('planned', 'claimed', 'finished', 'failed', 'stopped')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failure_reason TEXT,
+    -- null until a worker reports its own usage: never defaulted to zero
+    tokens_used INTEGER,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE (scan_id, partition, kind)
+);
+
+CREATE TABLE scan_units (
+    id INTEGER PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans (id),
+    path TEXT NOT NULL,
+    name TEXT,
+    check_id TEXT NOT NULL,
+    check_version TEXT NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    lens_version TEXT NOT NULL,
+    outcome TEXT CHECK (outcome IN ('passed', 'failed', 'not_applicable', 'inconclusive')),
+    reason TEXT,
+    missing TEXT,
+    judged_commit TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    -- S10: a not_applicable is excluded scope only with a rationale
+    CHECK (outcome IS NULL OR outcome <> 'not_applicable'
+           OR (reason IS NOT NULL AND trim(reason) <> ''))
+);
+CREATE UNIQUE INDEX scan_units_identity ON scan_units (
+    scan_id, path, ifnull(name, ''), check_id, evidence_fingerprint
+);
+
+CREATE TABLE scan_evidence (
+    scan_unit_id INTEGER NOT NULL REFERENCES scan_units (id),
+    position INTEGER NOT NULL,
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (scan_unit_id, position)
+);
+
+CREATE TABLE scan_promotions (
+    id INTEGER PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans (id),
+    candidate_id TEXT NOT NULL REFERENCES candidates (id),
+    generation INTEGER NOT NULL,
+    validated_commit TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('promoted', 'refused')),
+    reason TEXT,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (scan_id, candidate_id, generation)
+);
+";
+
+/// The inventory's own uncertainty, carried with the scan that planned under it.
+///
+/// A report must state what the scan read, not what a later build's bound would read, so the
+/// reason the provenance is what it is, whether the bounded read stopped, and the bound it stopped
+/// at are all stored with the scan. Additive only: a store from schema 19 keeps every scan and
+/// reads an empty reason and `false`/`NULL` for the two facts it never recorded — which is the
+/// honest value, since that plan did not record them, and the report says so instead of inventing
+/// a whole-tree read.
+const MIGRATION_20: &str = "
+ALTER TABLE scans ADD COLUMN inventory_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE scans ADD COLUMN inventory_truncated INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scans ADD COLUMN inventory_limit INTEGER;
+";
+
 /// Every forward migration, applied in order until [`SCHEMA_VERSION`] is reached.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_1,
@@ -921,6 +1132,9 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     MIGRATION_15,
     MIGRATION_16,
     MIGRATION_17,
+    MIGRATION_18,
+    MIGRATION_19,
+    MIGRATION_20,
 ];
 
 /// The columns this build reads and writes at [`SCHEMA_VERSION`].
@@ -935,6 +1149,190 @@ const REQUIRED_COLUMNS: [(&str, &str); 3] = [
     ("coverage_units", "module_invalidated_reason"),
     ("analysis_modules", "network"),
 ];
+
+/// One node of a stored mapper annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationNode {
+    /// The submission-local key edges and checks refer to.
+    pub key: String,
+    /// Repository-relative path the node sits in.
+    pub path: String,
+    /// The symbol's name, when the mapper stated one.
+    pub name: Option<String>,
+    /// First line of the node, when the mapper stated one.
+    pub line_start: Option<usize>,
+    /// Last line of the node, when the mapper stated one.
+    pub line_end: Option<usize>,
+    /// The node kind the mapper named.
+    pub kind: String,
+    /// Why the mapper put this node in the map.
+    pub note: String,
+}
+
+/// One edge of a stored mapper annotation. Always inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationEdge {
+    /// The key of the node the edge leaves.
+    pub from: String,
+    /// The key of the node the edge reaches.
+    pub to: String,
+    /// The edge kind the mapper named.
+    pub kind: String,
+    /// The mapper's confidence in this edge.
+    pub confidence: String,
+    /// What the mapper's reading rests on.
+    pub basis: String,
+}
+
+/// One check candidate of a stored mapper annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationCheck {
+    /// The key of the node the check would be about.
+    pub node: String,
+    /// A catalog check id.
+    pub check: String,
+    /// Why the check applies here.
+    pub reason: String,
+}
+
+/// One evidence id of a stored mapper annotation, with what it resolved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationEvidence {
+    /// The id exactly as the mapper cited it.
+    pub id: String,
+    /// What it resolved to: `coverage`, `finding`, `declared` or `path`.
+    pub source: String,
+}
+
+/// One gap of a stored mapper annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationGap {
+    /// What kind of gap it is.
+    pub kind: String,
+    /// Where the gap is, when the mapper could place it.
+    pub path: Option<String>,
+    /// The line the gap is at, when the mapper stated one.
+    pub line: Option<usize>,
+    /// What could not be established.
+    pub note: String,
+}
+
+/// One stored mapper annotation, whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Annotation {
+    /// The store's row id.
+    pub id: i64,
+    /// The commit the annotation is about.
+    pub commit: String,
+    /// That commit's tree, as the mapper stated it.
+    pub tree: String,
+    /// The candidate whose scan proposed it, when there was one.
+    pub candidate: Option<String>,
+    /// `mapper`, `reviewer` or `user`; never `native`, which is a projection.
+    pub provenance: String,
+    /// The mapper's own confidence.
+    pub confidence: String,
+    /// The tool the submission came through.
+    pub tool: String,
+    /// The scope the mapper read, when it stated one.
+    pub scope: Option<String>,
+    /// When the store accepted it.
+    pub submitted_at: String,
+    /// The nodes the mapper proposed.
+    pub nodes: Vec<AnnotationNode>,
+    /// The edges the mapper proposed, all inferred.
+    pub edges: Vec<AnnotationEdge>,
+    /// The checks the mapper wants applied.
+    pub checks: Vec<AnnotationCheck>,
+    /// The evidence ids it cited, with what each resolved to.
+    pub evidence: Vec<AnnotationEvidence>,
+    /// The gaps it reported.
+    pub gaps: Vec<AnnotationGap>,
+}
+
+/// One accepted submission, as `record_annotation` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedAnnotation {
+    /// The store's row id.
+    pub id: i64,
+    /// The commit the annotation is about.
+    pub commit: String,
+    /// That commit's tree, as the mapper stated it.
+    pub tree: String,
+    /// The candidate it was recorded for, when there was one.
+    pub candidate: Option<String>,
+    /// `mapper`.
+    pub provenance: String,
+    /// The mapper's own confidence.
+    pub confidence: String,
+    /// The scope the mapper read, when it stated one.
+    pub scope: Option<String>,
+    /// How many nodes were stored.
+    pub nodes: usize,
+    /// How many edges were stored.
+    pub edges: usize,
+    /// How many check candidates were stored.
+    pub checks: usize,
+    /// How many evidence ids resolved.
+    pub evidence: usize,
+    /// How many gaps were stored.
+    pub gaps: usize,
+    /// True when this exact submission was already stored, so nothing was written.
+    pub duplicate: bool,
+    /// When the store accepted it (the first acceptance, for a duplicate).
+    pub submitted_at: String,
+}
+
+/// One evidence source of one annotation: whether that submission could consult it, and how many
+/// of the annotation's ids resolved from it.
+///
+/// The two are computed together by [`Annotation::sources`], so a report can never call a source
+/// unavailable while counting the ids that came from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnnotationSource {
+    /// `coverage`, `finding`, `declared` or `path`.
+    pub source: &'static str,
+    /// Whether this submission could resolve an id from this source.
+    pub available: bool,
+    /// How many of this annotation's evidence ids resolved from it.
+    pub ids: usize,
+}
+
+impl Annotation {
+    /// The evidence sources this submission could consult, with what it resolved from each.
+    ///
+    /// Availability is a property of the submission, not of the query that reads it: recorded
+    /// coverage and finding evidence hangs off a candidate, so an annotation bound to one could
+    /// cite it and one bound to a bare revision could not. A declared catalog name and a committed
+    /// path need no candidate. The count comes from the same pass, so `available` is false only
+    /// when the count is zero — the contradiction a report had when a mixed-scope query stated
+    /// availability from the query while counting ids from the submissions.
+    pub fn sources(&self) -> [AnnotationSource; 4] {
+        let scoped = self.candidate.is_some();
+        let mut sources = [AnnotationSource {
+            source: reviewgraph_core::mapper::EVIDENCE_SOURCES[0],
+            available: false,
+            ids: 0,
+        }; 4];
+        for (index, name) in reviewgraph_core::mapper::EVIDENCE_SOURCES
+            .iter()
+            .enumerate()
+        {
+            let ids = self
+                .evidence
+                .iter()
+                .filter(|evidence| evidence.source == *name)
+                .count();
+            let could = scoped || matches!(*name, "declared" | "path");
+            sources[index] = AnnotationSource {
+                source: name,
+                available: could || ids > 0,
+                ids,
+            };
+        }
+        sources
+    }
+}
 
 /// A repository as keyed by its canonical common Git directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1567,6 +1965,19 @@ pub enum Staleness {
         /// The digest the installed check carries now.
         installed: String,
     },
+    /// A promoted scan unit's judgement belongs to another tree or another check definition.
+    ///
+    /// The scan's evidence is revision-bound: when the candidate's head is no longer the commit
+    /// the scan judged, or the check's definition has moved since, the unit is historical and
+    /// reads `stale`. It never reads `verified`, because it never becomes a native pass.
+    Scan {
+        /// The commit the scan judged the unit at, or the check version it recorded.
+        judged: String,
+        /// The commit the inventory was read at, or the check version installed now.
+        current: String,
+        /// What moved: `commit` or `check_version`.
+        moved: &'static str,
+    },
     /// The check the judgement was made under is no longer installed.
     Retired {
         /// The digest recorded with the judgement.
@@ -1651,6 +2062,20 @@ impl Staleness {
             Staleness::Retired { judged } => format!(
                 "the check is no longer installed; the judgement was made under version {judged}"
             ),
+            Staleness::Scan {
+                judged,
+                current,
+                moved,
+            } => match *moved {
+                "check_version" => format!(
+                    "the check's definition moved from {judged} to {current} since the scan judged \
+                     this unit"
+                ),
+                _ => format!(
+                    "the scan judged this unit at {judged}, not at this inventory's commit \
+                     {current}"
+                ),
+            },
             Staleness::Symbol { id } => format!("`{id}` changed after the judgement"),
             Staleness::PathKind { kind, files } => format!(
                 "files of kind `{}` changed after the judgement: {}",
@@ -1834,6 +2259,465 @@ pub struct CoverageUnit {
     pub state: CoverageState,
     /// Why the judgement is stale, absent when it is current or unreviewed.
     pub staleness: Option<Staleness>,
+}
+
+/// The provenance of a row the candidate's own coverage supplies.
+pub const PROVENANCE_NATIVE: &str = "native";
+
+/// The provenance of a row a promoted scan unit supplies.
+pub const PROVENANCE_SCAN: &str = "scan";
+
+/// One stored judgement projected onto one attack surface unit's coverage row.
+///
+/// The row is not a stored thing: it is what the store's own coverage row says about one
+/// `(surface unit, check, evidence fingerprint, lens version)` of the surface inventory
+/// (FR-24). `covers` is the question the store alone can answer — whether the judgement's
+/// recorded dependency scope includes this unit — and `note` states why it does not when it
+/// does not, so an uncovered unit reads `unverified` with a reason instead of a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceRow {
+    /// The catalog check the row is about.
+    pub check: String,
+    /// The version of the installed check definition, which is the row's lens version.
+    pub lens_version: String,
+    /// The stored outcome, absent when nothing was judged or the unit is unreviewed.
+    pub outcome: Option<Outcome>,
+    /// The state the store derives for the judgement.
+    pub state: CoverageState,
+    /// Why the judgement is stale, absent when it is current or unreviewed.
+    pub staleness: Option<Staleness>,
+    /// The statement a `not_applicable` judgement carries; the row is excluded scope.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement is missing.
+    pub missing: Option<String>,
+    /// The commit the judgement was made at, present only when the judgement covers this unit.
+    pub judged_commit: Option<String>,
+    /// The commit any stored judgement of this check was recorded at, whether or not it covers
+    /// this unit, or `None` when the store holds no judgement of the check at all.
+    ///
+    /// The two fields answer different questions: `judged_commit` says "this judgement is about
+    /// this unit", and `recorded_commit` says "a judgement exists, and this is the tree it was
+    /// made of". A caller that must not claim a judgement of another tree as its own reads this
+    /// one, and a caller reporting the absence of any judgement reads `None`.
+    pub recorded_commit: Option<String>,
+    /// Whether the judgement's recorded scope includes this unit.
+    pub covers: bool,
+    /// Why the judgement does not cover this unit, absent when it does not cover it.
+    pub note: Option<String>,
+    /// What the row's evidence is: `native` for a judgement the candidate's own coverage holds,
+    /// `scan` for a unit a promotion admitted from a scan. The two are never merged into one
+    /// number, so a reader can always tell which standing a row has.
+    pub provenance: &'static str,
+    /// The scan whose promotion admitted this row, absent for a native row. Two scans can promote
+    /// evidence for one candidate, so a scan row that named no scan would be unattributable.
+    pub scan: Option<String>,
+}
+
+/// The stored coverage and findings of one candidate, projected onto a surface inventory.
+///
+/// It is a read model over the tables that already exist — `coverage_units` with its
+/// dependencies and its derived state, and `findings` with its scopes — so the attack
+/// surface map is the projection FR-24 describes and not a second store. Loading it once per
+/// report keeps the derivation in one place: [`Database::coverage_state`] decides what a
+/// judgement's state is now, and this decides what a judgement says about one inventory
+/// unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceProjection {
+    candidate_id: String,
+    head: String,
+    base: String,
+    judged: BTreeMap<String, CoverageUnit>,
+    findings: Vec<Finding>,
+    /// The scan units a promotion admitted for this candidate, projected beside the native
+    /// coverage rather than copied into it.
+    promoted: Vec<PromotedScanUnit>,
+}
+
+impl SurfaceProjection {
+    /// Load the candidate's stored coverage and findings.
+    pub fn load(database: &Database, candidate: &str) -> Result<Self, Error> {
+        let stored = database
+            .candidate(candidate)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate.to_owned(),
+            })?;
+        let head = database.pinned_head(&stored)?;
+        let mut judged = BTreeMap::new();
+        for unit in database.coverage_state(candidate)? {
+            judged.insert(unit.judgement.check.clone(), unit);
+        }
+        Ok(Self {
+            candidate_id: candidate.to_owned(),
+            head,
+            base: stored.base_commit.clone(),
+            judged,
+            findings: database.findings(candidate)?,
+            promoted: database.promoted_scan_units(candidate)?,
+        })
+    }
+
+    /// The candidate the projection was loaded for.
+    pub fn candidate_id(&self) -> &str {
+        &self.candidate_id
+    }
+
+    /// The candidate's pinned head, which is the commit its judgements describe.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
+    /// The candidate's pinned base.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Every finding of the candidate, whether or not it attaches to a unit.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    /// The row the store's own coverage says about one unit and one check.
+    ///
+    /// `ref_commit` is the commit the inventory was read at. A judgement made about another
+    /// commit covers nothing here: the report says so with both commits named, because
+    /// evidence of a different tree is not evidence of this one.
+    pub fn row(
+        &self,
+        ref_commit: &str,
+        check: &str,
+        path: &str,
+        symbol: Option<&str>,
+        evidence: &str,
+        path_kinds: &[&str],
+    ) -> SurfaceRow {
+        let installed = catalog::get(check).map(catalog::CheckRecord::version);
+        let Some(unit) = self.judged.get(check) else {
+            // Nothing native covers this check at all. A promoted scan unit may still be
+            // evidence about this unit, and it is reported as scan evidence, not as a native
+            // pass — and never when the row's tree is not the tree it judged.
+            if let Some(row) = self.scan_row(ref_commit, check, path, symbol, evidence) {
+                return row;
+            }
+            return SurfaceRow {
+                check: check.to_owned(),
+                lens_version: installed.unwrap_or_default(),
+                outcome: None,
+                state: CoverageState::Unreviewed,
+                staleness: None,
+                reason: None,
+                missing: None,
+                judged_commit: None,
+                recorded_commit: None,
+                covers: false,
+                note: Some(
+                    "no judgement of this check is recorded for the candidate, so nothing was \
+                     assessed"
+                        .to_owned(),
+                ),
+                provenance: PROVENANCE_NATIVE,
+                scan: None,
+            };
+        };
+        let judgement = &unit.judgement;
+        let covers = self.head == ref_commit && covers(judgement, path, symbol);
+        let note = if self.head != ref_commit {
+            Some(format!(
+                "the candidate's pinned head is {}, not this inventory's commit {ref_commit}: \
+                 the judgement describes another tree and covers nothing here",
+                self.head
+            ))
+        } else if !covers {
+            // The recorded scopes are named, and the kinds are stated as what they are: the
+            // class whose change invalidates the judgement, never evidence that the unit was
+            // read. A reader has to be able to see why nothing covers this unit.
+            let kinds = if path_kinds.is_empty() {
+                "none".to_owned()
+            } else {
+                path_kinds.join(", ")
+            };
+            Some(format!(
+                "the judgement's recorded scope does not include this unit (recorded symbols: \
+                 {}; recorded invalidation scopes: {}; this unit's kinds: {})",
+                list(&judgement.symbols),
+                list(&judgement.path_kinds),
+                kinds
+            ))
+        } else {
+            None
+        };
+        let lens_version = installed.unwrap_or_else(|| judgement.check_version.clone());
+        if !covers {
+            // A promoted scan unit about this exact surface unit is evidence of its own; it is
+            // reported beside the judgement that does not cover the unit, never as that
+            // judgement's outcome.
+            if let Some(row) = self.scan_row(ref_commit, check, path, symbol, evidence) {
+                return row;
+            }
+            // The judgement is not about this unit, so none of its facts may be reported as
+            // this unit's: the row states that nothing covers it and the note says why.
+            return SurfaceRow {
+                check: check.to_owned(),
+                lens_version,
+                outcome: None,
+                state: CoverageState::Unreviewed,
+                staleness: None,
+                reason: None,
+                missing: None,
+                judged_commit: None,
+                recorded_commit: Some(judgement.judged_commit.clone()),
+                covers: false,
+                note,
+                provenance: PROVENANCE_NATIVE,
+                scan: None,
+            };
+        }
+        SurfaceRow {
+            check: check.to_owned(),
+            lens_version,
+            outcome: judgement.outcome,
+            state: unit.state,
+            staleness: unit.staleness.clone(),
+            reason: judgement.reason.clone(),
+            missing: judgement.missing.clone(),
+            judged_commit: Some(judgement.judged_commit.clone()),
+            recorded_commit: Some(judgement.judged_commit.clone()),
+            covers: true,
+            note: None,
+            provenance: PROVENANCE_NATIVE,
+            scan: None,
+        }
+    }
+
+    /// The row a promoted scan unit supplies about this unit, when one does.
+    ///
+    /// The unit is matched by its **full identity** — path, symbol name, check and the inventory's
+    /// evidence fingerprint — because the fingerprint is what tells two shapes at one path apart.
+    /// A judgement about one shape is not evidence about its sibling, so matching on path and
+    /// check alone would let one fingerprinted judgement cover a unit nothing was judged about.
+    /// The row is current only when the scan judged this very commit and the check's definition
+    /// has not moved since: either difference makes it evidence about another tree or another rule
+    /// set, which reads `stale` and never `verified`.
+    fn scan_row(
+        &self,
+        ref_commit: &str,
+        check: &str,
+        path: &str,
+        symbol: Option<&str>,
+        evidence: &str,
+    ) -> Option<SurfaceRow> {
+        let name = symbol
+            .and_then(|symbol| symbol.split_once('#'))
+            .map(|(_, name)| name);
+        let unit = self.promoted.iter().find(|unit| {
+            unit.check == check
+                && unit.path == path
+                && unit.name.as_deref() == name
+                && unit.evidence == evidence
+        })?;
+        let outcome = Outcome::from_name(&unit.outcome)?;
+        let installed = catalog::get(check).map(catalog::CheckRecord::version);
+        let current = unit.judged_commit == ref_commit
+            && installed.as_deref() == Some(unit.check_version.as_str());
+        let (state, staleness) = if current {
+            (CoverageState::Current, None)
+        } else if unit.judged_commit != ref_commit {
+            (
+                CoverageState::Stale,
+                Some(Staleness::Scan {
+                    judged: unit.judged_commit.clone(),
+                    current: ref_commit.to_owned(),
+                    moved: "commit",
+                }),
+            )
+        } else {
+            (
+                CoverageState::Stale,
+                Some(Staleness::Scan {
+                    judged: unit.check_version.clone(),
+                    current: installed.clone().unwrap_or_default(),
+                    moved: "check_version",
+                }),
+            )
+        };
+        Some(SurfaceRow {
+            check: check.to_owned(),
+            lens_version: installed.unwrap_or_else(|| unit.check_version.clone()),
+            outcome: Some(outcome),
+            state,
+            staleness,
+            reason: unit.reason.clone(),
+            // An inconclusive judgement's statement of what it lacked travels with it: the row is
+            // the whole of what the scan said about this unit.
+            missing: unit.missing.clone(),
+            judged_commit: Some(unit.judged_commit.clone()),
+            recorded_commit: Some(unit.judged_commit.clone()),
+            covers: true,
+            note: None,
+            provenance: PROVENANCE_SCAN,
+            scan: Some(unit.scan.clone()),
+        })
+    }
+
+    /// The findings that attach to one unit, by the two rules the projection documents.
+    ///
+    /// A native `rules` finding attaches when its deduplication key names this unit's exact
+    /// path and a line range that overlaps the unit's line. Any finding attaches when one of
+    /// its recorded symbol scopes equals the unit's own declaration identity. Nothing
+    /// attaches by file: a finding about one symbol is not evidence about a neighbour, and a
+    /// finding that attaches to no unit is reported as unattached instead of spread.
+    ///
+    /// `ref_commit` is the commit the inventory was read at. When the candidate's pinned head
+    /// is another commit the rows cover nothing, and neither does any attachment: an attachment
+    /// is the same evidence claim the row refused, so one rule decides both.
+    pub fn attached(
+        &self,
+        ref_commit: &str,
+        path: &str,
+        line_start: usize,
+        line_end: usize,
+        symbol: Option<&str>,
+    ) -> Vec<&Finding> {
+        if self.head != ref_commit {
+            return Vec::new();
+        }
+        self.findings
+            .iter()
+            .filter(|finding| {
+                if let Some(symbol) = symbol
+                    && finding.symbols.iter().any(|scope| scope == symbol)
+                {
+                    return true;
+                }
+                match native::rules::key_place(&finding.deduplication_key) {
+                    Some((finding_path, start, end)) => {
+                        finding_path == path && start <= line_end && line_start <= end
+                    }
+                    None => false,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The scope a coverage judgement covers.
+///
+/// Three statements, and only these:
+///
+/// 1. A symbol dependency is the identity a judgement was made on, so it covers the unit that
+///    carries that identity and nothing else.
+/// 2. A judgement whose evidence cites the unit's own path at the judged commit covers it. The
+///    citation is contact with that file made by the judgement itself, and it is recorded
+///    exactly; a citation of one path covers no other path.
+/// 3. A native module that scanned a changed file read that file's whole text — the rules
+///    module matches every line of it — so a module's judgement covers every unit of a file
+///    whose changed definition it recorded, because the module says so by recording a symbol
+///    in that file.
+///
+/// A recorded path kind does **not** cover a unit. The store records a kind dependency to say
+/// what *invalidates* a judgement — any file of that kind that changes — and not which files
+/// the judgement read, because what a program reads needs program analysis the design deleted
+/// (see the store's own coverage documentation). Reading it as read-scope would claim every
+/// configuration file was assessed because one judgement declared the configuration class, and
+/// that is exactly the "100% of a known subset" error FR-24 forbids. A source-class dependency
+/// is the same statement in the other direction: it says a source change invalidates the
+/// judgement, not that the scan read every source file.
+///
+/// The cost is stated rather than hidden: a configuration or data unit carries no symbol, so it
+/// reads `unverified` unless a judgement cites its path (statement 2) or a module recorded a
+/// change in it (statement 3), and the row's note says which scopes the judgement did record.
+fn covers(judgement: &CoverageJudgement, path: &str, symbol: Option<&str>) -> bool {
+    if let Some(symbol) = symbol
+        && judgement.symbols.iter().any(|recorded| recorded == symbol)
+    {
+        return true;
+    }
+    if judgement
+        .evidence
+        .iter()
+        .any(|id| cited_path(id, &judgement.judged_commit) == Some(path))
+    {
+        return true;
+    }
+    if let Some(definition) = native::module_of_check(&judgement.check) {
+        let reads_this_file = definition.reads().iter().any(|read| match read {
+            ModuleRead::Source => is_source_code(path),
+            ModuleRead::Kind(kind) => path_kinds(path).contains(kind),
+        });
+        let recorded_file = judgement
+            .symbols
+            .iter()
+            .any(|recorded| recorded.rsplit_once('#').map(|(file, _)| file) == Some(path));
+        if reads_this_file && recorded_file {
+            return true;
+        }
+    }
+    false
+}
+
+impl SurfaceRow {
+    /// What this row's stored state says, in FR-24's four labels plus the excluded case.
+    ///
+    /// A judgement whose recorded scope does not include the unit says nothing about it, so
+    /// the row is `unverified` whatever the judgement itself concluded — that is the whole
+    /// point of projecting coverage per surface unit instead of per file. A stale
+    /// judgement that does cover the unit is `stale`, an unjudged unit is `unverified`, and a
+    /// current judgement is `verified` only when it passed: `failed` is a supported failure
+    /// (the store refuses one with no finding behind it), `not_applicable` is excluded scope,
+    /// and `inconclusive` is a gap, never a pass.
+    /// Whether this row is a judgement that covers the unit, is current and concluded
+    /// `inconclusive`.
+    ///
+    /// The row is labelled `unverified` — FR-24's gloss for it is "unknown, pending, incomplete,
+    /// not yet assessed" — but it is not unjudged: a judgement with an outcome was made, so the
+    /// unit counts as evaluated and never as clean.
+    pub fn is_inconclusive_current(&self) -> bool {
+        self.covers
+            && self.state == CoverageState::Current
+            && self.outcome == Some(Outcome::Inconclusive)
+    }
+
+    pub fn label(&self) -> RowLabel {
+        if !self.covers {
+            return RowLabel::Unverified;
+        }
+        match self.state {
+            CoverageState::Stale => RowLabel::Stale,
+            CoverageState::Unreviewed => RowLabel::Unverified,
+            CoverageState::Current => match self.outcome {
+                Some(Outcome::Passed) => RowLabel::Verified,
+                Some(Outcome::Failed) => RowLabel::Failed,
+                Some(Outcome::NotApplicable) => RowLabel::NotApplicable,
+                Some(Outcome::Inconclusive) | None => RowLabel::Unverified,
+            },
+        }
+    }
+}
+
+/// The path one evidence identifier cites at `commit`, when it cites one.
+///
+/// The shape is the store's `<sha>:<path>` form, read exhaustively as the gate reads it: an id
+/// with a colon is a citation and never opaque text. The commit half has to be hex digits and to
+/// name the judged commit — the full id, or an abbreviation the judged id starts with, which is
+/// the same binding the store accepted when it recorded the judgement. A citation of another
+/// commit names no path here, and a bare identifier (a declared evidence name) cites none.
+fn cited_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
+    let (sha, path) = commit_path_shape(evidence_id)?;
+    if !commit_reference(sha) || sha.len() > commit.len() {
+        return None;
+    }
+    commit
+        .to_ascii_lowercase()
+        .starts_with(&sha.to_ascii_lowercase())
+        .then_some(path)
+}
+
+/// One list of names as a sentence, or a statement that the list is empty.
+fn list(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// The result of recording one judgement.
@@ -4705,6 +5589,32 @@ impl Database {
             });
         }
         Ok(units)
+    }
+
+    /// Every finding this candidate holds, in recorded order, with its symbol scopes.
+    ///
+    /// It is a read of the rows the store already keeps, so the attack surface map can say
+    /// which findings attach to which discovered unit without a second index. Nothing is
+    /// derived here: the lifecycle state, the verification state and the scopes are the
+    /// stored ones.
+    pub fn findings(&self, candidate: &str) -> Result<Vec<Finding>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM findings
+              WHERE repository_id = ?1 AND candidate_id = ?2
+              ORDER BY id",
+        )?;
+        let ids = statement
+            .query_map(params![self.repository.id, candidate], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut findings = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(finding) = select_finding(&self.connection, &id)? {
+                findings.push(finding);
+            }
+        }
+        Ok(findings)
     }
 
     /// Record one reviewer submission's judgement of `check` for `candidate`, or
@@ -11449,6 +12359,424 @@ pub fn database_path(repo: &Path) -> Result<PathBuf, Error> {
         .join(DATABASE_FILE))
 }
 
+/// The most rows this build reads from one table of a persisted structural graph.
+///
+/// The bound exists so a surface report of a very large graph finishes: the caller states the
+/// bound and names the tables it cut, so reaching it costs a stated gap and never a silent
+/// truncation of the edge set.
+pub const MAX_GRAPH_ROWS: usize = 20_000;
+
+/// One stored definition of a persisted structural graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDefinition {
+    /// Repository-relative path of the file holding the definition.
+    pub path: String,
+    /// Name of the definition.
+    pub name: String,
+    /// Element kind, `module` for a file namespace symbol.
+    pub kind: String,
+    /// 1-based line the definition starts on.
+    pub line: usize,
+    /// Byte offset where the definition starts in its committed file.
+    pub span_start: usize,
+    /// Byte offset where the definition ends in its committed file.
+    pub span_end: usize,
+}
+
+/// One stored resolved call edge of a persisted structural graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCall {
+    /// Path of the file holding the calling definition.
+    pub caller_path: String,
+    /// Name of the calling definition.
+    pub caller_name: String,
+    /// 1-based line of the calling definition.
+    pub caller_line: usize,
+    /// Path of the file holding the called definition.
+    pub callee_path: String,
+    /// Name of the called definition.
+    pub callee_name: String,
+    /// The confidence tier the resolver recorded.
+    pub confidence: String,
+}
+
+/// One stored call site that produced no resolved call edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCallSite {
+    /// Path of the file holding the call site.
+    pub path: String,
+    /// The callee name exactly as written at the call site.
+    pub name: String,
+    /// 1-based line of the call site.
+    pub line: usize,
+}
+
+/// The persisted structural graph of one commit, as its three tables hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGraph {
+    /// The commit the graph revision is stored for.
+    pub commit: String,
+    /// The stored definitions, in path, name and line order.
+    pub definitions: Vec<StoredDefinition>,
+    /// The stored resolved calls, in caller and callee order.
+    pub calls: Vec<StoredCall>,
+    /// The stored unresolved call sites, in path, name and line order.
+    pub unresolved: Vec<StoredCallSite>,
+    /// The tables the read cut at [`MAX_GRAPH_ROWS`], empty when it read every row.
+    pub truncated: Vec<&'static str>,
+}
+
+/// The persisted structural graph of `commit`, read without opening the store for writing.
+///
+/// The surface command reads the graph the index stored and never builds one: `definitions`,
+/// `resolved_calls` and `unresolved_call_sites` are the tables an indexed repository already
+/// has, and the graph revision they hang from is keyed by the commit. `Ok(None)` is the three
+/// absences a reader can act on — no store, no repository row, no graph revision for this
+/// commit — and a store this build does not read at its schema is an error instead, because
+/// "another build wrote this" and "nothing is stored" send a caller to different places.
+///
+/// The connection is read-only for the same reason [`candidate_exists`] is: a report must not
+/// change the store it reads, and opening read-write would set the journal mode and migrate the
+/// schema. A store in another journal mode gains nothing from a read.
+pub fn stored_graph(repo: &Path, commit: &str) -> Result<Option<StoredGraph>, Error> {
+    let path = database_path(repo)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let connection = open_read_only(&path)?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != i64::from(SCHEMA_VERSION) {
+        return Err(Error::UnsupportedSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let common_dir = git::common_dir(repo)?;
+    let Some(key) = common_dir.to_str() else {
+        return Ok(None);
+    };
+    let repository_id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM repositories WHERE common_dir = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(repository_id) = repository_id else {
+        return Ok(None);
+    };
+    let graph_revision_id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2",
+            params![repository_id, commit],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(graph_revision_id) = graph_revision_id else {
+        return Ok(None);
+    };
+    let mut truncated = Vec::new();
+    let mut definitions = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT file, name, kind, line, span_start, span_end FROM definitions
+          WHERE graph_revision_id = ?1
+          ORDER BY file, name, line, span_start
+          LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![graph_revision_id, (MAX_GRAPH_ROWS + 1) as i64],
+        |row| {
+            Ok(StoredDefinition {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                line: row.get::<_, i64>(3)? as usize,
+                span_start: row.get::<_, i64>(4)? as usize,
+                span_end: row.get::<_, i64>(5)? as usize,
+            })
+        },
+    )?;
+    for row in rows {
+        definitions.push(row?);
+    }
+    if definitions.len() > MAX_GRAPH_ROWS {
+        definitions.truncate(MAX_GRAPH_ROWS);
+        truncated.push("definitions");
+    }
+    let mut calls = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT caller_file, caller_name, caller_line, callee_file, callee_name, confidence
+           FROM resolved_calls
+          WHERE graph_revision_id = ?1
+          ORDER BY caller_file, caller_name, caller_line, callee_file, callee_name
+          LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![graph_revision_id, (MAX_GRAPH_ROWS + 1) as i64],
+        |row| {
+            Ok(StoredCall {
+                caller_path: row.get(0)?,
+                caller_name: row.get(1)?,
+                caller_line: row.get::<_, i64>(2)? as usize,
+                callee_path: row.get(3)?,
+                callee_name: row.get(4)?,
+                confidence: row.get(5)?,
+            })
+        },
+    )?;
+    for row in rows {
+        calls.push(row?);
+    }
+    if calls.len() > MAX_GRAPH_ROWS {
+        calls.truncate(MAX_GRAPH_ROWS);
+        truncated.push("resolved_calls");
+    }
+    let mut unresolved = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT file, name, line FROM unresolved_call_sites
+          WHERE graph_revision_id = ?1
+          ORDER BY file, name, line
+          LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![graph_revision_id, (MAX_GRAPH_ROWS + 1) as i64],
+        |row| {
+            Ok(StoredCallSite {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                line: row.get::<_, i64>(2)? as usize,
+            })
+        },
+    )?;
+    for row in rows {
+        unresolved.push(row?);
+    }
+    if unresolved.len() > MAX_GRAPH_ROWS {
+        unresolved.truncate(MAX_GRAPH_ROWS);
+        truncated.push("unresolved_call_sites");
+    }
+    Ok(Some(StoredGraph {
+        commit: commit.to_owned(),
+        definitions,
+        calls,
+        unresolved,
+        truncated,
+    }))
+}
+
+/// A connection that cannot write the database file it reads.
+///
+/// The flag is the read-only one SQLite offers, so no statement this build sends through it can
+/// change a row, the journal mode or the schema. A write-ahead-log store is read through its
+/// `-shm` index, which SQLite creates beside a writable directory even for a read-only handle;
+/// the database file itself is never written.
+fn open_read_only(path: &Path) -> Result<Connection, Error> {
+    Ok(Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+/// Whether this repository's store holds `candidate`, read without opening it for writing.
+///
+/// A command that is going to refuse must not change the store it refuses against, and
+/// [`Database::open`] is not a neutral read: it sets `journal_mode = WAL`, which rewrites the
+/// file header of a store that was left in another journal mode, and it migrates the schema.
+/// So this check reads the existing file through a connection opened read-only, which cannot
+/// change the journal mode and cannot write the file at all, and it never creates a store: a
+/// repository with no database answers `Some(false)` before any file is touched.
+///
+/// The answers are three, because a read-only open can be refused in ways the read-write path
+/// is not — a store another build made, a busy write-ahead log with no shared-memory file, an
+/// unreadable file. `Some(true)` and `Some(false)` are definite; `None` means this check could
+/// not establish either, and the caller keeps its ordinary path and refuses there, because
+/// failing to answer must never refuse a candidate the store really holds.
+///
+/// The guarantee is about the **database file**: its bytes and its journal mode are never
+/// changed, which is what a command that refuses owes the store it refuses against. A
+/// write-ahead-log store is read through its `-shm` index, and SQLite creates that file (and an
+/// empty `-wal`) beside a writable directory even for a read-only handle; a store in another
+/// journal mode needs neither and gains nothing. A store nothing holds open has no pending
+/// write-ahead log to read, so the database file is the whole answer.
+pub fn candidate_exists(repo: &Path, candidate: &str) -> Result<Option<bool>, Error> {
+    let path = database_path(repo)?;
+    if !path.exists() {
+        return Ok(Some(false));
+    }
+    let read = (|| -> Result<Option<bool>, Error> {
+        let connection = open_read_only(&path)?;
+        // A store this build does not read at its version is one the ordinary path has to
+        // refuse or migrate, so nothing is established here.
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(None);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let Some(key) = common_dir.to_str() else {
+            return Ok(None);
+        };
+        let repository_id: Option<i64> = connection
+            .query_row(
+                "SELECT id FROM repositories WHERE common_dir = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repository_id) = repository_id else {
+            // The file exists but knows no repository row: it holds no candidate of this one.
+            return Ok(Some(false));
+        };
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM candidates WHERE repository_id = ?1 AND id = ?2)",
+            params![repository_id, candidate],
+            |row| row.get(0),
+        )?;
+        Ok(Some(exists))
+    })();
+    match read {
+        Ok(answer) => Ok(answer),
+        Err(_) => Ok(None),
+    }
+}
+
+/// What the store already says about one submission, asked without changing the store.
+#[derive(Debug)]
+pub enum AnnotationAdmission {
+    /// The read could not answer, so the caller takes its ordinary path.
+    Unknown,
+    /// A definite refusal, carrying the store's own error and therefore its own message.
+    Refused(Error),
+    /// This exact submission is already stored, so nothing has to be written.
+    Duplicate(RecordedAnnotation),
+    /// Nothing decides it yet: the ordinary path writes the annotation.
+    Ready,
+}
+
+/// Ask the store what it already says about `submission`, through a read-only connection.
+///
+/// This is the shape `candidate_exists` uses for `surface --candidate` (D9), applied to the same
+/// problem one command over: `Database::open` sets `journal_mode = WAL`, which rewrites a store
+/// left in another mode, so a command that **refuses** a submission or answers one that is
+/// **already stored** must decide that before opening the store. The answers are three kinds for
+/// the same reason as there: a definite refusal, a definite duplicate, and [`Unknown`] when the
+/// read cannot establish anything — no store, a store from another build, an unreadable file — in
+/// which case the caller keeps its ordinary path and refuses or writes there, rather than
+/// refusing something real because this read could not answer.
+///
+/// The questions are the ones the writer asks, in the writer's order, so the same refusal wins
+/// either way: is the revision indexed, does the candidate exist, does every evidence id resolve,
+/// and is this document already stored. A refusal that reaches the writer instead is still
+/// correct; it simply costs one journal-mode conversion.
+pub fn annotation_admission(
+    repo: &Path,
+    commit: &str,
+    candidate: Option<&str>,
+    submission: &reviewgraph_core::mapper::Submission,
+    document: &str,
+) -> Result<AnnotationAdmission, Error> {
+    let path = database_path(repo)?;
+    if !path.exists() {
+        return Ok(AnnotationAdmission::Unknown);
+    }
+    let read = (|| -> Result<AnnotationAdmission, Error> {
+        let connection = open_read_only(&path)?;
+        // A store this build does not read at its version is one the ordinary path has to
+        // refuse or migrate, so nothing is established here.
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(AnnotationAdmission::Unknown);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let Some(key) = common_dir.to_str() else {
+            return Ok(AnnotationAdmission::Unknown);
+        };
+        let repository_id: Option<i64> = connection
+            .query_row(
+                "SELECT id FROM repositories WHERE common_dir = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repository_id) = repository_id else {
+            // A store that knows no row for this repository is not one this read can reason
+            // about: the ordinary path answers, and it answers with a refusal rather than a
+            // wrong admission.
+            return Ok(AnnotationAdmission::Unknown);
+        };
+        let indexed: bool = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2
+             )",
+            params![repository_id, commit],
+            |row| row.get(0),
+        )?;
+        if !indexed {
+            return Ok(AnnotationAdmission::Refused(
+                Error::AnnotationRevisionNotIndexed {
+                    commit: commit.to_owned(),
+                },
+            ));
+        }
+        if let Some(candidate) = candidate {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM candidates WHERE repository_id = ?1 AND id = ?2
+                 )",
+                params![repository_id, candidate],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(AnnotationAdmission::Refused(Error::CandidateNotFound {
+                    id: candidate.to_owned(),
+                }));
+            }
+        }
+        match resolve_evidence(&connection, repo, repository_id, candidate, submission) {
+            Ok(_) => {}
+            Err(error @ Error::AnnotationEvidenceUnresolved { .. }) => {
+                return Ok(AnnotationAdmission::Refused(error));
+            }
+            Err(error) => return Err(error),
+        }
+        match select_annotation_by_document(
+            &connection,
+            repository_id,
+            commit,
+            candidate,
+            document,
+        )? {
+            Some(recorded) => Ok(AnnotationAdmission::Duplicate(RecordedAnnotation {
+                duplicate: true,
+                ..recorded
+            })),
+            None => Ok(AnnotationAdmission::Ready),
+        }
+    })();
+    match read {
+        // A read that cannot answer is not a refusal: the caller keeps its ordinary path.
+        Err(_) => Ok(AnnotationAdmission::Unknown),
+        Ok(admission) => Ok(admission),
+    }
+}
+
+/// The base a scan falls back to when no `--ref` is given: `reviewgraph.scan.base`.
+///
+/// The key is read through the same `git config` path the build already uses for its hooks. It is
+/// deliberately the only default: a scan that fell back to `HEAD` would make "scan this
+/// repository" mean "scan whatever is checked out", which is the confusion the pin exists to
+/// prevent.
+pub fn scan_base(repo: &Path) -> Result<Option<String>, Error> {
+    git::config_value(repo, "reviewgraph.scan.base")
+}
+
+/// The canonical common Git directory of `repo`, which is the key the store is filed under.
+///
+/// A command that decided not to open the store still names the repository and the store it did
+/// not open, so the report reads the same whether it was written or answered as a duplicate.
+pub fn common_dir(repo: &Path) -> Result<PathBuf, Error> {
+    git::common_dir(repo)
+}
+
 /// A cutoff rendered the way the store records timestamps.
 pub fn cutoff_text_for(cutoff: SystemTime) -> String {
     let seconds: i64 = match cutoff.duration_since(UNIX_EPOCH) {
@@ -11496,6 +12824,1454 @@ pub(crate) fn create_owner_only(directory: &Path) -> Result<(), Error> {
     // owner-only guarantee is enforced on every open, not only on creation.
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+/// One Deep Scan run: a pinned tree, a lens, a scope and a budget, independent of any candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    /// Stable identifier, minted once.
+    pub id: String,
+    /// The ref as it was named.
+    pub reference: String,
+    /// The exact committed tree the scan is about.
+    pub commit: String,
+    /// That commit's tree id.
+    pub tree: String,
+    /// The lens the scan reads under.
+    pub lens: String,
+    /// The lens manifest version that was current when the scan was created.
+    pub lens_version: String,
+    /// The lens's rules version at creation.
+    pub rules_version: String,
+    /// The catalog version at creation.
+    pub catalog_version: i64,
+    /// The repository-relative scope, absent for the whole tree.
+    pub scope: Option<String>,
+    /// `full` or `delta`.
+    pub mode: String,
+    /// The baseline a delta scan measures against.
+    pub baseline_scan_id: Option<String>,
+    /// The declared token budget.
+    pub budget_tokens: i64,
+    /// The declared wall-clock budget, when one was stated.
+    pub budget_seconds: Option<i64>,
+    /// How many workers the run may use.
+    pub concurrency: i64,
+    /// `running`, `stopped`, `cancelled` or `exhausted`; never `complete`.
+    pub state: String,
+    /// Why the run is not running, when it is not.
+    pub stop_reason: Option<String>,
+    /// How much of the repository the inventory read when the plan was made, in FR-24's words.
+    pub inventory_provenance: String,
+    /// How many paths the inventory could not establish when the plan was made.
+    pub inventory_unknowns: i64,
+    /// Why the inventory's provenance is what it is, in the inventory's own words: it names the
+    /// bound or the scope that decided it, and it is carried rather than recomputed.
+    pub inventory_reason: String,
+    /// Whether the bounded read stopped before the tree was exhausted.
+    pub inventory_truncated: bool,
+    /// The bound it stopped at, present exactly when it stopped.
+    pub inventory_limit: Option<i64>,
+    /// When the scan was created.
+    pub created_at: String,
+    /// When it last changed.
+    pub updated_at: String,
+    /// Whole seconds between creation and the last change, as the store's own clock reports them.
+    pub elapsed_seconds: i64,
+}
+
+/// One scan to create.
+#[derive(Debug, Clone, Default)]
+pub struct NewScan {
+    /// The ref as it was named.
+    pub reference: String,
+    /// The pinned commit.
+    pub commit: String,
+    /// The pinned tree.
+    pub tree: String,
+    /// The lens.
+    pub lens: String,
+    /// The lens manifest version.
+    pub lens_version: String,
+    /// The lens's rules version.
+    pub rules_version: String,
+    /// The catalog version.
+    pub catalog_version: i64,
+    /// The scope, absent for the whole tree.
+    pub scope: Option<String>,
+    /// `full` or `delta`.
+    pub mode: String,
+    /// The baseline a delta scan measures against.
+    pub baseline_scan_id: Option<String>,
+    /// The declared token budget.
+    pub budget_tokens: i64,
+    /// The declared wall-clock budget, when one was stated.
+    pub budget_seconds: Option<i64>,
+    /// How many workers the run may use.
+    pub concurrency: i64,
+    /// Why the run is recorded as stopped rather than running, when it is.
+    pub stop_reason: Option<String>,
+    /// How much of the repository the inventory read, in FR-24's words.
+    pub inventory_provenance: String,
+    /// How many paths the inventory could not establish.
+    pub inventory_unknowns: i64,
+    /// Why the inventory's provenance is what it is.
+    pub inventory_reason: String,
+    /// Whether the bounded read stopped before the tree was exhausted.
+    pub inventory_truncated: bool,
+    /// The bound it stopped at, present exactly when it stopped.
+    pub inventory_limit: Option<i64>,
+    /// The plan's tasks: one `(partition, kind)` per task, in plan order.
+    pub tasks: Vec<(String, String)>,
+    /// The plan's units, unjudged: one per `(surface unit, check, evidence fingerprint)`.
+    pub units: Vec<NewScanUnit>,
+}
+
+/// One task of a scan's plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanTask {
+    /// Stable task identifier.
+    pub id: String,
+    /// The partition the task covers.
+    pub partition: String,
+    /// `map`, `hunt` or `verify`.
+    pub kind: String,
+    /// `planned`, `claimed`, `finished`, `failed` or `stopped`.
+    pub state: String,
+    /// How many times it was claimed.
+    pub attempts: i64,
+    /// Why it failed, when it did.
+    pub failure_reason: Option<String>,
+    /// The tokens the worker reported using; absent until it reports.
+    pub tokens_used: Option<i64>,
+    /// When it was first claimed.
+    pub started_at: Option<String>,
+    /// When it reached a terminal state.
+    pub finished_at: Option<String>,
+}
+
+/// One scan unit: one `(surface unit, check, evidence fingerprint, lens version)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanUnit {
+    /// The store's row id.
+    pub id: i64,
+    /// The file the unit sits in.
+    pub path: String,
+    /// The symbol's name, when the unit declares one.
+    pub name: Option<String>,
+    /// The catalog check.
+    pub check: String,
+    /// The check's version when the judgement was recorded.
+    pub check_version: String,
+    /// The inventory's evidence fingerprint for the surface unit.
+    pub evidence: String,
+    /// The lens version the judgement was recorded under.
+    pub lens_version: String,
+    /// The outcome, absent when the unit is planned but not judged.
+    pub outcome: Option<String>,
+    /// Why, for `not_applicable` and `inconclusive`.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement is missing.
+    pub missing: Option<String>,
+    /// The commit the judgement belongs to, which is the scan's own commit.
+    pub judged_commit: String,
+    /// The evidence ids the judgement cites.
+    pub evidence_ids: Vec<String>,
+}
+
+/// One unit judgement to record, as the fleet reports it.
+#[derive(Debug, Clone, Default)]
+pub struct NewScanUnit {
+    /// The file the unit sits in.
+    pub path: String,
+    /// The symbol's name, when the unit declares one.
+    pub name: Option<String>,
+    /// The catalog check.
+    pub check: String,
+    /// The inventory's evidence fingerprint.
+    pub evidence: String,
+    /// The outcome; absent when the unit is only planned.
+    pub outcome: Option<String>,
+    /// Why, for `not_applicable` and `inconclusive`.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement is missing.
+    pub missing: Option<String>,
+    /// The evidence ids the judgement cites.
+    pub evidence_ids: Vec<String>,
+}
+
+/// One promotion decision, promoted or refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanPromotion {
+    /// The scan whose units were offered.
+    pub scan_id: String,
+    /// The candidate they were offered to.
+    pub candidate_id: String,
+    /// The candidate generation the decision was made at.
+    pub generation: i64,
+    /// The candidate's pinned head when the decision was made.
+    pub validated_commit: String,
+    /// `promoted` or `refused`.
+    pub outcome: String,
+    /// Why it was refused, when it was.
+    pub reason: Option<String>,
+    /// When it was recorded.
+    pub recorded_at: String,
+    /// How many units the promotion admitted.
+    pub units: usize,
+}
+
+/// One scan unit a candidate overlay may project, with the scan it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedScanUnit {
+    /// The scan the unit belongs to.
+    pub scan: String,
+    /// The file the unit sits in.
+    pub path: String,
+    /// The symbol's name, when the unit declares one.
+    pub name: Option<String>,
+    /// The catalog check.
+    pub check: String,
+    /// The check's version when the judgement was recorded.
+    pub check_version: String,
+    /// The inventory's evidence fingerprint.
+    pub evidence: String,
+    /// The outcome the scan judged.
+    pub outcome: String,
+    /// Why, for `not_applicable` and `inconclusive`.
+    pub reason: Option<String>,
+    /// What an `inconclusive` judgement lacked, when it said.
+    pub missing: Option<String>,
+    /// The evidence ids the judgement rested on.
+    pub evidence_ids: Vec<String>,
+    /// The commit the judgement was made at.
+    pub judged_commit: String,
+}
+
+/// Everything one scan's report needs: the scan, its tasks and its units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanView {
+    /// The scan itself.
+    pub scan: Scan,
+    /// Its plan's tasks, in plan order.
+    pub tasks: Vec<ScanTask>,
+    /// Its units, in path then check order.
+    pub units: Vec<ScanUnit>,
+}
+
+/// The Deep Scan ledger: the run, its plan, the units it judged, and the promotions that admit
+/// them into a candidate overlay.
+///
+/// A scan is not a candidate and never becomes one. Its units stay per-unit and bound to its own
+/// commit; a candidate overlay projects the units a promotion admitted, so the native coverage
+/// numbers and the scan's evidence stay apart instead of being merged into one number. The two
+/// guarantees SQL cannot express are enforced here, not by the schema: a unit's `judged_commit`
+/// is taken from the scan (`record_scan_unit` has no commit parameter, and a unit can only be
+/// updated in the plan row its scan created), and a promotion is written as `promoted` only after
+/// the candidate's pinned head was read and found equal to the scan's commit.
+impl Database {
+    /// Create one scan and its plan, or return the scan an identical request already created.
+    ///
+    /// The identity is `(repository, commit, lens, scope, mode, baseline)`; a second `scan start`
+    /// for the same tuple returns the stored scan rather than a second truth about one tree. The
+    /// plan's tasks and units are written in the transaction that creates the scan, so a scan
+    /// without a plan cannot exist.
+    pub fn create_scan(&mut self, new: &NewScan) -> Result<(Scan, bool), Error> {
+        if new.budget_tokens <= 0 {
+            return Err(Error::ScanBudget {
+                budget: new.budget_tokens,
+            });
+        }
+        // A declared wall-clock budget of zero or less is not a bound either: it would be read as
+        // "no time", which is a limit no run can honour rather than a limit it respects.
+        if new.budget_seconds.is_some_and(|seconds| seconds <= 0) {
+            return Err(Error::ScanSeconds {
+                seconds: new.budget_seconds.unwrap_or_default(),
+            });
+        }
+        if !(1..=8).contains(&new.concurrency) {
+            return Err(Error::ScanConcurrency {
+                concurrency: new.concurrency,
+            });
+        }
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM scans
+                  WHERE repository_id = ?1 AND commit_sha = ?2 AND lens = ?3
+                    AND ifnull(scope, '') = ifnull(?4, '') AND mode = ?5
+                    AND ifnull(baseline_scan_id, '') = ifnull(?6, '')",
+                params![
+                    repository_id,
+                    new.commit,
+                    new.lens,
+                    new.scope,
+                    new.mode,
+                    new.baseline_scan_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            let scan = select_scan(&transaction, repository_id, &id)?
+                .ok_or(Error::ScanNotFound { id: id.clone() })?;
+            // The identity does not include the budget, so the same tree can be requested twice
+            // with different limits. Reporting the recorded scan while the caller asked for other
+            // limits would describe a run nobody started, so the difference is refused by name.
+            if scan.budget_tokens != new.budget_tokens
+                || scan.budget_seconds != new.budget_seconds
+                || scan.concurrency != new.concurrency
+            {
+                return Err(Error::ScanLimitsDiffer {
+                    scan: scan.id,
+                    recorded: scan_limits(
+                        scan.budget_tokens,
+                        scan.budget_seconds,
+                        scan.concurrency,
+                    ),
+                    offered: scan_limits(new.budget_tokens, new.budget_seconds, new.concurrency),
+                });
+            }
+            transaction.commit()?;
+            return Ok((scan, true));
+        }
+        let id = mint_uuid(&transaction)?;
+        transaction.execute(
+            "INSERT INTO scans
+                (id, repository_id, reference, commit_sha, tree_sha, lens, lens_version,
+                 rules_version, catalog_version, scope, mode, baseline_scan_id, budget_tokens,
+                 budget_seconds, concurrency, state, stop_reason, inventory_provenance,
+                 inventory_unknowns, inventory_reason, inventory_truncated, inventory_limit,
+                 created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18, ?19, ?20, ?21, ?22, datetime('now'), datetime('now'))",
+            params![
+                id,
+                repository_id,
+                new.reference,
+                new.commit,
+                new.tree,
+                new.lens,
+                new.lens_version,
+                new.rules_version,
+                new.catalog_version,
+                new.scope,
+                new.mode,
+                new.baseline_scan_id,
+                new.budget_tokens,
+                new.budget_seconds,
+                new.concurrency,
+                if new.stop_reason.is_some() {
+                    "stopped"
+                } else {
+                    "running"
+                },
+                new.stop_reason,
+                new.inventory_provenance,
+                new.inventory_unknowns,
+                new.inventory_reason,
+                new.inventory_truncated,
+                new.inventory_limit
+            ],
+        )?;
+        for (partition, kind) in &new.tasks {
+            transaction.execute(
+                "INSERT INTO scan_tasks (id, scan_id, partition, kind, state)
+                 VALUES (?1, ?2, ?3, ?4, 'planned')",
+                params![mint_uuid(&transaction)?, id, partition, kind],
+            )?;
+        }
+        for unit in &new.units {
+            let Some(record) = catalog::get(&unit.check) else {
+                return Err(Error::ScanUnknownCheck {
+                    check: unit.check.clone(),
+                });
+            };
+            // A planned unit carries the scan's own commit from the start, so every unit row of
+            // one scan is about one tree whether or not it has been judged yet.
+            transaction.execute(
+                "INSERT INTO scan_units
+                    (scan_id, path, name, check_id, check_version, evidence_fingerprint,
+                     lens_version, outcome, reason, missing, judged_commit, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8, datetime('now'))",
+                params![
+                    id,
+                    unit.path,
+                    unit.name,
+                    unit.check,
+                    record.version(),
+                    unit.evidence,
+                    new.lens_version,
+                    new.commit
+                ],
+            )?;
+        }
+        let scan = select_scan(&transaction, repository_id, &id)?
+            .ok_or(Error::ScanNotFound { id: id.clone() })?;
+        transaction.commit()?;
+        Ok((scan, false))
+    }
+
+    /// One scan, when this repository holds it.
+    pub fn scan(&self, id: &str) -> Result<Option<Scan>, Error> {
+        select_scan(&self.connection, self.repository.id, id)
+    }
+
+    /// One scan with its tasks and units, when this repository holds it.
+    pub fn scan_view(&self, id: &str) -> Result<Option<ScanView>, Error> {
+        let Some(scan) = self.scan(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(ScanView {
+            tasks: select_scan_tasks(&self.connection, id)?,
+            units: select_scan_units(&self.connection, id)?,
+            scan,
+        }))
+    }
+
+    /// Record the outcome of one planned unit, which is the fleet's persist step.
+    ///
+    /// The unit must be one the plan created: `scan_unit` is an update of that row, never an
+    /// insert, so a worker cannot invent a `(path, check)` the plan did not select. The judged
+    /// commit is the scan's own commit and is not a parameter — the writer-enforced half of the
+    /// revision binding the schema cannot express.
+    pub fn record_scan_unit(
+        &mut self,
+        scan_id: &str,
+        unit: &NewScanUnit,
+    ) -> Result<ScanUnit, Error> {
+        let Some(scan) = self.scan(scan_id)? else {
+            return Err(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            });
+        };
+        let Some(record) = catalog::get(&unit.check) else {
+            return Err(Error::ScanUnknownCheck {
+                check: unit.check.clone(),
+            });
+        };
+        if unit.outcome.as_deref() == Some("not_applicable")
+            && unit
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .is_none()
+        {
+            return Err(Error::ScanReasonRequired {
+                check: unit.check.clone(),
+                outcome: "not_applicable".to_owned(),
+            });
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let planned: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM scan_units
+                  WHERE scan_id = ?1 AND path = ?2 AND ifnull(name, '') = ifnull(?3, '')
+                    AND check_id = ?4 AND evidence_fingerprint = ?5",
+                params![scan_id, unit.path, unit.name, unit.check, unit.evidence],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(unit_id) = planned else {
+            return Err(Error::ScanUnitNotPlanned {
+                path: unit.path.clone(),
+                check: unit.check.clone(),
+            });
+        };
+        transaction.execute(
+            "UPDATE scan_units
+                SET outcome = ?1, reason = ?2, missing = ?3, check_version = ?4,
+                    judged_commit = ?5, recorded_at = datetime('now')
+              WHERE id = ?6",
+            params![
+                unit.outcome,
+                unit.reason,
+                unit.missing,
+                record.version(),
+                scan.commit,
+                unit_id
+            ],
+        )?;
+        transaction.execute(
+            "DELETE FROM scan_evidence WHERE scan_unit_id = ?1",
+            [unit_id],
+        )?;
+        for (position, evidence) in unit.evidence_ids.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO scan_evidence (scan_unit_id, position, evidence_id)
+                 VALUES (?1, ?2, ?3)",
+                params![unit_id, position as i64, evidence],
+            )?;
+        }
+        let stored = select_scan_units(&transaction, scan_id)?
+            .into_iter()
+            .find(|unit_row| unit_row.id == unit_id)
+            .ok_or(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            })?;
+        transaction.commit()?;
+        Ok(stored)
+    }
+
+    /// Advance one plan task, as the fleet reports it, and record its reported token use.
+    ///
+    /// A task reaching `finished` says a worker submitted something; it says nothing about
+    /// whether a unit was judged, which is why completion is derived from units and never from
+    /// tasks. Reported usage is the worker's own claim: it is stored as given and the budget is
+    /// compared with it, so exhaustion is `reported usage >= declared budget` with planned work
+    /// remaining — never a measurement this store took.
+    pub fn scan_task(
+        &mut self,
+        scan_id: &str,
+        task_id: &str,
+        state: &str,
+        reason: Option<&str>,
+        tokens: Option<i64>,
+    ) -> Result<ScanView, Error> {
+        if !["claimed", "finished", "failed", "stopped"].contains(&state) {
+            return Err(Error::ScanTaskState {
+                task: task_id.to_owned(),
+                state: state.to_owned(),
+            });
+        }
+        let Some(scan) = self.scan(scan_id)? else {
+            return Err(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            });
+        };
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT id, state FROM scan_tasks WHERE scan_id = ?1 AND id = ?2",
+                params![scan_id, task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((_, current)) = stored else {
+            return Err(Error::ScanTaskNotFound {
+                task: task_id.to_owned(),
+            });
+        };
+        if ["finished", "failed", "stopped"].contains(&current.as_str()) {
+            return Err(Error::ScanTaskState {
+                task: task_id.to_owned(),
+                state: format!("{current} (terminal)"),
+            });
+        }
+        transaction.execute(
+            "UPDATE scan_tasks
+                SET state = ?1, failure_reason = ?2,
+                    tokens_used = coalesce(?3, tokens_used),
+                    attempts = attempts + CASE WHEN ?1 = 'claimed' THEN 1 ELSE 0 END,
+                    started_at = coalesce(started_at, CASE WHEN ?1 = 'claimed'
+                        THEN datetime('now') ELSE NULL END),
+                    finished_at = CASE WHEN ?1 IN ('finished', 'failed', 'stopped')
+                        THEN datetime('now') ELSE finished_at END
+              WHERE id = ?4",
+            params![state, reason, tokens, task_id],
+        )?;
+        // Exhaustion is declared usage against the declared budget, with work still owed. Work is
+        // both tasks left to run and units left unjudged: a run whose tasks all finished having
+        // spent the budget cannot judge the units it planned, so it is exhausted rather than
+        // merely incomplete by default.
+        let used: i64 = transaction.query_row(
+            "SELECT coalesce(sum(tokens_used), 0) FROM scan_tasks WHERE scan_id = ?1",
+            [scan_id],
+            |row| row.get(0),
+        )?;
+        let remaining_tasks: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM scan_tasks WHERE scan_id = ?1 AND state IN ('planned', 'claimed')",
+            [scan_id],
+            |row| row.get(0),
+        )?;
+        let unjudged: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM scan_units WHERE scan_id = ?1 AND outcome IS NULL",
+            [scan_id],
+            |row| row.get(0),
+        )?;
+        // A cancelled scan is a decision a task result may not reverse: the only path out of it
+        // is a resume, which moves a budget and nothing else. A `stopped` scan is different — this
+        // build records one because no worker runs — so exhaustion can still be established for
+        // it, which is what a spent budget with work left is.
+        let (next_state, stop_reason): (String, Option<String>) = if scan.state == "cancelled" {
+            (scan.state.clone(), scan.stop_reason.clone())
+        } else if used >= scan.budget_tokens && remaining_tasks + unjudged > 0 {
+            (
+                "exhausted".to_owned(),
+                Some(format!(
+                    "reported usage of {used} tokens reached the declared budget of {} with \
+                         {remaining_tasks} planned task(s) and {unjudged} unjudged unit(s) \
+                         remaining",
+                    scan.budget_tokens
+                )),
+            )
+        } else if scan.state == "exhausted" || scan.state == "stopped" {
+            (scan.state.clone(), scan.stop_reason.clone())
+        } else {
+            ("running".to_owned(), None)
+        };
+        transaction.execute(
+            "UPDATE scans SET state = ?1, stop_reason = ?2, updated_at = datetime('now')
+              WHERE repository_id = ?3 AND id = ?4",
+            params![next_state, stop_reason, self.repository.id, scan_id],
+        )?;
+        transaction.commit()?;
+        self.scan_view(scan_id)?.ok_or_else(|| Error::ScanNotFound {
+            id: scan_id.to_owned(),
+        })
+    }
+
+    /// Stop a scan from scheduling more work, keeping what it already recorded.
+    pub fn cancel_scan(&mut self, id: &str, reason: &str) -> Result<Scan, Error> {
+        let Some(scan) = self.scan(id)? else {
+            return Err(Error::ScanNotFound { id: id.to_owned() });
+        };
+        if ["cancelled", "exhausted"].contains(&scan.state.as_str()) {
+            return Ok(scan);
+        }
+        self.connection.execute(
+            "UPDATE scans SET state = 'cancelled', stop_reason = ?1, updated_at = datetime('now')
+              WHERE repository_id = ?2 AND id = ?3",
+            params![reason, self.repository.id, id],
+        )?;
+        self.scan(id)?
+            .ok_or(Error::ScanNotFound { id: id.to_owned() })
+    }
+
+    /// Widen a scan's budget, never shrink it and never change its pin.
+    ///
+    /// Resuming keeps the pinned tree, which is what makes a partial scan resumable on it: a new
+    /// tree is a new scan (S17), so a budget is the only thing a resume may move.
+    pub fn widen_scan_budget(
+        &mut self,
+        id: &str,
+        tokens: Option<i64>,
+        seconds: Option<i64>,
+    ) -> Result<Scan, Error> {
+        let Some(scan) = self.scan(id)? else {
+            return Err(Error::ScanNotFound { id: id.to_owned() });
+        };
+        if let Some(tokens) = tokens
+            && tokens <= scan.budget_tokens
+        {
+            return Err(Error::ScanBudgetNotWidened {
+                declared: scan.budget_tokens,
+                offered: tokens,
+            });
+        }
+        if let Some(seconds) = seconds {
+            // No recorded cap is an unbounded budget, so writing one narrows it; and a cap that is
+            // not above zero is not a bound at all. Either way only the token budget can move.
+            let Some(current) = scan.budget_seconds else {
+                return Err(Error::ScanSecondsUnbounded { seconds });
+            };
+            if seconds <= current {
+                return Err(Error::ScanBudgetNotWidened {
+                    declared: current,
+                    offered: seconds,
+                });
+            }
+        }
+        self.connection.execute(
+            "UPDATE scans
+                SET budget_tokens = coalesce(?1, budget_tokens),
+                    budget_seconds = coalesce(?2, budget_seconds),
+                    state = CASE WHEN state = 'exhausted' THEN 'running' ELSE state END,
+                    stop_reason = CASE WHEN state = 'exhausted' THEN NULL ELSE stop_reason END,
+                    updated_at = datetime('now')
+              WHERE repository_id = ?3 AND id = ?4",
+            params![tokens, seconds, self.repository.id, id],
+        )?;
+        self.scan(id)?
+            .ok_or(Error::ScanNotFound { id: id.to_owned() })
+    }
+
+    /// Offer one scan's units to a candidate, recording the decision either way.
+    ///
+    /// The only way scan evidence enters a candidate overlay: the candidate's pinned head must be
+    /// the scan's commit, so a scan of another tree cannot be presented as evidence about this
+    /// candidate. A refusal is recorded with both commits named and admits nothing; it writes no
+    /// coverage row, because nothing in the native coverage was validated by this attempt.
+    pub fn promote_scan(
+        &mut self,
+        scan_id: &str,
+        candidate_id: &str,
+    ) -> Result<ScanPromotion, Error> {
+        let Some(scan) = self.scan(scan_id)? else {
+            return Err(Error::ScanNotFound {
+                id: scan_id.to_owned(),
+            });
+        };
+        let candidate = self
+            .candidate(candidate_id)?
+            .ok_or_else(|| Error::CandidateNotFound {
+                id: candidate_id.to_owned(),
+            })?;
+        let head = self.pinned_head(&candidate)?;
+        let judged = self
+            .scan_view(scan_id)?
+            .map(|view| {
+                view.units
+                    .iter()
+                    .filter(|unit| unit.outcome.is_some())
+                    .count()
+            })
+            .unwrap_or(0);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (outcome, reason) = if head != scan.commit {
+            (
+                "refused",
+                Some(format!(
+                    "the candidate's pinned head is {head}, not the scan's commit {}: evidence \
+                     about another tree is not evidence about this candidate, and nothing was \
+                     admitted",
+                    scan.commit
+                )),
+            )
+        } else if judged == 0 {
+            (
+                "refused",
+                Some("the scan judged no unit, so there is no scan evidence to admit".to_owned()),
+            )
+        } else {
+            ("promoted", None)
+        };
+        transaction.execute(
+            "INSERT INTO scan_promotions
+                (scan_id, candidate_id, generation, validated_commit, outcome, reason, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
+             ON CONFLICT (scan_id, candidate_id, generation) DO UPDATE
+                SET validated_commit = excluded.validated_commit,
+                    outcome = excluded.outcome, reason = excluded.reason,
+                    recorded_at = excluded.recorded_at",
+            params![
+                scan_id,
+                candidate_id,
+                candidate.generation,
+                head,
+                outcome,
+                reason
+            ],
+        )?;
+        let record: (String, Option<String>, String) = transaction.query_row(
+            "SELECT validated_commit, reason, recorded_at FROM scan_promotions
+              WHERE scan_id = ?1 AND candidate_id = ?2 AND generation = ?3",
+            params![scan_id, candidate_id, candidate.generation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        transaction.commit()?;
+        Ok(ScanPromotion {
+            scan_id: scan_id.to_owned(),
+            candidate_id: candidate_id.to_owned(),
+            generation: candidate.generation,
+            validated_commit: record.0,
+            outcome: outcome.to_owned(),
+            reason: record.1,
+            recorded_at: record.2,
+            units: if outcome == "promoted" { judged } else { 0 },
+        })
+    }
+
+    /// The scan units a candidate overlay may project: those a promotion admitted.
+    pub fn promoted_scan_units(&self, candidate_id: &str) -> Result<Vec<PromotedScanUnit>, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT promotions.scan_id, units.path, units.name, units.check_id,
+                    units.check_version, units.evidence_fingerprint, units.outcome, units.reason,
+                    units.missing, units.judged_commit, units.id
+               FROM scan_promotions AS promotions
+               JOIN scan_units AS units ON units.scan_id = promotions.scan_id
+              WHERE promotions.candidate_id = ?1 AND promotions.outcome = 'promoted'
+                AND units.outcome IS NOT NULL
+              ORDER BY units.path, units.check_id, ifnull(units.name, '')",
+        )?;
+        let mut units = statement
+            .query_map([candidate_id], |row| {
+                Ok((
+                    PromotedScanUnit {
+                        scan: row.get(0)?,
+                        path: row.get(1)?,
+                        name: row.get(2)?,
+                        check: row.get(3)?,
+                        check_version: row.get(4)?,
+                        evidence: row.get(5)?,
+                        outcome: row.get(6)?,
+                        reason: row.get(7)?,
+                        missing: row.get(8)?,
+                        evidence_ids: Vec::new(),
+                        judged_commit: row.get(9)?,
+                    },
+                    row.get::<_, i64>(10)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The ids a judgement rested on travel with it, so a row in the overlay is the whole of
+        // what the scan said about this unit rather than a summary with the basis dropped.
+        let mut evidence = self.connection.prepare(
+            "SELECT evidence_id FROM scan_evidence WHERE scan_unit_id = ?1 ORDER BY position",
+        )?;
+        for (unit, id) in &mut units {
+            unit.evidence_ids = evidence
+                .query_map([*id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        Ok(units.into_iter().map(|(unit, _)| unit).collect())
+    }
+
+    /// The paths a delta scan of `scan_id` must re-read: units it left unjudged, and units whose
+    /// check version has moved since.
+    pub fn scan_paths_to_rejudge(&self, scan_id: &str) -> Result<Vec<String>, Error> {
+        let mut paths = Vec::new();
+        for unit in select_scan_units(&self.connection, scan_id)? {
+            let installed = catalog::get(&unit.check).map(|record| record.version().to_string());
+            let stale = installed.as_deref() != Some(unit.check_version.as_str());
+            if unit.outcome.is_none() || stale {
+                paths.push(unit.path);
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+/// The explicit limits a scan declared, as one sentence a refusal can compare with another.
+fn scan_limits(tokens: i64, seconds: Option<i64>, concurrency: i64) -> String {
+    let seconds = match seconds {
+        Some(seconds) => format!("a wall-clock cap of {seconds} seconds"),
+        None => "no wall-clock cap".to_owned(),
+    };
+    format!("a token budget of {tokens}, {seconds} and concurrency {concurrency}")
+}
+
+/// One scan selected by its identifier, when this repository holds it.
+fn select_scan(
+    connection: &Connection,
+    repository_id: i64,
+    id: &str,
+) -> Result<Option<Scan>, Error> {
+    let row = connection
+        .query_row(
+            "SELECT id, reference, commit_sha, tree_sha, lens, lens_version, rules_version,
+                    catalog_version, scope, mode, baseline_scan_id, budget_tokens,
+                    budget_seconds, concurrency, state, stop_reason, inventory_provenance,
+                    inventory_unknowns, inventory_reason, inventory_truncated, inventory_limit,
+                    created_at, updated_at,
+                    CAST(strftime('%s', updated_at) - strftime('%s', created_at) AS INTEGER)
+               FROM scans WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, id],
+            |row| {
+                Ok(Scan {
+                    id: row.get(0)?,
+                    reference: row.get(1)?,
+                    commit: row.get(2)?,
+                    tree: row.get(3)?,
+                    lens: row.get(4)?,
+                    lens_version: row.get(5)?,
+                    rules_version: row.get(6)?,
+                    catalog_version: row.get(7)?,
+                    scope: row.get(8)?,
+                    mode: row.get(9)?,
+                    baseline_scan_id: row.get(10)?,
+                    budget_tokens: row.get(11)?,
+                    budget_seconds: row.get(12)?,
+                    concurrency: row.get(13)?,
+                    state: row.get(14)?,
+                    stop_reason: row.get(15)?,
+                    inventory_provenance: row.get(16)?,
+                    inventory_unknowns: row.get(17)?,
+                    inventory_reason: row.get(18)?,
+                    inventory_truncated: row.get(19)?,
+                    inventory_limit: row.get(20)?,
+                    created_at: row.get(21)?,
+                    updated_at: row.get(22)?,
+                    elapsed_seconds: row.get(23)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn select_scan_tasks(connection: &Connection, scan_id: &str) -> Result<Vec<ScanTask>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id, partition, kind, state, attempts, failure_reason, tokens_used, started_at,
+                finished_at
+           FROM scan_tasks WHERE scan_id = ?1 ORDER BY partition, kind",
+    )?;
+    let rows = statement.query_map([scan_id], |row| {
+        Ok(ScanTask {
+            id: row.get(0)?,
+            partition: row.get(1)?,
+            kind: row.get(2)?,
+            state: row.get(3)?,
+            attempts: row.get(4)?,
+            failure_reason: row.get(5)?,
+            tokens_used: row.get(6)?,
+            started_at: row.get(7)?,
+            finished_at: row.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_scan_units(connection: &Connection, scan_id: &str) -> Result<Vec<ScanUnit>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT id, path, name, check_id, check_version, evidence_fingerprint, lens_version,
+                outcome, reason, missing, judged_commit
+           FROM scan_units WHERE scan_id = ?1
+          ORDER BY path, check_id, ifnull(name, '')",
+    )?;
+    let rows = statement.query_map([scan_id], |row| {
+        Ok(ScanUnit {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            name: row.get(2)?,
+            check: row.get(3)?,
+            check_version: row.get(4)?,
+            evidence: row.get(5)?,
+            lens_version: row.get(6)?,
+            outcome: row.get(7)?,
+            reason: row.get(8)?,
+            missing: row.get(9)?,
+            judged_commit: row.get(10)?,
+            evidence_ids: Vec::new(),
+        })
+    })?;
+    let mut units = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for unit in &mut units {
+        let mut statement = connection.prepare(
+            "SELECT evidence_id FROM scan_evidence WHERE scan_unit_id = ?1 ORDER BY position",
+        )?;
+        let rows = statement.query_map([unit.id], |row| row.get::<_, String>(0))?;
+        unit.evidence_ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    }
+    Ok(units)
+}
+
+/// The annotation store's read and write side: one validated `rg_map_submit` submission in,
+/// stored annotations out.
+///
+/// The engine decides everything the mapper cannot: the provenance is this module's constant and
+/// never a document value, an edge is stored inferred because the column admits nothing else, and
+/// an evidence id is stored only after the store resolved it. A refusal writes nothing, because
+/// every rule runs before the first insert.
+impl Database {
+    /// Record one validated mapper submission about `submission.commit`.
+    ///
+    /// Returns [`Error::AnnotationRevisionNotIndexed`] when the store holds no structural graph
+    /// for that commit: the commit may be perfectly real, and the refusal says the revision is
+    /// not indexed rather than implying it does not exist. Returns
+    /// [`Error::CandidateNotFound`] for a candidate this repository does not hold, and
+    /// [`Error::AnnotationEvidenceUnresolved`] naming every evidence id that resolves from no
+    /// source. The same document submitted twice is one annotation: the second call reports
+    /// `duplicate` and writes nothing.
+    ///
+    /// `document` is the canonical submission text, stored so an identical resubmission is
+    /// recognizable and a later reader can see exactly what was proposed.
+    pub fn record_annotation(
+        &mut self,
+        repo: &Path,
+        candidate: Option<&str>,
+        submission: &reviewgraph_core::mapper::Submission,
+        document: &str,
+    ) -> Result<RecordedAnnotation, Error> {
+        let repository_id = self.repository.id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The revision has to be indexed: an annotation about a tree the store cannot show
+        // would hang off nothing a reader could reach.
+        let indexed: bool = transaction.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM graph_revisions WHERE repository_id = ?1 AND commit_sha = ?2
+             )",
+            params![repository_id, submission.commit],
+            |row| row.get(0),
+        )?;
+        if !indexed {
+            return Err(Error::AnnotationRevisionNotIndexed {
+                commit: submission.commit.clone(),
+            });
+        }
+        if let Some(candidate) = candidate {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM candidates WHERE repository_id = ?1 AND id = ?2
+                 )",
+                params![repository_id, candidate],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(Error::CandidateNotFound {
+                    id: candidate.to_owned(),
+                });
+            }
+        }
+        let sources = resolve_evidence(&transaction, repo, repository_id, candidate, submission)?;
+
+        if let Some(stored) = select_annotation_by_document(
+            &transaction,
+            repository_id,
+            submission.commit.as_str(),
+            candidate,
+            document,
+        )? {
+            let mut stored = stored;
+            stored.duplicate = true;
+            transaction.commit()?;
+            return Ok(stored);
+        }
+
+        transaction.execute(
+            "INSERT INTO annotations
+                (repository_id, commit_sha, tree_sha, candidate_id, provenance, confidence, tool,
+                 scope, document, submitted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))",
+            params![
+                repository_id,
+                submission.commit,
+                submission.tree,
+                candidate,
+                // The provenance is this module's constant, never a value from the document: a
+                // caller cannot ask to be stored as anything else, whatever its contract said.
+                reviewgraph_core::mapper::PROVENANCE[0],
+                submission.confidence,
+                reviewgraph_core::mapper::TOOL,
+                submission.scope,
+                document
+            ],
+        )?;
+        let id = transaction.last_insert_rowid();
+        for (position, node) in submission.nodes.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_nodes
+                    (annotation_id, position, node_key, path, name, line_start, line_end, kind,
+                     note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    id,
+                    position as i64,
+                    node.key,
+                    node.path,
+                    node.name,
+                    node.line_start.map(|line| line as i64),
+                    node.line_end.map(|line| line as i64),
+                    node.kind,
+                    node.note
+                ],
+            )?;
+        }
+        for (position, edge) in submission.edges.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_edges
+                    (annotation_id, position, from_key, to_key, kind, inferred, confidence, basis)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+                params![
+                    id,
+                    position as i64,
+                    edge.from,
+                    edge.to,
+                    edge.kind,
+                    edge.confidence,
+                    edge.basis
+                ],
+            )?;
+        }
+        for (position, check) in submission.checks.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_checks
+                    (annotation_id, position, node_key, check_id, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, position as i64, check.node, check.check, check.reason],
+            )?;
+        }
+        for (position, (evidence_id, source)) in submission
+            .evidence_ids()
+            .into_iter()
+            .zip(sources.iter())
+            .enumerate()
+        {
+            transaction.execute(
+                "INSERT INTO annotation_evidence (annotation_id, position, evidence_id, resolved)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, position as i64, evidence_id, source],
+            )?;
+        }
+        for (position, gap) in submission.gaps.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO annotation_gaps (annotation_id, position, kind, path, line, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    position as i64,
+                    gap.kind,
+                    gap.path,
+                    gap.line.map(|line| line as i64),
+                    gap.note
+                ],
+            )?;
+        }
+        let stored = select_annotation_by_document(
+            &transaction,
+            repository_id,
+            submission.commit.as_str(),
+            candidate,
+            document,
+        )?
+        .ok_or(Error::AnnotationNotFound {
+            commit: submission.commit.clone(),
+        })?;
+        transaction.commit()?;
+        Ok(stored)
+    }
+
+    /// The annotations a revision carries, oldest first.
+    ///
+    /// With `candidate`, only that candidate's; without one, every annotation about the commit,
+    /// because a bare-ref scan is a scope of its own. An unindexed revision answers with an empty
+    /// list: reading the map is a question, and no annotations is a real answer to it.
+    pub fn annotations(
+        &self,
+        commit: &str,
+        candidate: Option<&str>,
+    ) -> Result<Vec<Annotation>, Error> {
+        let repository_id = self.repository.id;
+        let mut statement = self.connection.prepare(
+            "SELECT id, commit_sha, tree_sha, candidate_id, provenance, confidence, tool, scope,
+                    submitted_at
+               FROM annotations
+              WHERE repository_id = ?1 AND commit_sha = ?2
+                AND (?3 IS NULL OR candidate_id = ?3)
+              ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![repository_id, commit, candidate], |row| {
+            Ok(Annotation {
+                id: row.get(0)?,
+                commit: row.get(1)?,
+                tree: row.get(2)?,
+                candidate: row.get(3)?,
+                provenance: row.get(4)?,
+                confidence: row.get(5)?,
+                tool: row.get(6)?,
+                scope: row.get(7)?,
+                submitted_at: row.get(8)?,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                checks: Vec::new(),
+                evidence: Vec::new(),
+                gaps: Vec::new(),
+            })
+        })?;
+        let mut annotations = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for annotation in &mut annotations {
+            annotation.nodes = select_annotation_nodes(&self.connection, annotation.id)?;
+            annotation.edges = select_annotation_edges(&self.connection, annotation.id)?;
+            annotation.checks = select_annotation_checks(&self.connection, annotation.id)?;
+            annotation.evidence = select_annotation_evidence(&self.connection, annotation.id)?;
+            annotation.gaps = select_annotation_gaps(&self.connection, annotation.id)?;
+        }
+        Ok(annotations)
+    }
+}
+
+/// What each cited evidence id resolved to, or every id that resolved from nowhere.
+///
+/// The four sources are consulted in the order [`reviewgraph_core::mapper::EVIDENCE_SOURCES`]
+/// states. A recorded coverage id belongs to a candidate and must have been judged at this same
+/// commit: evidence about another tree is not evidence about this one. A finding's evidence
+/// belongs to the candidate. A declared name is one the catalog defines. A path citation names
+/// `<commit>:<path>`, and the pinned commit's tree must really carry that regular file.
+fn resolve_evidence(
+    connection: &Connection,
+    repo: &Path,
+    repository_id: i64,
+    candidate: Option<&str>,
+    submission: &reviewgraph_core::mapper::Submission,
+) -> Result<Vec<&'static str>, Error> {
+    let mut resolved = Vec::new();
+    // An id the document cannot support as written is refused beside the store's own unresolved
+    // ids, so one refusal names every offending id rather than the first one found.
+    let mut unresolved: Vec<String> = submission
+        .unusable_evidence
+        .iter()
+        .map(|(id, reason)| format!("`{id}`, {reason}"))
+        .collect();
+    for id in submission.evidence_ids() {
+        let source = match evidence_source(
+            connection,
+            repo,
+            repository_id,
+            candidate,
+            &submission.commit,
+            id,
+        )? {
+            Some(source) => source,
+            None => {
+                unresolved.push(format!(
+                    "`{id}`, which no recorded judgement of this commit, declared catalog name \
+                     or committed path of this revision answers"
+                ));
+                continue;
+            }
+        };
+        resolved.push(source);
+    }
+    if !unresolved.is_empty() {
+        return Err(Error::AnnotationEvidenceUnresolved { ids: unresolved });
+    }
+    Ok(resolved)
+}
+
+/// Which of the four sources one evidence id resolves from, if any.
+fn evidence_source(
+    connection: &Connection,
+    repo: &Path,
+    repository_id: i64,
+    candidate: Option<&str>,
+    commit: &str,
+    id: &str,
+) -> Result<Option<&'static str>, Error> {
+    if let Some(candidate) = candidate {
+        let recorded: bool = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM coverage_evidence AS evidence
+                   JOIN coverage_units AS unit ON unit.id = evidence.unit_id
+                  WHERE unit.repository_id = ?1 AND unit.candidate_id = ?2
+                    AND unit.judged_commit = ?3 AND evidence.evidence_id = ?4
+             )",
+            params![repository_id, candidate, commit, id],
+            |row| row.get(0),
+        )?;
+        if recorded {
+            return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[0]));
+        }
+        let held: bool = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM finding_evidence AS evidence
+                   JOIN findings AS finding ON finding.id = evidence.finding_id
+                  WHERE finding.repository_id = ?1 AND finding.candidate_id = ?2
+                    AND evidence.evidence_id = ?3
+             )",
+            params![repository_id, candidate, id],
+            |row| row.get(0),
+        )?;
+        if held {
+            return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[1]));
+        }
+    }
+    if reviewgraph_core::catalog::declares_evidence(id) {
+        return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[2]));
+    }
+    if let Some(path) = reviewgraph_core::reconcile::commit_path(id, commit)
+        && reviewgraph_core::reconcile::commit_has_path(repo, commit, path)
+            .map_err(Error::CommittedTree)?
+    {
+        return Ok(Some(reviewgraph_core::mapper::EVIDENCE_SOURCES[3]));
+    }
+    Ok(None)
+}
+
+/// The columns one accepted annotation is selected by, before its children are read.
+type StoredAnnotationRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    String,
+);
+
+/// One stored annotation selected by the identity a duplicate submission repeats.
+fn select_annotation_by_document(
+    connection: &Connection,
+    repository_id: i64,
+    commit: &str,
+    candidate: Option<&str>,
+    document: &str,
+) -> Result<Option<RecordedAnnotation>, Error> {
+    let row: Option<StoredAnnotationRow> = connection
+        .query_row(
+            "SELECT id, commit_sha, tree_sha, candidate_id, provenance, confidence, scope,
+                        submitted_at
+                   FROM annotations
+                  WHERE repository_id = ?1 AND commit_sha = ?2 AND ifnull(candidate_id, '') = ?3
+                    AND tool = ?4 AND document = ?5",
+            params![
+                repository_id,
+                commit,
+                candidate.unwrap_or(""),
+                reviewgraph_core::mapper::TOOL,
+                document
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, commit, tree, candidate, provenance, confidence, scope, submitted_at)) = row
+    else {
+        return Ok(None);
+    };
+    let (nodes, edges, checks, evidence, gaps) = annotation_counts(connection, id)?;
+    Ok(Some(RecordedAnnotation {
+        id,
+        commit,
+        tree,
+        candidate,
+        provenance,
+        confidence,
+        scope,
+        nodes,
+        edges,
+        checks,
+        evidence,
+        gaps,
+        duplicate: false,
+        submitted_at,
+    }))
+}
+
+/// How many child rows one annotation holds, per kind.
+fn annotation_counts(
+    connection: &Connection,
+    id: i64,
+) -> Result<(usize, usize, usize, usize, usize), Error> {
+    let count = |table: &str| -> Result<usize, Error> {
+        let count: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE annotation_id = ?1"),
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    };
+    Ok((
+        count("annotation_nodes")?,
+        count("annotation_edges")?,
+        count("annotation_checks")?,
+        count("annotation_evidence")?,
+        count("annotation_gaps")?,
+    ))
+}
+
+fn select_annotation_nodes(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationNode>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT node_key, path, name, line_start, line_end, kind, note
+           FROM annotation_nodes WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationNode {
+            key: row.get(0)?,
+            path: row.get(1)?,
+            name: row.get(2)?,
+            line_start: row.get::<_, Option<i64>>(3)?.map(|line| line as usize),
+            line_end: row.get::<_, Option<i64>>(4)?.map(|line| line as usize),
+            kind: row.get(5)?,
+            note: row.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_edges(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationEdge>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT from_key, to_key, kind, confidence, basis
+           FROM annotation_edges WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationEdge {
+            from: row.get(0)?,
+            to: row.get(1)?,
+            kind: row.get(2)?,
+            confidence: row.get(3)?,
+            basis: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_checks(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationCheck>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT node_key, check_id, reason
+           FROM annotation_checks WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationCheck {
+            node: row.get(0)?,
+            check: row.get(1)?,
+            reason: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_evidence(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationEvidence>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT evidence_id, resolved
+           FROM annotation_evidence WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationEvidence {
+            id: row.get(0)?,
+            source: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn select_annotation_gaps(
+    connection: &Connection,
+    annotation_id: i64,
+) -> Result<Vec<AnnotationGap>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT kind, path, line, note
+           FROM annotation_gaps WHERE annotation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([annotation_id], |row| {
+        Ok(AnnotationGap {
+            kind: row.get(0)?,
+            path: row.get(1)?,
+            line: row.get::<_, Option<i64>>(2)?.map(|line| line as usize),
+            note: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 #[cfg(test)]

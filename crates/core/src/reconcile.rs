@@ -543,6 +543,31 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
     reason.strip_prefix(DUPLICATE_OF_PREFIX)
 }
 
+/// Whether two commit references are two spellings of one commit.
+///
+/// Two references are the same commit when each is a hexadecimal reference of at least seven
+/// digits and one is a prefix of the other, in either case. **Neither side has to be the longer
+/// one**: a document may name the pin by an abbreviation while a citation names it in full, and
+/// the citation may equally be the shorter of the two. A rule that required one side to be no
+/// longer than the other was a second comparison wearing this one's name, and it refused a
+/// citation that named the pin perfectly well.
+///
+/// One rule for every reader that compares a supplied reference with a pinned commit, so a
+/// spelling is accepted or refused the same way wherever it appears. What a spelling *names* — an
+/// object that exists, and exactly one — is the store's question, not this function's.
+pub fn same_commit(given: &str, commit: &str) -> bool {
+    let (short, long) = if given.len() <= commit.len() {
+        (given, commit)
+    } else {
+        (commit, given)
+    };
+    commit_reference(short)
+        && commit_reference(long)
+        && long
+            .to_ascii_lowercase()
+            .starts_with(&short.to_ascii_lowercase())
+}
+
 /// Whether one evidence identifier names a commit by (possibly abbreviated) id.
 ///
 /// FR-27's evidence grammar has three forms, stated here once:
@@ -554,9 +579,10 @@ pub fn duplicate_of(reason: &str) -> Option<&str> {
 ///   second commit also matches is ambiguous in the repository and names no single
 ///   object, however many of its matches happen to be commits. A full-length id is
 ///   compared with the pin directly, in either case.
-/// - **`<full pinned sha>:<path>`**: a plain repository-relative path that the
+/// - **`<pinned sha>:<path>`**: a plain repository-relative path that the
 ///   pinned commit's tree really carries, which is the only other form that binds
-///   evidence to that commit.
+///   evidence to that commit. The sha half is compared with [`same_commit`], so a
+///   hexadecimal abbreviation names the pin exactly as a full id does.
 /// - **any other identifier**: an opaque engine identifier. It is accepted only
 ///   beside a non-empty reason, because nothing about it binds it to a commit.
 ///
@@ -573,6 +599,19 @@ pub fn commit_reference(evidence_id: &str) -> bool {
         && evidence_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Whether `commit`'s tree carries `path` as a regular file.
+///
+/// One `git ls-tree` read of the exact commit answers the whole question. A directory, a gitlink
+/// and a symlink are not that file: a symlink is a link target, and this never follows one to
+/// claim otherwise. An entry Git reports under another path is not a match for this one.
+pub fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, Error> {
+    if !plain_path(path) {
+        return Ok(false);
+    }
+    Ok(crate::git::commit_entry(repo, commit, path)?
+        .is_some_and(|entry| entry.path == path && entry.is_regular_file()))
+}
+
 /// The path of one `<full pinned sha>:<path>` evidence identifier.
 ///
 /// This parses the form; it does not read the commit. The caller checks the path
@@ -585,7 +624,10 @@ pub fn commit_path<'a>(evidence_id: &'a str, commit: &str) -> Option<&'a str> {
     // as it was written, empty included: an empty path is a citation that names no
     // file, which the caller refuses as such instead of reading it as opaque text.
     let (sha, path) = commit_path_shape(evidence_id)?;
-    (commit_reference(sha) && sha.eq_ignore_ascii_case(commit)).then_some(path)
+    // The same rule the ref comparison uses, so an abbreviation names the commit here too: one
+    // reader that accepted a prefix while another demanded the full id was the inconsistency this
+    // call site had.
+    (commit_reference(sha) && same_commit(sha, commit)).then_some(path)
 }
 
 /// The two halves of the `<commit>:<path>` shape: any id that contains a colon.

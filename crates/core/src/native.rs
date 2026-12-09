@@ -3635,6 +3635,39 @@ pub mod rules {
         ],
     };
 
+    /// The place a [`RuleHit::deduplication_key`] names, or `None` when `key` is not one
+    /// this module minted.
+    ///
+    /// It is the inverse of the key format stated beside [`RuleHit::deduplication_key`], and
+    /// it is structural: the rule half must be one of this catalog's identifiers, read from
+    /// [`RULES`], and only then is the rest a path and a range. Splitting from the right alone
+    /// reads a path that carries a `:` as a shorter path with the rule id glued to it, so a
+    /// finding for `prefix:src/leaf#.ts` would name `src/leaf#.ts` and attach to an unrelated
+    /// unit. A key that names no catalog rule is no evidence of a place and attaches to nothing.
+    ///
+    /// The path half may itself carry `:` and `#`; the range is the last `:`-separated part,
+    /// which is why the path is everything between the rule and it. A path whose own name ends
+    /// with a `:<digits>-<digits>` tail is therefore read as a range — the format cannot tell
+    /// the two apart — and that remains the format's stated ambiguity.
+    pub fn key_place(key: &str) -> Option<(String, usize, usize)> {
+        let rest = key.strip_prefix(&super::native_key_prefix(super::ModuleId::Rules))?;
+        for rule in RULES {
+            let Some(tail) = rest
+                .strip_prefix(rule.id)
+                .and_then(|tail| tail.strip_prefix(':'))
+            else {
+                continue;
+            };
+            let (path, range) = tail.rsplit_once(':')?;
+            if path.is_empty() {
+                return None;
+            }
+            let (start, end) = range.split_once('-')?;
+            return Some((path.to_owned(), start.parse().ok()?, end.parse().ok()?));
+        }
+        None
+    }
+
     /// The rule catalog this module ships.
     ///
     /// The order is the precedence (see the module docs): a rule is listed by the
@@ -5122,23 +5155,53 @@ pub mod documentation {
         let mut code = Vec::with_capacity(lines.len());
         for line in lines {
             code.push(matches!(state, Lex::Code));
-            state = scan_line(line, language, state);
+            state = scan_line(line, language, state).0;
         }
         code
     }
 
-    /// The state one line leaves behind, given the state it opened in.
-    fn scan_line(line: &str, language: Language, mut state: Lex) -> Lex {
+    /// The code text of each line: every character a comment, a string or a template literal
+    /// carries is replaced by a space, and the code around it stays where it was.
+    ///
+    /// A line that begins inside one of them keeps only what follows its closing delimiter,
+    /// which is what a caller matching literal fragments in code needs: a route-shaped line in
+    /// a comment or inside a string is text, and neighbouring code on the same line is still
+    /// code. One walk decides this and [`code_lines`], so the two readings cannot disagree.
+    ///
+    /// The mask has the limits [`code_lines`] states, and one of its own: a delimiter that
+    /// splits a shape (`app./**/get(`) is masked, so the shape reads as code around a comment
+    /// and is not matched. Both are accepted as "unread rather than a whole grammar".
+    pub(super) fn code_text(lines: &[&str], language: Language) -> Vec<String> {
+        let mut state = Lex::Code;
+        let mut text = Vec::with_capacity(lines.len());
+        for line in lines {
+            let (next, masked) = scan_line(line, language, state);
+            text.push(masked);
+            state = next;
+        }
+        text
+    }
+
+    /// The state one line leaves behind, given the state it opened in, and the line's code
+    /// text with comments, strings and template literals masked to spaces.
+    ///
+    /// One walk produces both: the state decides [`code_lines`] and the masked text decides
+    /// [`code_text`], so a line read as code and a line whose characters survive the mask are
+    /// the same decision.
+    fn scan_line(line: &str, language: Language, mut state: Lex) -> (Lex, String) {
         let template = matches!(language, Language::TypeScript | Language::JavaScript);
         let raw = matches!(language, Language::Rust);
         let characters: Vec<char> = line.chars().collect();
+        let mut masked = String::with_capacity(line.len());
         let mut index = 0;
         while index < characters.len() {
             let character = characters[index];
             let next = characters.get(index + 1).copied();
             match state {
                 Lex::Comment(depth) => {
+                    masked.push(' ');
                     if character == '*' && next == Some('/') {
+                        masked.push(' ');
                         state = if depth <= 1 {
                             Lex::Code
                         } else {
@@ -5146,6 +5209,7 @@ pub mod documentation {
                         };
                         index += 2;
                     } else if raw && character == '/' && next == Some('*') {
+                        masked.push(' ');
                         state = Lex::Comment(depth + 1);
                         index += 2;
                     } else {
@@ -5153,6 +5217,7 @@ pub mod documentation {
                     }
                 }
                 Lex::Quoted { close, escaped } => {
+                    masked.push(' ');
                     if escaped {
                         state = Lex::Quoted {
                             close,
@@ -5179,6 +5244,9 @@ pub mod documentation {
                                     |window| window.iter().all(|character| *character == '#'),
                                 ) =>
                         {
+                            for _ in 0..hashes {
+                                masked.push(' ');
+                            }
                             state = Lex::Code;
                             index += 1 + hashes;
                         }
@@ -5187,10 +5255,16 @@ pub mod documentation {
                 }
                 Lex::Code => {
                     if character == '/' && next == Some('/') {
-                        // A line comment ends with its line, so nothing after it is read.
-                        return Lex::Code;
+                        // A line comment ends with its line, so nothing after it is read: it is
+                        // masked to the end and the state stays code.
+                        for _ in index..characters.len() {
+                            masked.push(' ');
+                        }
+                        return (Lex::Code, masked);
                     }
                     if character == '/' && next == Some('*') {
+                        masked.push(' ');
+                        masked.push(' ');
                         state = Lex::Comment(1);
                         index += 2;
                         continue;
@@ -5209,26 +5283,31 @@ pub mod documentation {
                     };
                     match close {
                         Some(close) => {
+                            masked.push(' ');
                             state = Lex::Quoted {
                                 close,
                                 escaped: false,
                             };
                             index += 1;
                         }
-                        None => index += 1,
+                        None => {
+                            masked.push(character);
+                            index += 1;
+                        }
                     }
                 }
             }
         }
         // A JavaScript `'` or `"` string ends with its line: carrying the state would read
         // the next line as prose, which it is not.
-        match state {
+        let state = match state {
             Lex::Quoted {
                 close: Close::Escaped('\'' | '"'),
                 ..
             } if template => Lex::Code,
             other => other,
-        }
+        };
+        (state, masked)
     }
 
     /// How many `#`s precede the `"` at `index` when it opens a Rust raw string, or `None`
@@ -6903,5 +6982,2397 @@ pub mod tests {
             gaps,
             deleted,
         })
+    }
+}
+
+/// The attack surface map's structural inventory (FR-24, T1 of W9).
+///
+/// **What this reads.** One committed tree, at one resolved commit, from Git objects only:
+/// [`crate::git::list_committed_files`] says what the tree holds and
+/// [`crate::git::read_committed_files`] reads the text of the source paths this pass
+/// selects. Staged, unstaged and untracked worktree state never participates.
+///
+/// **What it establishes.** Five lanes, in FR-24's order, grouped by the entry's own
+/// directory ([`Mapping::subsystem`] states why):
+///
+/// - **Entry points** — a line carrying one of the declared registration shapes in
+///   [`SHAPES`]: an HTTP route call, an exported `GET`/`POST`/… handler, an argument
+///   reader, a queue subscription.
+/// - **Trust boundaries** — a line carrying a declared middleware registration. Which
+///   requests cross it is not established here; the map records the declaration point and
+///   the limit list says the corridor is the edges task's.
+/// - **Access controls** — a line carrying a declared control shape, in one of six stated
+///   families (authentication, authorization, validation, sanitization, resource limit,
+///   encryption).
+/// - **Sinks** — a line matching one rule of [`super::rules::RULES`]. This module mints no
+///   second rule catalog: the sink's check is the rule's own check, its severity and
+///   confidence are the catalog's, and a match is a shape and not a proven defect.
+/// - **Security configuration** — a committed path the repository's one classifier calls
+///   configuration or data, as a supporting node of the lane. A test, fixture or
+///   documentation path is not an asset here.
+///
+/// Each lane is always present. A lane with nothing discovered states why, and the reason
+/// names the unknowns that bound the absence: an empty lane in a partially read tree is not
+/// the same statement as an empty lane in a tree that was read whole.
+///
+/// **Declared shapes are one line of literal fragments, matched in code only.** A shape matches
+/// when every fragment appears on one line's *code text*: comments and the contents of string and
+/// template literals are masked, by the same state-machine walk the documentation and tests
+/// modules use, so a route inside a comment or a string is text and code beside a string is still
+/// code. The shapes are literal and documented; a registration whose route, handler or middleware
+/// is computed, generated or registered from a table is not discovered, and [`LIMITS`] states that
+/// as a limit rather than leaving it implicit. Shapes are matched in table order and a line
+/// matching two shapes of the same kind and family yields one entry, so the map never doubles a
+/// node because two of its shapes overlap. The sink lane is the deliberate exception: it keeps the
+/// rules module's own matching of a line of committed text, so the map cannot disagree with the
+/// module that mints the finding about whether a sink shape is there.
+///
+/// **Provenance is the read, not the product** (FR-24's second paragraph). This cut produces
+/// exactly two of the four words:
+///
+/// - [`Provenance::RepositoryMapping`] — the pass read every committed source file of a
+///   language this build reads and left nothing it selects unread. It is a structural map:
+///   no check was run, no model was asked, and it says nothing about whether anything is
+///   safe.
+/// - [`Provenance::PartialScan`] — the pass was limited by `--scope` or left committed paths
+///   unread (unreadable text, a language this build does not read, or the read budget). The
+///   unread paths are explicit [`Unknown`]s.
+///
+/// It never produces [`Provenance::FullScan`] — that word means every selected in-scope
+/// check was attempted inside a budget (FR-25), which is the scan run's claim — and never
+/// [`Provenance::ReviewedChanges`], which describes an inventory built from a reviewed
+/// delta. Every entry carries the inventory's own word, so 100% of a known subset can never
+/// read as repository-wide coverage.
+///
+/// **Applicability comes from the catalog** ([`applicable_checks`]): a lane's checks are the
+/// security-lens checks whose own `invalidation` declarations name the scope that lane is
+/// about, so editing the catalog moves the map with it and nothing here keeps a parallel
+/// list. A sink's applicable check is its rule's check.
+///
+/// **The read is bounded and the bound is stated** ([`MAX_SOURCE_FILES`]). A path left
+/// unread is an unknown, never silence, and any unknown turns the inventory's provenance to
+/// [`Provenance::PartialScan`].
+pub mod surface {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use super::rules::Language;
+    use crate::Error;
+    use crate::git::{list_committed_files, read_committed_files, resolve_commit};
+    use crate::paths::{PathKind, is_source_code, path_kinds};
+
+    /// The most committed source files one pass reads.
+    ///
+    /// The bound exists so an explicit inventory of a very large tree finishes: every path
+    /// costs one Git object read. Paths left over are [`Unknown`]s of kind
+    /// [`UNREAD_BUDGET`] and make the inventory a [`Provenance::PartialScan`], so the bound
+    /// costs a stated gap and never a silent truncation.
+    pub const MAX_SOURCE_FILES: usize = 2_000;
+
+    /// The unknown kind of a committed path this pass did not read because of the budget.
+    pub const UNREAD_BUDGET: &str = "unread_budget";
+    /// The unknown kind of a committed path that is source code in a language this build
+    /// does not read.
+    pub const UNSUPPORTED_LANGUAGE: &str = "unsupported_language";
+    /// The unknown kind of a committed path the reader got no UTF-8 text for.
+    pub const UNREADABLE_PATH: &str = "unreadable_path";
+
+    /// The five presentation lanes of FR-24, in the order the PRD states them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Lane {
+        /// Routes, handlers, argument readers and queue subscriptions.
+        EntryPoints,
+        /// Declared middleware registration points.
+        TrustBoundaries,
+        /// Declared authentication, authorization, validation, sanitization, limit and
+        /// encryption shapes.
+        AccessControls,
+        /// A match of one catalog rule.
+        Sinks,
+        /// A committed configuration or data path, as a supporting node.
+        SecurityConfiguration,
+    }
+
+    impl Lane {
+        /// Every lane, in FR-24's order.
+        pub const ALL: [Lane; 5] = [
+            Lane::EntryPoints,
+            Lane::TrustBoundaries,
+            Lane::AccessControls,
+            Lane::Sinks,
+            Lane::SecurityConfiguration,
+        ];
+
+        /// The stable name the report and the envelope spell this lane with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Lane::EntryPoints => "entry_points",
+                Lane::TrustBoundaries => "trust_boundaries",
+                Lane::AccessControls => "access_controls",
+                Lane::Sinks => "sinks",
+                Lane::SecurityConfiguration => "security_configuration",
+            }
+        }
+
+        /// What an empty lane reports it looked for, so absence reads as a statement.
+        pub const fn searched(self) -> &'static str {
+            match self {
+                Lane::EntryPoints => "entry-point declaration",
+                Lane::TrustBoundaries => "trust-boundary declaration",
+                Lane::AccessControls => "access-control declaration",
+                Lane::Sinks => "sink shape of the rule catalog",
+                Lane::SecurityConfiguration => "configuration or data path",
+            }
+        }
+    }
+
+    /// How much of the repository the read that produced an entry saw (FR-24).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Provenance {
+        /// The inventory was built from a reviewed change and its files.
+        ReviewedChanges,
+        /// The whole tree this build reads was mapped deterministically, with no checks run.
+        RepositoryMapping,
+        /// Every selected in-scope check was attempted inside a budget.
+        FullScan,
+        /// The read covered part of the tree, and the unknowns say what it left out.
+        PartialScan,
+    }
+
+    impl Provenance {
+        /// Every provenance word, in FR-24's order.
+        pub const ALL: [Provenance; 4] = [
+            Provenance::ReviewedChanges,
+            Provenance::RepositoryMapping,
+            Provenance::FullScan,
+            Provenance::PartialScan,
+        ];
+
+        /// The stable name the report and every entry spell it with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Provenance::ReviewedChanges => "reviewed_changes",
+                Provenance::RepositoryMapping => "repository_mapping",
+                Provenance::FullScan => "full_scan",
+                Provenance::PartialScan => "partial_scan",
+            }
+        }
+    }
+
+    /// The node types this cut can establish, named after FR-24's node table.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum NodeKind {
+        /// An HTTP route registration call.
+        Route,
+        /// An exported handler the repository's framework dispatches to.
+        HandlerExport,
+        /// A process argument reader.
+        CliInput,
+        /// A queue subscription.
+        QueueRegistration,
+        /// A declared middleware registration point.
+        Middleware,
+        /// A declared control shape; [`Unit::family`] names which family.
+        Control,
+        /// A matched catalog rule.
+        Sink,
+        /// A committed path the classifier calls configuration.
+        ConfigurationFile,
+        /// A committed path the classifier calls data.
+        DataAsset,
+    }
+
+    impl NodeKind {
+        /// The stable name the report and the envelope spell this kind with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                NodeKind::Route => "route",
+                NodeKind::HandlerExport => "handler_export",
+                NodeKind::CliInput => "cli_input",
+                NodeKind::QueueRegistration => "queue_registration",
+                NodeKind::Middleware => "middleware",
+                NodeKind::Control => "control",
+                NodeKind::Sink => "sink",
+                NodeKind::ConfigurationFile => "configuration_file",
+                NodeKind::DataAsset => "data_asset",
+            }
+        }
+    }
+
+    /// The fields one entry of the attack surface map carries.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Unit {
+        /// The lane the entry is presented in.
+        pub lane: Lane,
+        /// The node type the entry is.
+        pub kind: NodeKind,
+        /// The control family or sink language class, when the kind has one.
+        pub family: Option<&'static str>,
+        /// The directory the entry's path sits in, `.` at the root.
+        pub subsystem: String,
+        /// Repository-relative path of the file the entry is in.
+        pub path: String,
+        /// First line of the entry, 1-based, or absent when the entry is a path rather
+        /// than a line (a configuration or data asset).
+        pub line_start: Option<usize>,
+        /// Last line of the entry, or absent for a path. A declared shape is matched within
+        /// one line, so this is that line.
+        pub line_end: Option<usize>,
+        /// What the entry is: the literal fragments that matched, in the catalog's wording.
+        pub shape: String,
+        /// The entry's own symbol identity `{path}#{name}`, when its line declares a name.
+        ///
+        /// Containment is not parsed: a shape inside a declaration's body carries no
+        /// identity, and the projection therefore under-claims rather than widening a
+        /// judgement over a file.
+        pub symbol: Option<String>,
+        /// The catalog rule a sink matched.
+        pub rule: Option<&'static str>,
+        /// The catalog check a sink's rule maps to.
+        pub check: Option<&'static str>,
+        /// The catalog checks this entry is a review unit for.
+        pub checks: Vec<&'static str>,
+        /// The repository classifier's kinds for the entry's path.
+        pub path_kinds: Vec<&'static str>,
+        /// How much of the repository the read that produced this entry saw.
+        pub provenance: Provenance,
+        /// The evidence fingerprint: a digest of the committed facts above.
+        pub evidence: String,
+    }
+
+    /// One lane and the entries discovered in it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LaneView {
+        /// The lane.
+        pub lane: Lane,
+        /// The entries, sorted by subsystem, path, line and kind.
+        pub units: Vec<Unit>,
+        /// Why the lane is empty, or `None` when it is not.
+        pub reason: Option<String>,
+    }
+
+    /// Something this pass knows it did not establish.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Unknown {
+        /// One of [`UNREAD_BUDGET`], [`UNSUPPORTED_LANGUAGE`] or [`UNREADABLE_PATH`].
+        pub kind: &'static str,
+        /// Repository-relative path the unknown is about.
+        pub path: String,
+        /// The language the path is written in, when the unknown is about one.
+        pub language: Option<String>,
+        /// What is unknown and why, in one sentence a reader can act on.
+        pub reason: String,
+    }
+
+    /// One committed tree's structural inventory.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Inventory {
+        /// The reference exactly as the caller spelled it.
+        pub reference: String,
+        /// The commit the reference resolved to.
+        pub commit: String,
+        /// The repository-relative scope the pass was limited to, or `None`.
+        pub scope: Option<String>,
+        /// How much of the repository the pass read.
+        pub provenance: Provenance,
+        /// Why the provenance is what it is, naming the bound that decided it.
+        pub provenance_reason: String,
+        /// The five lanes, in FR-24's order, each present whether or not it holds entries.
+        pub lanes: Vec<LaneView>,
+        /// Every path the pass knows it did not establish, in path order.
+        pub unknowns: Vec<Unknown>,
+        /// What this cut cannot establish, stated once for every report.
+        pub limits: &'static [&'static str],
+    }
+
+    impl Inventory {
+        /// Every entry of every lane, in report order.
+        pub fn units(&self) -> impl Iterator<Item = &Unit> {
+            self.lanes.iter().flat_map(|lane| lane.units.iter())
+        }
+    }
+
+    /// What this cut cannot establish, stated once for every report.
+    ///
+    /// Each line is a limit of the read, not a disclaimer: it names the shape that is not
+    /// discovered or the question the map does not answer, so a reader knows what the
+    /// absence of an entry means.
+    pub const LIMITS: &[&str] = &[
+        "a sink is a matched shape of the rules catalog, not a proven defect, and the catalog \
+         reads TypeScript, JavaScript and Rust only: a sink in another language is an unknown, \
+         never silence",
+        "an entry point, trust boundary or control is a declared literal shape on one line's code \
+         text: comments and string literals are masked, a shape a delimiter splits is not matched, \
+         and a registration whose route, handler or middleware is computed, generated or \
+         registered from a table is not discovered",
+        "an entry carries a symbol identity only when its own line declares a name; containment \
+         is not parsed, so a symbol-scoped judgement covers an entry only when it recorded \
+         exactly that identity, and a shape inside a declaration's body is under-claimed",
+        "a configuration or data entry is discovered by path and its content is never read, so a \
+         credential reference, policy flag or dependency version inside one is not established; a \
+         judgement covers such an entry only when its evidence cites that exact path at the judged \
+         commit, never because it declares the entry's kind",
+        "an edge is drawn only where a stored row derives it: `calls` from a resolved call row of \
+         the persisted graph, `guarded_by` from a declared control shape in the same committed \
+         path, `checked_by` and `has_finding` from the candidate's coverage and finding rows; a \
+         control's condition is an unknown because no row records it, and `reads`, `writes`, \
+         `depends_on` and `exposes` have no stored source in this build and are named as not \
+         drawn instead of guessed",
+        "`may_flow_to` and `crosses_boundary` are inferred: a call path and a declared boundary \
+         shape, never data flow, and both renderings say so wherever they print one; a trace is \
+         bounded, states its bound and its truncation, detects cycles and summarises the \
+         component rather than enumerating paths, so no report claims exhaustive path \
+         enumeration",
+        "an unresolved call site is an explicit unknown at the definition it sits in, and \
+         reflection, generated code, dynamic dispatch and external service contracts are not \
+         recorded by the persisted graph at all: they are stated as unknowns in every report, so \
+         their absence from the edge set is never evidence that none exists",
+        "the inventory reads committed blobs of the resolved commit only; a dirty worktree never \
+         participates, and a path the commit does not carry is absent rather than unreadable",
+    ];
+
+    /// One declared shape: the fragments that must all appear on one code line.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Shape {
+        /// The lane the shape's entries are presented in.
+        pub lane: Lane,
+        /// The node type of the entry the shape establishes.
+        pub kind: NodeKind,
+        /// The control family, for a control shape.
+        pub family: Option<&'static str>,
+        /// The languages the shape is read in.
+        pub languages: &'static [Language],
+        /// The literal fragments that must all appear on one line.
+        pub fragments: &'static [&'static str],
+    }
+
+    const TS_JS: &[Language] = &[Language::TypeScript, Language::JavaScript];
+    const RUST: &[Language] = &[Language::Rust];
+
+    const fn shape(
+        lane: Lane,
+        kind: NodeKind,
+        family: Option<&'static str>,
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        Shape {
+            lane,
+            kind,
+            family,
+            languages,
+            fragments,
+        }
+    }
+
+    const fn route(fragments: &'static [&'static str]) -> Shape {
+        shape(Lane::EntryPoints, NodeKind::Route, None, TS_JS, fragments)
+    }
+
+    const fn rest_route(fragments: &'static [&'static str]) -> Shape {
+        shape(Lane::EntryPoints, NodeKind::Route, None, RUST, fragments)
+    }
+
+    const fn handler(fragments: &'static [&'static str]) -> Shape {
+        shape(
+            Lane::EntryPoints,
+            NodeKind::HandlerExport,
+            None,
+            TS_JS,
+            fragments,
+        )
+    }
+
+    const fn argument_reader(
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        shape(
+            Lane::EntryPoints,
+            NodeKind::CliInput,
+            None,
+            languages,
+            fragments,
+        )
+    }
+
+    const fn subscription(fragments: &'static [&'static str]) -> Shape {
+        shape(
+            Lane::EntryPoints,
+            NodeKind::QueueRegistration,
+            None,
+            TS_JS,
+            fragments,
+        )
+    }
+
+    const fn middleware(
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        shape(
+            Lane::TrustBoundaries,
+            NodeKind::Middleware,
+            None,
+            languages,
+            fragments,
+        )
+    }
+
+    const fn control(
+        family: &'static str,
+        languages: &'static [Language],
+        fragments: &'static [&'static str],
+    ) -> Shape {
+        shape(
+            Lane::AccessControls,
+            NodeKind::Control,
+            Some(family),
+            languages,
+            fragments,
+        )
+    }
+
+    /// The declared shapes this cut reads, in match order.
+    ///
+    /// It is the one catalog this deliverable adds, because no shipped catalog knows a route
+    /// from a middleware registration. Every entry is literal fragments on one line: a match
+    /// establishes that the line carries them and nothing about reachability, and
+    /// [`LIMITS`] says which registrations are therefore not discovered. Shapes are matched
+    /// in this order, and a line matching two shapes of one kind and family yields one entry
+    /// with the first shape's wording, so overlapping fragments never double a node.
+    pub const SHAPES: &[Shape] = &[
+        // Entry points: route registration.
+        route(&["app.get("]),
+        route(&["app.post("]),
+        route(&["app.put("]),
+        route(&["app.delete("]),
+        route(&["app.patch("]),
+        route(&["router.get("]),
+        route(&["router.post("]),
+        route(&["router.put("]),
+        route(&["router.delete("]),
+        route(&["router.patch("]),
+        route(&["server.get("]),
+        route(&["server.post("]),
+        rest_route(&["#[get("]),
+        rest_route(&["#[post("]),
+        rest_route(&["#[put("]),
+        rest_route(&["#[delete("]),
+        rest_route(&["#[patch("]),
+        // Entry points: an exported handler the framework dispatches to.
+        handler(&["export ", "function GET("]),
+        handler(&["export ", "function POST("]),
+        handler(&["export ", "function PUT("]),
+        handler(&["export ", "function DELETE("]),
+        handler(&["export ", "function PATCH("]),
+        // Entry points: argument readers.
+        argument_reader(TS_JS, &["process.argv"]),
+        argument_reader(RUST, &["env::args("]),
+        argument_reader(RUST, &["env::args_os("]),
+        argument_reader(RUST, &["#[arg("]),
+        // Entry points: queue subscriptions.
+        subscription(&["consumer.subscribe("]),
+        subscription(&["channel.consume("]),
+        subscription(&["queue.process("]),
+        // Trust boundaries: a declared middleware registration point.
+        middleware(TS_JS, &["app.use("]),
+        middleware(TS_JS, &["router.use("]),
+        middleware(TS_JS, &["server.use("]),
+        middleware(RUST, &[".layer("]),
+        // Access controls, by family.
+        control("authentication", TS_JS, &["passport.authenticate("]),
+        control("authentication", TS_JS, &["requireAuth("]),
+        control("authentication", TS_JS, &["verifyToken("]),
+        control("authentication", TS_JS, &["authenticate("]),
+        control("authentication", RUST, &["login_required"]),
+        control("authorization", TS_JS, &["checkPermission("]),
+        control("authorization", TS_JS, &["hasPermission("]),
+        control("authorization", TS_JS, &["requireRole("]),
+        control("authorization", TS_JS, &["authorize("]),
+        control("validation", TS_JS, &["schema.validate("]),
+        control("validation", TS_JS, &["safeParse("]),
+        control("validation", TS_JS, &["validate("]),
+        control("sanitization", TS_JS, &["DOMPurify."]),
+        control("sanitization", TS_JS, &["escapeHtml("]),
+        control("sanitization", TS_JS, &["sanitize("]),
+        control("resource_limit", TS_JS, &["rateLimit("]),
+        control("resource_limit", TS_JS, &["RateLimiter("]),
+        control("resource_limit", TS_JS, &["max_connections"]),
+        control("encryption", TS_JS, &["createCipheriv("]),
+        control("encryption", TS_JS, &["encrypt("]),
+        control("encryption", TS_JS, &["decrypt("]),
+    ];
+
+    /// The text a shape reports: its literal fragments, in the catalog's wording.
+    fn shape_text(shape: &Shape) -> String {
+        format!(
+            "a line carrying {}",
+            shape
+                .fragments
+                .iter()
+                .map(|fragment| format!("`{fragment}`"))
+                .collect::<Vec<_>>()
+                .join(" beside ")
+        )
+    }
+
+    /// The security-lens checks whose own declarations name `scope`, in catalog order.
+    ///
+    /// This is the applicability rule: a lane states the scope it is about as the
+    /// declaration names the catalog uses, and the checks that declare that scope are the
+    /// review units of every entry in the lane. Editing a check's `invalidation` field
+    /// therefore moves the map, and nothing here restates the catalog.
+    pub fn checks_declaring(scope: &[&str]) -> Vec<&'static str> {
+        crate::catalog::CHECKS
+            .iter()
+            .filter(|record| record.lens == "security")
+            .filter(|record| {
+                record
+                    .invalidation
+                    .iter()
+                    .any(|dependency| scope.contains(dependency))
+            })
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// The catalog checks one entry is a review unit for.
+    fn applicable_checks(lane: Lane, check: Option<&'static str>) -> Vec<&'static str> {
+        match lane {
+            Lane::Sinks => check.into_iter().collect(),
+            // A boundary and a control are about the identity and guard scopes their records
+            // declare; an entry point is the scope its identity checks name outright.
+            Lane::EntryPoints | Lane::TrustBoundaries => checks_declaring(&["entrypoints"]),
+            Lane::AccessControls => checks_declaring(&["policy and guard definitions"]),
+            Lane::SecurityConfiguration => checks_declaring(&[
+                "sensitive assets",
+                "configuration and dependency versions",
+                "tool and agent boundaries",
+            ]),
+        }
+    }
+
+    /// The subsystem an entry belongs to: its own directory, `.` at the root.
+    ///
+    /// No manifest in this project declares subsystems, so the mechanical rule a reader can
+    /// reproduce is the parent directory of the entry's path. Grouping is presentation only:
+    /// it never changes an entry's identity, its fingerprint or its coverage.
+    pub fn subsystem(path: &str) -> String {
+        match path.rsplit_once('/') {
+            Some((directory, _)) => {
+                if directory.is_empty() {
+                    ".".to_owned()
+                } else {
+                    directory.to_owned()
+                }
+            }
+            None => ".".to_owned(),
+        }
+    }
+
+    /// The attack surface map's structural inventory of `reference`, limited to `scope`.
+    ///
+    /// It resolves `reference` to a commit, lists the commit's regular files, selects the
+    /// source paths of the languages the rule catalog reads and the configuration and data
+    /// paths the classifier names, and reads the selected source text from the commit's
+    /// blobs. Nothing else is read: no check is run, no judgement is made and no store is
+    /// written.
+    ///
+    /// A `scope` limits the pass to one repository-relative path and everything below it.
+    /// A source file the read leaves unread or cannot decode, a source file in a language
+    /// this build does not read, and a file left over by [`MAX_SOURCE_FILES`] are explicit
+    /// [`Unknown`]s and make the inventory a [`Provenance::PartialScan`].
+    pub fn inventory(
+        repo: &Path,
+        reference: &str,
+        scope: Option<&str>,
+    ) -> Result<Inventory, Error> {
+        let requested = scope;
+        let scope = match requested {
+            None => None,
+            Some(raw) => Some(validate_scope(raw)?),
+        };
+        let commit = resolve_commit(repo, reference)?;
+        let listing = list_committed_files(repo, &commit)?;
+        let in_scope = |path: &str| match scope.as_deref() {
+            None => true,
+            Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
+        };
+        // A selection that matches nothing is refused, before anything is reported: a
+        // misspelled scope would otherwise read as a complete inventory of an empty scope.
+        if let (Some(raw), Some(_)) = (requested, scope.as_deref())
+            && !listing.iter().any(|entry| in_scope(&entry.path))
+        {
+            return Err(Error::EmptySurfaceScope {
+                scope: raw.to_owned(),
+                commit,
+            });
+        }
+        let mut wanted: Vec<(String, Language)> = Vec::new();
+        let mut assets: Vec<(String, Vec<&'static str>)> = Vec::new();
+        let mut unknowns: Vec<Unknown> = Vec::new();
+        for entry in &listing {
+            let path = entry.path.as_str();
+            if !in_scope(path) {
+                continue;
+            }
+            if is_source_code(path) {
+                match Language::of_path(path) {
+                    Some(language) => wanted.push((path.to_owned(), language)),
+                    None => unknowns.push(Unknown {
+                        kind: UNSUPPORTED_LANGUAGE,
+                        path: path.to_owned(),
+                        language: Some(super::rules::language_name(path).to_owned()),
+                        reason: format!(
+                            "the commit carries this source file in {}, and the rule set reads \
+                             TypeScript, JavaScript and Rust only: no sink or entry point in it \
+                             is established",
+                            super::rules::language_name(path)
+                        ),
+                    }),
+                }
+            } else {
+                let kinds = path_kinds(path);
+                if kinds.contains(&PathKind::Test) {
+                    // A test, a fixture a test reads and a test's data are not production
+                    // assets; the map is about what a running system exposes.
+                    continue;
+                }
+                let named: Vec<&'static str> = kinds
+                    .iter()
+                    .filter(|kind| matches!(kind, PathKind::Configuration | PathKind::Data))
+                    .map(|kind| kind.name())
+                    .collect();
+                if !named.is_empty() {
+                    assets.push((path.to_owned(), named));
+                }
+            }
+        }
+        // The listing is path-ordered, so the budget keeps a stable prefix and names the
+        // rest; `split_off` needs the boundary to be at a real element.
+        if wanted.len() > MAX_SOURCE_FILES {
+            for (path, _) in wanted.split_off(MAX_SOURCE_FILES) {
+                unknowns.push(Unknown {
+                    kind: UNREAD_BUDGET,
+                    path,
+                    language: None,
+                    reason: format!(
+                        "the pass reads at most {MAX_SOURCE_FILES} committed source files and \
+                         left this one unread: nothing about it is established"
+                    ),
+                });
+            }
+        }
+        let paths: Vec<String> = wanted.iter().map(|(path, _)| path.clone()).collect();
+        let committed = read_committed_files(repo, &commit, &paths)?;
+        let mut units: Vec<Unit> = Vec::new();
+        for (path, language) in &wanted {
+            let Some(text) = committed.files().get(path) else {
+                unknowns.push(Unknown {
+                    kind: UNREADABLE_PATH,
+                    path: path.clone(),
+                    language: None,
+                    reason: "the commit carries this path and the reader got no UTF-8 text for \
+                             it: it is unreadable, which is not the same statement as absent"
+                        .to_owned(),
+                });
+                continue;
+            };
+            units.extend(read_source(path, *language, text));
+        }
+        for (path, kinds) in assets {
+            let lane = Lane::SecurityConfiguration;
+            let kind = if kinds.contains(&"configuration") {
+                NodeKind::ConfigurationFile
+            } else {
+                NodeKind::DataAsset
+            };
+            units.push(Unit {
+                lane,
+                kind,
+                family: None,
+                subsystem: subsystem(&path),
+                path: path.clone(),
+                line_start: None,
+                line_end: None,
+                shape: format!(
+                    "a committed path the classifier calls {}",
+                    kinds.join(" and ")
+                ),
+                symbol: None,
+                rule: None,
+                check: None,
+                checks: applicable_checks(lane, None),
+                path_kinds: kinds,
+                provenance: Provenance::PartialScan,
+                evidence: String::new(),
+            });
+        }
+        // The provenance is the read: a scope or any unknown means the pass saw part of the
+        // tree, and nothing else does.
+        let (provenance, provenance_reason) = match (&scope, unknowns.len()) {
+            (None, 0) => (
+                Provenance::RepositoryMapping,
+                "the pass read every committed source file of a language this build reads \
+                 and left no committed source file it selects unread; configuration and data \
+                 paths are inventoried by path and their content is never read; no check was \
+                 run, so this is a structural map of the tree and not a scan"
+                    .to_owned(),
+            ),
+            (None, count) => (
+                Provenance::PartialScan,
+                format!(
+                    "the pass left {count} committed path(s) it selects unread or \
+                     unestablished; the unknowns name each one, and nothing here says a path \
+                     it did not read is empty"
+                ),
+            ),
+            (Some(prefix), count) => (
+                Provenance::PartialScan,
+                format!(
+                    "the pass was limited to `{prefix}`, so it read part of the commit's tree, \
+                     with {count} unknown(s) bounding what it could not read"
+                ),
+            ),
+        };
+        for unit in &mut units {
+            unit.provenance = provenance;
+            unit.evidence = evidence(unit);
+        }
+        unknowns.sort_by(|left, right| left.path.cmp(&right.path).then(left.kind.cmp(right.kind)));
+        let lanes = Lane::ALL
+            .iter()
+            .map(|lane| {
+                let mut selected: Vec<Unit> = units
+                    .iter()
+                    .filter(|unit| unit.lane == *lane)
+                    .cloned()
+                    .collect();
+                selected.sort_by(|left, right| {
+                    left.subsystem
+                        .cmp(&right.subsystem)
+                        .then(left.path.cmp(&right.path))
+                        .then(left.line_start.cmp(&right.line_start))
+                        .then(left.kind.cmp(&right.kind))
+                        .then(left.rule.cmp(&right.rule))
+                });
+                let reason = selected
+                    .is_empty()
+                    .then(|| empty_reason(*lane, &unknowns, scope.as_deref()));
+                LaneView {
+                    lane: *lane,
+                    units: selected,
+                    reason,
+                }
+            })
+            .collect();
+        Ok(Inventory {
+            reference: reference.to_owned(),
+            commit,
+            scope,
+            provenance,
+            provenance_reason,
+            lanes,
+            unknowns,
+            limits: LIMITS,
+        })
+    }
+
+    /// Why a lane holds nothing, in a sentence that names the bound on the absence.
+    ///
+    /// A scoped pass states what its scope holds and nothing about the repository: the
+    /// repository-wide wording is only true when there is no scope, and a limited pass that
+    /// borrowed it would claim a read it never made (FR-24's provenance rule, from the lane
+    /// level).
+    fn empty_reason(lane: Lane, unknowns: &[Unknown], scope: Option<&str>) -> String {
+        let searched = lane.searched();
+        match (scope, unknowns.is_empty()) {
+            (None, true) => format!(
+                "no {searched} this build reads appears in the content this pass read, and the \
+                 pass read every committed source file of a language it reads at this commit: \
+                 the lane is empty, not unreported"
+            ),
+            (None, false) => format!(
+                "no {searched} this build reads appears in the content this pass read; \
+                 {} committed path(s) are unknown to it, so their absence from this lane states \
+                 nothing about them",
+                unknowns.len()
+            ),
+            (Some(prefix), true) => format!(
+                "no {searched} this build reads appears in the committed content of \
+                 `{prefix}`; the pass read every committed source file of a language it reads \
+                 within that scope and nothing outside it, so this lane states what the scope \
+                 holds, not what the repository holds"
+            ),
+            (Some(prefix), false) => format!(
+                "no {searched} this build reads appears in the committed content of \
+                 `{prefix}`; {} committed path(s) within the scope are unknown to the pass, so \
+                 their absence from this lane states nothing about them",
+                unknowns.len()
+            ),
+        }
+    }
+
+    /// The scope this pass reads, or why the caller's spelling is not one.
+    ///
+    /// A scope narrows a read and never widens one. The rule is the store's own plain-path
+    /// rule: a repository-relative path that is not absolute, has no `.` or `..` segment, no
+    /// empty segment and no NUL, with a trailing `/` normalized away because it names the same
+    /// path. An empty scope and an absolute scope are refused rather than read as "no scope":
+    /// `--scope ''` and `--scope /` used to select the whole tree silently, and reporting that
+    /// as a repository-wide read claims a scope the caller never gave. The way to inventory
+    /// the whole tree is to omit `--scope`.
+    fn validate_scope(scope: &str) -> Result<String, Error> {
+        // Surrounding whitespace and a trailing `/` name the same path a caller meant; nothing
+        // else about the spelling is normalized, so a scope is read as written.
+        let trimmed = scope.trim();
+        let path = trimmed.trim_end_matches('/');
+        let reason = if trimmed.is_empty() {
+            "an empty scope names no path; omit `--scope` to inventory the whole tree"
+        } else if trimmed.starts_with('/') {
+            "an absolute path is not repository-relative; omit `--scope` to inventory the whole \
+             tree"
+        } else if !crate::reconcile::plain_path(path) {
+            "a scope is a plain repository-relative path: no `.` or `..` segment, no empty \
+             segment and no NUL"
+        } else {
+            return Ok(path.to_owned());
+        };
+        Err(Error::InvalidSurfaceScope {
+            scope: scope.to_owned(),
+            reason,
+        })
+    }
+
+    /// The evidence fingerprint of one entry: a digest of the committed facts it rests on.
+    fn evidence(unit: &Unit) -> String {
+        // A path-level entry states no line, so its fingerprint states none either: `-` is a
+        // value no line number can be, which keeps a path unit's fingerprint from ever
+        // colliding with a line unit's.
+        let line = |line: Option<usize>| match line {
+            Some(number) => number.to_string(),
+            None => "-".to_owned(),
+        };
+        let mut parts: Vec<String> = vec![
+            unit.lane.name().to_owned(),
+            unit.kind.name().to_owned(),
+            unit.path.clone(),
+            line(unit.line_start),
+            line(unit.line_end),
+            unit.shape.clone(),
+        ];
+        if let Some(family) = unit.family {
+            parts.push("family".to_owned());
+            parts.push(family.to_owned());
+        }
+        if let Some(symbol) = unit.symbol.as_deref() {
+            parts.push("symbol".to_owned());
+            parts.push(symbol.to_owned());
+        }
+        if let Some(rule) = unit.rule {
+            parts.push("rule".to_owned());
+            parts.push(rule.to_owned());
+        }
+        let fields: Vec<&str> = parts.iter().map(String::as_str).collect();
+        crate::catalog::digest(&fields)
+    }
+
+    /// The entries one committed source file establishes, in line order.
+    fn read_source(path: &str, language: Language, text: &str) -> Vec<Unit> {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let code = super::documentation::code_lines(&lines, language);
+        // The entry-point, boundary and control shapes are matched in the line's code text:
+        // a route in a comment or inside a string literal is text, and code beside a string on
+        // the same line is still code.
+        let masked = super::documentation::code_text(&lines, language);
+        let declarations: BTreeMap<usize, String> =
+            super::tests::declarations_of(path, language, text)
+                .into_iter()
+                .map(|declaration| (declaration.line_start, declaration.name))
+                .collect();
+        let kinds: Vec<&'static str> = path_kinds(path).iter().map(|kind| kind.name()).collect();
+        let subsystem = subsystem(path);
+        let mut units = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let number = index + 1;
+            let symbol = declarations
+                .get(&number)
+                .map(|name| format!("{path}#{name}"));
+            // A line yields one entry per kind and family: two shapes of one kind and
+            // family that both match describe one node, and the first in table order names
+            // it.
+            let mut matched: Vec<(NodeKind, Option<&'static str>, String)> = Vec::new();
+            for shape in SHAPES {
+                if !shape.languages.contains(&language)
+                    || !line_has(&masked[index], shape.fragments)
+                {
+                    continue;
+                }
+                if matched
+                    .iter()
+                    .any(|(kind, family, _)| *kind == shape.kind && *family == shape.family)
+                {
+                    continue;
+                }
+                matched.push((shape.kind, shape.family, shape_text(shape)));
+            }
+            for (kind, family, shape) in matched {
+                let lane = match kind {
+                    NodeKind::Route
+                    | NodeKind::HandlerExport
+                    | NodeKind::CliInput
+                    | NodeKind::QueueRegistration => Lane::EntryPoints,
+                    NodeKind::Middleware => Lane::TrustBoundaries,
+                    NodeKind::Control => Lane::AccessControls,
+                    NodeKind::Sink | NodeKind::ConfigurationFile | NodeKind::DataAsset => {
+                        continue;
+                    }
+                };
+                units.push(Unit {
+                    lane,
+                    kind,
+                    family,
+                    subsystem: subsystem.clone(),
+                    path: path.to_owned(),
+                    line_start: Some(number),
+                    line_end: Some(number),
+                    shape,
+                    symbol: symbol.clone(),
+                    rule: None,
+                    check: None,
+                    checks: applicable_checks(lane, None),
+                    path_kinds: kinds.clone(),
+                    provenance: Provenance::PartialScan,
+                    evidence: String::new(),
+                });
+            }
+            // A sink is one entry per rule that matched: two rules name two checks, and the
+            // row that decides each one's coverage is its own. The rules catalog matches a
+            // line of committed text, so this lane keeps the module's own matching — masked to
+            // lines that begin in code, so a match inside a block comment is not a node here —
+            // because the sink lane must not disagree with the module that mints the finding.
+            if !code[index] {
+                continue;
+            }
+            for rule in super::rules::RULES
+                .iter()
+                .filter(|rule| rule.reads(language))
+            {
+                if rule.matches(line).is_none() {
+                    continue;
+                }
+                units.push(Unit {
+                    lane: Lane::Sinks,
+                    kind: NodeKind::Sink,
+                    family: None,
+                    subsystem: subsystem.clone(),
+                    path: path.to_owned(),
+                    line_start: Some(number),
+                    line_end: Some(number),
+                    shape: rule.description.to_owned(),
+                    symbol: symbol.clone(),
+                    rule: Some(rule.id),
+                    check: Some(rule.check),
+                    checks: applicable_checks(Lane::Sinks, Some(rule.check)),
+                    path_kinds: kinds.clone(),
+                    provenance: Provenance::PartialScan,
+                    evidence: String::new(),
+                });
+            }
+        }
+        units
+    }
+
+    /// What one coverage row's stored state says, as the four FR-24 labels and the
+    /// excluded case.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RowLabel {
+        /// The check's judgement covers this unit, is current and passed.
+        Verified,
+        /// The check's judgement covers this unit, is current and failed. The store refuses a
+        /// failure with no finding behind it, so this is a supported failure and never a pass.
+        Failed,
+        /// The judgement covering this unit was invalidated.
+        Stale,
+        /// Nothing covers the unit, nothing was judged, or the judgement is `inconclusive`.
+        Unverified,
+        /// The check does not apply here: excluded from the applicable rows, never a pass.
+        NotApplicable,
+    }
+
+    impl RowLabel {
+        /// The stable name the report and the envelope spell this row with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                RowLabel::Verified => "verified",
+                RowLabel::Failed => "failed",
+                RowLabel::Stale => "stale",
+                RowLabel::Unverified => "unverified",
+                RowLabel::NotApplicable => "not_applicable",
+            }
+        }
+    }
+
+    /// The four labels one unit's summary shows, plus the excluded case.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Label {
+        /// A currently supported open finding, or a current failed judgement.
+        Finding,
+        /// Evidence that covered something here was invalidated.
+        Stale,
+        /// Unknown, pending, incomplete or not yet assessed.
+        Unverified,
+        /// Every required scoped check is current and passed, with no unresolved finding.
+        Verified,
+        /// Every applicable check does not apply, so the unit is outside the denominator.
+        Excluded,
+    }
+
+    impl Label {
+        /// The stable name the report and the envelope spell this label with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Label::Finding => "finding",
+                Label::Stale => "stale",
+                Label::Unverified => "unverified",
+                Label::Verified => "verified",
+                Label::Excluded => "excluded",
+            }
+        }
+
+        /// The one-color precedence FR-24 states: `finding > stale > unverified > verified`.
+        ///
+        /// A larger number wins. [`Label::Excluded`] is not on the ladder: a unit with no
+        /// applicable check is excluded scope, shown apart rather than ranked.
+        pub const fn precedence(self) -> u8 {
+            match self {
+                Label::Finding => 4,
+                Label::Stale => 3,
+                Label::Unverified => 2,
+                Label::Verified => 1,
+                Label::Excluded => 0,
+            }
+        }
+    }
+
+    /// What one unit's rows and attached findings add up to.
+    ///
+    /// The counts are reported independently of the label: a unit can carry a finding and
+    /// stale checks at once, and hiding either behind the other is what FR-24 forbids.
+    /// `findings` counts the open attached findings, `unresolved_findings` every attached
+    /// finding that is not resolved or obsolete, and `published_findings` the attached ones
+    /// whose verification is `static_verified` or `runtime_confirmed`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct UnitCounts {
+        /// Open findings attached to the unit.
+        pub findings: usize,
+        /// Attached findings whose state is neither `resolved` nor `obsolete`.
+        pub unresolved_findings: usize,
+        /// Attached findings published as `static_verified` or `runtime_confirmed`.
+        pub published_findings: usize,
+        /// Rows whose judgement is current and failed.
+        pub failed_checks: usize,
+        /// Rows whose judgement was invalidated.
+        pub stale_checks: usize,
+        /// Rows with nothing covering them, nothing judged, or an inconclusive judgement.
+        ///
+        /// It is the count behind the `unverified` label and includes
+        /// [`UnitCounts::inconclusive_checks`].
+        pub unverified_checks: usize,
+        /// Of the unverified rows, the ones a current judgement concluded `inconclusive` about.
+        ///
+        /// The label is still `unverified` (FR-24's gloss covers "incomplete"), but the row is
+        /// not unjudged: a judgement with an outcome was made, so the unit counts as evaluated
+        /// and never as clean.
+        pub inconclusive_checks: usize,
+        /// Rows whose judgement is current and passed.
+        pub verified_checks: usize,
+        /// Rows the check does not apply to.
+        pub excluded_checks: usize,
+    }
+
+    impl UnitCounts {
+        /// The applicable rows: every row except the ones the check does not apply to.
+        pub const fn applicable(&self) -> usize {
+            self.failed_checks + self.stale_checks + self.unverified_checks + self.verified_checks
+        }
+
+        /// The displayed label, by FR-24's precedence.
+        ///
+        /// A unit whose every row is `not_applicable` has no applicable row and is excluded
+        /// scope; a unit with no row at all is `unverified`, because nothing was assessed.
+        pub fn label(&self) -> Label {
+            if self.findings > 0 || self.failed_checks > 0 {
+                return Label::Finding;
+            }
+            if self.stale_checks > 0 {
+                return Label::Stale;
+            }
+            if self.unverified_checks > 0 {
+                return Label::Unverified;
+            }
+            if self.verified_checks > 0 {
+                return Label::Verified;
+            }
+            if self.excluded_checks > 0 {
+                return Label::Excluded;
+            }
+            Label::Unverified
+        }
+
+        /// Whether the unit counts as evaluated: a current judgement of any outcome covers it,
+        /// or a published finding is attached to it.
+        ///
+        /// "Any outcome" includes `inconclusive`: a judgement that could not decide is still a
+        /// judgement that was made, so the unit is evaluated and never clean. A static-verified
+        /// finding counts as evaluated and is explicitly not clean; a merely proposed one is
+        /// unresolved and counts as neither.
+        pub fn is_evaluated(&self) -> bool {
+            self.verified_checks + self.failed_checks + self.inconclusive_checks > 0
+                || self.published_findings > 0
+        }
+
+        /// Whether the unit is clean-current: every applicable row is current and passed, and
+        /// no unresolved finding is attached.
+        pub fn is_clean(&self) -> bool {
+            self.verified_checks > 0
+                && self.failed_checks == 0
+                && self.stale_checks == 0
+                && self.unverified_checks == 0
+                && self.unresolved_findings == 0
+        }
+    }
+
+    /// The denominators one inventory's coverage is reported against.
+    ///
+    /// `discovered_units` is every entry; `denominator_units` is the discovered in-scope
+    /// units — those with at least one applicable row — and `excluded_units` is what
+    /// `not_applicable` removed from it. Evaluated and clean-current are counted over the
+    /// denominator and reported apart, because a unit can be evaluated without being clean.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Totals {
+        /// Every discovered entry.
+        pub discovered_units: usize,
+        /// Discovered entries with at least one applicable row.
+        pub denominator_units: usize,
+        /// Discovered entries whose every row is `not_applicable`.
+        pub excluded_units: usize,
+        /// Units with a current judgement or a published attached finding.
+        pub evaluated_units: usize,
+        /// Units whose every applicable row is current and passed, with no unresolved finding.
+        pub clean_units: usize,
+        /// Rows that count towards the denominator.
+        pub applicable_rows: usize,
+        /// Rows a check does not apply to.
+        pub excluded_rows: usize,
+        /// Rows whose judgement is current and passed.
+        pub verified_rows: usize,
+        /// Rows whose judgement is current and failed.
+        pub failed_rows: usize,
+        /// Rows whose judgement was invalidated.
+        pub stale_rows: usize,
+        /// Rows with nothing covering them, nothing judged, or an inconclusive judgement.
+        pub unverified_rows: usize,
+        /// Of the unverified rows, the ones a current judgement concluded `inconclusive` about.
+        pub inconclusive_rows: usize,
+        /// Findings attached to a discovered unit, each counted once whatever its state.
+        ///
+        /// [`Totals::add`] does not touch it: a per-unit sum counts attachments, and one finding
+        /// that attaches to two units is still one finding. The projection fills it from the
+        /// distinct set it built while attaching, so this number and the unattached list describe
+        /// the same population — the candidate's findings.
+        pub attached_findings: usize,
+    }
+
+    impl Totals {
+        /// Count one unit into the totals.
+        pub fn add(&mut self, counts: &UnitCounts) {
+            self.discovered_units += 1;
+            if counts.applicable() == 0 {
+                self.excluded_units += 1;
+            } else {
+                self.denominator_units += 1;
+                if counts.is_evaluated() {
+                    self.evaluated_units += 1;
+                }
+                if counts.is_clean() {
+                    self.clean_units += 1;
+                }
+            }
+            self.applicable_rows += counts.applicable();
+            self.excluded_rows += counts.excluded_checks;
+            self.verified_rows += counts.verified_checks;
+            self.failed_rows += counts.failed_checks;
+            self.stale_rows += counts.stale_checks;
+            self.unverified_rows += counts.unverified_checks;
+            self.inconclusive_rows += counts.inconclusive_checks;
+        }
+    }
+
+    /// Whether `line` carries every fragment of a shape.
+    fn line_has(line: &str, fragments: &[&str]) -> bool {
+        fragments.iter().all(|fragment| line.contains(fragment))
+    }
+}
+
+/// FR-24's edge set over the persisted structural graph, its inferred edges, its explicit
+/// unknowns and its bounded traversal.
+///
+/// The edges are a projection and not a second graph: every row this module draws comes from
+/// the store's `definitions`, `resolved_calls` and `unresolved_call_sites` rows of one graph
+/// revision, or from the coverage and finding rows the inventory already projects (the two
+/// edge kinds the report adds from there are named where they are built). An edge this build
+/// cannot derive from a stored row is **not drawn**, and the report names it with the reason,
+/// because an invented edge is worse than a missing one.
+pub mod edges {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::path::Path;
+
+    use super::surface::{Inventory, Lane};
+    use crate::Error;
+    use crate::git::read_committed_files;
+
+    /// The most call edges one traversal expands from one start, in one direction.
+    ///
+    /// The bound exists so a trace of a large graph finishes: it is stated in the report, and
+    /// reaching it makes the trace partial with the truncation named. It is never a silent
+    /// truncation and never a claim that the pairs beyond it do not exist.
+    pub const MAX_TRACE_DEPTH: usize = 24;
+
+    /// The most nodes one traversal reports from one start.
+    pub const MAX_TRACE_NODES: usize = 2_000;
+
+    /// The most traces one report carries, forward and reverse together.
+    pub const MAX_TRACES: usize = 64;
+
+    /// One stored definition, as the persistence layer read it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Definition {
+        /// Repository-relative path of the file holding the definition.
+        pub path: String,
+        /// Name of the definition.
+        pub name: String,
+        /// Element kind as a stable lowercase name, `module` for a file namespace symbol.
+        pub kind: String,
+        /// 1-based line the definition starts on.
+        pub line: usize,
+        /// Byte offset where the definition starts in its committed file.
+        pub span_start: usize,
+        /// Byte offset where the definition ends in its committed file.
+        pub span_end: usize,
+    }
+
+    /// One stored resolved call edge.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Call {
+        /// Path of the file holding the calling definition.
+        pub caller_path: String,
+        /// Name of the calling definition.
+        pub caller_name: String,
+        /// 1-based line of the calling definition.
+        pub caller_line: usize,
+        /// Path of the file holding the called definition.
+        pub callee_path: String,
+        /// Name of the called definition.
+        pub callee_name: String,
+        /// Confidence tier the resolver recorded.
+        pub confidence: String,
+    }
+
+    /// One stored call site that produced no resolved call edge.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CallSite {
+        /// Path of the file holding the call site.
+        pub path: String,
+        /// The callee name exactly as written at the call site.
+        pub name: String,
+        /// 1-based line of the call site.
+        pub line: usize,
+    }
+
+    /// The persisted structural graph of one commit, as its three tables hold it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Rows {
+        /// The commit the graph revision is stored for.
+        pub commit: String,
+        /// The stored definitions.
+        pub definitions: Vec<Definition>,
+        /// The stored resolved calls.
+        pub calls: Vec<Call>,
+        /// The stored unresolved call sites.
+        pub unresolved: Vec<CallSite>,
+        /// The tables the reader cut short, empty when it read every row.
+        pub truncated: Vec<&'static str>,
+    }
+
+    /// The store holds no revision row for this commit.
+    pub const GRAPH_NOT_STORED: &str = "graph_not_stored";
+    /// The store holds a revision row for this commit and no graph rows in it.
+    pub const GRAPH_EMPTY: &str = "graph_empty";
+    /// The stored graph holds definitions, and none of them inside the inventory's scope.
+    pub const NO_NODES_IN_SCOPE: &str = "no_nodes_in_scope";
+    /// The reader stopped at its row bound, so the edge set is partial.
+    pub const GRAPH_TRUNCATED: &str = "graph_truncated";
+    /// A call site the resolver could not place.
+    pub const UNRESOLVED_CALL: &str = "unresolved_call";
+    /// A call row naming a definition no stored row holds.
+    pub const MISSING_DEFINITION: &str = "missing_definition";
+    /// A call row naming a definition identity more than one stored row carries.
+    pub const AMBIGUOUS_DEFINITION: &str = "ambiguous_definition";
+    /// An inventory unit whose line belongs to no stored definition.
+    pub const NO_STORED_DEFINITION: &str = "no_stored_definition";
+    /// A call row whose endpoint is outside the scope the inventory read.
+    pub const OUT_OF_SCOPE: &str = "out_of_scope";
+    /// A traversal that reached its bound, so pairs beyond it are not established.
+    pub const TRACE_BOUND: &str = "trace_bound";
+    /// The condition a declared control applies under, which no stored row records.
+    pub const CONTROL_CONDITIONS: &str = "control_conditions";
+    /// A definition's committed file text could not be read, so containment is not established.
+    pub const UNREADABLE_DEFINITION_FILE: &str = "unreadable_definition_file";
+
+    /// FR-24's edge names, in the order the PRD lists them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum EdgeKind {
+        /// One definition calls another, from a stored resolved call row.
+        Calls,
+        /// A unit may carry a value to another, inferred from call reachability.
+        MayFlowTo,
+        /// A traversed path passes a declared trust-boundary shape.
+        CrossesBoundary,
+        /// A declared control shape is in the same committed path.
+        GuardedBy,
+        /// A unit reads a resource. No stored row derives it in this build.
+        Reads,
+        /// A unit writes a resource. No stored row derives it in this build.
+        Writes,
+        /// A unit depends on another. No stored row derives it in this build.
+        DependsOn,
+        /// A unit exposes an entry. No stored row derives it in this build.
+        Exposes,
+        /// A unit is a review unit for a catalog check.
+        CheckedBy,
+        /// A finding is attached to a unit.
+        HasFinding,
+    }
+
+    impl EdgeKind {
+        /// Every edge name, in FR-24's order.
+        pub const ALL: [EdgeKind; 10] = [
+            EdgeKind::Calls,
+            EdgeKind::MayFlowTo,
+            EdgeKind::CrossesBoundary,
+            EdgeKind::GuardedBy,
+            EdgeKind::Reads,
+            EdgeKind::Writes,
+            EdgeKind::DependsOn,
+            EdgeKind::Exposes,
+            EdgeKind::CheckedBy,
+            EdgeKind::HasFinding,
+        ];
+
+        /// The stable name the report and the envelope spell this edge with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                EdgeKind::Calls => "calls",
+                EdgeKind::MayFlowTo => "may_flow_to",
+                EdgeKind::CrossesBoundary => "crosses_boundary",
+                EdgeKind::GuardedBy => "guarded_by",
+                EdgeKind::Reads => "reads",
+                EdgeKind::Writes => "writes",
+                EdgeKind::DependsOn => "depends_on",
+                EdgeKind::Exposes => "exposes",
+                EdgeKind::CheckedBy => "checked_by",
+                EdgeKind::HasFinding => "has_finding",
+            }
+        }
+
+        /// The table or derivation this edge comes from, or `None` when it has no stored
+        /// source in this build.
+        ///
+        /// This is the edge's provenance stated once, so a reader can tell a stored fact from
+        /// an inferred one without reading the report's prose.
+        pub const fn source(self) -> Option<&'static str> {
+            match self {
+                EdgeKind::Calls => Some("resolved_calls"),
+                EdgeKind::GuardedBy => Some("declared control shape in the same committed path"),
+                EdgeKind::CheckedBy => Some("coverage_units"),
+                EdgeKind::HasFinding => Some("findings"),
+                EdgeKind::MayFlowTo => Some("traversal over calls edges"),
+                EdgeKind::CrossesBoundary => {
+                    Some("declared trust-boundary shape on the traversed path")
+                }
+                EdgeKind::Reads | EdgeKind::Writes | EdgeKind::DependsOn | EdgeKind::Exposes => {
+                    None
+                }
+            }
+        }
+
+        /// Whether this edge is inferred rather than read from a stored row.
+        pub const fn inferred(self) -> bool {
+            matches!(self, EdgeKind::MayFlowTo | EdgeKind::CrossesBoundary)
+        }
+    }
+
+    /// Whether an edge is a stored fact or an inference this build draws.
+    ///
+    /// `Inferred` is not a weaker label for the same claim: an inferred edge is a different
+    /// statement — a call path, a declared shape — and FR-24 forbids reading it as data flow.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Derivation {
+        /// Read from a stored row.
+        Exact,
+        /// Drawn by this build from a stated basis.
+        Inferred,
+    }
+
+    impl Derivation {
+        /// The stable name the report spells this derivation with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Derivation::Exact => "exact",
+                Derivation::Inferred => "inferred",
+            }
+        }
+    }
+
+    /// One edge of the map.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Edge {
+        /// The edge name.
+        pub kind: EdgeKind,
+        /// The node the edge starts at.
+        pub from: String,
+        /// The node the edge ends at.
+        pub to: String,
+        /// Whether the edge is a stored fact or an inference.
+        pub derivation: Derivation,
+        /// What the inference rests on, absent for an exact edge.
+        pub basis: Option<String>,
+        /// The stored facts the edge names, in one line a reader can check.
+        pub evidence: String,
+    }
+
+    /// One node of the map: a stored definition the inventory's units sit on.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Node {
+        /// The identity `{path}#{name}`, which is how the stored call rows name a definition.
+        pub id: String,
+        /// Repository-relative path of the file holding the definition.
+        pub path: String,
+        /// Name of the definition.
+        pub name: String,
+        /// Element kind, `module` for a file namespace symbol.
+        pub kind: String,
+        /// 1-based first line of the definition.
+        pub line: usize,
+        /// 1-based last line of the definition, from its committed byte span.
+        pub last_line: usize,
+    }
+
+    impl Node {
+        /// Whether this node is a file namespace symbol rather than a definition.
+        ///
+        /// A module symbol spans its whole file and carries no name a control or a check is
+        /// about, so it takes part in calls (the extractor attributes a module-level call to
+        /// it) but never receives a `guarded_by` or `checked_by` edge.
+        pub fn is_module(&self) -> bool {
+            self.kind == "module"
+        }
+    }
+
+    /// Something the edge set knows it did not establish.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct GraphUnknown {
+        /// One of this module's unknown kinds.
+        pub kind: &'static str,
+        /// The node the unknown sits at, when one is established.
+        pub node: Option<String>,
+        /// Repository-relative path it is about, when one is established.
+        pub path: Option<String>,
+        /// 1-based line it is about, when one is established.
+        pub line: Option<usize>,
+        /// The name at the site, for a call site.
+        pub name: Option<String>,
+        /// What is unknown and why, in one sentence a reader can act on.
+        pub note: String,
+    }
+
+    /// One strongly connected component of the call graph.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Component {
+        /// How many definitions the component holds.
+        pub size: usize,
+        /// Its members, in identity order.
+        pub nodes: Vec<String>,
+        /// The summary the report shows instead of enumerating the paths through it.
+        pub summary: String,
+    }
+
+    /// Which way a traversal walks the call edges.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Direction {
+        /// Entry point to sink: along the calls a definition makes.
+        Forward,
+        /// Sink to entry point: along the calls made to a definition.
+        Reverse,
+    }
+
+    impl Direction {
+        /// The stable name the report and the envelope spell this direction with.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Direction::Forward => "forward",
+                Direction::Reverse => "reverse",
+            }
+        }
+    }
+
+    /// One node a traversal reached, with its shortest distance and how it was reached.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Step {
+        /// The node.
+        pub node: String,
+        /// Shortest number of call edges from the start.
+        pub distance: usize,
+        /// The node one edge closer to the start, absent for the start itself.
+        pub parent: Option<String>,
+    }
+
+    /// One bounded traversal.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Trace {
+        /// The node the traversal started from.
+        pub start: String,
+        /// Which way it walked.
+        pub direction: Direction,
+        /// Every node it reached, once, at its shortest distance.
+        pub steps: Vec<Step>,
+        /// Whether the bound stopped it before the reachable set was exhausted.
+        pub partial: bool,
+        /// What stopped it, when the bound did.
+        pub stopped_at: Option<String>,
+        /// How many edges it did not expand at the bound.
+        pub dropped: usize,
+        /// The summary of the component the start sits in, when it sits in one.
+        pub component: Option<String>,
+    }
+
+    /// The edge set of one inventory, over one stored graph.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Graph {
+        /// The commit the stored graph is of.
+        pub commit: String,
+        /// Whether the store holds a revision row for the commit.
+        ///
+        /// A revision row is the store's identity for a commit, written by whoever pins it, so
+        /// it exists long before — and without — any extracted graph. `stored` is the stronger
+        /// statement: rows were read and they hold something.
+        pub revision: bool,
+        /// Whether a stored graph with rows was read at all.
+        pub stored: bool,
+        /// The tables the reader cut short, empty when it read every row.
+        pub truncated: Vec<&'static str>,
+        /// Every node, in identity order.
+        pub nodes: Vec<Node>,
+        /// The exact edges, sorted by kind, then endpoints.
+        pub edges: Vec<Edge>,
+        /// The inferred edges, sorted by kind, then endpoints.
+        pub inferred: Vec<Edge>,
+        /// The edges this build does not draw, with the reason.
+        pub not_drawn: Vec<(EdgeKind, &'static str)>,
+        /// What the edge set knows it did not establish.
+        pub unknowns: Vec<GraphUnknown>,
+        /// The kinds no stored row records, stated for every report.
+        pub standing: Vec<GraphUnknown>,
+        /// The call graph's cycles, summarised.
+        pub components: Vec<Component>,
+        /// The bounded traversals, forward first.
+        pub traces: Vec<Trace>,
+        /// How many start nodes the trace budget left out.
+        pub starts_truncated: usize,
+        /// The traversal bound.
+        pub depth: usize,
+        /// The per-trace node bound.
+        pub max_nodes: usize,
+        /// The trace bound.
+        pub max_traces: usize,
+        /// The node each inventory unit sits on, keyed by the unit's evidence fingerprint.
+        pub unit_nodes: BTreeMap<String, String>,
+    }
+
+    impl Graph {
+        /// The node an inventory unit sits on, when one is established.
+        pub fn node_of(&self, unit_evidence: &str) -> Option<&str> {
+            self.unit_nodes.get(unit_evidence).map(String::as_str)
+        }
+
+        /// The component summary for one node, when it sits in a cycle.
+        pub fn component_of(&self, node: &str) -> Option<&Component> {
+            self.components
+                .iter()
+                .find(|component| component.nodes.iter().any(|member| member == node))
+        }
+    }
+
+    /// FR-24's edge set over the stored graph of `inventory`'s commit.
+    ///
+    /// `rows` is the persisted graph of the commit, or `None` when the store holds none: a
+    /// tree whose graph was never stored reports that and draws no edge, because an edge set
+    /// built from the sources instead would be a second graph rather than the projection
+    /// FR-24 asks for.
+    ///
+    /// `depth` bounds every traversal; it is the caller's, and `0` is refused because an empty
+    /// result would read as "nothing is reachable".
+    pub fn project(
+        repo: &Path,
+        inventory: &Inventory,
+        rows: Option<Rows>,
+        depth: usize,
+    ) -> Result<Graph, Error> {
+        if depth < 1 {
+            return Err(Error::InvalidTraceDepth { depth });
+        }
+        let mut graph = Graph {
+            commit: inventory.commit.clone(),
+            revision: false,
+            stored: false,
+            truncated: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            inferred: Vec::new(),
+            not_drawn: EdgeKind::ALL
+                .iter()
+                .filter(|kind| kind.source().is_none())
+                .map(|kind| {
+                    (*kind, "no stored source in this build: the persisted structural graph records definitions and resolved calls only, so this edge is not drawn rather than guessed")
+                })
+                .collect(),
+            unknowns: Vec::new(),
+            standing: standing_unknowns(),
+            components: Vec::new(),
+            traces: Vec::new(),
+            starts_truncated: 0,
+            depth,
+            max_nodes: MAX_TRACE_NODES,
+            max_traces: MAX_TRACES,
+            unit_nodes: BTreeMap::new(),
+        };
+        let Some(rows) = rows else {
+            graph.unknowns.push(GraphUnknown {
+                kind: GRAPH_NOT_STORED,
+                node: None,
+                path: None,
+                line: None,
+                name: None,
+                note: format!(
+                    "no structural graph is stored for {}: the surface command reads the \
+                     persisted graph and never builds one, so no edge is drawn and nothing \
+                     here says a call does not exist",
+                    inventory.commit
+                ),
+            });
+            return Ok(graph);
+        };
+        graph.revision = true;
+        graph.commit = rows.commit.clone();
+        // A revision row is not a graph: it is the identity a pinned commit gets, and nothing in
+        // this build stores definitions or calls behind it unless a graph was extracted. An empty
+        // edge set here is not a statement about the code, so it is said in those words.
+        if rows.definitions.is_empty() && rows.calls.is_empty() && rows.unresolved.is_empty() {
+            graph.unknowns.push(GraphUnknown {
+                kind: GRAPH_EMPTY,
+                node: None,
+                path: None,
+                line: None,
+                name: None,
+                note: "the store holds a revision row for this commit and no definitions, \
+                       resolved calls or unresolved call sites: either no graph was extracted \
+                       for it or the commit holds no source this build extracts, and the two \
+                       cannot be told apart here, so no edge is drawn and this empty edge set \
+                       says nothing about the code"
+                    .to_owned(),
+            });
+            return Ok(graph);
+        }
+        graph.stored = true;
+        graph.truncated = rows.truncated.clone();
+        if !rows.truncated.is_empty() {
+            graph.unknowns.push(GraphUnknown {
+                kind: GRAPH_TRUNCATED,
+                node: None,
+                path: None,
+                line: None,
+                name: None,
+                note: format!(
+                    "the stored graph of {} holds more rows than this read takes for {}: the \
+                     edge set is partial, and an edge that is absent here is not evidence that \
+                     the call does not exist",
+                    rows.commit,
+                    rows.truncated.join(", ")
+                ),
+            });
+        }
+        let scope = inventory.scope.as_deref();
+        let in_scope = |path: &str| match scope {
+            None => true,
+            Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
+        };
+        // The committed text of the files that hold definitions: its spans are byte offsets, so
+        // the text is what turns a span into the last line it covers. A file the reader cannot
+        // read leaves containment unestablished, which is an unknown and never an absent
+        // definition.
+        let paths: Vec<String> = rows
+            .definitions
+            .iter()
+            .map(|definition| definition.path.clone())
+            .filter(|path| in_scope(path))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let texts = match read_committed_files(repo, &rows.commit, &paths) {
+            Ok(committed) => committed.files().clone(),
+            Err(Error::RevisionNotCommit { .. }) => BTreeMap::new(),
+            Err(error) => return Err(error),
+        };
+        let mut ambiguous: BTreeSet<String> = BTreeSet::new();
+        let mut identities: BTreeMap<String, usize> = BTreeMap::new();
+        for definition in rows.definitions.iter().filter(|d| in_scope(&d.path)) {
+            *identities
+                .entry(format!("{}#{}", definition.path, definition.name))
+                .or_default() += 1;
+        }
+        for (identity, count) in &identities {
+            if *count > 1 {
+                ambiguous.insert(identity.clone());
+            }
+        }
+        for definition in rows.definitions.iter().filter(|d| in_scope(&d.path)) {
+            let id = format!("{}#{}", definition.path, definition.name);
+            if ambiguous.contains(&id) {
+                continue;
+            }
+            // A file whose text was not read leaves the definition at its own line, which
+            // under-claims containment rather than guessing it.
+            let last_line = match texts.get(&definition.path) {
+                Some(text) => line_of(text, definition.span_end),
+                None => definition.line,
+            };
+            graph.nodes.push(Node {
+                id,
+                path: definition.path.clone(),
+                name: definition.name.clone(),
+                kind: definition.kind.clone(),
+                line: definition.line,
+                last_line: last_line.max(definition.line),
+            });
+        }
+        for identity in &ambiguous {
+            let (path, name) = identity
+                .rsplit_once('#')
+                .map(|(path, name)| (path.to_owned(), name.to_owned()))
+                .unwrap_or((identity.clone(), String::new()));
+            graph.unknowns.push(GraphUnknown {
+                kind: AMBIGUOUS_DEFINITION,
+                node: Some(identity.clone()),
+                path: Some(path),
+                line: None,
+                name: Some(name),
+                note: "more than one stored definition carries this identity, so no call edge \
+                       is drawn through it: the graph cannot say which definition a call means"
+                    .to_owned(),
+            });
+        }
+        if paths.iter().any(|path| !texts.contains_key(path.as_str())) {
+            let missing: Vec<String> = paths
+                .iter()
+                .filter(|path| !texts.contains_key(path.as_str()))
+                .cloned()
+                .collect();
+            for path in missing {
+                graph.unknowns.push(GraphUnknown {
+                    kind: UNREADABLE_DEFINITION_FILE,
+                    node: None,
+                    path: Some(path.clone()),
+                    line: None,
+                    name: None,
+                    note: "the commit holds this file and the reader got no text for it: the \
+                           line range of its definitions is not established, so a unit inside \
+                           one of them is not placed on a node"
+                        .to_owned(),
+                });
+            }
+        }
+        graph.nodes.sort_by(|left, right| left.id.cmp(&right.id));
+        if graph.nodes.is_empty()
+            && let Some(prefix) = scope
+        {
+            graph.unknowns.push(GraphUnknown {
+                kind: NO_NODES_IN_SCOPE,
+                node: None,
+                path: Some(prefix.to_owned()),
+                line: None,
+                name: None,
+                note: format!(
+                    "the stored graph of this commit holds definitions and none of them is \
+                     inside `{prefix}`: no edge is drawn inside the scope, and that says \
+                     nothing about the code outside it"
+                ),
+            });
+        }
+        let node_paths: BTreeMap<String, (String, bool)> = graph
+            .nodes
+            .iter()
+            .map(|node| (node.id.clone(), (node.path.clone(), node.is_module())))
+            .collect();
+        // --- the units sit on nodes ---------------------------------------------------
+        let mut unit_nodes: BTreeMap<String, String> = BTreeMap::new();
+        let mut boundary: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for unit in inventory.units() {
+            let Some(line) = unit.line_start else {
+                continue;
+            };
+            let placed = match unit.symbol.as_deref() {
+                Some(symbol) if node_paths.contains_key(symbol) => Some(symbol.to_owned()),
+                _ => enclosing(&graph.nodes, &unit.path, line),
+            };
+            let Some(node) = placed else {
+                graph.unknowns.push(GraphUnknown {
+                    kind: NO_STORED_DEFINITION,
+                    node: None,
+                    path: Some(unit.path.clone()),
+                    line: Some(line),
+                    name: unit.symbol.clone(),
+                    note: format!(
+                        "no stored definition of this commit covers this {} unit's line, so no \
+                         edge starts or ends at it: an empty edge list here is not evidence \
+                         that nothing reaches it",
+                        unit.kind.name()
+                    ),
+                });
+                continue;
+            };
+            unit_nodes.insert(unit.evidence.clone(), node.clone());
+            if unit.lane == Lane::TrustBoundaries {
+                boundary.entry(node).or_default().push(line);
+            }
+        }
+        graph.unit_nodes = unit_nodes.clone();
+        // --- calls, from the stored rows ----------------------------------------------
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut seen_edges: BTreeSet<(String, String)> = BTreeSet::new();
+        for call in &rows.calls {
+            // The store keeps the rows the resolver reported; a tier below the resolved gate is
+            // not a call this map may draw, exactly as the store's own query refuses it.
+            if !crate::is_resolved_tier(&call.confidence) {
+                continue;
+            }
+            let from = format!("{}#{}", call.caller_path, call.caller_name);
+            let to = format!("{}#{}", call.callee_path, call.callee_name);
+            let mut refused = false;
+            let callee_line = graph
+                .nodes
+                .iter()
+                .find(|node| node.id == to)
+                .map(|node| node.line);
+            for (identity, path, line) in [
+                (&from, &call.caller_path, Some(call.caller_line)),
+                (&to, &call.callee_path, callee_line),
+            ] {
+                if !in_scope(path) {
+                    graph.unknowns.push(GraphUnknown {
+                        kind: OUT_OF_SCOPE,
+                        node: Some(identity.clone()),
+                        path: Some(path.clone()),
+                        line,
+                        name: None,
+                        note: format!(
+                            "this call row names a definition outside the scope the inventory \
+                             read (`{path}`): the traversal does not follow it, so the reach is \
+                             bounded by the scope and not by the code"
+                        ),
+                    });
+                    refused = true;
+                } else if ambiguous.contains(identity) {
+                    refused = true;
+                } else if !node_paths.contains_key(identity) {
+                    graph.unknowns.push(GraphUnknown {
+                        kind: MISSING_DEFINITION,
+                        node: Some(identity.clone()),
+                        path: Some(path.clone()),
+                        line,
+                        name: None,
+                        note: "a stored call row names this definition and no stored definition \
+                               row holds it: the edge is not drawn rather than guessed"
+                            .to_owned(),
+                    });
+                    refused = true;
+                }
+            }
+            if refused {
+                continue;
+            }
+            // One edge per (caller, callee) pair, and a definition that calls itself is a pair
+            // like any other: the recursion is the self-loop the component summary reports.
+            if !seen_edges.insert((from.clone(), to.clone())) {
+                continue;
+            }
+            out.entry(from.clone()).or_default().insert(to.clone());
+            incoming.entry(to.clone()).or_default().insert(from.clone());
+            graph.edges.push(Edge {
+                kind: EdgeKind::Calls,
+                from: from.clone(),
+                to: to.clone(),
+                derivation: Derivation::Exact,
+                basis: None,
+                evidence: format!(
+                    "{}:{} calls it ({})",
+                    call.caller_path, call.caller_line, call.confidence
+                ),
+            });
+        }
+        // --- a declared control shape guards the definitions of its own path ---------
+        for unit in inventory.units() {
+            let (Some(line), Lane::AccessControls) = (unit.line_start, unit.lane) else {
+                continue;
+            };
+            let control = format!("control:{}:{line}", unit.path);
+            for node in graph
+                .nodes
+                .iter()
+                .filter(|node| !node.is_module() && node.path == unit.path)
+            {
+                graph.edges.push(Edge {
+                    kind: EdgeKind::GuardedBy,
+                    from: node.id.clone(),
+                    to: control.clone(),
+                    derivation: Derivation::Exact,
+                    basis: None,
+                    evidence: format!(
+                        "{}:{} declares the control shape {} in this path; a declared control \
+                         shape records where it is declared, and the condition it applies under \
+                         is not recorded",
+                        unit.path, line, unit.shape
+                    ),
+                });
+            }
+            graph.unknowns.push(GraphUnknown {
+                kind: CONTROL_CONDITIONS,
+                node: None,
+                path: Some(unit.path.clone()),
+                line: Some(line),
+                name: unit.family.map(str::to_owned),
+                note: "a declared control shape names a control, not the request condition it \
+                       applies under: the stored rows hold no condition, so a `guarded_by` edge \
+                       states the declaration and never that the control runs"
+                    .to_owned(),
+            });
+        }
+        // --- unresolved call sites, as explicit unknowns -------------------------------
+        for site in &rows.unresolved {
+            if !in_scope(&site.path) {
+                continue;
+            }
+            let node = enclosing(&graph.nodes, &site.path, site.line);
+            graph.unknowns.push(GraphUnknown {
+                kind: UNRESOLVED_CALL,
+                node,
+                path: Some(site.path.clone()),
+                line: Some(site.line),
+                name: Some(site.name.clone()),
+                note: "no resolved call edge exists for this call site, so the graph cannot say \
+                       where this call goes: an absent edge here is unknown, not absent code"
+                    .to_owned(),
+            });
+        }
+        // --- cycles, summarised --------------------------------------------------------
+        graph.components = components(&out, &incoming);
+        // --- bounded traversal in both directions -------------------------------------
+        let entry_nodes: Vec<String> = inventory
+            .units()
+            .filter(|unit| unit.lane == Lane::EntryPoints)
+            .filter_map(|unit| unit_nodes.get(&unit.evidence).cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let sink_nodes: Vec<String> = inventory
+            .units()
+            .filter(|unit| unit.lane == Lane::Sinks)
+            .filter_map(|unit| unit_nodes.get(&unit.evidence).cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let sink_set: BTreeSet<String> = sink_nodes.iter().cloned().collect();
+        let mut starts: Vec<(Direction, String)> = entry_nodes
+            .iter()
+            .map(|node| (Direction::Forward, node.clone()))
+            .chain(
+                sink_nodes
+                    .iter()
+                    .map(|node| (Direction::Reverse, node.clone())),
+            )
+            .collect();
+        if starts.len() > MAX_TRACES {
+            graph.starts_truncated = starts.len() - MAX_TRACES;
+            starts.truncate(MAX_TRACES);
+        }
+        for (direction, start) in &starts {
+            let trace = walk(
+                &out,
+                &incoming,
+                *direction,
+                start,
+                depth,
+                graph.component_of(start).map(|found| found.summary.clone()),
+            );
+            // Both directions state their truncation: a reverse trace cut by the bound hides a
+            // reachable entry point exactly as a forward trace hides a sink.
+            if trace.partial {
+                graph.unknowns.push(GraphUnknown {
+                    kind: TRACE_BOUND,
+                    node: Some(start.clone()),
+                    path: None,
+                    line: None,
+                    name: None,
+                    note: format!(
+                        "the {} traversal from {start} stopped at {}: pairs beyond it are not \
+                         established, which is not the same statement as 'no path exists'",
+                        direction.name(),
+                        trace.stopped_at.as_deref().unwrap_or("the bound")
+                    ),
+                });
+            }
+            graph.traces.push(trace);
+        }
+        // --- the inferred edges the traversals support --------------------------------
+        for trace in graph
+            .traces
+            .iter()
+            .filter(|trace| trace.direction == Direction::Forward && !trace.partial)
+        {
+            for step in trace
+                .steps
+                .iter()
+                .filter(|step| sink_set.contains(&step.node))
+            {
+                let path = shortest_path(trace, &step.node);
+                let crossing = path
+                    .iter()
+                    .find_map(|node| boundary.get(node).map(|lines| (node, lines)));
+                graph.inferred.push(Edge {
+                    kind: EdgeKind::MayFlowTo,
+                    from: trace.start.clone(),
+                    to: step.node.clone(),
+                    derivation: Derivation::Inferred,
+                    basis: Some(match step.distance {
+                        0 => "the sink sits inside the entry's own definition, with no call edge \
+                              between them; that is a place, not data flow, and no value \
+                              analysis was performed"
+                            .to_owned(),
+                        distance => format!(
+                            "the sink is call-reachable from the entry in {distance} resolved \
+                             call edge(s) within the depth bound of {depth}; call reachability is \
+                             not data flow and no value analysis was performed"
+                        ),
+                    }),
+                    evidence: format!("calls path {}", path.join(" -> ")),
+                });
+                if let Some((node, lines)) = crossing {
+                    let line = lines.first().copied().unwrap_or_default();
+                    let path_of = graph
+                        .nodes
+                        .iter()
+                        .find(|candidate| &candidate.id == node)
+                        .map(|candidate| candidate.path.clone())
+                        .unwrap_or_default();
+                    graph.inferred.push(Edge {
+                        kind: EdgeKind::CrossesBoundary,
+                        from: trace.start.clone(),
+                        to: step.node.clone(),
+                        derivation: Derivation::Inferred,
+                        basis: Some(format!(
+                            "the shortest call path from the entry to the sink passes a declared \
+                             trust-boundary shape at {path_of}:{line}; a declared shape records a \
+                             boundary line, not that data crossed it: this is not data flow and \
+                             not a data crossing"
+                        )),
+                        evidence: format!("calls path {}", path.join(" -> ")),
+                    });
+                }
+            }
+        }
+        // --- stable order, so two runs of the same store print the same report ---------
+        graph.edges.sort_by(|left, right| {
+            left.kind
+                .cmp(&right.kind)
+                .then(left.from.cmp(&right.from))
+                .then(left.to.cmp(&right.to))
+        });
+        graph.inferred.sort_by(|left, right| {
+            left.kind
+                .cmp(&right.kind)
+                .then(left.from.cmp(&right.from))
+                .then(left.to.cmp(&right.to))
+        });
+        graph.unknowns.sort();
+        graph.unknowns.dedup();
+        Ok(graph)
+    }
+
+    /// The kinds no stored row records, stated for every report.
+    ///
+    /// FR-24 names these as explicit unknowns. The persisted graph records a call site that did
+    /// not resolve, but not *why* it did not, and no marker for generated code, a dynamic
+    /// dispatch or an external contract. Saying so is the honest answer: the kinds are named
+    /// for every report, and no edge or unknown asserts that one of them is present or absent.
+    fn standing_unknowns() -> Vec<GraphUnknown> {
+        [
+            "reflection",
+            "generated_code",
+            "dynamic_dispatch",
+            "external_contract",
+        ]
+        .into_iter()
+        .map(|kind| GraphUnknown {
+            kind,
+            node: None,
+            path: None,
+            line: None,
+            name: None,
+            note: "not recorded by the persisted graph: it keeps the definitions and the calls \
+                   that resolved and the call sites that did not, but no reason for a failure \
+                   and no marker for this kind, so no edge here is not evidence that none exists"
+                .to_owned(),
+        })
+        .collect()
+    }
+
+    /// The line a byte offset falls on, 1-based.
+    fn line_of(text: &str, offset: usize) -> usize {
+        let bytes = text.as_bytes();
+        let end = offset.min(bytes.len());
+        1 + bytes[..end].iter().filter(|byte| **byte == b'\n').count()
+    }
+
+    /// The innermost definition of one path that covers one line.
+    ///
+    /// Containment is the stored byte span of the definition, read against the committed text.
+    /// A module symbol covers its whole file, so the innermost (latest starting, then smallest)
+    /// definition wins and a unit inside a body sits on that body's definition.
+    fn enclosing(nodes: &[Node], path: &str, line: usize) -> Option<String> {
+        nodes
+            .iter()
+            .filter(|node| node.path == path && node.line <= line && line <= node.last_line)
+            .max_by(|left, right| {
+                left.line
+                    .cmp(&right.line)
+                    .then(right.last_line.cmp(&left.last_line))
+                    .then(right.id.cmp(&left.id))
+            })
+            .map(|node| node.id.clone())
+    }
+
+    /// One bounded breadth-first walk over the call edges, in one direction.
+    ///
+    /// Each node is visited once at its shortest distance, so a cycle terminates: the edges
+    /// that point back into the visited set are the cycle, and the component summary says so
+    /// instead of the walk enumerating the paths round it.
+    fn walk(
+        out: &BTreeMap<String, BTreeSet<String>>,
+        incoming: &BTreeMap<String, BTreeSet<String>>,
+        direction: Direction,
+        start: &str,
+        depth: usize,
+        component: Option<String>,
+    ) -> Trace {
+        let edges = match direction {
+            Direction::Forward => out,
+            Direction::Reverse => incoming,
+        };
+        let mut steps = vec![Step {
+            node: start.to_owned(),
+            distance: 0,
+            parent: None,
+        }];
+        let mut visited: BTreeSet<String> = BTreeSet::from([start.to_owned()]);
+        let mut pending: VecDeque<(String, usize)> = VecDeque::from([(start.to_owned(), 0)]);
+        let mut partial = false;
+        let mut stopped_at: Option<String> = None;
+        let mut dropped = 0;
+        'walk: while let Some((node, distance)) = pending.pop_front() {
+            let children = edges.get(&node);
+            if distance >= depth {
+                // The node is reported and its edges are not expanded. Only an edge to a node
+                // the walk has **not** reached is cut: a node reached once is reached at its
+                // shortest distance, so an edge back into the visited set is the cycle the walk
+                // already found, and counting it as truncation would report a complete reach as
+                // partial.
+                let unseen = children
+                    .map(|children| {
+                        children
+                            .iter()
+                            .filter(|child| !visited.contains(*child))
+                            .count()
+                    })
+                    .unwrap_or_default();
+                if unseen > 0 {
+                    partial = true;
+                    stopped_at.get_or_insert_with(|| format!("depth {depth}"));
+                    dropped += unseen;
+                }
+                continue;
+            }
+            let Some(children) = children else {
+                continue;
+            };
+            for (index, child) in children.iter().enumerate() {
+                if visited.contains(child) {
+                    continue;
+                }
+                // The cap is checked per node reported, not per node expanded: the loop below
+                // can add a whole fan-out at once, so a check outside it would let the trace
+                // pass the bound it declares.
+                if steps.len() >= MAX_TRACE_NODES {
+                    partial = true;
+                    stopped_at.get_or_insert_with(|| format!("node bound {MAX_TRACE_NODES}"));
+                    dropped += children
+                        .iter()
+                        .skip(index)
+                        .filter(|child| !visited.contains(*child))
+                        .count();
+                    dropped += pending
+                        .iter()
+                        .map(|(waiting, _)| {
+                            edges
+                                .get(waiting)
+                                .map(|children| {
+                                    children
+                                        .iter()
+                                        .filter(|child| !visited.contains(*child))
+                                        .count()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .sum::<usize>();
+                    break 'walk;
+                }
+                visited.insert(child.clone());
+                steps.push(Step {
+                    node: child.clone(),
+                    distance: distance + 1,
+                    parent: Some(node.clone()),
+                });
+                pending.push_back((child.clone(), distance + 1));
+            }
+        }
+        Trace {
+            start: start.to_owned(),
+            direction,
+            steps,
+            partial,
+            stopped_at,
+            dropped,
+            component,
+        }
+    }
+
+    /// The shortest path from a trace's start to one reached node, as node identities.
+    fn shortest_path(trace: &Trace, node: &str) -> Vec<String> {
+        let mut path = vec![node.to_owned()];
+        let mut current = node;
+        while let Some(step) = trace.steps.iter().find(|step| step.node == current) {
+            match &step.parent {
+                Some(parent) => {
+                    path.push(parent.clone());
+                    current = parent;
+                }
+                None => break,
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    /// The call graph's cycles, as summarised strongly connected components.
+    ///
+    /// Kosaraju's two passes, iteratively: a recursive walk would be bounded by the stack, and
+    /// a definition graph can be larger than it. A component of one node is a cycle only when
+    /// the node calls itself, and it is summarised like any other, so a recursion is detected
+    /// rather than reported as one more edge.
+    fn components(
+        out: &BTreeMap<String, BTreeSet<String>>,
+        incoming: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Vec<Component> {
+        let mut nodes: BTreeSet<&String> = BTreeSet::new();
+        nodes.extend(out.keys());
+        for children in out.values() {
+            nodes.extend(children.iter());
+        }
+        let mut order: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for node in &nodes {
+            if seen.contains(*node) {
+                continue;
+            }
+            let mut stack: Vec<(String, bool)> = vec![((*node).clone(), false)];
+            while let Some((current, finished)) = stack.pop() {
+                if finished {
+                    order.push(current);
+                    continue;
+                }
+                if !seen.insert(current.clone()) {
+                    continue;
+                }
+                stack.push((current.clone(), true));
+                for child in out.get(&current).into_iter().flatten() {
+                    if !seen.contains(child) {
+                        stack.push((child.clone(), false));
+                    }
+                }
+            }
+        }
+        let mut assigned: BTreeSet<String> = BTreeSet::new();
+        let mut found: Vec<Component> = Vec::new();
+        for node in order.iter().rev() {
+            if assigned.contains(node) {
+                continue;
+            }
+            let mut members: Vec<String> = Vec::new();
+            let mut stack = vec![node.clone()];
+            while let Some(current) = stack.pop() {
+                if !assigned.insert(current.clone()) {
+                    continue;
+                }
+                members.push(current.clone());
+                for parent in incoming.get(&current).into_iter().flatten() {
+                    if !assigned.contains(parent) {
+                        stack.push(parent.clone());
+                    }
+                }
+            }
+            members.sort();
+            let self_call = members.len() == 1
+                && out
+                    .get(&members[0])
+                    .is_some_and(|children| children.contains(&members[0]));
+            if members.len() < 2 && !self_call {
+                continue;
+            }
+            found.push(Component {
+                size: members.len(),
+                summary: format!(
+                    "a {}-definition call cycle, summarised by its size and members rather than \
+                     enumerated",
+                    members.len()
+                ),
+                nodes: members,
+            });
+        }
+        found.sort_by(|left, right| left.nodes.cmp(&right.nodes));
+        found
     }
 }

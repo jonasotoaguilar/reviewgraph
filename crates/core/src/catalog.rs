@@ -718,6 +718,22 @@ fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The 64-bit FNV-1a digest of `parts`, as hex text, each part separated.
+///
+/// A separator keeps `ab` + `c` from hashing like `a` + `bc`, so two different
+/// lists of fields never share a digest by concatenation. The surface inventory's
+/// evidence fingerprint is this digest over the committed facts a unit rests on; it
+/// is deliberately not a cryptographic digest, because the value only has to say
+/// whether two identifications describe the same evidence.
+pub(crate) fn digest(parts: &[&str]) -> String {
+    let mut hash = DIGEST_OFFSET;
+    for part in parts {
+        hash = fnv1a(hash, part.as_bytes());
+        hash = fnv1a(hash, &[0xff]);
+    }
+    format!("{hash:016x}")
+}
+
 impl CheckRecord {
     /// This check's version: the digest of the definition that decides its behaviour.
     ///
@@ -787,6 +803,11 @@ impl CheckRecord {
     ///
     /// Text keeps a leading zero of the digest visible, so two versions are never
     /// equal by accident of formatting.
+    /// The lens this check belongs to, from FR-05's table.
+    pub fn lens(&self) -> &'static str {
+        self.lens
+    }
+
     pub fn version(&self) -> String {
         format!("{:016x}", self.digest())
     }
@@ -975,6 +996,17 @@ pub fn get(check: &str) -> Option<&'static CheckRecord> {
 /// Whether `check` is one of the built-in checks.
 pub fn known(check: &str) -> bool {
     get(check).is_some()
+}
+
+/// Whether `evidence` is one of the evidence names the catalog declares for any check.
+///
+/// A mapper may cite a declared name instead of a recorded evidence id, so the name has to be
+/// one the catalog really declares: a misspelt or invented name resolves from nowhere and is
+/// refused like any other unresolvable id rather than stored as opaque text.
+pub fn declares_evidence(evidence: &str) -> bool {
+    CHECKS
+        .iter()
+        .any(|record| required_evidence(record).contains(&evidence))
 }
 
 /// The labels a submission has to name for one record, in declaration order.

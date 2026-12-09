@@ -58,7 +58,7 @@ fn roles_of(tool: &str) -> Vec<&'static str> {
 }
 
 #[test]
-fn the_contracts_are_the_five_worker_tools() {
+fn the_contracts_are_the_six_worker_tools() {
     assert_eq!(
         TOOL_CONTRACTS
             .iter()
@@ -69,7 +69,8 @@ fn the_contracts_are_the_five_worker_tools() {
             "rg_submit",
             "rg_analysis",
             "rg_related",
-            "rg_verify_submit"
+            "rg_verify_submit",
+            "rg_map_submit"
         ]
     );
     for tool in TOOL_CONTRACTS {
@@ -796,7 +797,7 @@ fn rg_verify_submit_matches_fr_23() {
 #[test]
 fn an_uncontracted_tool_is_refused() {
     let error = authorized_contract("rg-verify", "rg_evidence")
-        .expect_err("this build contracts five tools");
+        .expect_err("this build contracts six tools");
     let Error::UnknownWorkerTool { tool, known } = &error else {
         panic!("unexpected refusal {error:?}");
     };
@@ -808,7 +809,8 @@ fn an_uncontracted_tool_is_refused() {
             "rg_submit",
             "rg_analysis",
             "rg_related",
-            "rg_verify_submit"
+            "rg_verify_submit",
+            "rg_map_submit"
         ]
     );
     assert!(error.to_string().contains("rg_evidence"));

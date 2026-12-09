@@ -1629,6 +1629,19 @@ fn a_store_from_an_earlier_build_of_sixteen_is_refused_with_the_remedy_not_a_sql
              DROP TABLE analysis_modules_seventeen;
              ALTER TABLE coverage_units DROP COLUMN module_version;
              ALTER TABLE coverage_units DROP COLUMN module_invalidated_reason;
+             DROP TABLE annotation_gaps;
+             DROP TABLE annotation_evidence;
+             DROP TABLE annotation_checks;
+             DROP TABLE annotation_edges;
+             DROP TABLE annotation_nodes;
+             DROP INDEX scans_identity;
+             DROP INDEX scan_units_identity;
+             DROP TABLE scan_promotions;
+             DROP TABLE scan_evidence;
+             DROP TABLE scan_units;
+             DROP TABLE scan_tasks;
+             DROP TABLE scans;
+             DROP TABLE annotations;
              PRAGMA user_version = 16;",
         )
         .expect("rewind the store to the shape an earlier build wrote");

@@ -43,6 +43,58 @@ pub enum Error {
         /// Repository-relative path of the offending file.
         path: String,
     },
+    /// The surface inventory's scope is not a plain repository-relative path.
+    ///
+    /// A scope narrows a read; it never widens one. An empty scope and an absolute scope both
+    /// select everything or something outside the repository, and reading them as "no scope"
+    /// would report a whole-tree read the caller never asked for (FR-24's provenance rule).
+    InvalidSurfaceScope {
+        /// The scope exactly as the caller supplied it.
+        scope: String,
+        /// Why it is refused, in one sentence a caller can act on.
+        reason: &'static str,
+    },
+    /// A lens the registry does not declare was asked for.
+    ///
+    /// A scan reads under one lens, and a name no lens carries would select nothing while looking
+    /// like a complete plan of nothing.
+    UnknownScanLens {
+        /// The lens exactly as supplied.
+        lens: String,
+        /// Every lens this build declares.
+        known: Vec<&'static str>,
+    },
+    /// A scan concurrency outside the range a run allows.
+    InvalidScanConcurrency {
+        /// The concurrency exactly as supplied.
+        concurrency: usize,
+    },
+    /// A lens manifest could not be built, so no version could be pinned for it.
+    ScanLensManifest {
+        /// The lens the manifest was for.
+        lens: String,
+        /// What the registry said.
+        reason: String,
+    },
+    /// The traversal depth the caller asked for is not a bound.
+    ///
+    /// A depth of zero is not a bound a traversal can honour: it is the absence of a
+    /// traversal, and reporting an empty result for it would read as "nothing is reachable".
+    InvalidTraceDepth {
+        /// The depth exactly as the caller supplied it.
+        depth: usize,
+    },
+    /// The surface inventory's scope selects no committed file.
+    ///
+    /// A selection that matches nothing is refused instead of reported: an ordinary scope that
+    /// happened to be misspelled would otherwise be indistinguishable from a tree that holds
+    /// nothing, and both would read as a complete inventory of an empty scope.
+    EmptySurfaceScope {
+        /// The scope exactly as the caller supplied it.
+        scope: String,
+        /// The commit the reference resolved to.
+        commit: String,
+    },
     /// Extraction or resolution of the committed sources failed.
     Code(code2graph::CodegraphError),
     /// The selected file has no symbol of that name.
@@ -132,6 +184,36 @@ impl fmt::Display for Error {
             Self::RevisionNotCommit { rev } => {
                 write!(formatter, "revision `{rev}` does not resolve to a commit")
             }
+            Self::InvalidSurfaceScope { scope, reason } => {
+                write!(
+                    formatter,
+                    "the scope `{scope}` is not a usable scope: {reason}"
+                )
+            }
+            Self::UnknownScanLens { lens, known } => write!(
+                formatter,
+                "`{lens}` is not a registered lens; a scan reads under one of: {}",
+                known.join(", ")
+            ),
+            Self::InvalidScanConcurrency { concurrency } => write!(
+                formatter,
+                "a concurrency of {concurrency} is outside the range a scan allows (1 to 8)"
+            ),
+            Self::ScanLensManifest { lens, reason } => write!(
+                formatter,
+                "the `{lens}` lens manifest could not be built, so the scan's lens cannot be \
+                 pinned: {reason}"
+            ),
+            Self::InvalidTraceDepth { depth } => write!(
+                formatter,
+                "a traversal depth of {depth} is not a usable bound: a depth of zero would \
+                 report an empty result as nothing being reachable"
+            ),
+            Self::EmptySurfaceScope { scope, commit } => write!(
+                formatter,
+                "the scope `{scope}` selects no committed file at {commit}: a selection that \
+                 matches nothing is refused rather than reported as an inventory"
+            ),
             Self::InvalidDiffOutput { detail } => {
                 write!(formatter, "invalid Git diff output: {detail}")
             }
