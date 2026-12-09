@@ -626,3 +626,89 @@ fn queue_operations_never_start_a_review_or_write_a_graph_revision() {
         "the queue holds exactly the submitted jobs"
     );
 }
+
+/// Rule: the writer refuses a commit that is not in the candidate branch's history.
+///
+/// The command refuses before the store is opened, so this is the second layer: a library caller
+/// that never passes through `job submit` still cannot store a promise to review another branch's
+/// work, and the refusal names the commit, the branch and the candidate.
+#[test]
+fn the_writer_refuses_a_commit_of_another_branch() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    git(repo, &["checkout", "-q", "-b", "side"]);
+    write(repo, "side.ts", "export const side = 1;\n");
+    let foreign = commit(repo, "a commit on another branch");
+    git(repo, &["checkout", "-q", "main"]);
+    let path = database_path(repo).expect("resolve the store path");
+    let before = count(&path, "jobs");
+
+    let mut database = Database::open(repo).expect("open store");
+    let error = database
+        .submit_job(&fixture.candidate.id, &foreign, "review")
+        .expect_err("a foreign commit is refused");
+    let message = error.to_string();
+    assert!(message.contains(&foreign), "{message}");
+    assert!(message.contains("refs/heads/main"), "{message}");
+    assert!(message.contains(&fixture.candidate.id), "{message}");
+    assert_eq!(count(&path, "jobs"), before, "no job row was written");
+}
+
+/// Rule: a commit behind the head is the candidate's work too, and the writer accepts it.
+///
+/// The candidate's branch decides reachability, not equality with the head: a commit made after
+/// the candidate was opened is in its history, and the PRD records such a commit as drift rather
+/// than refusing it.
+#[test]
+fn the_writer_admits_a_commit_behind_the_branch_tip() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let base = fixture.commit.clone();
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    let head = commit(repo, "the branch moves on");
+    assert_ne!(base, head);
+
+    let mut database = Database::open(repo).expect("open store");
+    let behind = database
+        .submit_job(&fixture.candidate.id, &base, "review.base")
+        .expect("the base is in the branch history");
+    let at_head = database
+        .submit_job(&fixture.candidate.id, &head, "review.head")
+        .expect("the head is in the branch history");
+    assert!(!behind.duplicate);
+    assert!(!at_head.duplicate);
+    assert_eq!(behind.job.commit, base);
+    assert_eq!(at_head.job.commit, head);
+}
+
+/// Rule: when neither the branch ref nor the recorded head resolves, nothing is admitted.
+///
+/// The refusal says what could not be established instead of reading as "not on the branch": the
+/// store cannot tell a foreign commit from a candidate whose branch is gone, so it refuses both and
+/// names the two references it tried.
+#[test]
+fn the_writer_refuses_when_the_branch_and_head_are_unresolvable() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let path = database_path(repo).expect("resolve the store path");
+    {
+        let connection = rusqlite::Connection::open(&path).expect("open the store directly");
+        connection
+            .execute(
+                "UPDATE candidates SET branch_ref = 'refs/heads/gone', head_commit = ?1 WHERE id = ?2",
+                rusqlite::params!["0000000000000000000000000000000000000000", fixture.candidate.id],
+            )
+            .expect("retarget the candidate at references that resolve to nothing");
+    }
+    let before = count(&path, "jobs");
+
+    let mut database = Database::open(repo).expect("open store");
+    let error = database
+        .submit_job(&fixture.candidate.id, &fixture.commit, "review")
+        .expect_err("an unestablished membership admits nothing");
+    let message = error.to_string();
+    assert!(message.contains("refs/heads/gone"), "{message}");
+    assert!(message.contains(&fixture.commit), "{message}");
+    assert!(message.contains(&fixture.candidate.id), "{message}");
+    assert_eq!(count(&path, "jobs"), before, "no job row was written");
+}

@@ -3934,9 +3934,23 @@ fn a_foreign_finding_is_judged_by_fingerprint_before_ownership() {
     // The other candidate moves its own finding on after this claim's read, so the
     // delayed proposal holds a value the finding has passed: stale, not foreign.
     let mut side_database = fixture.database();
-    side_database
-        .submit_job(&side.id, &fixture.head, "review.correctness")
-        .expect("submit the other candidate's job");
+    // The row this rule is about: a job recorded against another branch's commit is what a store
+    // written before branch membership was checked still holds, and this build refuses to write
+    // one. It is moved here rather than submitted, so the reconciliation rule below is exercised
+    // against a legacy row and not against a submission this build accepts.
+    let submitted = side_database
+        .submit_job(&side.id, &side.base_revision, "review.correctness")
+        .expect("store the other candidate's job at its own branch");
+    {
+        let connection =
+            rusqlite::Connection::open(side_database.path()).expect("open the store directly");
+        connection
+            .execute(
+                "UPDATE jobs SET commit_sha = ?1 WHERE id = ?2",
+                rusqlite::params![fixture.head, submitted.job.id],
+            )
+            .expect("point the other candidate's job at this branch's commit");
+    }
     let (side_job, side_token) = claim_of(&mut side_database);
     let side_read = read_history(&mut side_database, fixture.repo(), &side_job, &side_token);
     let side_shown = {

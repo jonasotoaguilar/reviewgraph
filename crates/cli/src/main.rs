@@ -31,9 +31,10 @@ use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
     Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
-    Job, NewScan, NewScanUnit, OpenCandidate, PromotionReport, RecordedAnnotation, RecordedEvent,
-    ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, Scan, ScanTask, ScanView,
-    Staleness, SurfaceProjection, SurfaceRow, Transition, VerificationError, VerificationStatus,
+    Job, JobAdmission, NewScan, NewScanUnit, OpenCandidate, PromotionReport, RecordedAnnotation,
+    RecordedEvent, ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, Scan, ScanTask,
+    ScanView, Staleness, SurfaceProjection, SurfaceRow, Transition, VerificationError,
+    VerificationStatus,
 };
 use serde::Serialize;
 
@@ -495,7 +496,7 @@ struct JobSubmitArgs {
     #[arg(long, value_name = "ID")]
     candidate: String,
 
-    /// Commit the job reviews.
+    /// Commit the job reviews: it must be in the candidate's branch.
     #[arg(long, value_name = "SHA")]
     commit: String,
 
@@ -2696,10 +2697,21 @@ fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
     // later cannot drift to whatever the ref points at then.
     let commit = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit)
         .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // Which candidate this is, and whether the commit is that candidate's work, is asked through a
+    // read-only store connection first: `Database::open` rewrites a store left in another journal
+    // mode, and a refusal must not change the store it refuses against. An answer the read cannot
+    // establish falls through to the writer, which asks the same question and reports the failure
+    // properly rather than being refused here for a reason this read could not check.
+    match reviewgraph_storage::job_admission(&args.target.repo, &args.candidate, &commit)
+        .map_err(Failure::runtime)?
+    {
+        JobAdmission::Refused(error) => return Err(job_storage_failure(error)),
+        JobAdmission::Ready | JobAdmission::Unknown => {}
+    }
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let submitted = database
         .submit_job(&args.candidate, &commit, kind)
-        .map_err(Failure::runtime)?;
+        .map_err(job_storage_failure)?;
     Ok(JobSubmitReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
@@ -8252,6 +8264,23 @@ fn scan_storage_failure(error: reviewgraph_storage::Error) -> Failure {
         | reviewgraph_storage::Error::ScanReasonRequired { .. }
         | reviewgraph_storage::Error::ScanUnitNotPlanned { .. }
         | reviewgraph_storage::Error::CandidateNotFound { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
+}
+
+/// A refusal from the job queue, in the exit code its cause deserves.
+///
+/// A caller who names a candidate this repository does not hold, or a commit that is not in that
+/// candidate's branch, named an input this command cannot use: nothing can be retried at runtime to
+/// fix either, and nothing was written. Both are invalid usage — the same code `job submit` already
+/// answers an unresolvable revision with — while a store or Git failure stays a runtime failure.
+fn job_storage_failure(error: reviewgraph_storage::Error) -> Failure {
+    match &error {
+        reviewgraph_storage::Error::CandidateNotFound { .. }
+        | reviewgraph_storage::Error::JobCommitNotOnBranch { .. }
+        | reviewgraph_storage::Error::JobBranchUnestablished { .. } => {
             Failure::invalid_usage(error.to_string())
         }
         _ => Failure::runtime(error),

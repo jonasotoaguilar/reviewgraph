@@ -102,14 +102,14 @@ use reviewgraph_core::native::{
 };
 use reviewgraph_core::paths::{PathKind, is_source_code, path_kinds};
 use reviewgraph_core::reconcile::{
-    ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
+    ANALYSIS_MISSING_REASON, BranchMembership, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
     CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
     EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_NOT_VERIFIABLE_REASON,
     EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON,
     FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON, MISSING_EVIDENCE_REASON,
     MISSING_REASON_REASON, NO_BASELINE_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON, Operation,
     OperationKind, RELATED_TOOL, RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL,
-    SYMBOL_NOT_FOUND_REASON, commit_path_shape, commit_reference, duplicate_of,
+    SYMBOL_NOT_FOUND_REASON, branch_membership, commit_path_shape, commit_reference, duplicate_of,
     finding_fingerprint, missing_symbols, plain_path, scope_file, source_hash, symbol_id,
     symbol_sources,
 };
@@ -4320,6 +4320,11 @@ impl Database {
     /// calling this, so the identity is an immutable commit and `HEAD` and its
     /// full id are one job. The candidate's generation at submission time is the
     /// generation the job is created for.
+    ///
+    /// A job promises a review of this candidate's work, so the commit has to be in the branch
+    /// the candidate recorded: reachability from `branch_ref`, decided by
+    /// [`reviewgraph_core::reconcile::branch_membership`] and refused here as well as in
+    /// [`job_admission`], because a library caller does not pass through the command.
     pub fn submit_job(
         &mut self,
         candidate_id: &str,
@@ -4327,16 +4332,20 @@ impl Database {
         kind: &str,
     ) -> Result<SubmittedJob, Error> {
         let repository_id = self.repository.id;
+        let repo = self.repository.common_dir().to_path_buf();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let generation = candidate_generation(&transaction, repository_id, candidate_id)?;
+        let scope = candidate_scope(&transaction, repository_id, candidate_id)?;
+        if let Some(error) = membership_refusal(&repo, candidate_id, commit, &scope)? {
+            return Err(error);
+        }
         let submitted = insert_job(
             &transaction,
             repository_id,
             candidate_id,
             commit,
-            generation,
+            scope.generation,
             kind,
         )?;
         transaction.commit()?;
@@ -10287,6 +10296,70 @@ fn candidate_generation(
         })
 }
 
+/// What a candidate recorded about the branch whose work a job reviews.
+///
+/// The generation is what a job is created for; the branch ref and head are what its commit has to
+/// belong to. Read together because they are one row of one candidate: a second read could see the
+/// generation from one state and the branch from another.
+struct CandidateScope {
+    generation: i64,
+    branch_ref: String,
+    head_commit: String,
+}
+
+fn candidate_scope(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+) -> Result<CandidateScope, Error> {
+    connection
+        .query_row(
+            "SELECT generation, branch_ref, head_commit
+               FROM candidates WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, candidate_id],
+            |row| {
+                Ok(CandidateScope {
+                    generation: row.get(0)?,
+                    branch_ref: row.get(1)?,
+                    head_commit: row.get(2)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::CandidateNotFound {
+            id: candidate_id.to_owned(),
+        })
+}
+
+/// The refusal a commit earns when it is not in the candidate branch's history.
+///
+/// `Ok(None)` is the accepted case. The rule itself is
+/// [`reviewgraph_core::reconcile::branch_membership`], shared with [`job_admission`], so the
+/// pre-check and the writer cannot answer this question two ways.
+fn membership_refusal(
+    repo: &Path,
+    candidate: &str,
+    commit: &str,
+    scope: &CandidateScope,
+) -> Result<Option<Error>, Error> {
+    let membership = branch_membership(repo, commit, &scope.branch_ref, &scope.head_commit)
+        .map_err(Error::JobHistory)?;
+    Ok(match membership {
+        BranchMembership::In => None,
+        BranchMembership::Out => Some(Error::JobCommitNotOnBranch {
+            candidate: candidate.to_owned(),
+            commit: commit.to_owned(),
+            branch: scope.branch_ref.clone(),
+        }),
+        BranchMembership::Unestablished => Some(Error::JobBranchUnestablished {
+            candidate: candidate.to_owned(),
+            commit: commit.to_owned(),
+            branch: scope.branch_ref.clone(),
+            head: scope.head_commit.clone(),
+        }),
+    })
+}
+
 /// Whether one candidate's review is closed.
 fn candidate_closed(
     connection: &Connection,
@@ -12636,6 +12709,83 @@ pub fn candidate_exists(repo: &Path, candidate: &str) -> Result<Option<bool>, Er
     match read {
         Ok(answer) => Ok(answer),
         Err(_) => Ok(None),
+    }
+}
+
+/// What the store and Git already say about one job submission, asked without changing the store.
+#[derive(Debug)]
+pub enum JobAdmission {
+    /// The read could not answer, so the caller takes its ordinary path.
+    Unknown,
+    /// A definite refusal, carrying the store's own error and therefore its own message.
+    Refused(Error),
+    /// Nothing refuses it: the ordinary path writes the job and may report it as a duplicate.
+    Ready,
+}
+
+/// Ask whether a job for `commit` belongs to `candidate`, through a read-only store connection.
+///
+/// This is the shape `candidate_exists` uses for `surface --candidate` and [`annotation_admission`]
+/// for `rg_map_submit`, applied to the job queue: a command that is going to **refuse** must decide
+/// that before [`Database::open`], which sets `journal_mode = WAL` and rewrites a store left in
+/// another journal mode. A refusal therefore leaves the store byte-identical and creates none.
+///
+/// The question is the writer's question, asked the same way: does the candidate exist, and does
+/// Git reach `commit` from the branch the candidate recorded. The answers are the same three kinds
+/// as there: a definite refusal, [`Unknown`] when the read cannot establish anything — a store from
+/// another build, an unreadable file, a Git read that fails — and [`Ready`] otherwise. A repository
+/// with no store yet is a definite refusal instead: a store that does not exist holds no candidate,
+/// so nothing has to be created to say so.
+pub fn job_admission(repo: &Path, candidate: &str, commit: &str) -> Result<JobAdmission, Error> {
+    let path = database_path(repo)?;
+    if !path.exists() {
+        return Ok(JobAdmission::Refused(Error::CandidateNotFound {
+            id: candidate.to_owned(),
+        }));
+    }
+    let read = (|| -> Result<JobAdmission, Error> {
+        let connection = open_read_only(&path)?;
+        // A store this build does not read at its version is one the ordinary path has to
+        // refuse or migrate, so nothing is established here.
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(JobAdmission::Unknown);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let Some(key) = common_dir.to_str() else {
+            return Ok(JobAdmission::Unknown);
+        };
+        let repository_id: Option<i64> = connection
+            .query_row(
+                "SELECT id FROM repositories WHERE common_dir = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repository_id) = repository_id else {
+            // The file exists but knows no repository row: it holds no candidate of this one.
+            return Ok(JobAdmission::Refused(Error::CandidateNotFound {
+                id: candidate.to_owned(),
+            }));
+        };
+        // The same read the writer makes, so the two agree on what a candidate's scope is.
+        let scope = match candidate_scope(&connection, repository_id, candidate) {
+            Ok(scope) => scope,
+            Err(error @ Error::CandidateNotFound { .. }) => {
+                return Ok(JobAdmission::Refused(error));
+            }
+            Err(error) => return Err(error),
+        };
+        match membership_refusal(repo, candidate, commit, &scope) {
+            Ok(None) => Ok(JobAdmission::Ready),
+            Ok(Some(error)) => Ok(JobAdmission::Refused(error)),
+            // A Git read that fails is not this read's answer: the ordinary path reports it.
+            Err(_) => Ok(JobAdmission::Unknown),
+        }
+    })();
+    match read {
+        Ok(answer) => Ok(answer),
+        Err(_) => Ok(JobAdmission::Unknown),
     }
 }
 

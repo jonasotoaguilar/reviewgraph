@@ -112,6 +112,36 @@ pub enum Error {
         /// The identifier exactly as supplied by the caller.
         id: String,
     },
+    /// Reading the Git history a job's commit has to belong to failed.
+    ///
+    /// The cause is the same [`reviewgraph_core::Error`] the branch read returns — a Git failure,
+    /// or a revision this repository cannot read — so a caller reports a runtime failure instead of
+    /// admitting or refusing the commit on a read that never happened.
+    JobHistory(reviewgraph_core::Error),
+    /// The commit is not in the history of the branch the candidate was opened on.
+    ///
+    /// A job promises a review of one candidate's work, so the commit has to be in that
+    /// candidate's branch — reachable from `branch_ref`, which is what the store recorded. Lineage
+    /// itself is not stored in this schema, so reachability is the question the store can answer.
+    JobCommitNotOnBranch {
+        /// The identifier exactly as supplied by the caller.
+        candidate: String,
+        /// The commit exactly as supplied by the caller.
+        commit: String,
+        /// The full branch ref the candidate recorded.
+        branch: String,
+    },
+    /// Neither the candidate's branch nor its recorded head resolves, so nothing admits the commit.
+    JobBranchUnestablished {
+        /// The identifier exactly as supplied by the caller.
+        candidate: String,
+        /// The commit exactly as supplied by the caller.
+        commit: String,
+        /// The full branch ref the candidate recorded.
+        branch: String,
+        /// The head the candidate was opened at.
+        head: String,
+    },
     /// The job already accepted a result and cannot be failed.
     JobAlreadyFinished {
         /// The identifier exactly as supplied by the caller.
@@ -524,6 +554,28 @@ impl fmt::Display for Error {
             Self::JobNotFound { id } => {
                 write!(formatter, "no job `{id}` in this repository")
             }
+            Self::JobHistory(error) => write!(formatter, "{error}"),
+            Self::JobCommitNotOnBranch {
+                candidate,
+                commit,
+                branch,
+            } => {
+                write!(
+                    formatter,
+                    "commit `{commit}` is not in the history of branch `{branch}`, the branch of candidate `{candidate}`; a job reviews that candidate's own branch, so submit a commit it contains"
+                )
+            }
+            Self::JobBranchUnestablished {
+                candidate,
+                commit,
+                branch,
+                head,
+            } => {
+                write!(
+                    formatter,
+                    "commit `{commit}` cannot be checked against candidate `{candidate}`: neither its branch `{branch}` nor the head `{head}` recorded for it resolves in this repository"
+                )
+            }
             Self::JobAlreadyFinished { id } => {
                 write!(
                     formatter,
@@ -750,6 +802,7 @@ impl StdError for Error {
             Self::AnalysisPayload(error) => Some(error),
             Self::ReconcilePayload(error) => Some(error),
             Self::CommittedTree(error) => Some(error),
+            Self::JobHistory(error) => Some(error),
             _ => None,
         }
     }

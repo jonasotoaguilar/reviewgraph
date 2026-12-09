@@ -832,3 +832,392 @@ fn the_human_claim_token_is_usable_and_never_listed() {
     assert_eq!(finished.status.code(), Some(0), "{}", stderr(&finished));
     assert_eq!(envelope(&finished)["data"]["outcome"], "accepted");
 }
+
+/// A repository with one candidate on `main` and a second branch that main does not contain.
+struct Branches {
+    dir: tempfile::TempDir,
+    candidate: String,
+    base: String,
+    head: String,
+    /// A commit on `side`, reachable from neither `main` nor the candidate's head.
+    foreign: String,
+}
+
+fn branches() -> Branches {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let base = commit(repo, "base");
+    git(repo, &["checkout", "-q", "-b", "side"]);
+    write(repo, "side.ts", "export const side = 1;\n");
+    let foreign = commit(repo, "a commit on another branch");
+    git(repo, &["checkout", "-q", "main"]);
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    let head = commit(repo, "the branch moves on");
+
+    let opened = run(repo, &["candidate", "open", "--base", &base, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let opened = envelope(&opened);
+    let candidate = opened["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    Branches {
+        dir,
+        candidate,
+        base,
+        head,
+        foreign,
+    }
+}
+
+fn jobs_stored(database: &Path) -> i64 {
+    let connection = rusqlite::Connection::open(database).expect("open the store directly");
+    connection
+        .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+        .expect("count the jobs")
+}
+
+fn store_path(repo: &Path) -> PathBuf {
+    reviewgraph_storage::database_path(repo).expect("resolve the store path")
+}
+
+/// Bytes of every file in the store's directory, so a refusal can be shown to write nothing.
+fn store_bytes(repo: &Path) -> Vec<(String, Vec<u8>)> {
+    let directory = store_path(repo);
+    let directory = directory.parent().expect("the store has a directory");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory).expect("read the store directory") {
+        let entry = entry.expect("a directory entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_file() {
+            files.push((name, fs::read(entry.path()).expect("read the store file")));
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Submit and require a refusal: exit two, nothing on stdout, the reason on stderr.
+fn submit_refused(repo: &Path, candidate: &str, commit: &str) -> String {
+    let output = run(
+        repo,
+        &[
+            "job",
+            "submit",
+            "--candidate",
+            candidate,
+            "--commit",
+            commit,
+            "--kind",
+            "review",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "", "a refusal writes nothing to stdout");
+    stderr(&output)
+}
+
+/// Rule: a commit in the candidate branch's history is accepted, exactly as before.
+///
+/// Reachability is the test, and it includes the branch tip and every commit behind it, so a
+/// submission made after the candidate was opened is accepted — the PRD records such a commit as
+/// drift, not as an error.
+#[test]
+fn a_commit_in_the_branch_history_is_accepted() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let database = store_path(repo);
+
+    // Behind the head: the base the candidate was opened at.
+    let behind = submit(repo, &fixture.candidate, &fixture.base, "review.base");
+    assert_eq!(behind["data"]["job"]["commit"], fixture.base.as_str());
+    assert_eq!(behind["data"]["duplicate"], false);
+    // The head itself.
+    let at_head = submit(repo, &fixture.candidate, &fixture.head, "review.head");
+    assert_eq!(at_head["data"]["job"]["commit"], fixture.head.as_str());
+    assert_eq!(at_head["data"]["duplicate"], false);
+    assert_eq!(jobs_stored(&database), 2);
+}
+
+/// Rule: the same commit submitted twice is one job, and the second answer says so.
+#[test]
+fn a_repeated_submission_is_a_duplicate_and_writes_nothing() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let database = store_path(repo);
+    let first = submit(repo, &fixture.candidate, &fixture.head, "review");
+    assert_eq!(first["data"]["duplicate"], false);
+    let before = jobs_stored(&database);
+    let again = submit(repo, &fixture.candidate, &fixture.head, "review");
+    assert_eq!(again["data"]["duplicate"], true);
+    assert_eq!(
+        again["data"]["job"]["id"], first["data"]["job"]["id"],
+        "the same job, not a second one"
+    );
+    assert_eq!(jobs_stored(&database), before);
+}
+
+/// Rule: a commit on another branch is refused, by name, and writes nothing.
+///
+/// The store is opened read-write by every accepted submission, so a refusal must be decided
+/// before it: the database file, its directory and any sidecar stay byte-identical, and no job row
+/// appears.
+#[test]
+fn a_commit_on_another_branch_is_refused_and_writes_nothing() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let database = store_path(repo);
+    let jobs = jobs_stored(&database);
+    let bytes = store_bytes(repo);
+
+    let message = submit_refused(repo, &fixture.candidate, &fixture.foreign);
+    assert!(
+        message.contains(&fixture.foreign),
+        "the refusal names the commit: {message}"
+    );
+    assert!(
+        message.contains("refs/heads/main"),
+        "and the branch it is not in: {message}"
+    );
+    assert!(
+        message.contains(&fixture.candidate),
+        "and the candidate it is not this candidate's input for: {message}"
+    );
+    assert_eq!(jobs_stored(&database), jobs, "no job row was written");
+    assert_eq!(store_bytes(repo), bytes, "the store is byte-identical");
+}
+
+/// Rule: a commit ahead of the head that is not reachable is refused like any other.
+#[test]
+fn a_commit_ahead_of_the_head_and_unreachable_is_refused() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let database = store_path(repo);
+    let jobs = jobs_stored(&database);
+    let bytes = store_bytes(repo);
+    // A commit made on `side` after the candidate's head: newer than the head, still not in its
+    // history.
+    git(repo, &["checkout", "-q", "side"]);
+    write(repo, "side.ts", "export const side = 2;\n");
+    let ahead = commit(repo, "another commit on the side branch");
+    git(repo, &["checkout", "-q", "main"]);
+
+    let message = submit_refused(repo, &fixture.candidate, &ahead);
+    assert!(message.contains(&ahead), "{message}");
+    assert!(message.contains("refs/heads/main"), "{message}");
+    assert_eq!(jobs_stored(&database), jobs);
+    assert_eq!(store_bytes(repo), bytes, "the store is byte-identical");
+}
+
+/// Rule: a commit reachable from the base but not from the candidate's branch is refused.
+///
+/// The candidate pins a base that another branch carries and this branch never merged, so the
+/// commit is in the repository, in the base's history, and still not this candidate's work.
+#[test]
+fn a_commit_reachable_from_the_base_but_not_the_branch_is_refused() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let root = commit(repo, "root");
+    // `base` moves ahead with a commit main never receives.
+    git(repo, &["checkout", "-q", "-b", "base"]);
+    write(repo, "base.ts", "export const base = 1;\n");
+    let base_head = commit(repo, "a commit only the base branch has");
+    git(repo, &["checkout", "-q", "main"]);
+    write(repo, "lib.ts", "export function value() { return 2; }\n");
+    let head = commit(repo, "the branch's own commit");
+    assert_ne!(root, head);
+
+    let opened = run(repo, &["candidate", "open", "--base", &base_head, "--json"]);
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let database = store_path(repo);
+    let jobs = jobs_stored(&database);
+
+    // The base commit is reachable from `refs/heads/base` and from the candidate's base revision,
+    // and still not from the branch the candidate reviews.
+    assert_eq!(
+        git(
+            repo,
+            &["merge-base", "--is-ancestor", &base_head, "refs/heads/base"]
+        ),
+        ""
+    );
+    let bytes = store_bytes(repo);
+    let message = submit_refused(repo, &candidate, &base_head);
+    assert!(message.contains(&base_head), "{message}");
+    assert!(message.contains("refs/heads/main"), "{message}");
+    assert!(message.contains(&candidate), "{message}");
+    assert_eq!(jobs_stored(&database), jobs);
+    assert_eq!(store_bytes(repo), bytes, "the store is byte-identical");
+}
+
+/// Rule: an unknown revision is invalid usage, and the same refusal as before.
+#[test]
+fn an_unknown_revision_is_refused() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let message = submit_refused(repo, &fixture.candidate, "deadbeef");
+    assert!(message.contains("deadbeef"), "{message}");
+}
+
+/// Rule: an unknown candidate is invalid usage too, not a runtime failure.
+///
+/// The caller named a candidate this repository does not hold. That is the same kind of mistake as
+/// a typo in a commit id — nothing can be done about it at runtime — so it exits two, and the
+/// existing store is left exactly as it was.
+#[test]
+fn an_unknown_candidate_is_refused_with_exit_two() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let database = store_path(repo);
+    let jobs = jobs_stored(&database);
+    let bytes = store_bytes(repo);
+    let message = submit_refused(repo, "no-such-candidate", &fixture.head);
+    assert!(message.contains("no-such-candidate"), "{message}");
+    assert_eq!(jobs_stored(&database), jobs);
+    assert_eq!(store_bytes(repo), bytes);
+}
+
+/// Rule: a refusal in a repository with no store leaves no store behind.
+#[test]
+fn a_refusal_creates_no_store() {
+    let dir = tempfile::tempdir().expect("create fixture directory");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    write(repo, "lib.ts", "export function value() { return 1; }\n");
+    let head = commit(repo, "base");
+    let store = store_path(repo);
+    assert!(!store.exists(), "the fixture has no store yet");
+    let message = submit_refused(repo, "no-such-candidate", &head);
+    assert!(message.contains("no-such-candidate"), "{message}");
+    assert!(!store.exists(), "a refusal creates no store");
+}
+
+/// Rule: a deleted branch still answers from the history the candidate recorded.
+///
+/// A branch that was merged and deleted no longer resolves, so the candidate's recorded head is
+/// what its history means: a commit behind it is accepted, one outside it is refused. Nothing
+/// fails open, and nothing is refused that the recorded head reaches.
+#[test]
+fn a_merged_and_deleted_branch_falls_back_to_the_recorded_head() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    // A merged branch: its commits live on in main's history after the branch ref is gone.
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge side",
+            "side",
+        ],
+    );
+    assert!(
+        commit_is_present(repo, &fixture.foreign),
+        "the fixture merged the side commit"
+    );
+
+    // A candidate on `doomed`, opened at `doomed_head`, whose branch ref then stops resolving.
+    git(repo, &["checkout", "-q", "-b", "doomed"]);
+    write(repo, "doomed.ts", "export const doomed = 1;\n");
+    let doomed_head = commit(repo, "a commit on a doomed branch");
+    let opened = run(
+        repo,
+        &["candidate", "open", "--base", &doomed_head, "--json"],
+    );
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    let candidate = envelope(&opened)["data"]["candidate"]["id"]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    git(repo, &["checkout", "-q", "main"]);
+    // Renaming keeps every commit: what changes is the ref the candidate recorded.
+    git(repo, &["branch", "-q", "-m", "doomed", "renamed"]);
+    let gone = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "refs/heads/doomed"])
+        .output()
+        .expect("git is available");
+    assert!(!gone.status.success(), "the recorded branch ref is gone");
+
+    let accepted = submit(repo, &candidate, &doomed_head, "review");
+    assert_eq!(
+        accepted["data"]["job"]["commit"],
+        doomed_head.as_str(),
+        "the recorded head is still this candidate's history"
+    );
+    // And the fallback refuses rather than opening the door: `side`'s commit is not in the
+    // recorded head's history.
+    git(repo, &["checkout", "-q", "-b", "elsewhere", "main"]);
+    write(repo, "elsewhere.ts", "export const elsewhere = 1;\n");
+    let outside = commit(repo, "a commit outside the recorded head");
+    git(repo, &["checkout", "-q", "main"]);
+    let message = submit_refused(repo, &candidate, &outside);
+    assert!(message.contains(&outside), "{message}");
+}
+
+/// Rule: a detached worktree does not change the answer; the branch decides.
+#[test]
+fn a_detached_worktree_still_decides_from_the_branch() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    git(repo, &["checkout", "-q", "--detach", &fixture.head]);
+    let accepted = submit(repo, &fixture.candidate, &fixture.head, "review");
+    assert_eq!(accepted["data"]["job"]["commit"], fixture.head.as_str());
+    let message = submit_refused(repo, &fixture.candidate, &fixture.foreign);
+    assert!(message.contains("refs/heads/main"), "{message}");
+}
+
+fn commit_is_present(repo: &Path, commit: &str) -> bool {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+        .output()
+        .expect("git is available");
+    output.status.success()
+}
+
+/// Rule: when the candidate's branch and recorded head both fail to resolve, the refusal says so.
+///
+/// Nothing is admitted on a read that never happened, and the message names what it tried rather
+/// than claiming the commit is on another branch — the store cannot tell the two apart.
+#[test]
+fn an_unresolvable_branch_and_head_is_refused_by_name() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let database = store_path(repo);
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open the store directly");
+        connection
+            .execute(
+                "UPDATE candidates SET branch_ref = 'refs/heads/gone', head_commit = ?1 WHERE id = ?2",
+                rusqlite::params![
+                    "0000000000000000000000000000000000000000",
+                    fixture.candidate
+                ],
+            )
+            .expect("retarget the candidate at references that resolve to nothing");
+    }
+    let jobs = jobs_stored(&database);
+    let bytes = store_bytes(repo);
+    let message = submit_refused(repo, &fixture.candidate, &fixture.head);
+    assert!(message.contains("refs/heads/gone"), "{message}");
+    assert!(message.contains(&fixture.candidate), "{message}");
+    assert_eq!(jobs_stored(&database), jobs);
+    assert_eq!(store_bytes(repo), bytes);
+}
