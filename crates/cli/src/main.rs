@@ -31,9 +31,10 @@ use reviewgraph_storage::hooks::{self, HookLayout, HookState, POST_COMMIT};
 use reviewgraph_storage::{
     Candidate, CandidateFinalization, Claim, CoverageSubmission, Database, DuplicateElsewhere,
     Error as StorageError, FinalizationCoverage, FinalizationEntry, Finding, HypothesisOutcome,
-    Job, NewScan, NewScanUnit, OpenCandidate, PromotionReport, RecordedAnnotation, RecordedEvent,
-    ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, Scan, ScanTask, ScanView,
-    Staleness, SurfaceProjection, SurfaceRow, Transition, VerificationError, VerificationStatus,
+    Job, JobAdmission, NewScan, NewScanUnit, OpenCandidate, PromotionReport, RecordedAnnotation,
+    RecordedEvent, ResultOutcome, RetentionPreview, RouteObservation, RouteRefusal, Scan, ScanTask,
+    ScanView, Staleness, SurfaceProjection, SurfaceRow, Transition, VerificationError,
+    VerificationStatus,
 };
 use serde::Serialize;
 
@@ -495,7 +496,7 @@ struct JobSubmitArgs {
     #[arg(long, value_name = "ID")]
     candidate: String,
 
-    /// Commit the job reviews.
+    /// Commit the job reviews: it must be in the candidate's branch.
     #[arg(long, value_name = "SHA")]
     commit: String,
 
@@ -2690,16 +2691,36 @@ fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
             "the job kind must be a non-empty name without surrounding space".to_owned(),
         ));
     }
-    // The job is judged at one immutable commit, so a revision is resolved to the
-    // commit it names now, before the store is opened and before the job identity
-    // is computed: `HEAD` and its full id are then the same job, and a query days
-    // later cannot drift to whatever the ref points at then.
-    let commit = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit)
-        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
+    // Every question this command asks is asked before the store is opened — which candidate this
+    // is, the branch it recorded, the commit the revision names, and whether that commit is in that
+    // branch's history — because `Database::open` rewrites a store left in another journal mode,
+    // and a refusal must not change the store it refuses against. The job is judged at one
+    // immutable commit for the same reason: `HEAD` and its full id are then the same job, and a
+    // query days later cannot drift to whatever the ref points at then.
+    let commit = match reviewgraph_storage::job_admission(
+        &args.target.repo,
+        &args.candidate,
+        &args.commit,
+    )
+    .map_err(Failure::runtime)?
+    {
+        JobAdmission::Ready { commit } => commit,
+        JobAdmission::Refused(error) => return Err(job_storage_failure(error)),
+        // The store could not be read, so nothing is established here: the revision is resolved for
+        // the job's identity and the writer asks the same questions again. A revision that names no
+        // commit is still refused without opening anything.
+        JobAdmission::Unknown => reviewgraph_core::resolve_commit(&args.target.repo, &args.commit)
+            .map_err(|error| {
+                Failure::invalid_usage(format!(
+                    "revision `{}` does not resolve to a commit; candidate `{}` was named and the branch it records could not be read from this store, so nothing was submitted: {error}",
+                    args.commit, args.candidate
+                ))
+            })?,
+    };
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let submitted = database
         .submit_job(&args.candidate, &commit, kind)
-        .map_err(Failure::runtime)?;
+        .map_err(job_storage_failure)?;
     Ok(JobSubmitReport {
         repository: path_text(database.repository().common_dir()),
         database: path_text(database.path()),
@@ -8252,6 +8273,24 @@ fn scan_storage_failure(error: reviewgraph_storage::Error) -> Failure {
         | reviewgraph_storage::Error::ScanReasonRequired { .. }
         | reviewgraph_storage::Error::ScanUnitNotPlanned { .. }
         | reviewgraph_storage::Error::CandidateNotFound { .. } => {
+            Failure::invalid_usage(error.to_string())
+        }
+        _ => Failure::runtime(error),
+    }
+}
+
+/// A refusal from the job queue, in the exit code its cause deserves.
+///
+/// A caller who names a candidate this repository does not hold, or a commit that is not in that
+/// candidate's branch, named an input this command cannot use: nothing can be retried at runtime to
+/// fix either, and nothing was written. Both are invalid usage — the same code `job submit` already
+/// answers an unresolvable revision with — while a store or Git failure stays a runtime failure.
+fn job_storage_failure(error: reviewgraph_storage::Error) -> Failure {
+    match &error {
+        reviewgraph_storage::Error::JobCandidateNotFound { .. }
+        | reviewgraph_storage::Error::JobRevisionNotCommit { .. }
+        | reviewgraph_storage::Error::JobCommitNotOnBranch { .. }
+        | reviewgraph_storage::Error::JobBranchUnestablished { .. } => {
             Failure::invalid_usage(error.to_string())
         }
         _ => Failure::runtime(error),

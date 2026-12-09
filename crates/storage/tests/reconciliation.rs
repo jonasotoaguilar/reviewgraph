@@ -926,14 +926,31 @@ fn record_analysis_directly(path: &Path, job: &Job, commit: &str) {
 }
 
 /// Submit and claim one job whose stored commit is exactly `commit`.
+///
+/// A job whose commit is symbolic, or an id Git does not have, is a row an **older build** stored:
+/// this build refuses such a submission, so no command can produce one. The row is therefore
+/// written at a real commit of the candidate's branch and moved afterwards, the way
+/// [`record_analysis_directly`] stores an analysis an older build recorded.
 fn claimed_job_with_commit(
     database: &mut Database,
     fixture: &Fixture,
     commit: &str,
 ) -> (Job, String) {
-    database
-        .submit_job(&fixture.candidate.id, commit, "review.security")
-        .expect("store the job an older build stored");
+    let submitted = database
+        .submit_job(
+            &fixture.candidate.id,
+            &fixture.candidate.base_revision,
+            "review.security",
+        )
+        .expect("store a job for a commit of the candidate's branch");
+    let connection = rusqlite::Connection::open(database.path()).expect("open the store directly");
+    connection
+        .execute(
+            "UPDATE jobs SET commit_sha = ?1 WHERE id = ?2",
+            rusqlite::params![commit, submitted.job.id],
+        )
+        .expect("point the job at the commit an older build stored");
+    drop(connection);
     match database
         .claim_job(Duration::from_secs(300))
         .expect("claim the stored job")

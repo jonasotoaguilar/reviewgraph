@@ -109,8 +109,8 @@ use std::path::Path;
 use crate::contract::{self, Document};
 use crate::worker::{Role, job_role};
 use crate::{
-    ChangeImpact, Error, SOURCE_EXTENSIONS, StructuralGraph, is_query_target_kind,
-    read_committed_sources,
+    ChangeImpact, Error, SOURCE_EXTENSIONS, StructuralGraph, is_ancestor, is_query_target_kind,
+    read_committed_sources, resolve_commit,
 };
 
 /// The tool a reviewer records its own analysis with.
@@ -838,4 +838,64 @@ fn collect_dependencies(
         }
     }
     Ok(())
+}
+
+/// What one commit's relation to a candidate's branch is, as far as Git can say.
+///
+/// Reachability, not lineage: nothing in this build stores the list of commits a candidate
+/// reviewed (the PRD's `candidate_commits` table), so the only honest question about "on the
+/// candidate's branch" is whether the commit is in that branch's history — and Git answers that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchMembership {
+    /// The commit is in the branch's history: reachable from its tip, or is that tip.
+    In,
+    /// The commit is not in the branch's history, and the answer is definite.
+    Out,
+    /// Neither the branch ref nor the recorded head resolves, so membership is not established.
+    Unestablished,
+}
+
+/// Whether `commit` is in the history of the branch a candidate was opened on.
+///
+/// The branch ref is what the candidate recorded, so it is resolved first: a branch that moved
+/// on since the candidate was opened still decides, because a commit made afterwards is in its
+/// history and the PRD records such a commit as drift rather than as an error. When the ref no
+/// longer resolves — a branch that was merged and renamed, or deleted — the recorded head stands
+/// in for it: that is the history the candidate actually reviewed, and answering from it keeps a
+/// real submission decidable instead of failing open. When neither resolves the answer is
+/// [`BranchMembership::Unestablished`], never `In`: nothing is admitted on a guess.
+///
+/// A commit reaches itself, so the branch tip and the recorded head are both `In`.
+pub fn branch_membership(
+    repo: &Path,
+    commit: &str,
+    branch_ref: &str,
+    recorded_head: &str,
+) -> Result<BranchMembership, Error> {
+    let tip = resolving(repo, branch_ref)?;
+    let descendant = match tip {
+        Some(tip) => tip,
+        None => match resolving(repo, recorded_head)? {
+            Some(head) => head,
+            None => return Ok(BranchMembership::Unestablished),
+        },
+    };
+    if is_ancestor(repo, commit, &descendant)? {
+        Ok(BranchMembership::In)
+    } else {
+        Ok(BranchMembership::Out)
+    }
+}
+
+/// The commit `rev` names, or `None` when it names none inside a repository this build can open.
+///
+/// An unresolved reference and an unreadable repository are different answers: only the first is
+/// `None`, and the second stays an error, because it would otherwise read as "that branch is gone"
+/// in a repository this build cannot see at all.
+fn resolving(repo: &Path, rev: &str) -> Result<Option<String>, Error> {
+    match resolve_commit(repo, rev) {
+        Ok(commit) => Ok(Some(commit)),
+        Err(Error::RevisionNotCommit { .. }) => Ok(None),
+        Err(other) => Err(other),
+    }
 }

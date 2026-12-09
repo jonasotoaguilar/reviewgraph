@@ -102,14 +102,14 @@ use reviewgraph_core::native::{
 };
 use reviewgraph_core::paths::{PathKind, is_source_code, path_kinds};
 use reviewgraph_core::reconcile::{
-    ANALYSIS_MISSING_REASON, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
+    ANALYSIS_MISSING_REASON, BranchMembership, CANDIDATE_CLOSED_REASON, CODE_UNCHANGED_REASON,
     CONDITION_NOT_RETURNED_REASON, DUPLICATE_OF_PREFIX, EVIDENCE_ALREADY_ATTACHED_REASON,
     EVIDENCE_NOT_AT_COMMIT_REASON, EVIDENCE_NOT_IN_SCOPE_REASON, EVIDENCE_NOT_VERIFIABLE_REASON,
     EVIDENCE_PATH_NOT_FOUND_REASON, FINDING_NOT_SHOWN_REASON, FINDING_OTHER_CANDIDATE_REASON,
     FINGERPRINT_NOT_SHOWN_REASON, INVALID_STATE_REASON, MISSING_EVIDENCE_REASON,
     MISSING_REASON_REASON, NO_BASELINE_REASON, OBSOLESCENCE_NOT_EVIDENT_REASON, Operation,
     OperationKind, RELATED_TOOL, RESOLVE_TARGET_GONE_REASON, STALE_REASON, SUBMIT_TOOL,
-    SYMBOL_NOT_FOUND_REASON, commit_path_shape, commit_reference, duplicate_of,
+    SYMBOL_NOT_FOUND_REASON, branch_membership, commit_path_shape, commit_reference, duplicate_of,
     finding_fingerprint, missing_symbols, plain_path, scope_file, source_hash, symbol_id,
     symbol_sources,
 };
@@ -118,7 +118,7 @@ use reviewgraph_core::verify::{
     Decision, JOB_KIND, Submission, runtime_submission, verification_payload,
 };
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
-use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects};
+use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects, resolve_commit};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -4320,6 +4320,11 @@ impl Database {
     /// calling this, so the identity is an immutable commit and `HEAD` and its
     /// full id are one job. The candidate's generation at submission time is the
     /// generation the job is created for.
+    ///
+    /// A job promises a review of this candidate's work, so the commit has to be in the branch
+    /// the candidate recorded: reachability from `branch_ref`, decided by
+    /// [`reviewgraph_core::reconcile::branch_membership`] and refused here as well as in
+    /// [`job_admission`], because a library caller does not pass through the command.
     pub fn submit_job(
         &mut self,
         candidate_id: &str,
@@ -4327,16 +4332,20 @@ impl Database {
         kind: &str,
     ) -> Result<SubmittedJob, Error> {
         let repository_id = self.repository.id;
+        let repo = self.repository.common_dir().to_path_buf();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let generation = candidate_generation(&transaction, repository_id, candidate_id)?;
+        let scope = candidate_scope(&transaction, repository_id, candidate_id, commit)?;
+        if let Some(error) = membership_refusal(&repo, candidate_id, commit, &scope)? {
+            return Err(error);
+        }
         let submitted = insert_job(
             &transaction,
             repository_id,
             candidate_id,
             commit,
-            generation,
+            scope.generation,
             kind,
         )?;
         transaction.commit()?;
@@ -10287,6 +10296,77 @@ fn candidate_generation(
         })
 }
 
+/// What a candidate recorded about the branch whose work a job reviews.
+///
+/// The generation is what a job is created for; the branch ref and head are what its commit has to
+/// belong to. Read together because they are one row of one candidate: a second read could see the
+/// generation from one state and the branch from another.
+struct CandidateScope {
+    generation: i64,
+    branch_ref: String,
+    head_commit: String,
+}
+
+fn candidate_scope(
+    connection: &Connection,
+    repository_id: i64,
+    candidate_id: &str,
+    commit: &str,
+) -> Result<CandidateScope, Error> {
+    connection
+        .query_row(
+            "SELECT generation, branch_ref, head_commit
+               FROM candidates WHERE repository_id = ?1 AND id = ?2",
+            params![repository_id, candidate_id],
+            |row| {
+                Ok(CandidateScope {
+                    generation: row.get(0)?,
+                    branch_ref: row.get(1)?,
+                    head_commit: row.get(2)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::JobCandidateNotFound {
+            candidate: candidate_id.to_owned(),
+            commit: commit.to_owned(),
+        })
+}
+
+/// The refusal a commit earns when it is not in the candidate branch's history.
+///
+/// `Ok(None)` is the accepted case. The rule itself is
+/// [`reviewgraph_core::reconcile::branch_membership`], shared with [`job_admission`], so the
+/// pre-check and the writer cannot answer this question two ways.
+fn membership_refusal(
+    repo: &Path,
+    candidate: &str,
+    commit: &str,
+    scope: &CandidateScope,
+) -> Result<Option<Error>, Error> {
+    let membership = branch_membership(repo, commit, &scope.branch_ref, &scope.head_commit)
+        .map_err(|error| Error::JobHistory {
+            candidate: candidate.to_owned(),
+            commit: commit.to_owned(),
+            branch: scope.branch_ref.clone(),
+            error: Box::new(error),
+        })?;
+    Ok(match membership {
+        BranchMembership::In => None,
+        BranchMembership::Out => Some(Error::JobCommitNotOnBranch {
+            candidate: candidate.to_owned(),
+            commit: commit.to_owned(),
+            branch: scope.branch_ref.clone(),
+        }),
+        BranchMembership::Unestablished => Some(Error::JobBranchUnestablished {
+            candidate: candidate.to_owned(),
+            commit: commit.to_owned(),
+            branch: scope.branch_ref.clone(),
+            head: scope.head_commit.clone(),
+        }),
+    })
+}
+
 /// Whether one candidate's review is closed.
 fn candidate_closed(
     connection: &Connection,
@@ -12637,6 +12717,176 @@ pub fn candidate_exists(repo: &Path, candidate: &str) -> Result<Option<bool>, Er
         Ok(answer) => Ok(answer),
         Err(_) => Ok(None),
     }
+}
+
+/// What the store and Git already say about one job submission, asked without changing the store.
+#[derive(Debug)]
+pub enum JobAdmission {
+    /// The read could not answer, so the caller takes its ordinary path.
+    Unknown,
+    /// A definite refusal, carrying the store's own error and therefore its own message.
+    Refused(Error),
+    /// Nothing refuses it: the ordinary path writes the job, at this commit.
+    Ready {
+        /// The commit the supplied revision names, resolved here so the caller resolves it once.
+        commit: String,
+    },
+}
+
+/// Ask whether a job for `revision` belongs to `candidate`, through a store read that changes nothing.
+///
+/// This is the shape `candidate_exists` uses for `surface --candidate` and [`annotation_admission`]
+/// for `rg_map_submit`, applied to the job queue: a command that is going to **refuse** must decide
+/// that before [`Database::open`], which sets `journal_mode = WAL` and rewrites a store left in
+/// another journal mode. A refusal therefore leaves the store byte-identical, in the journal mode
+/// it was found in, and creates none.
+///
+/// Every question the command asks is asked here, in one place, so a refusal never has to be
+/// re-decided by a path that has already opened the store: the candidate and the branch it recorded,
+/// the commit the revision names (Git, not the store), and whether that commit is in the branch's
+/// history (Git, not the store). The answers are the same three kinds as `candidate_exists`: a
+/// definite refusal, [`Ready`] with the resolved commit, and [`Unknown`] when the store read cannot
+/// establish anything — another build's schema, an unreadable file — in which case the caller keeps
+/// its ordinary path and the writer asks the same questions again.
+pub fn job_admission(repo: &Path, candidate: &str, revision: &str) -> Result<JobAdmission, Error> {
+    // Git's answer to "which commit is this", asked before anything opens the store: a revision
+    // that names no commit is a refusal like the others, and the caller still needs the candidate's
+    // branch to be told which three facts were being checked.
+    let resolution = resolve_commit(repo, revision);
+    let named = match &resolution {
+        Ok(commit) => commit.clone(),
+        Err(_) => revision.to_owned(),
+    };
+    let path = database_path(repo)?;
+    if !path.exists() {
+        // A store that does not exist holds no candidate, so nothing has to be created to say so.
+        return Ok(JobAdmission::Refused(Error::JobCandidateNotFound {
+            candidate: candidate.to_owned(),
+            commit: named,
+        }));
+    }
+    let read = (|| -> Result<JobAdmission, Error> {
+        let connection = open_without_sidecars(&path)?;
+        // A store this build does not read at its version is one the ordinary path has to
+        // refuse or migrate, so nothing is established here.
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Ok(JobAdmission::Unknown);
+        }
+        let common_dir = git::common_dir(repo)?;
+        let Some(key) = common_dir.to_str() else {
+            return Ok(JobAdmission::Unknown);
+        };
+        let repository_id: Option<i64> = connection
+            .query_row(
+                "SELECT id FROM repositories WHERE common_dir = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repository_id) = repository_id else {
+            // The file exists but knows no repository row: it holds no candidate of this one.
+            return Ok(JobAdmission::Refused(Error::JobCandidateNotFound {
+                candidate: candidate.to_owned(),
+                commit: named,
+            }));
+        };
+        // The same read the writer makes, so the two agree on what a candidate's scope is.
+        let scope = match candidate_scope(&connection, repository_id, candidate, &named) {
+            Ok(scope) => scope,
+            Err(error @ Error::JobCandidateNotFound { .. }) => {
+                return Ok(JobAdmission::Refused(error));
+            }
+            Err(error) => return Err(error),
+        };
+        let commit = match resolution {
+            Ok(commit) => commit,
+            Err(_) => {
+                return Ok(JobAdmission::Refused(Error::JobRevisionNotCommit {
+                    candidate: candidate.to_owned(),
+                    revision: revision.to_owned(),
+                    branch: scope.branch_ref,
+                }));
+            }
+        };
+        match membership_refusal(repo, candidate, &commit, &scope) {
+            Ok(None) => Ok(JobAdmission::Ready { commit }),
+            Ok(Some(error)) => Ok(JobAdmission::Refused(error)),
+            // The history read is Git's, so its failure is decided here too: handing it to the
+            // writer would answer the same question after opening the store for writing.
+            Err(error) => Ok(JobAdmission::Refused(error)),
+        }
+    })();
+    match read {
+        Ok(answer) => Ok(answer),
+        Err(_) => Ok(JobAdmission::Unknown),
+    }
+}
+
+/// Open the store for a read that must leave it exactly as it was found.
+///
+/// [`Database::open`] rewrites the journal mode, so a refusal is decided through a read-only
+/// connection — but that alone is not enough. SQLite materialises a WAL store's `-wal` and `-shm`
+/// sidecars when they are absent, so a store found as one file would be left as three. A WAL is
+/// truncated only after its frames are checkpointed into the main file, so a store whose `-wal` is
+/// absent or empty has all of its committed pages in that file: it is opened `immutable=1`, which
+/// takes no lock and creates no sidecar. Every other store is opened read-only as before, and
+/// creates nothing because either it is not in WAL mode or its `-wal` is already there beside it.
+///
+/// The one state this cannot promise is a `-wal` with uncheckpointed frames whose `-shm` is
+/// missing: reading that store means rebuilding the index, which creates `-shm`, and no clean close
+/// produces that state.
+fn open_without_sidecars(path: &Path) -> Result<Connection, Error> {
+    if wal_holds_nothing(path) {
+        return Ok(Connection::open_with_flags(
+            sqlite_immutable_uri(path),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?);
+    }
+    open_read_only(path)
+}
+
+/// Whether the store is its own main file: WAL mode, and no write-ahead log holding frames.
+fn wal_holds_nothing(path: &Path) -> bool {
+    /// A WAL file's own header. Frames follow it, so a log this size or smaller carries none.
+    const WAL_HEADER: u64 = 32;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    if std::io::Read::read_exact(&mut file, &mut header).is_err() {
+        return false;
+    }
+    if header[18] != 2 && header[19] != 2 {
+        return false;
+    }
+    let mut log = path.as_os_str().to_os_string();
+    log.push("-wal");
+    match std::fs::metadata(std::path::PathBuf::from(log)) {
+        Ok(metadata) => metadata.len() <= WAL_HEADER,
+        // No write-ahead log at all: every committed page is already in the main file.
+        Err(_) => true,
+    }
+}
+
+/// A SQLite URI that opens `path` as an immutable file.
+///
+/// `immutable=1` is only meaningful through a URI, so the path is percent-encoded here: a store
+/// under a directory with a space, `?` or `#` in its name would otherwise be read as URI syntax.
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(byte as char);
+            }
+            other => uri.push_str(&format!("%{other:02X}")),
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// What the store already says about one submission, asked without changing the store.
