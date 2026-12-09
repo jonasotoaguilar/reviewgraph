@@ -2691,23 +2691,32 @@ fn submit_job(args: &JobSubmitArgs) -> Result<JobSubmitReport, Failure> {
             "the job kind must be a non-empty name without surrounding space".to_owned(),
         ));
     }
-    // The job is judged at one immutable commit, so a revision is resolved to the
-    // commit it names now, before the store is opened and before the job identity
-    // is computed: `HEAD` and its full id are then the same job, and a query days
-    // later cannot drift to whatever the ref points at then.
-    let commit = reviewgraph_core::resolve_commit(&args.target.repo, &args.commit)
-        .map_err(|error| Failure::invalid_usage(error.to_string()))?;
-    // Which candidate this is, and whether the commit is that candidate's work, is asked through a
-    // read-only store connection first: `Database::open` rewrites a store left in another journal
-    // mode, and a refusal must not change the store it refuses against. An answer the read cannot
-    // establish falls through to the writer, which asks the same question and reports the failure
-    // properly rather than being refused here for a reason this read could not check.
-    match reviewgraph_storage::job_admission(&args.target.repo, &args.candidate, &commit)
-        .map_err(Failure::runtime)?
+    // Every question this command asks is asked before the store is opened — which candidate this
+    // is, the branch it recorded, the commit the revision names, and whether that commit is in that
+    // branch's history — because `Database::open` rewrites a store left in another journal mode,
+    // and a refusal must not change the store it refuses against. The job is judged at one
+    // immutable commit for the same reason: `HEAD` and its full id are then the same job, and a
+    // query days later cannot drift to whatever the ref points at then.
+    let commit = match reviewgraph_storage::job_admission(
+        &args.target.repo,
+        &args.candidate,
+        &args.commit,
+    )
+    .map_err(Failure::runtime)?
     {
+        JobAdmission::Ready { commit } => commit,
         JobAdmission::Refused(error) => return Err(job_storage_failure(error)),
-        JobAdmission::Ready | JobAdmission::Unknown => {}
-    }
+        // The store could not be read, so nothing is established here: the revision is resolved for
+        // the job's identity and the writer asks the same questions again. A revision that names no
+        // commit is still refused without opening anything.
+        JobAdmission::Unknown => reviewgraph_core::resolve_commit(&args.target.repo, &args.commit)
+            .map_err(|error| {
+                Failure::invalid_usage(format!(
+                    "revision `{}` does not resolve to a commit; candidate `{}` was named and the branch it records could not be read from this store, so nothing was submitted: {error}",
+                    args.commit, args.candidate
+                ))
+            })?,
+    };
     let mut database = Database::open(&args.target.repo).map_err(Failure::runtime)?;
     let submitted = database
         .submit_job(&args.candidate, &commit, kind)
@@ -8278,7 +8287,8 @@ fn scan_storage_failure(error: reviewgraph_storage::Error) -> Failure {
 /// answers an unresolvable revision with — while a store or Git failure stays a runtime failure.
 fn job_storage_failure(error: reviewgraph_storage::Error) -> Failure {
     match &error {
-        reviewgraph_storage::Error::CandidateNotFound { .. }
+        reviewgraph_storage::Error::JobCandidateNotFound { .. }
+        | reviewgraph_storage::Error::JobRevisionNotCommit { .. }
         | reviewgraph_storage::Error::JobCommitNotOnBranch { .. }
         | reviewgraph_storage::Error::JobBranchUnestablished { .. } => {
             Failure::invalid_usage(error.to_string())

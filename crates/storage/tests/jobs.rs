@@ -712,3 +712,131 @@ fn the_writer_refuses_when_the_branch_and_head_are_unresolvable() {
     assert!(message.contains(&fixture.candidate.id), "{message}");
     assert_eq!(count(&path, "jobs"), before, "no job row was written");
 }
+
+/// Leave a WAL store as a clean close does: everything checkpointed, no sidecar behind.
+fn clean_wal_store(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the store");
+    connection
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint the store");
+    drop(connection);
+}
+
+/// The store's directory, by file name, read without opening the database.
+fn store_files(path: &Path) -> Vec<String> {
+    let directory = path.parent().expect("the store has a directory");
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("read the store directory")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Rule: the read a refusal is decided by leaves no `-wal` or `-shm` sidecar behind.
+///
+/// `Database::open` rewrites the journal mode, so a refusal is decided through a read-only
+/// connection — but SQLite still materialises a WAL store's sidecars when they are absent, and a
+/// store found as one file must be left as one file. A refusal therefore reads the main file
+/// without asking SQLite to open a write-ahead log it would then leave behind.
+#[test]
+fn a_refusal_leaves_the_wal_store_with_no_sidecar() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let path = database_path(repo).expect("resolve the store path");
+    let only_the_store = vec![
+        path.file_name()
+            .expect("the store has a name")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    clean_wal_store(&path);
+    assert_eq!(
+        store_files(&path),
+        only_the_store,
+        "the fixture starts clean"
+    );
+
+    for (label, candidate, commit) in [
+        (
+            "unknown candidate",
+            "no-such-candidate".to_owned(),
+            fixture.commit.clone(),
+        ),
+        (
+            "foreign commit",
+            fixture.candidate.id.clone(),
+            "0".repeat(40),
+        ),
+    ] {
+        clean_wal_store(&path);
+        let admission = reviewgraph_storage::job_admission(repo, &candidate, &commit)
+            .expect("the admission read answers");
+        assert!(
+            matches!(admission, reviewgraph_storage::JobAdmission::Refused(_)),
+            "{label}: the read decides this refusal"
+        );
+        assert_eq!(
+            store_files(&path),
+            only_the_store,
+            "{label} left a sidecar behind"
+        );
+    }
+}
+
+/// Rule: a history Git cannot read is decided by the read-only admission, not left to the writer.
+///
+/// The history question is Git's and needs no database, so the answer belongs beside the other
+/// refusals: `Refused`, decided before anything opens the store for writing — not `Unknown`, which
+/// hands the same question to a path that has already changed the store by the time it answers.
+#[test]
+fn an_unreadable_history_is_a_refusal_and_not_an_unknown() {
+    let fixture = fixture();
+    let repo = fixture.dir.path();
+    let tree = git(repo, &["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+    let body = format!(
+        "tree {tree}\nparent {}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nan orphan commit\n",
+        "1".repeat(40)
+    );
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "-w", "-t", "commit", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("git hash-object runs");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin is piped")
+            .write_all(body.as_bytes())
+            .expect("write the commit body");
+    }
+    let output = child.wait_with_output().expect("hash-object finishes");
+    assert!(output.status.success(), "the orphan commit is written");
+    let orphan = String::from_utf8(output.stdout)
+        .expect("stdout is UTF-8")
+        .trim()
+        .to_owned();
+
+    let admission = reviewgraph_storage::job_admission(repo, &fixture.candidate.id, &orphan)
+        .expect("the admission read answers");
+    match admission {
+        reviewgraph_storage::JobAdmission::Refused(error) => {
+            let message = error.to_string();
+            assert!(message.contains(&orphan), "{message}");
+            assert!(message.contains("refs/heads/main"), "{message}");
+            assert!(message.contains(&fixture.candidate.id), "{message}");
+        }
+        other => panic!("a history Git cannot read is a refusal, got {other:?}"),
+    }
+}

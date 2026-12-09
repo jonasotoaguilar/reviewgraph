@@ -136,19 +136,31 @@ The stored rows prove the promise was made: one `jobs` row
   longer resolves — merged and renamed, or deleted — the recorded head stands in for it, because
   that is the history the candidate actually reviewed; when neither resolves the answer is
   `Unestablished`, never `In`, so nothing is admitted on a guess.
-- **The pre-check.** `reviewgraph_storage::job_admission(repo, candidate, commit)` returns
-  `JobAdmission::{Unknown, Refused, Ready}`, reading the store read-only and reusing the same rule.
-  A refusal carries the store's own error, so there is one message for the two layers.
+- **The pre-check.** `reviewgraph_storage::job_admission(repo, candidate, revision)` returns
+  `JobAdmission::{Unknown, Refused, Ready { commit }}` and decides every question the command asks
+  in one read: the candidate and the branch it recorded, the commit the revision names (Git), and
+  whether that commit is in the branch's history (Git). `Ready` carries the resolved commit, so the
+  command resolves it once. A refusal carries the store's own error, so there is one message for
+  the two layers.
+- **A read that leaves the store alone.** `open_without_sidecars` opens the store for that read:
+  when the store is in WAL mode and its `-wal` holds no frames, the main file is the whole database
+  and it is opened `immutable=1` — no lock, no sidecar — because SQLite otherwise materialises
+  `-wal` and `-shm` beside a store found as one file. Every other store is opened read-only, and
+  creates nothing because either it is not in WAL mode or its `-wal` is already beside it.
 - **The writer.** `Database::submit_job` reads the candidate's generation, `branch_ref` and
   `head_commit` in one row (`candidate_scope`) and refuses with
   `Error::JobCommitNotOnBranch { candidate, commit, branch }` or
-  `Error::JobBranchUnestablished { candidate, commit, branch, head }`; a Git read that fails is
-  `Error::JobHistory`, reported as a runtime failure instead of admitting or refusing on a read
-  that never happened.
-- **The command.** `job submit` asks `job_admission` after resolving the revision and before
-  `Database::open`, and maps `CandidateNotFound`, `JobCommitNotOnBranch` and
+  `Error::JobBranchUnestablished { candidate, commit, branch, head }`. The three refusals that were
+  not in that shape yet — `JobCandidateNotFound { candidate, commit }`,
+  `JobRevisionNotCommit { candidate, revision, branch }` and
+  `JobHistory { candidate, commit, branch, error }` — name the same three facts, so a caller never
+  has to guess which of them was wrong. The history read's failure is one of them: it is Git's
+  question, so it is decided here and not by a path that has already opened the store.
+- **The command.** `job submit` asks `job_admission` before `Database::open`, and maps
+  `JobCandidateNotFound`, `JobRevisionNotCommit`, `JobCommitNotOnBranch` and
   `JobBranchUnestablished` to exit 2 (`job_storage_failure`, the shape `scan_storage_failure` and
-  `candidate_failure` already use). `--commit`'s help text states the constraint.
+  `candidate_failure` already use); `JobHistory` stays a runtime failure, exit 5, decided before
+  the store is opened. `--commit`'s help text states the constraint.
 
 ## Tasks
 
@@ -171,6 +183,25 @@ The stored rows prove the promise was made: one `jobs` row
   the candidate's lineage, and this unit neither creates nor worsens that gap. Recorded here so the
   difference between what is reachable and what is stored stays visible.
 
+## Named limits
+
+- **The revision and candidate refusals now read the store to name the branch.** An unknown
+  revision used to be refused before anything touched the store; it is refused the same way, but the
+  branch in its message comes from a read-only store read, so the answer costs one read. A store
+  this build cannot read at its version answers `Unknown`, and the command then refuses the
+  revision with the candidate named and the branch stated as unread.
+- **The empty-kind refusal names the kind only.** It is decided before any store read and before any
+  revision is resolved, so naming a branch there would mean opening the store for a malformed flag.
+  It is a refusal *about the flag*, and the caller cannot mistake which fact was wrong.
+- **`candidate_exists` (`surface --candidate`) and `annotation_admission` (`rg_map_submit`) use the
+  same read-only open and have the same latent sidecar behaviour.** They are different commands with
+  their own tests, so they were not changed here; `open_without_sidecars` is the function to reach
+  for when their turn comes.
+- **`immutable=1` is a snapshot without locks.** If another process writes between the header read
+  and the open, the admission can read the state before that write. The consequence is bounded to a
+  refusal (which a caller retries) or to `Ready`, which the writer re-checks under a write
+  transaction before storing anything.
+
 ## Progress
 
 - T1, T2 — delivered, uncommitted at the time of writing (main `012b87a`, schema 20). Every rule
@@ -185,14 +216,39 @@ The stored rows prove the promise was made: one `jobs` row
   legacy job row (a symbolic commit, a 64-hex id Git does not have, another branch's commit) now
   write the row through the store and move it afterwards, because the store no longer writes those
   rows — exactly the "an older build stored this" case those tests are about.
+- Verification round 1 (`bd4efd7`): three defects, all in the refusals' own hygiene, repaired with
+  a RED observed for each.
+  1. **A history Git could not read was decided after the store was opened.** The admission handed
+     that case back as `Unknown`, so the ordinary path opened the store for writing and answered
+     from there; on a store left in rollback mode it came back in WAL mode with different bytes.
+     The history question is Git's and needs no database, so `job_admission` now answers it with
+     `Refused(Error::JobHistory …)` and the store is never opened. RED:
+     `an_unreadable_history_is_refused_without_opening_the_store` failed on "the store is
+     byte-identical"; `an_unreadable_history_is_a_refusal_and_not_an_unknown` failed on `Unknown`.
+  2. **A refusal left `-wal` and `-shm` behind on a WAL store.** A read-only connection materialises
+     both when they are absent, so a store found as one file was left as three. `job_admission` now
+     reads a WAL store whose `-wal` holds no frames `immutable=1`, which creates neither. RED:
+     `a_refusal_leaves_the_wal_store_with_no_sidecar` found
+     `["reviewgraph.sqlite3", "reviewgraph.sqlite3-shm", "reviewgraph.sqlite3-wal"]` where one file
+     was required. **What cannot be promised:** a `-wal` with uncheckpointed frames whose `-shm` is
+     missing. Reading that store means rebuilding the index, which creates `-shm`, and no clean
+     close produces the state — a live WAL always has its `-shm`. The other two answers — a store
+     that is not in WAL mode, and a WAL store whose `-wal` is present — create nothing at all.
+  3. **The unknown-revision and unknown-candidate refusals named one fact.** Both now name the
+     commit (or the revision as supplied), the branch and the candidate; where the branch cannot be
+     established — there is no candidate row to record one — the refusal says so and why. RED:
+     `every_refusal_names_the_commit_the_branch_and_the_candidate` failed on "unknown candidate
+     omits the commit".
 - T3 — pending, as its task says.
 
 ## Verification
 
-- `cargo test --workspace --no-fail-fast` — 943 passed, 0 failed (11 CLI job tests and 3 storage
-  writer tests are new; baseline 929).
+- `cargo test --workspace --no-fail-fast` — 948 passed, 0 failed (24 CLI job tests, 14 storage job
+  tests; baseline 943).
 - `cargo clippy --workspace --all-targets` — 15 warning locations, the same pre-existing set as
-  before this unit; no new location.
+  before this unit; no new location. The `Error` enum is the one thing that can move this number:
+  a variant carrying a `reviewgraph_core::Error` inline pushed it past `clippy::result_large_err`
+  and produced 279 new warnings, so `JobHistory` boxes its cause.
 - `cargo fmt --check` — clean.
 - `CARGO_TARGET_DIR=/tmp/rg-target`, `TMPDIR` unset, no new dependency, no network.
 

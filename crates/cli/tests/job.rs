@@ -1221,3 +1221,269 @@ fn an_unresolvable_branch_and_head_is_refused_by_name() {
     assert_eq!(jobs_stored(&database), jobs);
     assert_eq!(store_bytes(repo), bytes);
 }
+
+/// The journal mode the store file itself declares, read from its header and nothing else.
+///
+/// Opening the database to ask this question would change the thing being measured, and a store in
+/// WAL mode is exactly what must not be touched: bytes 18 and 19 of the header are the file's
+/// write/read versions, `2` for WAL and `1` for a rollback journal.
+fn store_mode(repo: &Path) -> String {
+    let bytes = fs::read(store_path(repo)).expect("read the store file");
+    if bytes[18] == 2 || bytes[19] == 2 {
+        "wal".to_owned()
+    } else {
+        "rollback".to_owned()
+    }
+}
+
+/// Every file in the store's directory, by name, without opening anything.
+fn store_files(repo: &Path) -> Vec<String> {
+    let directory = store_path(repo);
+    let directory = directory.parent().expect("the store has a directory");
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("read the store directory")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Leave a WAL store as a clean close does: everything checkpointed and no sidecar behind.
+fn clean_wal_store(repo: &Path) {
+    let connection = rusqlite::Connection::open(store_path(repo)).expect("open the store");
+    connection
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint the store");
+    drop(connection);
+}
+
+/// A commit object whose parent does not exist: Git cannot read this history.
+///
+/// It is what a repository with a pruned or damaged object database looks like to a history read,
+/// and the object really is written, so every revision read sees a commit that exists.
+fn commit_with_missing_parent(repo: &Path) -> String {
+    let tree = git(repo, &["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+    let parent = "1".repeat(40);
+    let body = format!(
+        "tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nan orphan commit\n"
+    );
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "-w", "-t", "commit", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("git hash-object runs");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin is piped")
+            .write_all(body.as_bytes())
+            .expect("write the commit body");
+    }
+    let output = child.wait_with_output().expect("hash-object finishes");
+    assert!(
+        output.status.success(),
+        "git hash-object failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("stdout is UTF-8")
+        .trim()
+        .to_owned()
+}
+
+/// A refusal in a repository with a store, and the store's own state before and after.
+fn refusal_leaves_the_store_alone(repo: &Path, candidate: &str, commit: &str) -> (i32, String) {
+    let database = store_path(repo);
+    let jobs = jobs_stored(&database);
+    let bytes = store_bytes(repo);
+    let files = store_files(repo);
+    let mode = store_mode(repo);
+    let output = run(
+        repo,
+        &[
+            "job",
+            "submit",
+            "--candidate",
+            candidate,
+            "--commit",
+            commit,
+            "--kind",
+            "review",
+        ],
+    );
+    let code = output.status.code().expect("the command exits");
+    assert_ne!(code, 0, "a refused submission is not a success");
+    assert_eq!(stdout(&output), "", "a refusal writes nothing to stdout");
+    assert_eq!(jobs_stored(&database), jobs, "no job row was written");
+    assert_eq!(store_bytes(repo), bytes, "the store is byte-identical");
+    assert_eq!(store_files(repo), files, "no file was added or removed");
+    assert_eq!(store_mode(repo), mode, "the journal mode is unchanged");
+    (code, stderr(&output))
+}
+
+/// Rule: a refusal whose history read fails is decided before the store is opened.
+///
+/// The history question is Git's, so it needs no database: a store left in rollback mode must stay
+/// there, byte-identical, when the answer is that the history cannot be read at all.
+#[test]
+fn an_unreadable_history_is_refused_without_opening_the_store() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let store = store_path(repo);
+    {
+        let connection = rusqlite::Connection::open(&store).expect("open the store directly");
+        connection
+            .execute_batch("PRAGMA journal_mode=DELETE;")
+            .expect("leave the store in rollback mode");
+    }
+    assert_eq!(store_mode(repo), "rollback");
+    let orphan = commit_with_missing_parent(repo);
+
+    let (code, message) = refusal_leaves_the_store_alone(repo, &fixture.candidate, &orphan);
+    assert_eq!(
+        code, 5,
+        "a history Git cannot read is a runtime failure: {message}"
+    );
+    assert!(
+        message.contains(&orphan),
+        "the refusal names the commit: {message}"
+    );
+    assert!(
+        message.contains("refs/heads/main"),
+        "and the branch: {message}"
+    );
+    assert!(
+        message.contains(&fixture.candidate),
+        "and the candidate: {message}"
+    );
+}
+
+/// Rule: no refusal leaves a sidecar behind on a WAL store.
+///
+/// A clean close of a WAL store leaves the single database file; a refusal must leave exactly that,
+/// for every kind of refusal — the ordinary answer the store could give, and the ones that never
+/// needed the store at all.
+#[test]
+fn no_refusal_leaves_a_sidecar_on_a_wal_store() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let database = store_path(repo);
+
+    for (label, candidate, commit) in [
+        (
+            "unknown candidate",
+            "no-such-candidate".to_owned(),
+            fixture.head.clone(),
+        ),
+        (
+            "foreign commit",
+            fixture.candidate.clone(),
+            fixture.foreign.clone(),
+        ),
+        (
+            "unknown revision",
+            fixture.candidate.clone(),
+            "deadbeef".to_owned(),
+        ),
+        (
+            "unreadable history",
+            fixture.candidate.clone(),
+            String::new(),
+        ),
+    ] {
+        clean_wal_store(repo);
+        assert_eq!(
+            store_files(repo),
+            vec![
+                database
+                    .file_name()
+                    .expect("the store has a name")
+                    .to_string_lossy()
+                    .into_owned()
+            ],
+            "the fixture starts from a clean WAL store"
+        );
+        let commit = if commit.is_empty() {
+            commit_with_missing_parent(repo)
+        } else {
+            commit
+        };
+        let (code, message) = refusal_leaves_the_store_alone(repo, &candidate, &commit);
+        assert_ne!(code, 0, "{label}: {message}");
+        assert_eq!(
+            store_files(repo),
+            vec![
+                database
+                    .file_name()
+                    .expect("the store has a name")
+                    .to_string_lossy()
+                    .into_owned()
+            ],
+            "{label} left a sidecar behind: {message}"
+        );
+        assert_eq!(store_mode(repo), "wal", "{label} changed the journal mode");
+    }
+}
+
+/// Rule: every refusal names the commit, the branch and the candidate.
+///
+/// A caller must never have to guess which of the three was wrong, so each refusal states the same
+/// three facts — and where one cannot be established, it says so and why instead of dropping it.
+#[test]
+fn every_refusal_names_the_commit_the_branch_and_the_candidate() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    let orphan = commit_with_missing_parent(repo);
+    let cases = [
+        (
+            "unknown candidate",
+            "no-such-candidate".to_owned(),
+            fixture.head.clone(),
+        ),
+        (
+            "foreign commit",
+            fixture.candidate.clone(),
+            fixture.foreign.clone(),
+        ),
+        (
+            "unknown revision",
+            fixture.candidate.clone(),
+            "deadbeef".to_owned(),
+        ),
+        ("unreadable history", fixture.candidate.clone(), orphan),
+    ];
+    for (label, candidate, commit) in cases {
+        let (code, message) = refusal_leaves_the_store_alone(repo, &candidate, &commit);
+        assert_ne!(code, 0, "{label}: {message}");
+        assert!(
+            message.contains(&commit),
+            "{label} omits the commit: {message}"
+        );
+        assert!(
+            message.contains(&candidate),
+            "{label} omits the candidate: {message}"
+        );
+        if candidate == "no-such-candidate" {
+            assert!(
+                message.contains("branch") && message.contains("unknown"),
+                "{label} must say the branch is unknown, and why: {message}"
+            );
+        } else {
+            assert!(
+                message.contains("refs/heads/main"),
+                "{label} omits the branch: {message}"
+            );
+        }
+    }
+}

@@ -116,8 +116,41 @@ pub enum Error {
     ///
     /// The cause is the same [`reviewgraph_core::Error`] the branch read returns — a Git failure,
     /// or a revision this repository cannot read — so a caller reports a runtime failure instead of
-    /// admitting or refusing the commit on a read that never happened.
-    JobHistory(reviewgraph_core::Error),
+    /// admitting or refusing the commit on a read that never happened. The refusal still names the
+    /// commit, the branch and the candidate, because which of the three was wrong is the caller's
+    /// first question and Git's message answers none of it.
+    JobHistory {
+        /// The identifier exactly as supplied by the caller.
+        candidate: String,
+        /// The commit exactly as supplied by the caller.
+        commit: String,
+        /// The full branch ref the candidate recorded.
+        branch: String,
+        /// What the history read reported, boxed so this variant does not enlarge every
+        /// `Result` the store returns.
+        error: Box<reviewgraph_core::Error>,
+    },
+    /// The candidate this job is for is not in this repository.
+    ///
+    /// Named for the queue rather than reusing [`Error::CandidateNotFound`]: a job refusal also
+    /// states the commit it was about, and that the branch it would review is unknown *because*
+    /// there is no candidate to record one.
+    JobCandidateNotFound {
+        /// The identifier exactly as supplied by the caller.
+        candidate: String,
+        /// The commit or revision exactly as supplied by the caller.
+        commit: String,
+    },
+    /// The revision a job was submitted for names no commit.
+    JobRevisionNotCommit {
+        /// The identifier exactly as supplied by the caller.
+        candidate: String,
+        /// The revision exactly as supplied by the caller.
+        revision: String,
+        /// The full branch ref the candidate recorded, which the revision could not be checked
+        /// against.
+        branch: String,
+    },
     /// The commit is not in the history of the branch the candidate was opened on.
     ///
     /// A job promises a review of one candidate's work, so the commit has to be in that
@@ -554,7 +587,33 @@ impl fmt::Display for Error {
             Self::JobNotFound { id } => {
                 write!(formatter, "no job `{id}` in this repository")
             }
-            Self::JobHistory(error) => write!(formatter, "{error}"),
+            Self::JobHistory {
+                candidate,
+                commit,
+                branch,
+                error,
+            } => {
+                write!(
+                    formatter,
+                    "commit `{commit}` cannot be checked against candidate `{candidate}` on branch `{branch}`, so nothing was submitted: {error}"
+                )
+            }
+            Self::JobCandidateNotFound { candidate, commit } => {
+                write!(
+                    formatter,
+                    "no candidate `{candidate}` in this repository, so the branch a job for `{commit}` would review is unknown; nothing was submitted"
+                )
+            }
+            Self::JobRevisionNotCommit {
+                candidate,
+                revision,
+                branch,
+            } => {
+                write!(
+                    formatter,
+                    "revision `{revision}` does not resolve to a commit, so candidate `{candidate}` on branch `{branch}` cannot be checked against it; nothing was submitted"
+                )
+            }
             Self::JobCommitNotOnBranch {
                 candidate,
                 commit,
@@ -802,7 +861,7 @@ impl StdError for Error {
             Self::AnalysisPayload(error) => Some(error),
             Self::ReconcilePayload(error) => Some(error),
             Self::CommittedTree(error) => Some(error),
-            Self::JobHistory(error) => Some(error),
+            Self::JobHistory { error, .. } => Some(error.as_ref()),
             _ => None,
         }
     }

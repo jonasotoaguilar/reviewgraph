@@ -118,7 +118,7 @@ use reviewgraph_core::verify::{
     Decision, JOB_KIND, Submission, runtime_submission, verification_payload,
 };
 use reviewgraph_core::{Caller, StructuralGraph, is_query_target_kind, is_resolved_tier};
-use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects};
+use reviewgraph_core::{ChangeImpact, commit_entry, is_ancestor, objects, resolve_commit};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use error::Error;
@@ -4336,7 +4336,7 @@ impl Database {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scope = candidate_scope(&transaction, repository_id, candidate_id)?;
+        let scope = candidate_scope(&transaction, repository_id, candidate_id, commit)?;
         if let Some(error) = membership_refusal(&repo, candidate_id, commit, &scope)? {
             return Err(error);
         }
@@ -10311,6 +10311,7 @@ fn candidate_scope(
     connection: &Connection,
     repository_id: i64,
     candidate_id: &str,
+    commit: &str,
 ) -> Result<CandidateScope, Error> {
     connection
         .query_row(
@@ -10326,8 +10327,9 @@ fn candidate_scope(
             },
         )
         .optional()?
-        .ok_or_else(|| Error::CandidateNotFound {
-            id: candidate_id.to_owned(),
+        .ok_or_else(|| Error::JobCandidateNotFound {
+            candidate: candidate_id.to_owned(),
+            commit: commit.to_owned(),
         })
 }
 
@@ -10343,7 +10345,12 @@ fn membership_refusal(
     scope: &CandidateScope,
 ) -> Result<Option<Error>, Error> {
     let membership = branch_membership(repo, commit, &scope.branch_ref, &scope.head_commit)
-        .map_err(Error::JobHistory)?;
+        .map_err(|error| Error::JobHistory {
+            candidate: candidate.to_owned(),
+            commit: commit.to_owned(),
+            branch: scope.branch_ref.clone(),
+            error: Box::new(error),
+        })?;
     Ok(match membership {
         BranchMembership::In => None,
         BranchMembership::Out => Some(Error::JobCommitNotOnBranch {
@@ -12719,32 +12726,47 @@ pub enum JobAdmission {
     Unknown,
     /// A definite refusal, carrying the store's own error and therefore its own message.
     Refused(Error),
-    /// Nothing refuses it: the ordinary path writes the job and may report it as a duplicate.
-    Ready,
+    /// Nothing refuses it: the ordinary path writes the job, at this commit.
+    Ready {
+        /// The commit the supplied revision names, resolved here so the caller resolves it once.
+        commit: String,
+    },
 }
 
-/// Ask whether a job for `commit` belongs to `candidate`, through a read-only store connection.
+/// Ask whether a job for `revision` belongs to `candidate`, through a store read that changes nothing.
 ///
 /// This is the shape `candidate_exists` uses for `surface --candidate` and [`annotation_admission`]
 /// for `rg_map_submit`, applied to the job queue: a command that is going to **refuse** must decide
 /// that before [`Database::open`], which sets `journal_mode = WAL` and rewrites a store left in
-/// another journal mode. A refusal therefore leaves the store byte-identical and creates none.
+/// another journal mode. A refusal therefore leaves the store byte-identical, in the journal mode
+/// it was found in, and creates none.
 ///
-/// The question is the writer's question, asked the same way: does the candidate exist, and does
-/// Git reach `commit` from the branch the candidate recorded. The answers are the same three kinds
-/// as there: a definite refusal, [`Unknown`] when the read cannot establish anything — a store from
-/// another build, an unreadable file, a Git read that fails — and [`Ready`] otherwise. A repository
-/// with no store yet is a definite refusal instead: a store that does not exist holds no candidate,
-/// so nothing has to be created to say so.
-pub fn job_admission(repo: &Path, candidate: &str, commit: &str) -> Result<JobAdmission, Error> {
+/// Every question the command asks is asked here, in one place, so a refusal never has to be
+/// re-decided by a path that has already opened the store: the candidate and the branch it recorded,
+/// the commit the revision names (Git, not the store), and whether that commit is in the branch's
+/// history (Git, not the store). The answers are the same three kinds as `candidate_exists`: a
+/// definite refusal, [`Ready`] with the resolved commit, and [`Unknown`] when the store read cannot
+/// establish anything — another build's schema, an unreadable file — in which case the caller keeps
+/// its ordinary path and the writer asks the same questions again.
+pub fn job_admission(repo: &Path, candidate: &str, revision: &str) -> Result<JobAdmission, Error> {
+    // Git's answer to "which commit is this", asked before anything opens the store: a revision
+    // that names no commit is a refusal like the others, and the caller still needs the candidate's
+    // branch to be told which three facts were being checked.
+    let resolution = resolve_commit(repo, revision);
+    let named = match &resolution {
+        Ok(commit) => commit.clone(),
+        Err(_) => revision.to_owned(),
+    };
     let path = database_path(repo)?;
     if !path.exists() {
-        return Ok(JobAdmission::Refused(Error::CandidateNotFound {
-            id: candidate.to_owned(),
+        // A store that does not exist holds no candidate, so nothing has to be created to say so.
+        return Ok(JobAdmission::Refused(Error::JobCandidateNotFound {
+            candidate: candidate.to_owned(),
+            commit: named,
         }));
     }
     let read = (|| -> Result<JobAdmission, Error> {
-        let connection = open_read_only(&path)?;
+        let connection = open_without_sidecars(&path)?;
         // A store this build does not read at its version is one the ordinary path has to
         // refuse or migrate, so nothing is established here.
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -12764,29 +12786,107 @@ pub fn job_admission(repo: &Path, candidate: &str, commit: &str) -> Result<JobAd
             .optional()?;
         let Some(repository_id) = repository_id else {
             // The file exists but knows no repository row: it holds no candidate of this one.
-            return Ok(JobAdmission::Refused(Error::CandidateNotFound {
-                id: candidate.to_owned(),
+            return Ok(JobAdmission::Refused(Error::JobCandidateNotFound {
+                candidate: candidate.to_owned(),
+                commit: named,
             }));
         };
         // The same read the writer makes, so the two agree on what a candidate's scope is.
-        let scope = match candidate_scope(&connection, repository_id, candidate) {
+        let scope = match candidate_scope(&connection, repository_id, candidate, &named) {
             Ok(scope) => scope,
-            Err(error @ Error::CandidateNotFound { .. }) => {
+            Err(error @ Error::JobCandidateNotFound { .. }) => {
                 return Ok(JobAdmission::Refused(error));
             }
             Err(error) => return Err(error),
         };
-        match membership_refusal(repo, candidate, commit, &scope) {
-            Ok(None) => Ok(JobAdmission::Ready),
+        let commit = match resolution {
+            Ok(commit) => commit,
+            Err(_) => {
+                return Ok(JobAdmission::Refused(Error::JobRevisionNotCommit {
+                    candidate: candidate.to_owned(),
+                    revision: revision.to_owned(),
+                    branch: scope.branch_ref,
+                }));
+            }
+        };
+        match membership_refusal(repo, candidate, &commit, &scope) {
+            Ok(None) => Ok(JobAdmission::Ready { commit }),
             Ok(Some(error)) => Ok(JobAdmission::Refused(error)),
-            // A Git read that fails is not this read's answer: the ordinary path reports it.
-            Err(_) => Ok(JobAdmission::Unknown),
+            // The history read is Git's, so its failure is decided here too: handing it to the
+            // writer would answer the same question after opening the store for writing.
+            Err(error) => Ok(JobAdmission::Refused(error)),
         }
     })();
     match read {
         Ok(answer) => Ok(answer),
         Err(_) => Ok(JobAdmission::Unknown),
     }
+}
+
+/// Open the store for a read that must leave it exactly as it was found.
+///
+/// [`Database::open`] rewrites the journal mode, so a refusal is decided through a read-only
+/// connection — but that alone is not enough. SQLite materialises a WAL store's `-wal` and `-shm`
+/// sidecars when they are absent, so a store found as one file would be left as three. A WAL is
+/// truncated only after its frames are checkpointed into the main file, so a store whose `-wal` is
+/// absent or empty has all of its committed pages in that file: it is opened `immutable=1`, which
+/// takes no lock and creates no sidecar. Every other store is opened read-only as before, and
+/// creates nothing because either it is not in WAL mode or its `-wal` is already there beside it.
+///
+/// The one state this cannot promise is a `-wal` with uncheckpointed frames whose `-shm` is
+/// missing: reading that store means rebuilding the index, which creates `-shm`, and no clean close
+/// produces that state.
+fn open_without_sidecars(path: &Path) -> Result<Connection, Error> {
+    if wal_holds_nothing(path) {
+        return Ok(Connection::open_with_flags(
+            sqlite_immutable_uri(path),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?);
+    }
+    open_read_only(path)
+}
+
+/// Whether the store is its own main file: WAL mode, and no write-ahead log holding frames.
+fn wal_holds_nothing(path: &Path) -> bool {
+    /// A WAL file's own header. Frames follow it, so a log this size or smaller carries none.
+    const WAL_HEADER: u64 = 32;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    if std::io::Read::read_exact(&mut file, &mut header).is_err() {
+        return false;
+    }
+    if header[18] != 2 && header[19] != 2 {
+        return false;
+    }
+    let mut log = path.as_os_str().to_os_string();
+    log.push("-wal");
+    match std::fs::metadata(std::path::PathBuf::from(log)) {
+        Ok(metadata) => metadata.len() <= WAL_HEADER,
+        // No write-ahead log at all: every committed page is already in the main file.
+        Err(_) => true,
+    }
+}
+
+/// A SQLite URI that opens `path` as an immutable file.
+///
+/// `immutable=1` is only meaningful through a URI, so the path is percent-encoded here: a store
+/// under a directory with a space, `?` or `#` in its name would otherwise be read as URI syntax.
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(byte as char);
+            }
+            other => uri.push_str(&format!("%{other:02X}")),
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// What the store already says about one submission, asked without changing the store.
