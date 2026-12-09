@@ -172,10 +172,12 @@ delivery needs to unblock it.
   `::a_candidate_lookup_keeps_a_live_wal_and_its_sidecars`,
   `crates/storage/tests/annotations.rs::an_admission_leaves_a_clean_wal_store_as_one_file`,
   `::an_admission_keeps_a_live_wal_and_its_sidecars`.
-- C1 — S5 — Done. `crates/cli/tests/map.rs::a_successful_map_show_leaves_a_delete_mode_store_alone`,
+- C1 — S5, D6 — Done. `crates/cli/tests/map.rs::a_successful_map_show_leaves_a_delete_mode_store_alone`,
   `::a_successful_map_show_leaves_a_clean_wal_store_as_one_file`,
   `crates/cli/tests/surface.rs::a_candidate_scoped_surface_leaves_a_delete_mode_store_alone`,
-  `::a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file`, and D5's reversal in
+  `::a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file` (which also stores a call
+  the committed tree cannot resolve and asserts the report returns it, so a graph read that quietly
+  answered nothing cannot pass on the file set alone), and D5's reversal in
   `::a_refused_candidate_leaves_an_existing_store_byte_identical`.
 
 ## Named limits
@@ -225,6 +227,13 @@ delivery needs to unblock it.
   write. Green after `stored_graph` moved onto `open_without_sidecars`; the same result for
   `map show` (`a_successful_map_show_leaves_a_clean_wal_store_as_one_file`) passed on the first run,
   because that command reads the store once and that read was already fixed.
+- **C, hardening row.** D6's test now proves the second read **returns** the stored graph, not only
+  that it leaves the file set alone: the row stores a definition (`src/base.ts#StoredOnlyMarker`) and
+  a `resolved_calls` row the committed tree cannot resolve, then asserts `graph.stored` and an edge
+  onto that definition. Neither name exists anywhere else in the tree, so the assertion can only be
+  satisfied by the stored read. Proved non-vacuous by pointing the fixture at a commit that holds no
+  rows: the same test then failed on `graph.stored` (`Bool(false)` where `true` was required) and
+  passed again once the fixture named its own head. No new test case; the row grew.
 - **A.** Declared absent, nothing built (D1). Nothing in this delivery moves the schema:
   `SCHEMA_VERSION` stays 20, and `crates/storage/tests/annotations.rs::the_store_reaches_the_annotation_schema`
   keeps asserting 20 because 20 is what this build reads.

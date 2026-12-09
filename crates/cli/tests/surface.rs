@@ -3063,12 +3063,15 @@ fn a_candidate_scoped_surface_leaves_a_delete_mode_store_alone() {
     );
 }
 
-/// Rule: a successful candidate-scoped `surface` leaves a clean WAL store as one file.
+/// Rule: a successful candidate-scoped `surface` leaves a clean WAL store as one file, and the
+/// graph it reads is really the stored one.
 ///
 /// The DELETE-mode case is the one C was written for, and it is not the whole rule: a clean
 /// write-ahead-log store is one file, and every read the report performs has to leave it that way.
 /// The inventory's own graph read is part of the report, so a read-only connection that
 /// materialises `-wal` and `-shm` beside it fails this even when the projection is read correctly.
+/// The rows stored below are the other half of that: the second read must **return** what the store
+/// holds, so a graph read that quietly answered nothing cannot pass a file-set assertion alone.
 #[test]
 fn a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file() {
     let fixture = handler_fixture();
@@ -3083,11 +3086,45 @@ fn a_successful_candidate_surface_leaves_a_clean_wal_store_as_one_file() {
         names
     };
     let expected = vec![db.file_name().unwrap().to_os_string()];
+    // One stored call the committed tree does not resolve: `StoredOnlyMarker` is a definition only
+    // the store holds, so the edge this test asserts can only come from the stored-graph read.
+    store_rows(
+        repo,
+        &fixture.head,
+        &[
+            ("src/api/route.ts", "GET", "function", 1, 1, 3),
+            ("src/base.ts", "StoredOnlyMarker", "function", 1, 1, 1),
+        ],
+        &[(
+            "src/api/route.ts",
+            "GET",
+            2,
+            "src/base.ts",
+            "StoredOnlyMarker",
+            "exact",
+        )],
+        &[],
+    );
     let before = fs::read(&db).unwrap();
     assert_eq!(&before[18..20], &[2, 2], "the fixture leaves a WAL store");
     assert_eq!(files(), expected);
     let data = surface(repo, &["--ref", "HEAD", "--candidate", &fixture.candidate]);
     assert_eq!(data["coverage"]["candidate_id"], json!(fixture.candidate));
+    assert_eq!(
+        data["graph"]["stored"], true,
+        "the report read the stored graph"
+    );
+    assert!(
+        data["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| {
+                edge["source"] == "resolved_calls" && edge["to"] == "src/base.ts#StoredOnlyMarker"
+            }),
+        "the stored call is an edge in the report: {}",
+        data["graph"]["edges"]
+    );
     assert_eq!(
         fs::read(&db).unwrap(),
         before,
