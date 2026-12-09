@@ -884,6 +884,11 @@ fn store_path(repo: &Path) -> PathBuf {
 }
 
 /// Bytes of every file in the store's directory, so a refusal can be shown to write nothing.
+///
+/// `-shm` is left out, and only it: that file is not data but the WAL index SQLite keeps beside a
+/// live log, and every reader moves the read marks in it — a refusal read included. Its *presence*
+/// is compared by [`store_files`]; its content is not a property of the store. Everything that
+/// holds data — the main file and any `-wal` — is compared byte for byte.
 fn store_bytes(repo: &Path) -> Vec<(String, Vec<u8>)> {
     let directory = store_path(repo);
     let directory = directory.parent().expect("the store has a directory");
@@ -891,7 +896,7 @@ fn store_bytes(repo: &Path) -> Vec<(String, Vec<u8>)> {
     for entry in fs::read_dir(directory).expect("read the store directory") {
         let entry = entry.expect("a directory entry");
         let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.path().is_file() {
+        if entry.path().is_file() && !name.ends_with("-shm") {
             files.push((name, fs::read(entry.path()).expect("read the store file")));
         }
     }
@@ -1486,4 +1491,44 @@ fn every_refusal_names_the_commit_the_branch_and_the_candidate() {
             );
         }
     }
+}
+
+/// Rule: a refusal against a live WAL store leaves its frames and sidecars exactly as found.
+///
+/// The store this reads is not the clean one: `-wal` holds committed frames that were never
+/// checkpointed, so the candidate's branch is only readable through the WAL, and its `-shm` is
+/// present. Reading it must neither checkpoint, nor truncate, nor delete, nor append: the main file
+/// and the log are compared byte for byte, and the sidecars must still be there afterwards.
+#[test]
+fn a_refusal_preserves_live_wal_frames_and_sidecars() {
+    let fixture = branches();
+    let repo = fixture.dir.path();
+    git(repo, &["branch", "wal-scope", &fixture.head]);
+    let db = store_path(repo);
+    let live = rusqlite::Connection::open(&db).expect("open the store");
+    live.execute_batch("PRAGMA wal_autocheckpoint=0;")
+        .expect("keep committed frames in the WAL");
+    assert_eq!(
+        live.execute(
+            "UPDATE candidates SET branch_ref='refs/heads/wal-scope' WHERE id=?1",
+            rusqlite::params![&fixture.candidate]
+        )
+        .expect("write candidate branch to WAL"),
+        1
+    );
+    let wal = db.with_extension("sqlite3-wal");
+    let shm = db.with_extension("sqlite3-shm");
+    let main_before = fs::read(&db).unwrap();
+    let wal_before = fs::read(&wal).unwrap();
+    assert!(wal_before.len() > 32 && shm.is_file());
+    let files = store_files(repo);
+    let (code, message) =
+        refusal_leaves_the_store_alone(repo, &fixture.candidate, &fixture.foreign);
+    assert_eq!(code, 2, "{message}");
+    assert!(message.contains("refs/heads/wal-scope"), "{message}");
+    assert_eq!(store_files(repo), files);
+    assert_eq!(fs::read(&db).unwrap(), main_before);
+    assert_eq!(fs::read(&wal).unwrap(), wal_before);
+    assert!(shm.is_file());
+    drop(live);
 }

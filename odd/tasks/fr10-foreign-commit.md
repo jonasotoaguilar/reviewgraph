@@ -243,7 +243,7 @@ The stored rows prove the promise was made: one `jobs` row
 
 ## Verification
 
-- `cargo test --workspace --no-fail-fast` — 948 passed, 0 failed (24 CLI job tests, 14 storage job
+- `cargo test --workspace --no-fail-fast` — 949 passed (the live-WAL hardening test is new), 0 failed (24 CLI job tests, 14 storage job
   tests; baseline 943).
 - `cargo clippy --workspace --all-targets` — 15 warning locations, the same pre-existing set as
   before this unit; no new location. The `Error` enum is the one thing that can move this number:
@@ -265,3 +265,8 @@ el abierto FR-10 (un commit fuera de la rama del candidato se acepta)
   change of the exit code; D4 yes to the read-only pre-check, with `candidate_exists` as the
   precedent and an unanswerable read falling back to the ordinary path; T3 stays a follow-up
   because `candidate_commits` is a schema move and `findings resolve` is not blocked by FR-10.
+
+## Named limits
+
+- A live WAL's `-shm` is the WAL index, not data: every reader moves its read marks. A refusal is therefore measured by the main file, the `-wal` and the set of files present, never by `-shm`'s bytes — no correct implementation can hold those still.
+- `candidate_exists` (`surface --candidate`) and `annotation_admission` (`rg_map_submit`) call `open_read_only` directly and have the same latent sidecar behaviour this round fixed for `job submit`. `open_without_sidecars` is the function to reuse when their turn comes. Reported, not silently fixed.
